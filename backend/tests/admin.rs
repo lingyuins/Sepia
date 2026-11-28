@@ -1368,3 +1368,231 @@ async fn new_route_auto_grants_keys_that_selected_all_routes() {
         vec!["alpha"]
     );
 }
+
+#[tokio::test]
+async fn single_address_save_updates_the_inference_endpoint_and_key_removal_persists() {
+    // Issue #7: a single-address save only rewrote `providers.endpoint` while
+    // inference read the stale `provider_endpoints` row, and removing keys in
+    // the dialog never submitted a delete. Both must persist end to end.
+    use axum::routing::any;
+    use sepia_gateway::{NewProvider, NewRoute, ProviderProtocol, UpsertClientKey};
+    async fn upstream(tag: &'static str) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(any(move |request: axum::extract::Request| async move {
+                    if request.uri().path().ends_with("/models") {
+                        return Json(json!({"data":[{"id":"m"}]}));
+                    }
+                    Json(json!({"id":"chat","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":tag},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+                })),
+            )
+            .into_future(),
+        );
+        address
+    }
+    let old_upstream = upstream("old-address").await;
+    let new_upstream = upstream("new-address").await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("single-save.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "single".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{old_upstream}/v1"),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "old-key-1",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let old_key_2 = store
+        .add_provider_key(provider.id, "old-key-2", None, None, &keys)
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "m".into(),
+            name: "m".into(),
+            description: String::new(),
+            patterns: vec!["m".into()],
+            provider_id: provider.id,
+            model: "m".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "m".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    store.set_route_enabled(route.id, true).await.unwrap();
+    let plaintext = store
+        .create_client_key(UpsertClientKey {
+            name: "single-save".into(),
+            models: vec!["m".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Record history against the doomed key so its delete must not cascade it.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("single-save.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO requests (id, protocol, model, status, created_at) VALUES ('req-old', 'openai', 'm', 'success', '2026-01-01T00:00:00+00:00')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, created_at) VALUES ('req-old', ?, ?, 'm', 'success', '2026-01-01T00:00:00+00:00')")
+        .bind(provider.id)
+        .bind(old_key_2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The dialog's save: address A -> B, old keys removed, one new key entered.
+    let saved = client
+        .put(url(&format!("/api/v1/providers/{}", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"single","protocol":"openai","endpoint":format!("http://{new_upstream}/v1"),"models":["m"],"secret":"","secrets":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    let stored_endpoints = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(stored_endpoints.len(), 1);
+    assert_eq!(
+        stored_endpoints[0].endpoint,
+        format!("http://{new_upstream}/v1"),
+        "single-address save must update the endpoint row inference reads"
+    );
+    // Both stored old keys are removed exactly as the dialog submits them.
+    let old_key_1 = store.provider_keys(provider.id).await.unwrap()[0].id;
+    for key_id in [old_key_1, old_key_2] {
+        let removed = client
+            .delete(url(&format!(
+                "/api/v1/providers/{}/keys/{key_id}",
+                provider.id
+            )))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), 200);
+    }
+    // Single-mode saves submit newly entered keys through the key endpoint.
+    let added = client
+        .post(url(&format!("/api/v1/providers/{}/keys", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"secret":"new-key"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200, "{}", added.text().await.unwrap());
+    let listed: Value = client
+        .get(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == provider.id)
+        .unwrap();
+    assert_eq!(row["endpoint"], format!("http://{new_upstream}/v1"));
+    assert_eq!(row["key_count"], 1, "only the newly entered key remains");
+    let key_ids: Vec<i64> = row["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["id"].as_i64().unwrap())
+        .collect();
+    assert!(!key_ids.contains(&old_key_2));
+    // Real inference now relays to address B, never the stale row.
+    let chat = client
+        .post(url("/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"m","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200, "{}", chat.text().await.unwrap());
+    let body: Value = chat.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "new-address");
+    // History keeps its attempt even though the key row is gone.
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE request_id = 'req-old'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+    let missing = client
+        .delete(url(&format!(
+            "/api/v1/providers/{}/keys/999999",
+            provider.id
+        )))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}

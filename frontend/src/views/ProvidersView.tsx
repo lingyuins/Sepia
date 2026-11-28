@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ArrowUpRight, Globe2, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Provider } from '../workspace'
-import { api, providerInput, type ProviderKeyDraft } from '../api'
+import { api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -42,7 +42,7 @@ export function ProvidersView() {
       (groupFilter === 'all' || p.group === groupFilter),
   )
 
-  const save = async (provider: Provider, keys: ProviderKeyDraft[]) => {
+  const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     const existing = providers.some((item) => item.id === provider.id)
     const input = providerInput(provider, keys)
     await run(() =>
@@ -52,6 +52,14 @@ export function ProvidersView() {
       }), ['providers', 'routes'],
     )
     if (existing) {
+      // Keys removed in the dialog are hard-deleted FIRST so a single-address
+      // save that drops every stored key never leaves the provider keyless
+      // between requests; recorded history keeps its attempts.
+      for (const keyId of removedKeyIds) {
+        await run(() =>
+          api(`/api/v1/providers/${provider.id}/keys/${keyId}`, { method: 'DELETE' }), ['providers'],
+        )
+      }
       // New entered keys are persisted with their owning address so unified
       // channels keep per-endpoint key rotation; stored keys only update scope.
       for (const key of keys) {
@@ -64,20 +72,13 @@ export function ProvidersView() {
           )
         }
       }
-      const scopes = provider.keyScopes || []
-      for (let index = 0; index < Math.min(scopes.length, keys.length); index += 1) {
-        const key = keys[index]
-        if (
-          !key.value.trim() &&
-          JSON.stringify(scopes[index].models) !== JSON.stringify(key.models)
-        ) {
-          await run(() =>
-            api(`/api/v1/providers/${provider.id}/keys/${scopes[index].id}/models`, {
-              method: 'PUT',
-              body: JSON.stringify({ models: key.models }),
-            }), ['providers'],
-          )
-        }
+      for (const change of keyScopeChanges(provider.keyScopes || [], keys)) {
+        await run(() =>
+          api(`/api/v1/providers/${provider.id}/keys/${change.id}/models`, {
+            method: 'PUT',
+            body: JSON.stringify({ models: change.models }),
+          }), ['providers'],
+        )
       }
     }
     setDialogOpen(false)

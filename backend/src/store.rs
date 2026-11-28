@@ -866,10 +866,12 @@ impl Store {
             })
             .collect())
     }
-    /// Reconcile a unified provider's address list by position: existing rows
-    /// keep their id (and therefore their keys), new addresses are appended,
+    /// Reconcile a provider's address list by position: existing rows keep
+    /// their id (and therefore their keys), new addresses are appended,
     /// removed addresses cascade-delete their keys. The first address stays
     /// mirrored in `providers.endpoint` for discovery and plugin descriptors.
+    /// Single-address providers pass a one-element list so an address edit
+    /// updates the row inference actually reads, not just `providers.endpoint`.
     pub async fn sync_provider_endpoints(
         &self,
         provider_id: i64,
@@ -977,6 +979,18 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?
         .last_insert_rowid())
+    }
+    /// Hard-delete one provider key. `attempts.provider_key_id` carries no
+    /// foreign key and `auxiliary_tasks` uses ON DELETE SET NULL, so recorded
+    /// history and pinned async tasks survive the removal.
+    pub async fn delete_provider_key(&self, provider_id: i64, key_id: i64) -> Result<bool, String> {
+        let result = sqlx::query("DELETE FROM provider_keys WHERE id = ? AND provider_id = ?")
+            .bind(key_id)
+            .bind(provider_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() > 0)
     }
     pub async fn provider_keys(&self, provider_id: i64) -> Result<Vec<ProviderKeyInfo>, String> {
         let rows = sqlx::query("SELECT id, models, endpoint_id FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id").bind(provider_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;

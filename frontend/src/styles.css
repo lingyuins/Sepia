@@ -814,6 +814,7 @@ kbd { font-family: var(--font-mono); }
 .key-test-status.fail { color: var(--danger); }
 .key-test-row-note { margin-top: 6px; color: var(--text-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .key-test-row-note.error { color: var(--danger); }
+.fetch-saved-note { margin: 8px 0 0; }
 .key-scope-edit { padding: 0; min-height: 0; }
 .key-scope-sections { display: flex; flex-direction: column; gap: 12px; margin-top: 18px; }
 .key-scope-section { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-recessed); display: flex; flex-direction: column; gap: 8px; }

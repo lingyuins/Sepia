@@ -124,7 +124,7 @@ export function mapAttempt(attempt: ApiAttempt): AttemptRecord {
 export function mapPlugin(plugin: ApiPlugin): Plugin {
   return { id: plugin.id, name: plugin.name, description: plugin.description, version: plugin.version, enabled: plugin.enabled, status: plugin.status, events: plugin.events, permissions: plugin.permissions, priority: plugin.priority, hasUi: plugin.has_ui, uiTitle: plugin.ui_title, configSchema: plugin.config_schema || {}, config: plugin.config || {}, sha256: plugin.sha256, installedAt: plugin.installed_at, updatedAt: plugin.updated_at }
 }
-export type ProviderKeyDraft = { value: string; models: string[] | null; endpointId?: number }
+export type ProviderKeyDraft = { value: string; models: string[] | null; endpointId?: number; storedId?: number | null }
 type RewriteSource = { headers?: HeaderRule[]; paramReplace?: ParamReplaceRule[]; promptReplace?: PromptReplaceRule[]; paramDefaults?: ParamDefaultRule[] }
 function rewriteWire(source: RewriteSource): WireRewrite {
   return {
@@ -144,6 +144,21 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
     return { endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
   })
   return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: endpoints[0]?.key_models || [], endpoints }
+}
+// Scope edits of already-stored keys are matched by stored key id, never by
+// draft position: adding or removing keys shifts positions and would otherwise
+// rewrite the wrong key's model scope. Only blank (already stored) keys with a
+// changed scope need a PUT; entered keys persist their scope on creation.
+export function keyScopeChanges(
+  scopes: { id: number; models: string[] | null }[],
+  drafts: ProviderKeyDraft[],
+): { id: number; models: string[] | null }[] {
+  return scopes.flatMap((scope) => {
+    const draft = drafts.find((key) => key.storedId === scope.id)
+    if (!draft || draft.value.trim()) return []
+    if (JSON.stringify(scope.models) === JSON.stringify(draft.models)) return []
+    return [{ id: scope.id, models: draft.models }]
+  })
 }
 export function keyInput(policy: KeyPolicy) {
   const expiresAt = policy.expiresAt ? policy.expiresAt.slice(0, 16) : null

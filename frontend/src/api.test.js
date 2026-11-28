@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, apiClient, keyInput, policyInput, mapProvider, mapRequest, mapRoute, providerInput, routeInput } from './api.ts'
+import { ApiError, apiClient, keyInput, policyInput, mapProvider, mapRequest, mapRoute, providerInput, routeInput, keyScopeChanges } from './api.ts'
 import { scopedModels } from './key-models.ts'
 
 const remoteProvider = { id: 7, name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], key_count: 2, enabled: true, group_id: 'official' }
@@ -161,4 +161,28 @@ test('empty and plain-text gateway errors remain readable', async () => {
     assert.equal(error.message, 'Request failed (502)')
     return true
   })
+})
+
+test('scope edits follow stored key identity, never draft position', () => {
+  // Issue #7: removing the first key shifted draft positions, so the old
+  // index-based loop rewrote the wrong key's model scope.
+  const scopes = [
+    { id: 11, models: ['a'] },
+    { id: 12, models: null },
+    { id: 13, models: ['b'] },
+  ]
+  const drafts = [
+    { value: '', models: ['a'], storedId: 11 }, // unchanged scope: no PUT
+    { value: '', models: ['a', 'c'], storedId: 12 }, // null -> scoped: PUT
+    { value: '', models: ['b'], storedId: 13 },
+    { value: 'fresh-secret', models: ['a'], storedId: null }, // entered keys persist scope on creation
+  ]
+  assert.deepEqual(keyScopeChanges(scopes, drafts), [{ id: 12, models: ['a', 'c'] }])
+  // A removed stored key has no draft left: its scope is never rewritten.
+  assert.deepEqual(keyScopeChanges(scopes, drafts.slice(1)), [{ id: 12, models: ['a', 'c'] }])
+  // Clearing a scope back to all models is a real change too.
+  assert.deepEqual(
+    keyScopeChanges(scopes, [{ value: '', models: null, storedId: 11 }]),
+    [{ id: 11, models: null }],
+  )
 })

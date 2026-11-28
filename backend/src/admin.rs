@@ -121,6 +121,12 @@ pub struct ProviderTestInput {
     #[serde(default)]
     plugin_id: Option<String>,
 }
+#[derive(Deserialize, Default)]
+pub struct ProviderProbeInput {
+    model: Option<String>,
+    #[serde(flatten)]
+    test: ProviderTestInput,
+}
 #[derive(Deserialize)]
 pub struct RouteInput {
     slug: String,
@@ -1000,6 +1006,18 @@ async fn update_provider(
                 }
             }
         }
+    } else {
+        // Single-address saves must reconcile the endpoint row too: inference
+        // and auxiliary forwarding read `provider_endpoints`, so updating only
+        // `providers.endpoint` would keep relaying to the old address.
+        let address = endpoint.trim().to_string();
+        if address.is_empty() {
+            return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
+        }
+        endpoint = address.clone();
+        if let Err(message) = state.store.sync_provider_endpoints(id, &[address]).await {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
     }
     match state
         .store
@@ -1225,6 +1243,69 @@ async fn test_provider(
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }
 }
+/// Real inference probe for one provider key, independent of catalog
+/// discovery: a key can list models while `/chat/completions` is broken.
+/// Sends one minimal non-streaming ping through the same legs and rewriting
+/// as inference and never writes request-log records.
+async fn probe_provider(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    input: Option<Json<ProviderProbeInput>>,
+) -> Response {
+    let mut provider = match state.store.providers().await {
+        Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
+            Some(provider) => provider,
+            None => return error(StatusCode::NOT_FOUND, "provider not found"),
+        },
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    let input = input.map(|Json(input)| input).unwrap_or_default();
+    let model = match input
+        .model
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| provider.models.first().cloned())
+    {
+        Some(model) => model,
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "provider has no model to probe; add a model first",
+            );
+        }
+    };
+    if let Some(protocol) = input.test.protocol {
+        provider.protocol = protocol;
+    }
+    if let Some(endpoint) = input
+        .test
+        .endpoint
+        .filter(|endpoint| !endpoint.trim().is_empty())
+    {
+        provider.endpoint = endpoint;
+    }
+    if input.test.plugin_id.is_some() {
+        provider.plugin_id = input.test.plugin_id.clone();
+    }
+    let secret =
+        match resolve_test_secret(&state, id, input.test.secret, input.test.key_index).await {
+            Ok(secret) => secret,
+            Err(response) => return *response,
+        };
+    let legs = crate::server::candidate_protocols(
+        &provider,
+        &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
+    );
+    let outcome = crate::probe::probe_model_for(
+        &state,
+        &provider,
+        &secret,
+        &model,
+        &legs,
+        &crate::rewrite::RewriteConfig::default(),
+    )
+    .await;
+    Json(json!({"model":model,"result":outcome.to_json()})).into_response()
+}
 async fn resolve_test_secret(
     state: &AppState,
     provider_id: i64,
@@ -1387,6 +1468,19 @@ async fn update_provider_key_models(
     {
         Ok(()) => StatusCode::OK.into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn delete_provider_key(
+    State(state): State<AppState>,
+    Path((id, key_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.store.delete_provider_key(id, key_id).await {
+        Ok(true) => {
+            let _ = state.snapshots.refresh(&state.store).await;
+            StatusCode::OK.into_response()
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "provider key not found"),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn set_price(State(state): State<AppState>, Json(input): Json<PriceInput>) -> Response {
@@ -1931,8 +2025,9 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path == "/requests" && method == axum::http::Method::DELETE {
         return Some(crate::events::REQUESTS_CHANGED);
     }
-    // `/providers/test` and `/routes/{id}/test` only probe upstreams.
-    if path.ends_with("/test") {
+    // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe` and
+    // `/routes/{id}/test` only probe upstreams.
+    if path.ends_with("/test") || path.ends_with("/probe") {
         return None;
     }
     MUTATION_DOMAINS.iter().find_map(|(prefix, domains)| {
@@ -2010,10 +2105,15 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/providers/{id}", axum::routing::put(update_provider))
         .route("/routes/{id}", axum::routing::put(update_route))
         .route("/providers/{id}/test", post(test_provider))
+        .route("/providers/{id}/probe", post(probe_provider))
         .route("/routes/{id}/test", post(test_route))
         .route(
             "/providers/{id}/keys",
             get(list_provider_keys).post(add_key),
+        )
+        .route(
+            "/providers/{id}/keys/{key_id}",
+            axum::routing::delete(delete_provider_key),
         )
         .route(
             "/providers/{id}/keys/{key_id}/models",

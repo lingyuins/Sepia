@@ -694,3 +694,86 @@ async fn plugin_provider_fetch_receives_host_rewritten_request() {
     assert_eq!(result["effective_model"], "real-chat");
     assert_eq!(result["headers"][0]["name"], "X-Trace");
 }
+
+#[tokio::test]
+async fn provider_probe_detects_broken_chat_despite_a_working_catalog() {
+    // Issue #7: catalog discovery can pass while /chat/completions is broken.
+    // The dedicated probe endpoint must report the real inference outcome and
+    // never write request-log records.
+    async fn handler(request: axum::extract::Request) -> axum::response::Response {
+        let path = request.uri().path().to_string();
+        if path.ends_with("/models") {
+            return axum::Json(json!({"data":[{"id":"probe-model"}]})).into_response();
+        }
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":{"message":"chat backend down"}})),
+        )
+            .into_response()
+    }
+    let upstream = serve(Router::new().fallback(any(handler))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("probe.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "probe".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["probe-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "probe-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let gateway = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let base = format!("http://{gateway}");
+    let (client, cookie) = admin(gateway, &store).await;
+    let catalog: Value = client
+        .post(format!("{base}/api/v1/providers/{}/test", provider.id))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["models"][0], "probe-model");
+    let probe = client
+        .post(format!("{base}/api/v1/providers/{}/probe", provider.id))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), 200);
+    let body: Value = probe.json().await.unwrap();
+    assert_eq!(body["model"], "probe-model");
+    assert_eq!(body["result"]["ok"], false);
+    let error = body["result"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("500") && error.contains("chat backend down"),
+        "probe reports the real chat failure: {error}"
+    );
+    assert!(
+        store.requests().await.unwrap().is_empty(),
+        "probes never write request-log records"
+    );
+    let missing = client
+        .post(format!("{base}/api/v1/providers/999999/probe"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}

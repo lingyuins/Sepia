@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Copy, Play, Plus, RefreshCw, Search, Settings2, X } from 'lucide-react'
+import { Activity, AlertCircle, Check, Copy, Play, Plus, RefreshCw, Search, Settings2, X } from 'lucide-react'
 import { DialogActions, Field, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, type ProviderKeyDraft } from '../api'
@@ -11,11 +11,12 @@ export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
 
 type KeyCheck = { ok: boolean; models: string[]; latency_ms: number; error: string | null }
-type KeyDraft = { id: number; value: string; configured: boolean; models: string[] | null; error: string | null; check: KeyCheck | null; endpointId: number; storedId: number | null }
+type KeyProbe = { ok: boolean; model: string; latency_ms: number; endpoint: string; error: string | null }
+type KeyDraft = { id: number; value: string; configured: boolean; models: string[] | null; error: string | null; check: KeyCheck | null; probe: KeyProbe | null; endpointId: number; storedId: number | null }
 type EndpointDraft = { id: number; storedId: number | null; endpoint: string }
 let keyDraftId = 0
 let endpointDraftId = 0
-const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, error: null, check: null, endpointId, storedId })
+const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, error: null, check: null, probe: null, endpointId, storedId })
 const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]; keys: KeyDraft[] } => {
   if (!provider) {
     const first = ++endpointDraftId
@@ -38,7 +39,7 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
 }
 
-export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyIndex?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
+export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyIndex?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
   const { channelGroups, setChannelGroups, notify } = useWorkspace()
   const t = useTranslation()
@@ -59,6 +60,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [fetchQuery, setFetchQuery] = useState('')
   const [fetching, setFetching] = useState(false)
   const [fetchResults, setFetchResults] = useState<{ keyId: number; models: string[] | null; error: string | null }[]>([])
+  const [removedKeyIds, setRemovedKeyIds] = useState<number[]>([])
+  const [probing, setProbing] = useState(false)
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
   useEffect(() => {
@@ -76,6 +79,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setModelDraft('')
     setModelSettingsOpen(false)
     setFetchOpen(false)
+    setFetchResults([])
+    setRemovedKeyIds([])
+    setProbing(false)
     setGroupOpen(false)
     setTesting(false)
     setRewrite(rewriteOf(provider))
@@ -160,17 +166,46 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       notify(t('keyTestSummary', { ok, total: results.length }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) } finally { setTesting(false) }
   }
+  // Inference probe: a key can list models while /chat/completions is broken,
+  // so catalog detection and a real minimal inference ping are shown separately.
+  const probeKeys = async () => {
+    if (!provider) { notify(t('probeSaveFirst')); return }
+    if (!models.length) { notify(t('modelsRequired')); return }
+    if (!endpoint.trim()) { notify(t('modelsRequired')); return }
+    setProbing(true)
+    try {
+      const results = await Promise.all(firstKeys.map(async (key, index) => {
+        const started = Date.now()
+        try {
+          const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
+            method: 'POST',
+            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_index: key.value.trim() ? undefined : index }),
+          })
+          return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
+        } catch (cause) {
+          return { id: key.id, probe: { ok: false, model: models[0], latency_ms: Date.now() - started, endpoint: '', error: cause instanceof Error ? cause.message : String(cause) } as KeyProbe }
+        }
+      }))
+      setKeyDrafts((current) => current.map((key) => {
+        const result = results.find((item) => item.id === key.id)
+        return result ? { ...key, probe: result.probe } : key
+      }))
+      const ok = results.filter((result) => result.probe.ok).length
+      notify(t('keyProbeSummary', { ok, total: results.length }))
+    } finally { setProbing(false) }
+  }
   const clearModels = () => {
     setModels([])
     notify(t('modelsCleared'))
   }
   const addKey = (endpointId: number) => setKeyDrafts((current) => [...current, createKeyDraft(endpointId)])
-  const updateKey = (id: number, value: string) => setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, value, models: null, error: null, check: null } : key))
-  const removeKey = (id: number) => setKeyDrafts((current) => {
-    const key = current.find((item) => item.id === id)
-    if (!key || current.filter((item) => item.endpointId === key.endpointId).length <= 1) return current
-    return current.filter((item) => item.id !== id)
-  })
+  const updateKey = (id: number, value: string) => setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, value, models: null, error: null, check: null, probe: null } : key))
+  const removeKey = (id: number) => {
+    const key = keyDrafts.find((item) => item.id === id)
+    if (!key || keyDrafts.filter((item) => item.endpointId === key.endpointId).length <= 1) return
+    if (key.storedId !== null) setRemovedKeyIds((current) => [...current, key.storedId as number])
+    setKeyDrafts((current) => current.filter((item) => item.id !== id))
+  }
   const addEndpoint = () => {
     const id = ++endpointDraftId
     setEndpointDrafts((current) => [...current, { id, storedId: null, endpoint: '' }])
@@ -178,7 +213,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const updateEndpoint = (id: number, value: string) => setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value } : entry))
   const removeEndpoint = (id: number) => {
-    setEndpointDrafts((current) => current.length > 1 ? current.filter((entry) => entry.id !== id) : current)
+    if (endpointDrafts.length <= 1) return
+    const removed = keyDrafts.filter((key) => key.endpointId === id).flatMap((key) => key.storedId === null ? [] : [key.storedId])
+    setRemovedKeyIds((current) => [...current, ...removed])
+    setEndpointDrafts((current) => current.filter((entry) => entry.id !== id))
     setKeyDrafts((current) => current.filter((key) => key.endpointId !== id))
   }
   const toggleKeyModel = (id: number, model: string) => setKeyDrafts((current) => current.map((key) => {
@@ -196,10 +234,20 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     const rewriteIssues = validateRewrite(rewrite)
     if (rewriteIssues.length) { notify(t(rewriteIssues[0].key, rewriteIssues[0].values)); return }
     try {
-      const keyCount = keyDrafts.filter((key) => key.configured || key.value.trim()).length
-      const endpoints: ProviderEndpoint[] = endpointDrafts.map((entry) => ({ id: entry.storedId ?? entry.id, endpoint: entry.endpoint.trim(), keys: keyDrafts.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount, keyScopes: provider?.keyScopes, ...rewrite }
-      await onSave(saved, keyDrafts.filter((key) => key.configured || key.value.trim()).map((key) => ({ value: key.value.trim(), models: key.models, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? endpointDrafts.find((entry) => entry.id === key.endpointId)?.id })))
+      // Single-address channels keep only the first address; keys of dropped
+      // addresses are deleted by the endpoint cascade, so never submit them.
+      const activeDrafts = mode === 'unified' ? endpointDrafts : endpointDrafts.slice(0, 1)
+      const activeIds = new Set(activeDrafts.map((entry) => entry.id))
+      const submitKeys = keyDrafts.filter((key) => activeIds.has(key.endpointId) && (key.configured || key.value.trim()))
+      const removed = provider ? [...removedKeyIds] : []
+      if (provider && mode === 'single') {
+        for (const key of keyDrafts) {
+          if (!activeIds.has(key.endpointId) && key.storedId !== null && !removed.includes(key.storedId)) removed.push(key.storedId)
+        }
+      }
+      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? entry.id })) }))
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, ...rewrite }
+      await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? endpointDrafts.find((entry) => entry.id === key.endpointId)?.id })), removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const createGroup = async (event: React.FormEvent) => {
@@ -236,11 +284,16 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     { value: 'gemini', label: t('geminiCompatible'), description: t('geminiProtocolHint'), badge: 'Gemini' },
     { value: 'openai-responses', label: t('openaiResponsesCompatible'), description: t('openaiResponsesProtocolHint'), badge: 'Responses' },
   ]
-  const busy = testing || fetching
+  const busy = testing || fetching || probing
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
   const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
+  const probeResults = firstKeys.flatMap((key) => key.probe ? [{ key, probe: key.probe }] : [])
+  const probePassed = probeResults.length > 0 && probeResults.every((item) => item.probe.ok)
   const fetchUnion = mergeDetectedModels(fetchResults)
   const visibleUnion = filterModels(fetchUnion, fetchQuery)
+  // A completed fetch that found nothing must not leave the saved model list
+  // looking freshly verified — it is explicitly labeled as prior configuration.
+  const fetchFailed = !fetching && fetchResults.length > 0 && !fetchUnion.length
   const renderKeys = (endpointId: number) => {
     const keys = keyDrafts.filter((key) => key.endpointId === endpointId)
     return <div className="key-input-list">{keys.map((key, index) => <div className="key-input-item" key={key.id}>
@@ -262,13 +315,20 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       </div>
       {mode === 'single' && <div className="channel-connection-fields">
         <div className="key-manager">
-          <div className="key-manager-heading"><span className="field-label">{t('apiKeys')}</span><div className="key-manager-actions"><button type="button" className="button text-button" disabled={busy || !endpoint.trim() || (!provider && !keyDrafts.some((key) => key.value.trim()))} onClick={testKeys}><Play size={12} />{testing ? t('keyTesting') : t('testKeys')}</button><button type="button" className="button text-button" onClick={() => addKey(firstEndpoint.id)}><Plus size={12} />{t('addKey')}</button></div></div>
+          <div className="key-manager-heading"><span className="field-label">{t('apiKeys')}</span><div className="key-manager-actions"><button type="button" className="button text-button" disabled={busy || !endpoint.trim() || (!provider && !keyDrafts.some((key) => key.value.trim()))} onClick={testKeys}><Play size={12} />{testing ? t('keyTesting') : t('testKeys')}</button>{provider && <button type="button" className="button text-button" disabled={busy || !models.length} onClick={probeKeys}><Activity size={12} />{probing ? t('keyProbing') : t('probeKeys')}</button>}<button type="button" className="button text-button" onClick={() => addKey(firstEndpoint.id)}><Plus size={12} />{t('addKey')}</button></div></div>
           {renderKeys(firstEndpoint.id)}
           {checkResults.length > 0 && <div className="key-test-panel">
             <div className={`key-test-panel-head ${checkPassed ? 'pass' : 'fail'}`}>{checkPassed ? <Check size={14} /> : <X size={14} />}<strong>{checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
             {checkResults.map(({ key, check, endpoint: address }) => <div className="key-test-row" key={key.id}>
               <div className="key-test-row-top"><code>{address.replace(/\/+$/, '')}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${check.ok ? 'pass' : 'fail'}`}>{check.ok ? <Check size={12} /> : <X size={12} />}{check.latency_ms} ms · {check.ok ? t('testPassed') : t('testFailed')}</span></div>
               <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
+            </div>)}
+          </div>}
+          {probeResults.length > 0 && <div className="key-test-panel">
+            <div className={`key-test-panel-head ${probePassed ? 'pass' : 'fail'}`}>{probePassed ? <Check size={14} /> : <X size={14} />}<strong>{probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
+            {probeResults.map(({ key, probe }) => <div className="key-test-row" key={key.id}>
+              <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
+              <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
             </div>)}
           </div>}
           <small className="field-hint">{t('multipleKeysHint')} {t('keyScopeHint')}</small>
@@ -306,6 +366,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           {models.map((model) => <span className="model-chip" key={model}><code>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
           {!models.length && <span>{t('noModelsConfigured')}</span>}
         </div>
+        {fetchFailed && models.length > 0 && <small className="setting-note"><AlertCircle size={13} />{t('savedModelsNote')}</small>}
       </section>
       <RewriteEditor value={rewrite} onChange={setRewrite} />
       <div className="switch-row"><span>{t('enableProvider')}</span><Toggle label={t('enableProvider')} checked={enabled} onChange={() => setEnabled(!enabled)} /></div>
@@ -323,6 +384,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           {visibleUnion.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} onChange={() => toggleSelected(model)} /><code>{model}</code>{models.includes(model) && <small>{t('alreadyConfigured')}</small>}</label>)}
           {!visibleUnion.length && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
         </div>
+        {fetchFailed && models.length > 0 && <p className="setting-note fetch-saved-note"><AlertCircle size={13} />{t('savedModelsNote')}</p>}
       </section>}
       {!fetching && fetchResults.map((result) => {
         const key = firstKeys.find((item) => item.id === result.keyId)
