@@ -1374,9 +1374,10 @@ async fn single_address_save_updates_the_inference_endpoint_and_key_removal_pers
     // Issue #7: a single-address save only rewrote `providers.endpoint` while
     // inference read the stale `provider_endpoints` row, and removing keys in
     // the dialog never submitted a delete. Both must persist end to end.
+    use axum::response::IntoResponse;
     use axum::routing::any;
     use sepia_gateway::{NewProvider, NewRoute, ProviderProtocol, UpsertClientKey};
-    async fn upstream(tag: &'static str) -> std::net::SocketAddr {
+    async fn upstream(tag: &'static str, accept: &'static str) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(
@@ -1384,17 +1385,31 @@ async fn single_address_save_updates_the_inference_endpoint_and_key_removal_pers
                 listener,
                 axum::Router::new().fallback(any(move |request: axum::extract::Request| async move {
                     if request.uri().path().ends_with("/models") {
-                        return Json(json!({"data":[{"id":"m"}]}));
+                        return Json(json!({"data":[{"id":"m"}]})).into_response();
                     }
-                    Json(json!({"id":"chat","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":tag},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+                    let secret = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("");
+                    if secret != accept {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Json(json!({"error":{"message":"bad key"}})),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({"id":"chat","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":tag},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).into_response()
                 })),
             )
             .into_future(),
         );
         address
     }
-    let old_upstream = upstream("old-address").await;
-    let new_upstream = upstream("new-address").await;
+    let old_upstream = upstream("old-address", "Bearer old-key-1").await;
+    // Address B only accepts the newly entered key, proving inference uses it
+    // (a stale old key would be rejected with 401).
+    let new_upstream = upstream("new-address", "Bearer new-key").await;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("single-save.db"))
         .await

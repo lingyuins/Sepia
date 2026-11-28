@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ArrowUpRight, Globe2, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Provider } from '../workspace'
-import { api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
+import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -52,24 +52,32 @@ export function ProvidersView() {
       }), ['providers', 'routes'],
     )
     if (existing) {
-      // Keys removed in the dialog are hard-deleted FIRST so a single-address
-      // save that drops every stored key never leaves the provider keyless
-      // between requests; recorded history keeps its attempts.
+      // The provider PUT runs first and already reconciles addresses: a
+      // unified→single save cascades away dropped addresses and their keys,
+      // so a removed key may already be gone — a 404 here is success, not an
+      // error. Recorded history keeps its attempts (no FK on provider_key_id).
       for (const keyId of removedKeyIds) {
-        await run(() =>
-          api(`/api/v1/providers/${provider.id}/keys/${keyId}`, { method: 'DELETE' }), ['providers'],
-        )
-      }
-      // New entered keys are persisted with their owning address so unified
-      // channels keep per-endpoint key rotation; stored keys only update scope.
-      for (const key of keys) {
-        if (key.value.trim()) {
+        try {
           await run(() =>
-            api(`/api/v1/providers/${provider.id}/keys`, {
-              method: 'POST',
-              body: JSON.stringify({ secret: key.value.trim(), models: key.models, endpoint_id: key.endpointId ?? null }),
-            }), ['providers'],
+            api(`/api/v1/providers/${provider.id}/keys/${keyId}`, { method: 'DELETE' }), ['providers'],
           )
+        } catch (cause) {
+          if (!(cause instanceof ApiError && cause.status === 404)) throw cause
+        }
+      }
+      // Single-address channels persist new entered keys here; unified PUTs
+      // already persist every address's keys via endpoints[].secrets, so
+      // posting them again would duplicate. Stored keys only update scope.
+      if (provider.mode !== 'unified') {
+        for (const key of keys) {
+          if (key.value.trim()) {
+            await run(() =>
+              api(`/api/v1/providers/${provider.id}/keys`, {
+                method: 'POST',
+                body: JSON.stringify({ secret: key.value.trim(), models: key.models, endpoint_id: key.endpointId ?? null }),
+              }), ['providers'],
+            )
+          }
         }
       }
       for (const change of keyScopeChanges(provider.keyScopes || [], keys)) {
@@ -313,7 +321,7 @@ export function ProvidersView() {
         }}
         provider={editing}
         onSave={save}
-        onTest={async (provider, keyIndex, secret) =>
+        onTest={async (provider, keyId, secret) =>
           (
             await api<{ models: string[] }>(`/api/v1/providers/${provider.id}/test`, {
               method: 'POST',
@@ -321,7 +329,7 @@ export function ProvidersView() {
                 protocol: provider.type,
                 endpoint: provider.endpoint,
                 secret,
-                key_index: secret ? undefined : keyIndex,
+                key_id: secret ? undefined : keyId,
               }),
             })
           ).models

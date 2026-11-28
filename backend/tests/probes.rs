@@ -415,6 +415,105 @@ async fn provider_test_detects_catalog_with_saved_key_index_or_entered_secret() 
     assert!(paths.iter().all(|path| path.ends_with("/models")));
 }
 
+#[tokio::test]
+async fn provider_detection_resolves_saved_keys_by_id_not_position() {
+    // Issue #7 review: removing a middle key in the dialog shifts positional
+    // indexes, so detection must identify the stored key by id. The working
+    // key is added LAST; after the first key is deleted its id still resolves
+    // while a stale positional index would point at the wrong (or no) key.
+    let (upstream, _hits) = chat_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("keyid.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "relay".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["gpt-a".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "revoked-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let middle = store
+        .add_provider_key(provider.id, "another-revoked", None, None, &keys)
+        .await
+        .unwrap();
+    let working = store
+        .add_provider_key(provider.id, "gpt-key", None, None, &keys)
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let (client, cookie) = admin(address, &store).await;
+    let url = |path: &str| format!("http://{address}{path}");
+    // Delete the first and middle keys, leaving only the working key. Its id
+    // is unchanged; a positional key_index 2 (its old slot) is now out of range.
+    let first = store.provider_keys(provider.id).await.unwrap()[0].id;
+    for key_id in [first, middle] {
+        let removed = client
+            .delete(url(&format!(
+                "/api/v1/providers/{}/keys/{key_id}",
+                provider.id
+            )))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), 200);
+    }
+    let body: Value = client
+        .post(url(&format!("/api/v1/providers/{}/test", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"key_id":working}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["models"], json!(["gpt-a"]));
+    // The inference probe resolves the same id and reports a real reply.
+    let probe: Value = client
+        .post(url(&format!("/api/v1/providers/{}/probe", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"key_id":working}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["result"]["ok"], true);
+    assert_eq!(probe["model"], "gpt-a");
+    // A stale positional index no longer maps to the working key.
+    let stale = client
+        .post(url(&format!("/api/v1/providers/{}/test", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"key_index":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 400);
+    // An unknown id is rejected rather than silently falling back.
+    let unknown = client
+        .post(url(&format!("/api/v1/providers/{}/test", provider.id)))
+        .header("cookie", &cookie)
+        .json(&json!({"key_id":999999}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
+}
+
 // Reasoning upstream: spends its whole output budget on hidden reasoning when
 // the budget is tiny, answering with empty visible content. A probe must give
 // the model room to finish thinking instead of reporting an empty reply.

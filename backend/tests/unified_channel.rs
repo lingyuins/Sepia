@@ -459,3 +459,176 @@ async fn unified_channel_management_creates_addresses_and_detects_only_the_first
     assert!(!first.is_empty());
     assert!(second_hits.0.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn unified_save_persists_new_keys_once_and_single_conversion_cascades() {
+    // Issue #7 review: a unified PUT already persists every address's entered
+    // keys via endpoints[].secrets, so the console must not POST them again
+    // (that doubled key_count). Converting unified→single cascades the dropped
+    // address's keys, after which their explicit DELETE is a harmless 404.
+    let (first, _first_hits) = failing_upstream().await;
+    let (second, _second_hits) = healthy_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("unified-save.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.bootstrap_token = "bootstrap".into();
+    let address = serve(app(state)).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"bootstrap"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let created = client
+        .post(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"unified save","protocol":"openai",
+            "endpoint":format!("http://{first}"),
+            "models":["upstream-model"],"secret":"first-secret","mode":"unified",
+            "endpoints":[
+                {"endpoint":format!("http://{first}"),"secrets":["first-secret"]},
+                {"endpoint":format!("http://{second}"),"secrets":["second-secret"]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
+    let provider_id = created.json::<Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let listed: Value = client
+        .get(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == provider_id)
+        .unwrap();
+    assert_eq!(row["key_count"], 2);
+    let second_key_id = row["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["endpoint_id"] == row["endpoints"][1]["id"])
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    // The dialog adds one new key to the first address and saves: the unified
+    // PUT carries only the entered key in endpoints[0].secrets (stored keys
+    // have no plaintext to resend); no extra POST is issued, so it lands once.
+    let updated = client
+        .put(url(&format!("/api/v1/providers/{provider_id}")))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"unified save","protocol":"openai",
+            "endpoint":format!("http://{first}"),
+            "models":["upstream-model"],"secret":"","mode":"unified",
+            "endpoints":[
+                {"endpoint":format!("http://{first}"),"secrets":["first-new"]},
+                {"endpoint":format!("http://{second}"),"secrets":[]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200, "{}", updated.text().await.unwrap());
+    let listed: Value = client
+        .get(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == provider_id)
+        .unwrap();
+    assert_eq!(
+        row["key_count"], 3,
+        "a unified save persists each entered key exactly once"
+    );
+    // Converting to single keeps only the first address; the second address's
+    // key is cascade-deleted by the endpoint reconciliation inside the PUT.
+    let converted = client
+        .put(url(&format!("/api/v1/providers/{provider_id}")))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"unified save","protocol":"openai",
+            "endpoint":format!("http://{first}"),
+            "models":["upstream-model"],"secret":"","secrets":[],"mode":"single"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        converted.status(),
+        200,
+        "{}",
+        converted.text().await.unwrap()
+    );
+    let listed: Value = client
+        .get(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == provider_id)
+        .unwrap();
+    assert_eq!(row["mode"], "single");
+    assert_eq!(row["endpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        row["key_count"], 2,
+        "the dropped address's key cascades away"
+    );
+    // The console still submits the removed second-address key id; it is
+    // already gone, so the DELETE returns 404 and the save treats it as done.
+    let removed = client
+        .delete(url(&format!(
+            "/api/v1/providers/{provider_id}/keys/{second_key_id}"
+        )))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 404);
+}

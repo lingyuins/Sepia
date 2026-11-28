@@ -119,6 +119,8 @@ pub struct ProviderTestInput {
     #[serde(default)]
     key_index: Option<usize>,
     #[serde(default)]
+    key_id: Option<i64>,
+    #[serde(default)]
     plugin_id: Option<String>,
 }
 #[derive(Deserialize, Default)]
@@ -1229,10 +1231,11 @@ async fn test_provider(
     if input.plugin_id.is_some() {
         provider.plugin_id = input.plugin_id.clone();
     }
-    let secret = match resolve_test_secret(&state, id, input.secret, input.key_index).await {
-        Ok(secret) => secret,
-        Err(response) => return *response,
-    };
+    let secret =
+        match resolve_test_secret(&state, id, input.secret, input.key_index, input.key_id).await {
+            Ok(secret) => secret,
+            Err(response) => return *response,
+        };
     let result = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(&state, &provider, &secret).await
     } else {
@@ -1286,11 +1289,18 @@ async fn probe_provider(
     if input.test.plugin_id.is_some() {
         provider.plugin_id = input.test.plugin_id.clone();
     }
-    let secret =
-        match resolve_test_secret(&state, id, input.test.secret, input.test.key_index).await {
-            Ok(secret) => secret,
-            Err(response) => return *response,
-        };
+    let secret = match resolve_test_secret(
+        &state,
+        id,
+        input.test.secret,
+        input.test.key_index,
+        input.test.key_id,
+    )
+    .await
+    {
+        Ok(secret) => secret,
+        Err(response) => return *response,
+    };
     let legs = crate::server::candidate_protocols(
         &provider,
         &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
@@ -1311,9 +1321,20 @@ async fn resolve_test_secret(
     provider_id: i64,
     input_secret: Option<String>,
     key_index: Option<usize>,
+    key_id: Option<i64>,
 ) -> Result<String, Box<Response>> {
     if let Some(secret) = input_secret.filter(|secret| !secret.trim().is_empty()) {
         return Ok(secret);
+    }
+    // An explicit key id identifies the stored key by (provider_id, key_id),
+    // so detection stays correct after a middle key is removed from the dialog
+    // (a positional index would shift and probe a different key).
+    if let Some(key_id) = key_id {
+        return state
+            .store
+            .upstream_key_by_id(provider_id, key_id, &state.keys)
+            .await
+            .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)));
     }
     // Detection targets the provider's first address only: unified channels
     // share one model catalog across addresses, and key_index addresses the

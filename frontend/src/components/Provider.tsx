@@ -39,7 +39,7 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
 }
 
-export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyIndex?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
+export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
   const { channelGroups, setChannelGroups, notify } = useWorkspace()
   const t = useTranslation()
@@ -103,9 +103,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // Detection always targets the first address: unified channels share one
   // model catalog, so every key of the first address is probed and later
   // addresses only participate in inference failover.
-  const discoverKey = (key: KeyDraft, address: string, index: number) => {
+  const discoverKey = (key: KeyDraft, address: string) => {
     const secret = key.value.trim()
-    if (provider && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address }, index, secret || undefined)
+    if (provider && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address }, key.storedId, secret || undefined)
     if (!secret) return Promise.reject(new Error(t('apiKeyRequired')))
     return api<{ models: string[] }>('/api/v1/providers/test', {
       method: 'POST',
@@ -116,8 +116,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setFetching(true)
     setFetchResults([])
     try {
-      const results = await Promise.all(firstKeys.map(async (key, index) => {
-        try { return { keyId: key.id, models: await discoverKey(key, endpoint, index), error: null as string | null } } catch (cause) { return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) } }
+      const results = await Promise.all(firstKeys.map(async (key) => {
+        try { return { keyId: key.id, models: await discoverKey(key, endpoint), error: null as string | null } } catch (cause) { return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) } }
       }))
       setFetchResults(results)
       const union = mergeDetectedModels(results)
@@ -147,10 +147,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     try {
       const results = await Promise.all(keyDrafts.map(async (key) => {
         const address = endpointDrafts.find((entry) => entry.id === key.endpointId)
-        const index = keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id)
         const started = Date.now()
         try {
-          const discovered = await discoverKey(key, address?.endpoint || endpoint, index)
+          const discovered = await discoverKey(key, address?.endpoint || endpoint)
           const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
           return { id: key.id, endpoint: address?.endpoint || '', check }
         } catch (cause) {
@@ -174,12 +173,12 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!endpoint.trim()) { notify(t('modelsRequired')); return }
     setProbing(true)
     try {
-      const results = await Promise.all(firstKeys.map(async (key, index) => {
+      const results = await Promise.all(firstKeys.map(async (key) => {
         const started = Date.now()
         try {
           const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
             method: 'POST',
-            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_index: key.value.trim() ? undefined : index }),
+            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined }),
           })
           return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
         } catch (cause) {
@@ -291,9 +290,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const probePassed = probeResults.length > 0 && probeResults.every((item) => item.probe.ok)
   const fetchUnion = mergeDetectedModels(fetchResults)
   const visibleUnion = filterModels(fetchUnion, fetchQuery)
-  // A completed fetch that found nothing must not leave the saved model list
-  // looking freshly verified — it is explicitly labeled as prior configuration.
-  const fetchFailed = !fetching && fetchResults.length > 0 && !fetchUnion.length
+  // A completed fetch that found nothing must not leave a SAVED provider's
+  // model list looking freshly verified — it is labeled prior configuration.
+  // A brand-new channel has no saved configuration, so the note never applies.
+  const fetchFailed = !!provider && !fetching && fetchResults.length > 0 && !fetchUnion.length
   const renderKeys = (endpointId: number) => {
     const keys = keyDrafts.filter((key) => key.endpointId === endpointId)
     return <div className="key-input-list">{keys.map((key, index) => <div className="key-input-item" key={key.id}>
