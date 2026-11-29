@@ -123,7 +123,7 @@ async fn previous_response_replays_ordered_tool_history() {
 }
 
 #[tokio::test]
-async fn background_response_is_polled_and_cancelled() {
+async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
     let upstream = Router::new().route(
         "/chat/completions",
         post(|| async {
