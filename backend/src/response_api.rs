@@ -340,30 +340,46 @@ pub async fn cancel_response(
         // A terminal outcome is final: cancelling a completed/failed response
         // returns it unchanged instead of overwriting the stored result.
         stored
-    } else if state
-        .store
-        .request_response_cancel(client.id, &response_id(&id))
-        .await
-        .unwrap_or(false)
-    {
-        // The guarded UPDATE already persisted status='cancelled' (and the
-        // JSON status when a body exists); reflect it in the returned value.
-        let mut value = stored
-            .response_json
-            .clone()
-            .unwrap_or_else(|| placeholder(&stored));
-        value["status"] = "cancelled".into();
-        return Json(with_response_id(value)).into_response();
     } else {
-        // The response reached a terminal state between the read and the
-        // guarded cancel; report the persisted outcome, never 'cancelled'.
-        state
+        match state
             .store
-            .response(client.id, &response_id(&id))
+            .request_response_cancel(client.id, &response_id(&id))
             .await
-            .ok()
-            .flatten()
-            .unwrap_or(stored)
+        {
+            Ok(true) => {
+                // The guarded UPDATE already persisted status='cancelled' (and
+                // the JSON status when a body exists); reflect it in the reply.
+                let mut value = stored
+                    .response_json
+                    .clone()
+                    .unwrap_or_else(|| placeholder(&stored));
+                value["status"] = "cancelled".into();
+                return Json(with_response_id(value)).into_response();
+            }
+            Ok(false) => {
+                // The response reached a terminal state between the read and
+                // the guarded cancel; report the persisted outcome, never
+                // 'cancelled'.
+                match state.store.response(client.id, &response_id(&id)).await {
+                    Ok(Some(current)) => current,
+                    Ok(None) => return error(StatusCode::NOT_FOUND, "response not found"),
+                    Err(_) => {
+                        return error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "response state unavailable",
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                // The cancel never persisted: surface the storage failure
+                // instead of returning 200 with a stale non-terminal status.
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response state unavailable",
+                );
+            }
+        }
     };
     let value = current
         .response_json

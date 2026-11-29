@@ -632,3 +632,52 @@ async fn unified_save_persists_new_keys_once_and_single_conversion_cascades() {
         .unwrap();
     assert_eq!(removed.status(), 404);
 }
+
+#[tokio::test]
+async fn add_provider_key_rejects_endpoint_ids_from_other_providers() {
+    // A dialog-local or foreign endpoint id must never bind a key to another
+    // channel's address row (silent misrouting) or slip past the FK.
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("foreign-endpoint.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let make = |name: &str| NewProvider {
+        name: name.into(),
+        protocol: ProviderProtocol::OpenAI,
+        endpoint: "http://a.test/v1".into(),
+        models: vec!["m".into()],
+        plugin_id: None,
+        mode: "single".into(),
+        rewrite: Default::default(),
+    };
+    let first = store
+        .create_provider(make("first"), "a-secret", &[], &keys)
+        .await
+        .unwrap();
+    let second = store
+        .create_provider(make("second"), "b-secret", &[], &keys)
+        .await
+        .unwrap();
+    let foreign = store.provider_endpoints(second.id).await.unwrap()[0].id;
+    let error = store
+        .add_provider_key(first.id, "x", None, Some(foreign), &keys)
+        .await
+        .unwrap_err();
+    assert_eq!(error, "endpoint does not belong to this provider");
+    let error = store
+        .add_provider_key(first.id, "x", None, Some(999_999), &keys)
+        .await
+        .unwrap_err();
+    assert_eq!(error, "endpoint does not belong to this provider");
+    assert_eq!(store.provider_keys(first.id).await.unwrap().len(), 1);
+    // None still resolves to the provider's own first address row.
+    let own = store.provider_endpoints(first.id).await.unwrap()[0].id;
+    store
+        .add_provider_key(first.id, "new-secret", None, None, &keys)
+        .await
+        .unwrap();
+    let stored = store.provider_keys(first.id).await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|key| key.endpoint_id == Some(own)));
+}

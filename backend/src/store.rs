@@ -959,7 +959,20 @@ impl Store {
         key_store: &KeyStore,
     ) -> Result<i64, String> {
         let endpoint_id = match endpoint_id {
-            Some(id) => Some(id),
+            Some(id) => {
+                // The id must be one of THIS provider's address rows: a
+                // foreign or stale id would fail the FK or silently bind the
+                // key to another channel's address, where it is never picked.
+                if !self
+                    .provider_endpoints(provider_id)
+                    .await?
+                    .iter()
+                    .any(|endpoint| endpoint.id == id)
+                {
+                    return Err("endpoint does not belong to this provider".into());
+                }
+                Some(id)
+            }
             None => self
                 .provider_endpoints(provider_id)
                 .await?

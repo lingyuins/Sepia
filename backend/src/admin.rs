@@ -971,6 +971,17 @@ async fn update_provider(
     if input.mode != "single" && input.mode != "unified" {
         return error(StatusCode::BAD_REQUEST, "mode must be single or unified");
     }
+    let existing = match state.store.providers().await {
+        Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
+            Some(provider) => provider,
+            None => return error(StatusCode::NOT_FOUND, "provider not found"),
+        },
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    // An omitted plugin_id keeps the stored binding: console edits never
+    // unbind a plugin-backed provider, and dropping it would silently turn
+    // the channel into a plain HTTP provider.
+    let plugin_id = input.plugin_id.clone().or(existing.plugin_id.clone());
     let mut endpoint = input.endpoint.clone();
     if input.mode == "unified" {
         let addresses: Vec<String> = input
@@ -1008,6 +1019,10 @@ async fn update_provider(
                 }
             }
         }
+    } else if plugin_id.is_some() && endpoint.trim().is_empty() {
+        // Plugin-backed providers relay through provider.fetch and need no
+        // HTTP address; keep the stored endpoint row (and its keys) as-is.
+        endpoint = existing.endpoint.clone();
     } else {
         // Single-address saves must reconcile the endpoint row too: inference
         // and auxiliary forwarding read `provider_endpoints`, so updating only
@@ -1031,7 +1046,7 @@ async fn update_provider(
             models: &input.models,
             group: &input.group_id,
             enabled: input.enabled,
-            plugin_id: input.plugin_id.as_deref(),
+            plugin_id: plugin_id.as_deref(),
             mode: &input.mode,
             rewrite: &rewrite,
         })

@@ -337,6 +337,77 @@ async fn cancelling_a_terminal_response_preserves_its_outcome() {
 }
 
 #[tokio::test]
+async fn cancel_storage_failure_returns_500_instead_of_a_stale_status() {
+    // An injected UPDATE failure must surface as 500, never a 200 carrying
+    // the stale queued/in_progress status the client would mistake for truth.
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            reply("late")
+        }),
+    );
+    let (address, store, key, directory) = gateway(upstream).await;
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_cancel BEFORE UPDATE OF cancel_requested ON api_responses BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"Work","background":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let failed = client
+        .post(format!("http://{address}/v1/responses/{id}/cancel"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 500);
+    assert_eq!(
+        failed.json::<Value>().await.unwrap()["error"]["message"],
+        "response state unavailable"
+    );
+    let stored = store
+        .response(1, id.strip_prefix("resp_").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.cancel_requested);
+    assert_ne!(stored.status, "cancelled");
+    sqlx::query("DROP TRIGGER fail_cancel")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cancelled = client
+        .post(format!("http://{address}/v1/responses/{id}/cancel"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), 200);
+    assert_eq!(
+        cancelled.json::<Value>().await.unwrap()["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
 async fn unstored_response_cannot_be_retrieved() {
     let (address, _, key, _directory) =
         gateway(Router::new().route("/chat/completions", post(|| async { reply("private") })))

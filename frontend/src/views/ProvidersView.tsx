@@ -74,7 +74,12 @@ export function ProvidersView() {
             await run(() =>
               api(`/api/v1/providers/${provider.id}/keys`, {
                 method: 'POST',
-                body: JSON.stringify({ secret: key.value.trim(), models: key.models, endpoint_id: key.endpointId ?? null }),
+                // Single-mode saves only submit first-address keys, and the
+                // PUT above already reconciled the address rows: null lets
+                // the backend resolve the stored first row. Dialog-local
+                // draft ids must never reach the wire (FK failure or, worse,
+                // a collision with another channel's endpoint row).
+                body: JSON.stringify({ secret: key.value.trim(), models: key.models, endpoint_id: null }),
               }), ['providers'],
             )
           }

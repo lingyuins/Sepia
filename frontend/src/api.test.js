@@ -97,6 +97,15 @@ test('uses the first entered secret for discovery and retains additional keys', 
   assert.deepEqual(providerInput(provider, [{ value: 'first-secret', models: ['claude-a'] }, { value: 'second-secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'first-secret', secrets: ['first-secret', 'second-secret'], key_models: [{ secret: 'first-secret', models: ['claude-a'] }], group_id: 'official', enabled: true, mode: 'single', headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
 })
 
+test('preserves the plugin binding through provider map and save payloads', () => {
+  const pluginProvider = mapProvider({ ...remoteProvider, plugin_id: 'echo' })
+  assert.equal(pluginProvider.pluginId, 'echo')
+  assert.equal(providerInput(pluginProvider).plugin_id, 'echo')
+  // Plain HTTP providers keep the wire shape unchanged (no plugin_id key).
+  assert.equal(mapProvider(remoteProvider).pluginId, undefined)
+  assert.equal('plugin_id' in providerInput(mapProvider(remoteProvider)), false)
+})
+
 test('maps unified channel addresses and serializes per-address keys', () => {
   const remote = { ...remoteProvider, mode: 'unified', keys: [{ id: 11, models: null, endpoint_id: 21 }, { id: 12, models: ['m-b'], endpoint_id: 22 }], endpoints: [{ id: 21, endpoint: 'http://a.test/v1', keys: [{ id: 11, models: null }] }, { id: 22, endpoint: 'http://b.test/v1', keys: [{ id: 12, models: ['m-b'] }] }] }
   const provider = mapProvider(remote)

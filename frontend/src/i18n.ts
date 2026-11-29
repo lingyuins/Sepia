@@ -89,7 +89,6 @@ export const translations = {
   logReasoning: ['Reasoning', '思考', '思考'],
   logReasoningUnit: [' tokens', '字', 'トークン'],
   logEndpointChatFull: ['Chat Completions', 'Chat Completions', 'Chat Completions'],
-  logEndpointChat: ['Chat', '对话', 'チャット'],
   logEndpointMessages: ['Messages', 'Messages', 'Messages'],
   logEndpointResponses: ['Responses', 'Responses', 'Responses'],
   logEndpointGemini: ['Gemini', 'Gemini', 'Gemini'],

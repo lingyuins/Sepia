@@ -628,6 +628,46 @@ async fn plugin_backed_provider_discovers_and_serves() {
         body["choices"][0]["message"]["content"],
         "plugin pong [plugin]"
     );
+    // Console PUTs omit plugin_id (the editor never shows the binding) and
+    // may carry an empty endpoint: the save must keep the plugin binding and
+    // the stored address row instead of 400ing or degrading to plain HTTP.
+    let updated = client
+        .put(format!("{base}/api/v1/providers/{provider_id}"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"plugin-prov","protocol":"openai","endpoint":"","secret":"","models":["plugin-chat"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200, "{}", updated.text().await.unwrap());
+    let listed: Value = client
+        .get(format!("{base}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"].as_i64() == Some(provider_id))
+        .unwrap();
+    assert_eq!(found["plugin_id"], "echo");
+    assert_eq!(found["endpoint"], "plugin://echo");
+    let chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&key.plaintext)
+        .json(&json!({"model":"plugin-chat","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200, "{}", chat.text().await.unwrap());
+    assert_eq!(
+        chat.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "plugin pong [plugin]"
+    );
 }
 
 #[tokio::test]
