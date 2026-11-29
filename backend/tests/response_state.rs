@@ -175,9 +175,10 @@ async fn background_response_is_polled_and_cancelled() {
         .await
         .unwrap();
     assert_eq!(cancelled.status(), 200);
+    // Cancelling a terminal response is a no-op that returns the real outcome.
     assert_eq!(
         cancelled.json::<Value>().await.unwrap()["status"],
-        "cancelled"
+        "completed"
     );
 }
 
@@ -280,6 +281,59 @@ async fn background_upstream_failure_reaches_failed_state() {
         }
     }
     panic!("background response did not reach failed state");
+}
+
+#[tokio::test]
+async fn cancelling_a_terminal_response_preserves_its_outcome() {
+    let upstream = Router::new().route("/chat/completions", post(|| async { reply("done") }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"Work","background":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let internal_id = id.strip_prefix("resp_").unwrap();
+    let mut completed = false;
+    for _ in 0..50 {
+        let current = store.response(1, internal_id).await.unwrap().unwrap();
+        if current.status == "completed" {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(completed, "background response never completed");
+    let cancelled = client
+        .post(format!("http://{address}/v1/responses/{id}/cancel"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), 200);
+    let cancelled: Value = cancelled.json().await.unwrap();
+    assert_eq!(cancelled["status"], "completed");
+    assert_eq!(cancelled["output"][0]["content"][0]["text"], "done");
+    let current: Value = client
+        .get(format!("http://{address}/v1/responses/{id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["status"], "completed");
+    assert_eq!(current["output"][0]["content"][0]["text"], "done");
+    let stored = store.response(1, internal_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "completed");
+    assert!(!stored.cancel_requested);
 }
 
 #[tokio::test]

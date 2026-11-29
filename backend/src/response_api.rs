@@ -336,28 +336,39 @@ pub async fn cancel_response(
             "only background responses can be cancelled",
         );
     }
-    if !terminal(&stored.status)
-        && state
+    let current = if terminal(&stored.status) {
+        // A terminal outcome is final: cancelling a completed/failed response
+        // returns it unchanged instead of overwriting the stored result.
+        stored
+    } else if state
+        .store
+        .request_response_cancel(client.id, &response_id(&id))
+        .await
+        .unwrap_or(false)
+    {
+        // The guarded UPDATE already persisted status='cancelled' (and the
+        // JSON status when a body exists); reflect it in the returned value.
+        let mut value = stored
+            .response_json
+            .clone()
+            .unwrap_or_else(|| placeholder(&stored));
+        value["status"] = "cancelled".into();
+        return Json(with_response_id(value)).into_response();
+    } else {
+        // The response reached a terminal state between the read and the
+        // guarded cancel; report the persisted outcome, never 'cancelled'.
+        state
             .store
-            .request_response_cancel(client.id, &response_id(&id))
+            .response(client.id, &response_id(&id))
             .await
-            .unwrap_or(false)
-    { /* Cancellation is observed by the task. */ }
-    let mut value = stored
+            .ok()
+            .flatten()
+            .unwrap_or(stored)
+    };
+    let value = current
         .response_json
         .clone()
-        .unwrap_or_else(|| placeholder(&stored));
-    value["status"] = "cancelled".into();
-    let _ = state
-        .store
-        .update_response(
-            client.id,
-            &response_id(&id),
-            "cancelled",
-            &value,
-            &stored.output_items,
-        )
-        .await;
+        .unwrap_or_else(|| placeholder(&current));
     Json(with_response_id(value)).into_response()
 }
 pub async fn input_items(
