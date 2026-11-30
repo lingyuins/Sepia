@@ -177,9 +177,12 @@ impl Store {
         // The serving attempt, resolved once per request row.
         let served_provider = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
         let served_model = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+        // Group by identity, never by display name: `client_keys.name` carries
+        // no unique constraint, so two keys named alike are two billing
+        // subjects and must stay two rows. `label` is display-only.
         let (group_expr, group_filter, label) = match group_by {
             "key" => (
-                "COALESCE(k.name, '(deleted key)')".to_string(),
+                "r.client_key_id".to_string(),
                 "r.status != 'cancelled'".to_string(),
                 "key",
             ),
@@ -189,7 +192,7 @@ impl Store {
                 "route",
             ),
             "provider" => (
-                "COALESCE(p.name, '(deleted provider)')".to_string(),
+                served_provider.to_string(),
                 format!("r.status = 'success' AND {served_provider} IS NOT NULL"),
                 "provider",
             ),
@@ -202,6 +205,14 @@ impl Store {
             ),
             _ => return Err("group_by must be key, route, provider or model".into()),
         };
+        // For route/model the identity IS the display value; `label` reads the
+        // grouping expression directly because a bare SELECT alias is not
+        // resolvable inside another select-list expression in SQLite.
+        let display_expr = match group_by {
+            "key" => "COALESCE(k.name, '(deleted key)')".to_string(),
+            "provider" => "COALESCE(p.name, '(deleted provider)')".to_string(),
+            _ => group_expr.clone(),
+        };
         let time_filter = match window {
             Some(_) => " AND r.created_at >= datetime('now', ?)",
             None => "",
@@ -210,8 +221,12 @@ impl Store {
         let joins = format!(
             "FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {served_provider}"
         );
+        // The identity expression is repeated literally instead of aliased:
+        // SQLite resolves `GROUP BY <alias>` to a same-named SOURCE COLUMN
+        // first, and `providers.group_id` exists — aliasing the model group as
+        // `group_id` would silently regroup every row by the channel group.
         let groups_sql = format!(
-            "SELECT {group_expr} AS label, {served_provider} AS provider_id, {measures} {joins} WHERE {group_filter}{time_filter} GROUP BY label ORDER BY requests DESC, label"
+            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{time_filter} GROUP BY {group_expr} ORDER BY requests DESC, label"
         );
         let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{time_filter}");
         let mut groups = sqlx::query(&groups_sql);
@@ -239,9 +254,16 @@ impl Store {
             .map(|row| {
                 let mut entry = read(row);
                 entry[label] = serde_json::json!(row.get::<String, _>("label"));
-                if group_by == "provider" {
-                    entry["provider_id"] =
-                        serde_json::json!(row.get::<Option<i64>, _>("provider_id"));
+                match group_by {
+                    "key" => {
+                        entry["client_key_id"] =
+                            serde_json::json!(row.get::<Option<i64>, _>("group_value"));
+                    }
+                    "provider" => {
+                        entry["provider_id"] =
+                            serde_json::json!(row.get::<Option<i64>, _>("group_value"));
+                    }
+                    _ => {}
                 }
                 entry
             })

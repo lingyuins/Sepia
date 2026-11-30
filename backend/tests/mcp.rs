@@ -511,7 +511,44 @@ async fn usage_groups_attribute_tokens_once_per_request() {
     assert_eq!(plain["successful"], 0);
     assert_eq!(plain["input_tokens"], 0);
     assert_eq!(by_key["totals"]["requests"], 2);
+    assert_eq!(ops["client_key_id"], client.id);
+    assert_eq!(plain["client_key_id"], other.id);
 
+    // Key names are not unique: two keys sharing a name are two billing
+    // subjects, so their traffic must never collapse into one row.
+    let twin = store.create_client_key(key_input("ops")).await.unwrap();
+    assert_ne!(twin.id, client.id);
+    let twin_request = store
+        .begin_request(twin.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&twin_request, "success", 7, 3, 11, 4)
+        .await
+        .unwrap();
+    let split = store.usage_for("all", "key").await.unwrap();
+    let groups = split["groups"].as_array().unwrap();
+    let named_ops: Vec<_> = groups.iter().filter(|row| row["key"] == "ops").collect();
+    assert_eq!(
+        named_ops.len(),
+        2,
+        "same-named keys were merged: {groups:?}"
+    );
+    let original = named_ops
+        .iter()
+        .find(|row| row["client_key_id"] == client.id)
+        .unwrap();
+    assert_eq!(original["cost_micros"], 900);
+    assert_eq!(original["input_tokens"], 100);
+    let duplicate = named_ops
+        .iter()
+        .find(|row| row["client_key_id"] == twin.id)
+        .unwrap();
+    assert_eq!(duplicate["cost_micros"], 11);
+    assert_eq!(duplicate["input_tokens"], 7);
+    assert_eq!(split["totals"]["cost_micros"], 911);
+
+    // The twin request carries no route, so route totals stay unchanged.
     let by_route = store.usage_for("all", "route").await.unwrap();
     let groups = by_route["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);

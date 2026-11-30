@@ -479,7 +479,7 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "get_usage",
             false,
-            "Token and cost usage over a window, grouped by key, route, provider or model. Counts each request once; provider/model groups count successful requests only. Global view: includes traffic from every key.",
+            "Token and cost usage over a window, grouped by key, route, provider or model. Counts each request once; provider/model groups count successful requests only. Grouping is by identity, so two keys sharing a name stay separate rows (key rows carry client_key_id, provider rows provider_id; the name is display-only). Global view: includes traffic from every key.",
             schema(
                 json!({
                     "period": {"type": "string", "enum": ["24 hours", "7 days", "30 days", "90 days", "all"], "description": "Time window; defaults to 7 days"},
