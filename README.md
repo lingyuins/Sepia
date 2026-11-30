@@ -47,7 +47,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 
 用它为个人或小团队共享已授权的模型访问、切换供应商而无需重新配置每个客户端，或通过 Web 控制台运营私有的多模型服务。上游支持 OpenAI、Anthropic、Google Gemini 及其他兼容服务。
 
-仓库包含可运行的 React 18 + TypeScript 控制台、Rust/Axum 网关、SQLite 持久化及协议集成测试。没有预置供应商、演示请求或虚构监控数据。本地 WASM 插件运行时已实现（wasmtime 沙箱），插件通过本地 `.zip` 包安装；没有公共插件市场或自动更新。
+仓库包含可运行的 React 18 + TypeScript 控制台、Rust/Axum 网关、SQLite 持久化及协议集成测试。没有预置供应商、演示请求或虚构监控数据。本地 WASM 插件运行时已实现（wasmtime 沙箱），插件通过本地 `.zip` 包安装；没有公共插件市场或自动更新。网关还内置 MCP 服务器（Streamable HTTP），AI 客户端可凭 Sepia 签发的客户端密钥直接管理供应商与路由、查询 Token 用量。
 
 > [!IMPORTANT]
 > 请合法获取上游 API 密钥、账号与模型服务权限，并遵守上游服务条款及所在司法辖区的法律法规。将本项目用于面向公众的生成式 AI 服务时，需自行完成相应的备案、许可、内容安全与日志留存等义务。
@@ -60,22 +60,24 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 
 | 领域 | 能力 |
 | --- | --- |
-| 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、启停与分组 |
-| 智能路由 | 按模型或模式匹配路由，保留候选顺序并执行有界故障转移；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
+| 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、统一多渠道地址故障转移、启停与分组；内置请求改写（静态请求头、参数正则替换、参数默认值、系统提示词替换） |
+| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加有界故障转移；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
 | 模型广场 | 按变体家族聚合各供应商模型，展示真实渠道、可用性与已配置价格；一键同步多源模型元数据（models.dev 主源 + OpenRouter 实时价覆盖 + LiteLLM 价格校准，任一源失败自动降级并提示，全部失败才报错），参考价与配置价分离标注，支持逐模型改价 |
-| 客户端密钥 | 明文仅在创建时返回一次；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期及撤销 |
-| 请求观测与费用 | 记录客户端 IP、首字延迟、缓存输入与推理输出 Token 明细及真实总延迟；可选正文记录（默认关闭，1 MiB 截断）；请求历史保留期可配置（0 = 永久保留，超期记录连同尝试与正文自动分批清理）；Token/费用分析按真实请求日志聚合 |
+| 客户端密钥 | 明文仅在创建时返回一次；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；新建路由自动扩展已全选路由的密钥；可单独授予 MCP 读/写访问 |
+| 请求观测与费用 | 记录客户端 IP、首字延迟、缓存输入与推理输出 Token 明细及真实总延迟；缓存读取 Token 可单独计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；请求历史保留期可配置（0 = 永久保留，超期记录连同尝试与正文自动分批清理）；Token/费用分析按真实请求日志聚合 |
+| MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，14 个管理工具（供应商/路由增改删、启停、定价、真实路由探针、用量/请求/审计查询）；以客户端密钥鉴权并逐请求复核授权，读/写两档授权默认关闭；调用审计随请求保留期清理 |
+| AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
-| 运行控制台 | 管理员初始化与登录、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語及明暗主题 |
+| 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题 |
 | 应用内更新 | 设置「关于」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
 | 安全与持久化 | SQLite 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
 OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions 或 Responses，首腿失败在同一供应商内换另一端点一次后再推进候选。
 
-当前不支持多候选输出、自动供应商同步、会话亲和、公共插件市场/插件自动更新或任意供应商内置工具的通用转换；内置路由策略仅有有序故障转移（插件可通过策略钩子重排/排除候选）。网关本体的应用内更新已支持（见「应用内更新」）。
+当前不支持多候选输出、自动供应商同步、会话亲和、公共插件市场/插件自动更新或任意供应商内置工具的通用转换；插件策略钩子仍在内置策略之前重排/排除候选。网关本体的应用内更新已支持（见「应用内更新」）。
 
 <a id="protocols"></a>
 
@@ -90,6 +92,7 @@ OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions �
 | 图像 / 音频 | `POST /v1/images/generations`、`/v1/images/edits`、`/v1/audio/speech`、`/v1/audio/transcriptions`、`/v1/audio/translations` |
 | Embeddings / rerank / 审核 | `POST /v1/embeddings`、`/v1/rerank`、`/v1/moderations` |
 | 视频 / 搜索 / Suno | `POST /v1/videos`、`/v1/video/generations` 及 `GET` 轮询；`POST /v1/search`（含 `alpha/search`、`tools/search`、`tools/fetch` 别名）；`/suno/submit/:action`、`/suno/fetch` |
+| MCP 管理面 | `POST /mcp`（Streamable HTTP；`GET` 恢复事件流、`DELETE` 结束会话），Bearer 客户端密钥 + 独立 MCP 授权，非推理端点 |
 
 可用特性取决于上游供应商、模型与转换路径；协议专属工具与字段不一定能精确映射。本 README 描述当前源码树，部署版本请以对应 Release 说明为准。
 
@@ -112,7 +115,7 @@ curl http://127.0.0.1:5000/api/v1/auth/status
 
 打开 [http://127.0.0.1:5000](http://127.0.0.1:5000)，按页面显示的初始化令牌设置至少 8 位的管理员密码并完成登录。命名卷 `sepia-data` 在容器替换后保留数据库与初始化状态。
 
-也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.1.14`、`lingyuins/sepia:0.1.14`）：
+也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.2.0`、`lingyuins/sepia:0.2.0`）：
 
 ```sh
 docker pull ghcr.io/lingyuins/sepia:latest
@@ -121,7 +124,7 @@ docker pull lingyuins/sepia:latest
 
 ### 发出第一个请求
 
-1. 在控制台添加供应商：填写上游地址与 API 密钥，用逐密钥「检测模型」发现可用模型，保存。
+1. 在控制台添加供应商：填写上游地址与 API 密钥，用「获取模型」批量检测并勾选可用模型，保存；已保存供应商可另用「推理测试」验证真实推理链路。
 2. 创建路由：按顺序选择候选模型，启用路由；可用路由测试逐候选验证连通性。
 3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。明文仅显示一次。
 4. 将客户端基础地址指向 `http://127.0.0.1:5000/v1`，使用 **Sepia 签发的客户端密钥**（不是上游密钥）。
@@ -218,7 +221,7 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 将客户端基础地址指向 Sepia，而不是上游供应商，并使用控制台创建的客户端密钥。
 
-网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.1.14`）；客户端请求未显式设置时使用该默认值。
+网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.2.0`）；客户端请求未显式设置时使用该默认值。
 
 ### OpenAI Chat Completions
 
@@ -283,6 +286,28 @@ curl http://127.0.0.1:5000/v1/embeddings \
 
 异步提交任务按客户端密钥隔离：视频轮询与 Suno fetch 固定使用提交时的供应商/密钥，其他密钥不可见。
 
+### MCP 服务器（AI 客户端管理网关）
+
+网关内置 MCP（Model Context Protocol）服务器，端点为 `{网关地址}/mcp`（Streamable HTTP）。AI 客户端可凭 Sepia 签发的客户端密钥直接管理供应商与路由、查询 Token 用量：
+
+```json
+{
+  "mcpServers": {
+    "sepia": {
+      "url": "http://127.0.0.1:5000/mcp",
+      "headers": { "Authorization": "Bearer YOUR_CLIENT_KEY" }
+    }
+  }
+}
+```
+
+- 授权独立于推理：在密钥编辑弹窗开启「允许访问 MCP 服务器」（读）与「允许通过 MCP 修改配置」（写，依赖读），两者默认关闭；推理侧的 `*` 模型授权不会隐式获得 MCP 访问。设置 → 安全另有管理员专属总开关（默认开启，关闭后端点返回 404）。
+- 读工具（5）：`list_providers`、`list_routes`、`get_usage`、`list_requests`、`list_audit`；写工具（9）：`create_provider`、`update_provider`、`create_route`、`update_route`、`delete_route`、`set_provider_enabled`、`set_route_enabled`、`set_model_price`、`test_route`。只读密钥的工具列表不含写工具，越权调用返回工具级错误而不断开会话。
+- 每个 HTTP 请求都重新鉴权：密钥禁用、撤销 MCP 授权或关闭总开关立即生效，已有会话不会延长授权。
+- 读档是全局运维视角（含其他密钥的名称、IP 与审计摘要），只给信任的密钥开启。
+- 每次调用写入审计（参数摘要自动脱敏密钥类字段），随请求历史保留期一起清理。
+- 通过 MCP 创建的服务商不含上游密钥，需在控制台补录密钥后才能推理；统一多渠道地址的编辑仍留在控制台。
+
 ---
 
 <a id="development"></a>
@@ -346,6 +371,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 | `backend/migrations/` | SQLite 版本化迁移（编译进发布二进制） |
 | `backend/plugin-sdk/` | no_std WASM 插件 SDK（wasm32-unknown-unknown） |
 | `plugin-examples/` | 示例插件源码（独立仓库；本地检出目录不纳入本仓库跟踪） |
+| `sepia-octopus-receive/` | Octopus 备份导入插件源码（独立仓库；本地检出目录不纳入本仓库跟踪） |
 | `Dockerfile` | 双架构、非 root 容器构建 |
 | `compose.yaml` | 本机回环端口与命名卷部署 |
 | `scripts/` | 原生包打包与解压启动检查 |
@@ -366,7 +392,7 @@ cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
 
-后端测试覆盖原生/跨协议 JSON 与 SSE、工具与多模态、Responses 状态、辅助端点、故障转移、配额、凭据、管理 API、模型元数据、WASM 插件运行时与应用内更新（Release 解析、SHA256 校验、暂存与交接选择），使用本地可控 HTTP 上游。它们不替代使用真实供应商账户的兼容性验证。
+后端测试覆盖原生/跨协议 JSON 与 SSE、工具与多模态、Responses 状态、辅助端点、故障转移、配额、凭据、管理 API、模型元数据、WASM 插件运行时、应用内更新（Release 解析、SHA256 校验、暂存与交接选择）与 MCP 管理面（逐请求鉴权、授权裁剪、工具副作用与审计），使用本地可控 HTTP 上游。它们不替代使用真实供应商账户的兼容性验证。
 
 ---
 
@@ -377,6 +403,7 @@ cargo test --manifest-path backend/Cargo.toml
 - 上游密钥使用 AES-GCM 加密；桌面条目的生产主密钥默认由操作系统 Keyring（Windows 凭据管理器 / macOS 钥匙串）保护。没有持久 Keyring 且未设置 `SEPIA_MASTER_KEY` 时（如 Linux/容器），主密钥自动生成并持久化到数据目录的 `master-key` 文件（Unix 0600），重启不丢；密钥与数据同目录，需整体保护。显式 `SEPIA_MASTER_KEY` 优先且不能轮换。数据库中的加密校验标记会在监听前拒绝更换后的主密钥。
 - 网关不跟随上游重定向，避免凭据被转发到其他主机。
 - WASM 插件在 wasmtime 沙箱内执行：无 WASI，出站 HTTP 仅允许 manifest 声明的 origin，敏感请求头对插件隐藏且不可写；插件 secret 与上游密钥同样加密存储。
+- MCP 管理面以客户端密钥 Bearer 鉴权，读/写授权默认关闭且逐请求复核；调用审计的参数摘要对密钥类字段脱敏，并随请求保留期清理。
 - 非回环部署应置于启用 TLS 的受信反向代理之后，并显式设置 `SEPIA_TRUSTED_PROXY=true`。该开关让网关信任 `X-Forwarded-For`（最左侧地址）/`X-Real-IP` 以还原真实客户端 IP，请求记录与客户端密钥 IP 白名单都据此判定；仅在网关前确有受信代理时开启，直接暴露端口时开启会允许伪造来源 IP。
 
 ## 文档与反馈
@@ -425,7 +452,7 @@ Sepia is a self-hosted multi-provider AI gateway. Connect upstream model service
 
 Use it to share authorized model access across a small team, switch providers without configuring every client again, or operate a private multi-model service with a web console. Upstreams include OpenAI, Anthropic, Google Gemini, and other compatible services.
 
-The repository contains a working React 18 + TypeScript console, a Rust/Axum gateway, SQLite persistence, and protocol integration tests. It does not seed providers, demo requests, or fabricated monitoring data. A local WASM plugin runtime is implemented (wasmtime sandbox); plugins install from local `.zip` packages. There is no public plugin marketplace or plugin auto-update; the gateway itself supports in-app self-update.
+The repository contains a working React 18 + TypeScript console, a Rust/Axum gateway, SQLite persistence, and protocol integration tests. It does not seed providers, demo requests, or fabricated monitoring data. A local WASM plugin runtime is implemented (wasmtime sandbox); plugins install from local `.zip` packages. There is no public plugin marketplace or plugin auto-update; the gateway itself supports in-app self-update. A built-in MCP server (Streamable HTTP) lets AI clients manage providers and routes and query token usage with Sepia-issued client keys.
 
 > [!IMPORTANT]
 > Obtain upstream API keys, accounts, and model-service permissions lawfully, and comply with upstream terms of service and the laws of your jurisdiction. When operating this project as a public generative AI service, you are responsible for any required filing, licensing, content-safety, and log-retention obligations.
@@ -438,22 +465,24 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 
 | Area | What you can do |
 | --- | --- |
-| Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, enablement, and groups |
-| Routing | Match routes by model or pattern, preserve candidate order, and run bounded ordered failover with multi-key rotation, failure cooldowns, and final upstream-model recording; route tests send one real minimal inference probe per candidate |
+| Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, unified multi-address channels with address failover, enablement, and groups; built-in request rewriting (static headers, regex parameter replacement, parameter defaults, system-prompt replacement) |
+| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) layered over bounded failover with multi-key rotation, failure cooldowns, and final upstream-model recording; route tests send one real minimal inference probe per candidate |
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
 | Model Plaza | Groups provider models into variant families with real channels, availability, and configured prices; one action syncs multi-source model metadata (models.dev primary + OpenRouter live-price overlay + LiteLLM price calibration; any failing source degrades gracefully with disclosed warnings, and the sync fails only when no source returns models); reference prices are labeled separately from configured prices, which are editable per model |
-| Client keys | Plaintext is returned only once at creation; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, expiration, and revocation |
-| Request observation and costs | Client IP, time-to-first-byte, cached-input and reasoning-output token detail, and real total latency per request; optional body capture (off by default, capped at 1 MiB); token/cost analytics aggregate real request logs |
+| Client keys | Plaintext is returned only once at creation; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, and expiration; keys are editable, toggleable, and deletable; new routes auto-extend keys that already selected every route; separate opt-in MCP read/write grants |
+| Request observation and costs | Client IP, time-to-first-byte, cached-input and reasoning-output token detail, and real total latency per request; cache-read tokens can be priced separately (falling back to the input price when unset); optional body capture (off by default, capped at 1 MiB); configurable request-history retention (0 = keep forever, aged records pruned in batches with attempts and bodies); token/cost analytics aggregate real request logs |
+| MCP server | Built-in `/mcp` Streamable HTTP endpoint with 14 management tools (provider/route create/edit/delete, enablement, pricing, real route probes, usage/request/audit queries); client-key auth re-checked on every request, read/write grants off by default; call audit pruned with request retention |
+| AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
-| Operations console | Administrator bootstrap/login, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and light/dark themes |
+| Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes |
 | In-app updates | The Settings About tab checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
 | Security and persistence | SQLite configuration and observability, encrypted upstream keys and plugin secrets, HttpOnly administrator sessions, and no credential forwarding through upstream redirects |
 
 OpenAI upstreams are universal dual-endpoint: the primary API is chosen from the inbound protocol (Chat Completions or Responses), and a failed first leg tries the other endpoint once within the same provider before advancing candidates.
 
-Multiple candidate outputs, automatic provider synchronization, session affinity, a public plugin marketplace/plugin auto-update, and generic conversion of arbitrary provider-specific built-in tools are not supported. Ordered failover is the only built-in routing strategy; plugins may reorder or exclude candidates through the strategy hook. In-app self-update of the gateway itself is supported (see "In-app updates").
+Multiple candidate outputs, automatic provider synchronization, session affinity, a public plugin marketplace/plugin auto-update, and generic conversion of arbitrary provider-specific built-in tools are not supported. Plugin strategy hooks still reorder or exclude candidates before the built-in ordering. In-app self-update of the gateway itself is supported (see "In-app updates").
 
 <a id="protocols-en"></a>
 
@@ -468,6 +497,7 @@ Multiple candidate outputs, automatic provider synchronization, session affinity
 | Images / audio | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/translations` |
 | Embeddings / rerank / moderation | `POST /v1/embeddings`, `/v1/rerank`, `/v1/moderations` |
 | Video / search / Suno | `POST /v1/videos`, `/v1/video/generations` with `GET` polling; `POST /v1/search` (plus `alpha/search`, `tools/search`, `tools/fetch` aliases); `/suno/submit/:action`, `/suno/fetch` |
+| MCP management | `POST /mcp` (Streamable HTTP; `GET` resumes the event stream, `DELETE` ends the session); Bearer client key plus a separate MCP grant; not an inference endpoint |
 
 Available features depend on the upstream provider, model, and conversion path; protocol-specific tools and fields may not map exactly. This README describes the current source tree; check the release notes for the version you deploy.
 
@@ -490,7 +520,7 @@ curl http://127.0.0.1:5000/api/v1/auth/status
 
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000), use the bootstrap token shown on the page to choose an administrator password of at least 8 characters, and sign in. The `sepia-data` named volume persists the database and initialization state across container replacements.
 
-You can also pull the image directly (version examples: `ghcr.io/lingyuins/sepia:v0.1.14`, `lingyuins/sepia:0.1.14`):
+You can also pull the image directly (version examples: `ghcr.io/lingyuins/sepia:v0.2.0`, `lingyuins/sepia:0.2.0`):
 
 ```sh
 docker pull ghcr.io/lingyuins/sepia:latest
@@ -499,7 +529,7 @@ docker pull lingyuins/sepia:latest
 
 ### Make your first request
 
-1. Add a provider in the console: enter the upstream endpoint and API key, discover available models with the per-key "Detect models" action, and save.
+1. Add a provider in the console: enter the upstream endpoint and API key, use "Fetch models" to detect every key's catalog and check the models to add, then save; saved providers also offer an "Inference test" that probes real inference independently of catalog discovery.
 2. Create a route: select ordered candidate models and enable it; the route test verifies each candidate with a real probe.
 3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Plaintext is shown only once.
 4. Point your client's base URL at `http://127.0.0.1:5000/v1` and use the **Sepia-issued client key** (not the upstream key).
@@ -596,7 +626,7 @@ The console's Settings → About tab shows the running gateway version, checks t
 
 Point clients at Sepia instead of the upstream provider and use a client key created in the console.
 
-Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.1.14`), used whenever the request does not set one explicitly.
+Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.2.0`), used whenever the request does not set one explicitly.
 
 ### OpenAI Chat Completions
 
@@ -661,6 +691,28 @@ curl http://127.0.0.1:5000/v1/embeddings \
 
 Async submitted tasks are scoped to the submitting client key: video polls and Suno fetches pin the submitting provider/key and are invisible to other keys.
 
+### MCP server (AI clients managing the gateway)
+
+The gateway embeds an MCP (Model Context Protocol) server at `{gateway origin}/mcp` (Streamable HTTP). AI clients manage providers and routes and query token usage with a Sepia-issued client key:
+
+```json
+{
+  "mcpServers": {
+    "sepia": {
+      "url": "http://127.0.0.1:5000/mcp",
+      "headers": { "Authorization": "Bearer YOUR_CLIENT_KEY" }
+    }
+  }
+}
+```
+
+- Grants are separate from inference: enable "Allow MCP server access" (read) and "Allow MCP configuration changes" (write, requires read) in the key editor; both default off. An inference `*` model scope never grants MCP access implicitly. Settings → Security has an admin-only master switch (on by default; the endpoint answers 404 when off).
+- Read tools (5): `list_providers`, `list_routes`, `get_usage`, `list_requests`, `list_audit`; write tools (9): `create_provider`, `update_provider`, `create_route`, `update_route`, `delete_route`, `set_provider_enabled`, `set_route_enabled`, `set_model_price`, `test_route`. Read-only keys never see write tools in `tools/list`; over-privileged calls return tool-level errors without ending the session.
+- Every HTTP request re-authenticates: disabling the key, revoking its MCP grant, or flipping the master switch takes effect immediately — existing sessions never extend authorization.
+- Read tools expose a global operations view (other keys' names, IPs, and audit summaries); grant access only to trusted keys.
+- Every call is audited with a masked argument summary (secret-like fields redacted) and pruned together with request-history retention.
+- Providers created over MCP carry no upstream keys — add keys in the console before inference; unified multi-address editing stays console-only.
+
 ---
 
 <a id="development-en"></a>
@@ -724,6 +776,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 | `backend/migrations/` | Versioned SQLite migrations embedded in release binaries |
 | `backend/plugin-sdk/` | no_std WASM plugin SDK (wasm32-unknown-unknown) |
 | `plugin-examples/` | Example plugin sources (separate repository; a local checkout is not tracked here) |
+| `sepia-octopus-receive/` | Octopus backup-import plugin sources (separate repository; a local checkout is not tracked here) |
 | `Dockerfile` | Multi-architecture non-root container build |
 | `compose.yaml` | Loopback-only port and named-volume deployment |
 | `scripts/` | Native archive packaging and extracted-startup checks |
@@ -744,7 +797,7 @@ cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
 
-Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal content, Responses state, auxiliary endpoints, failover, quotas, credentials, management APIs, model metadata, the WASM plugin runtime, and in-app self-update (release parsing, SHA256 verification, staging, and handoff selection) using controllable local HTTP upstreams. They do not replace compatibility testing with real provider accounts.
+Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal content, Responses state, auxiliary endpoints, failover, quotas, credentials, management APIs, model metadata, the WASM plugin runtime, in-app self-update (release parsing, SHA256 verification, staging, and handoff selection), and the MCP management surface (per-request auth, grant-based tool trimming, tool side effects, and audit) using controllable local HTTP upstreams. They do not replace compatibility testing with real provider accounts.
 
 ---
 
@@ -755,6 +808,7 @@ Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal con
 - Upstream keys use AES-GCM encryption. Desktop production master keys use the OS keyring (Windows Credential Manager / macOS Keychain) by default. Without a persistent keyring and without `SEPIA_MASTER_KEY` (e.g. Linux/containers), the master key is generated once and persisted to the `master-key` file in the data directory (0600 on Unix) so restarts keep working; key and data share one trust boundary and must be protected together. An explicit `SEPIA_MASTER_KEY` takes precedence and cannot be rotated. An encrypted database marker rejects a changed master key before the gateway starts listening.
 - Upstream redirects are not followed, preventing credential forwarding to another host.
 - WASM plugins run in a wasmtime sandbox: no WASI, outbound HTTP restricted to manifest-declared origins, sensitive request headers hidden and unwritable; plugin secrets are encrypted like upstream keys.
+- The MCP management surface authenticates client-key Bearer tokens with read/write grants off by default and re-checked on every request; audit argument summaries redact secret-like fields and follow request-history retention.
 - Deploy non-loopback instances behind a TLS-enabled trusted reverse proxy and explicitly set `SEPIA_TRUSTED_PROXY=true`. That switch trusts `X-Forwarded-For` (leftmost address) / `X-Real-IP` to restore the real client IP, and both request records and client-key IP whitelists use it; enable it only when a trusted proxy really fronts the gateway, since on a directly exposed port it allows spoofing the source address. The proxy must overwrite `X-Forwarded-For` with the direct peer (`proxy_set_header X-Forwarded-For $remote_addr;` in nginx), never append to a client-supplied value.
 
 ## Documentation and feedback
