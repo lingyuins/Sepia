@@ -994,7 +994,8 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
         .unwrap();
     gateway.handshake(&reader.plaintext).await;
 
-    // Two requests from two keys, so the client-name filter has something to select.
+    // One success from each key, plus a pre-relay rejection, so both the
+    // client-name filter and the stored-status filter have something to select.
     for key in [&reader, &other] {
         let request = gateway
             .store
@@ -1007,11 +1008,21 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
             .await
             .unwrap();
     }
+    let denied = gateway
+        .store
+        .begin_request(other.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    gateway
+        .store
+        .finish_request_with_cost(&denied, "denied", 0, 0, 0, 0)
+        .await
+        .unwrap();
     let filtered = gateway
         .call(
             &reader.plaintext,
             "list_requests",
-            serde_json::json!({"client_name": "other"}),
+            serde_json::json!({"client_name": "other", "status": "success"}),
         )
         .await;
     let rows = tool_payload(&filtered)["requests"]
@@ -1020,6 +1031,25 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
         .clone();
     assert_eq!(rows.len(), 1, "client_name filter did not select: {rows:?}");
     assert_eq!(rows[0]["key"], "other");
+
+    // Pre-relay rejections are real stored statuses, not just success/failed.
+    let rejected = gateway
+        .call(
+            &reader.plaintext,
+            "list_requests",
+            serde_json::json!({"status": "denied"}),
+        )
+        .await;
+    let rejected = tool_payload(&rejected)["requests"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        rejected.len(),
+        1,
+        "denied status filter missed: {rejected:?}"
+    );
+    assert_eq!(rejected[0]["status"], "denied");
 
     // Probing an unknown tool is a protocol error, but it must leave a trace.
     let unknown = gateway
@@ -1036,8 +1066,8 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
     assert_eq!(probe.key_name, "reader");
     let listed = audit
         .iter()
-        .find(|row| row.tool == "list_requests")
-        .expect("list_requests was not audited");
+        .find(|row| row.tool == "list_requests" && row.args_summary.contains("client_name"))
+        .expect("the client-name filtered call was not audited");
     assert!(
         listed.args_summary.contains("other"),
         "the client-name filter was masked away: {}",

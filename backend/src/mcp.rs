@@ -496,12 +496,12 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "list_requests",
             false,
-            "Recent inference requests (newest 200), optionally filtered by key name, route slug or status. Global view: includes other keys' traffic and client IPs.",
+            "Recent inference requests (newest 200), optionally filtered by client key name, route slug or status. Statuses are the stored values: success, failed, cancelled, pending (accepted, not yet routed), routing (in flight), no_route (no route matched), denied (key not authorized for the model), quota_denied, invalid (undecodable request). Global view: includes other keys' traffic and client IPs.",
             schema(
                 json!({
                     "client_name": string("Filter by client key name"),
                     "route": string("Filter by route slug"),
-                    "status": {"type": "string", "enum": ["success", "failed", "cancelled", "pending"], "description": "Filter by request status"},
+                    "status": {"type": "string", "enum": ["success", "failed", "cancelled", "pending", "routing", "no_route", "denied", "quota_denied", "invalid"], "description": "Filter by stored request status"},
                     "limit": integer("Maximum rows, 1-200; defaults to 50")
                 }),
                 &[],
@@ -546,7 +546,7 @@ fn definitions() -> Vec<McpTool> {
                     "protocol": {"type": "string", "enum": ["openai", "openai-responses", "anthropic", "gemini"], "description": "Upstream protocol"},
                     "endpoint": string("HTTP(S) base URL, e.g. https://api.example.com/v1"),
                     "models": strings("Model ids this provider serves"),
-                    "group_id": string("Channel group id; defaults to the empty group"),
+                    "group_id": string("Channel group id; defaults to official"),
                     "enabled": boolean("Defaults to true")
                 }),
                 &["name", "protocol", "endpoint", "models"],
