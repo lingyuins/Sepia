@@ -576,6 +576,10 @@ struct McpGateway {
     store: Store,
     client: reqwest::Client,
     session: String,
+    // Keep the TempDir alive for the whole test: pooled SQLite connections
+    // reopen the database files lazily, so dropping it at the end of start()
+    // deletes the files under the running gateway (code 14 on fast runners).
+    _directory: tempfile::TempDir,
 }
 
 impl McpGateway {
@@ -600,6 +604,7 @@ impl McpGateway {
             store,
             client: reqwest::Client::new(),
             session: String::new(),
+            _directory: directory,
         }
     }
 
