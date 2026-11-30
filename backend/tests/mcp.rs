@@ -566,7 +566,8 @@ impl McpGateway {
         }
     }
 
-    /// One JSON-RPC POST to /mcp. Returns (status, parsed SSE data payloads).
+    /// One JSON-RPC POST to /mcp. Returns (status, parsed payloads): SSE `data:`
+    /// frames on success, the plain JSON error body on a rejected request.
     async fn post(&self, token: &str, body: serde_json::Value) -> (u16, Vec<serde_json::Value>) {
         let mut request = self
             .client
@@ -583,11 +584,14 @@ impl McpGateway {
         let response = request.send().await.unwrap();
         let status = response.status().as_u16();
         let text = response.text().await.unwrap();
-        let messages = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .filter_map(|payload| serde_json::from_str(payload.trim()).ok())
-            .collect();
+        let messages = if text.contains("data:") {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|payload| serde_json::from_str(payload.trim()).ok())
+                .collect()
+        } else {
+            serde_json::from_str(&text).into_iter().collect()
+        };
         (status, messages)
     }
 
@@ -718,13 +722,17 @@ async fn mcp_http_requires_the_key_grant_and_the_global_switch() {
         .set_setting("mcp_server_enabled", &serde_json::json!(false))
         .await
         .unwrap();
-    let (status, _) = gateway
+    let (status, messages) = gateway
         .post(
             &reader.plaintext,
             serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         )
         .await;
     assert_eq!(status, 404, "disabled MCP server still answered");
+    assert_eq!(
+        messages[0]["error"]["message"], "not found",
+        "the disabled endpoint advertised itself: {messages:?}"
+    );
     gateway
         .store
         .set_setting("mcp_server_enabled", &serde_json::json!(true))
@@ -968,5 +976,71 @@ async fn mcp_http_rejects_a_revoked_key_on_the_next_request() {
     assert_eq!(
         status, 403,
         "revoking the MCP grant did not close the session"
+    );
+}
+
+#[tokio::test]
+async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    let other = gateway
+        .store
+        .create_client_key(key_input("other"))
+        .await
+        .unwrap();
+    gateway.handshake(&reader.plaintext).await;
+
+    // Two requests from two keys, so the client-name filter has something to select.
+    for key in [&reader, &other] {
+        let request = gateway
+            .store
+            .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        gateway
+            .store
+            .finish_request_with_cost(&request, "success", 10, 5, 0, 3)
+            .await
+            .unwrap();
+    }
+    let filtered = gateway
+        .call(
+            &reader.plaintext,
+            "list_requests",
+            serde_json::json!({"client_name": "other"}),
+        )
+        .await;
+    let rows = tool_payload(&filtered)["requests"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(rows.len(), 1, "client_name filter did not select: {rows:?}");
+    assert_eq!(rows[0]["key"], "other");
+
+    // Probing an unknown tool is a protocol error, but it must leave a trace.
+    let unknown = gateway
+        .call(&reader.plaintext, "no_such_tool", serde_json::json!({}))
+        .await;
+    assert_eq!(unknown["error"]["message"], "tool not found");
+
+    let audit = gateway.store.mcp_audit(20).await.unwrap();
+    let probe = audit
+        .iter()
+        .find(|row| row.tool == "no_such_tool")
+        .expect("unknown-tool attempt was not audited");
+    assert!(!probe.ok);
+    assert_eq!(probe.key_name, "reader");
+    let listed = audit
+        .iter()
+        .find(|row| row.tool == "list_requests")
+        .expect("list_requests was not audited");
+    assert!(
+        listed.args_summary.contains("other"),
+        "the client-name filter was masked away: {}",
+        listed.args_summary
     );
 }

@@ -66,7 +66,9 @@ async fn authorize(
     use axum::http::StatusCode;
     match state.store.mcp_server_enabled().await {
         Ok(true) => {}
-        Ok(false) => return error(StatusCode::NOT_FOUND, "MCP server is disabled"),
+        // Generic not-found: a disabled MCP surface must be indistinguishable
+        // from a path that never existed, so the body cannot advertise it.
+        Ok(false) => return error(StatusCode::NOT_FOUND, "not found"),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "settings unavailable"),
     }
     let token = request
@@ -293,9 +295,7 @@ impl McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
-        let Some(entry) = self.tools.iter().find(|entry| entry.name == name) else {
-            return Err(ErrorData::invalid_params("tool not found", None));
-        };
+        let entry = self.tools.iter().find(|entry| entry.name == name);
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let summary = args_summary(&arguments);
         let Some(caller) = self.caller(&context) else {
@@ -304,10 +304,17 @@ impl McpServer {
             )
             .into());
         };
-        let outcome = if entry.write && !caller.key.mcp_write {
-            Err("this API key is read-only for MCP; enable the MCP write grant to change configuration".to_string())
-        } else {
-            (entry.handler)(self.state.clone(), Args(arguments), caller.clone()).await
+        let write = entry.is_some_and(|entry| entry.write);
+        let outcome = match entry {
+            // An unknown tool is a protocol error, but the attempt is still
+            // audited: probing tool names must leave a trace.
+            None => Err("tool not found".to_string()),
+            Some(entry) if entry.write && !caller.key.mcp_write => Err(
+                "this API key is read-only for MCP; enable the MCP write grant to change configuration".to_string(),
+            ),
+            Some(entry) => {
+                (entry.handler)(self.state.clone(), Args(arguments), caller.clone()).await
+            }
         };
         let caller_ip = caller.ip.to_string();
         // Auditing is best-effort: a failed audit write must not hide a real
@@ -319,7 +326,7 @@ impl McpServer {
                 client_key_id: Some(caller.key.id),
                 key_name: &caller.key.name,
                 tool: &name,
-                write: entry.write,
+                write,
                 ok: outcome.is_ok(),
                 error: outcome.as_ref().err().map(String::as_str),
                 args_summary: &summary,
@@ -328,6 +335,9 @@ impl McpServer {
             .await
         {
             eprintln!("mcp audit write failed: {message}");
+        }
+        if entry.is_none() {
+            return Err(ErrorData::invalid_params("tool not found", None));
         }
         Ok(match outcome {
             Ok(value) => CallToolResult::structured(value),
@@ -489,7 +499,7 @@ fn definitions() -> Vec<McpTool> {
             "Recent inference requests (newest 200), optionally filtered by key name, route slug or status. Global view: includes other keys' traffic and client IPs.",
             schema(
                 json!({
-                    "key": string("Filter by client key name"),
+                    "client_name": string("Filter by client key name"),
                     "route": string("Filter by route slug"),
                     "status": {"type": "string", "enum": ["success", "failed", "cancelled", "pending"], "description": "Filter by request status"},
                     "limit": integer("Maximum rows, 1-200; defaults to 50")
@@ -498,7 +508,7 @@ fn definitions() -> Vec<McpTool> {
             ),
             handler(|state, args, _caller| async move {
                 let records = state.store.requests().await?;
-                let key = args.optional_str("key");
+                let key = args.optional_str("client_name");
                 let route = args.optional_str("route");
                 let status = args.optional_str("status");
                 let limit = args.optional_i64("limit")?.unwrap_or(50).clamp(1, 200) as usize;
