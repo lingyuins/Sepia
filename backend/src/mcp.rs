@@ -632,7 +632,7 @@ fn definitions() -> Vec<McpTool> {
                     "slug": string("Route id clients request, e.g. gpt-4o-mini"),
                     "name": string("Display name; defaults to the slug"),
                     "description": string("Optional description"),
-                    "candidates": {"type": "array", "items": {"type": "array", "items": [{"type": "integer"}, {"type": "string"}], "minItems": 2, "maxItems": 2}, "description": "[provider_id, model] pairs in preference order"},
+                    "candidates": {"type": "array", "items": {"type": "array"}, "description": "[provider_id, model] pairs in preference order; each pair is [integer provider id, string model]"},
                     "patterns": strings("Glob match patterns; defaults to [slug]"),
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"], "description": "Candidate ordering; defaults to priority"},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100 (weighted strategy); must match candidates"},
@@ -709,7 +709,7 @@ fn definitions() -> Vec<McpTool> {
                     "name": string("New display name"),
                     "description": string("New description"),
                     "patterns": strings("Replacement glob patterns"),
-                    "candidates": {"type": "array", "items": {"type": "array", "items": [{"type": "integer"}, {"type": "string"}], "minItems": 2, "maxItems": 2}, "description": "Replacement [provider_id, model] pairs"},
+                    "candidates": {"type": "array", "items": {"type": "array"}, "description": "Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"},
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"}
                 }),

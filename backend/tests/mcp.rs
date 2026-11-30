@@ -1116,3 +1116,54 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
         listed.args_summary
     );
 }
+
+/// DashScope-style strict validators (qwen4-max / kimi-k3.1-pro) reject the
+/// whole request when any tool schema uses tuple-form `items` (an array of
+/// per-position schemas). Every advertised schema must stay plain-object.
+#[tokio::test]
+async fn mcp_tool_schemas_never_use_tuple_form_items() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let (status, messages) = gateway
+        .post(
+            &writer.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let tools = messages
+        .iter()
+        .find_map(|message| message["result"]["tools"].as_array())
+        .expect("no tools listed");
+    assert_eq!(tools.len(), 14);
+    fn check(value: &serde_json::Value, path: &str, tool: &str) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "items" {
+                        assert!(
+                            child.is_object(),
+                            "{tool}: tuple-form items at {path} breaks strict upstream validators: {child}"
+                        );
+                    }
+                    check(child, &format!("{path}.{key}"), tool);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    check(child, &format!("{path}[{index}]"), tool);
+                }
+            }
+            _ => {}
+        }
+    }
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        check(&tool["inputSchema"], name, name);
+    }
+}
