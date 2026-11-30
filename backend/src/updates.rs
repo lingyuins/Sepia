@@ -30,6 +30,17 @@ pub struct ProviderUpdate<'a> {
     /// Built-in outbound request rewriting (replaces the stored config).
     pub rewrite: &'a crate::rewrite::RewriteConfig,
 }
+/// Partial provider edit for the MCP surface: only the fields an agent may
+/// change are exposed, everything else (protocol, plugin binding, channel mode,
+/// rewrite rules, enabled state) is read back and preserved. `None` keeps the
+/// stored value; an explicit empty `models` list is rejected, never a wipe.
+#[derive(Debug, Default)]
+pub struct ProviderPatch<'a> {
+    pub name: Option<&'a str>,
+    pub endpoint: Option<&'a str>,
+    pub models: Option<&'a [String]>,
+    pub group: Option<&'a str>,
+}
 
 impl Store {
     pub async fn update_provider(&self, input: ProviderUpdate<'_>) -> Result<(), String> {
@@ -101,6 +112,53 @@ impl Store {
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+    /// Applies a partial provider edit through the same full-row update the
+    /// console uses, so model pruning and route-candidate cascades stay
+    /// identical. Address edits reach `provider_endpoints` too — inference reads
+    /// that row, not `providers.endpoint`. Unified channels own several
+    /// addresses with per-address keys, so their addresses stay console-only.
+    pub async fn patch_provider(
+        &self,
+        id: i64,
+        patch: ProviderPatch<'_>,
+    ) -> Result<crate::Provider, String> {
+        let existing = self.provider(id).await?;
+        let mode = self.provider_mode(id).await?;
+        if let Some(models) = patch.models
+            && models.is_empty()
+        {
+            return Err("provider models must not be empty".into());
+        }
+        let endpoint = patch
+            .endpoint
+            .map(|value| value.trim_end_matches('/').to_string());
+        if let Some(endpoint) = endpoint.as_deref() {
+            if mode != "single" {
+                return Err("unified channel addresses must be edited in the console".into());
+            }
+            let parsed = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err("provider endpoint must be HTTP(S)".into());
+            }
+        }
+        self.update_provider(ProviderUpdate {
+            id,
+            name: patch.name.unwrap_or(&existing.name),
+            protocol: existing.protocol,
+            endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
+            models: patch.models.unwrap_or(&existing.models),
+            group: patch.group.unwrap_or(&existing.group_id),
+            enabled: existing.enabled,
+            plugin_id: existing.plugin_id.as_deref(),
+            mode: &mode,
+            rewrite: &existing.rewrite,
+        })
+        .await?;
+        if let Some(endpoint) = endpoint {
+            self.sync_provider_endpoints(id, &[endpoint]).await?;
+        }
+        self.provider(id).await
     }
     pub async fn update_route(&self, id: i64, input: RouteUpdate<'_>) -> Result<(), String> {
         let RouteUpdate {

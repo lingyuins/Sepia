@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod events;
 pub mod lifecycle;
+pub mod mcp;
 pub mod metadata;
 pub mod observability;
 pub mod plugin;
@@ -49,4 +50,8 @@ pub struct ClientKey {
     pub tpm: i64,
     pub expires_at: Option<String>,
     pub enabled: bool,
+    /// Explicit MCP read grant; never implied by the inference model scope.
+    pub mcp_enabled: bool,
+    /// MCP write grant; requires `mcp_enabled`.
+    pub mcp_write: bool,
 }

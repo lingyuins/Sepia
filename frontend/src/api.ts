@@ -11,11 +11,11 @@ export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[] } & WireRewrite
 export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; first_byte_ms?: number | null; cached_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[] }
 export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
-export type ApiClientKey = { id: number; name: string; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
+export type ApiClientKey = { id: number; name: string; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
 export type ApiGroup = { id: string; name: string; description: string }
 export type ApiModelGroup = { id: number; name: string; description: string; members: string[]; created_at: string; updated_at: string }
 export type ApiPlugin = { id: string; name: string; version: string; enabled: boolean; status: string; description: string; events: string[]; permissions: string[]; priority: number; has_ui: boolean; ui_title: string; config_schema: Record<string, unknown>; config: Record<string, unknown>; sha256: string; installed_at: string; updated_at: string }
-export type ApiSettings = Partial<{ connect_timeout_seconds: number; first_byte_timeout_seconds: number; stream_idle_timeout_seconds: number; max_attempts: number; retry_after_cap_seconds: number; log_bodies: boolean; body_retention_days: number; model_normalize_router_prefixes: string[]; model_normalize_functional_suffixes: string[]; model_normalize_explicit_mappings: { variant: string; canonical: string }[]; ai_pool_enabled: boolean; workspace_name: string; gateway_deployment: 'local' | 'cloud'; gateway_protocol: 'http' | 'https'; gateway_host: string; gateway_port: string }>
+export type ApiSettings = Partial<{ connect_timeout_seconds: number; first_byte_timeout_seconds: number; stream_idle_timeout_seconds: number; max_attempts: number; retry_after_cap_seconds: number; log_bodies: boolean; body_retention_days: number; model_normalize_router_prefixes: string[]; model_normalize_functional_suffixes: string[]; model_normalize_explicit_mappings: { variant: string; canonical: string }[]; ai_pool_enabled: boolean; mcp_server_enabled: boolean; workspace_name: string; gateway_deployment: 'local' | 'cloud'; gateway_protocol: 'http' | 'https'; gateway_host: string; gateway_port: string }>
 export type ApiAnalytics = { requests: number; successful: number; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms?: number; series?: { time: string; requests: number; successful: number; cost_micros: number; tokens: number; latency_ms: number }[]; by_model?: { model: string; requests: number }[]; by_provider?: { provider_id: number; requests: number; successful: number; latency_ms: number }[]; by_route?: { route: string; requests: number; successful: number; tokens: number; latency_ms: number }[] }
 
 export class ApiError extends Error {
@@ -162,7 +162,7 @@ export function keyScopeChanges(
 }
 export function keyInput(policy: KeyPolicy) {
   const expiresAt = policy.expiresAt ? policy.expiresAt.slice(0, 16) : null
-  return { name: policy.name, models: policy.models, token_limit: policy.tokenLimit || 0, max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000), rpm: policy.rpm, tpm: policy.tpm, expires_at: expiresAt }
+  return { name: policy.name, models: policy.models, token_limit: policy.tokenLimit || 0, max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000), rpm: policy.rpm, tpm: policy.tpm, expires_at: expiresAt, mcp_enabled: policy.mcpEnabled === true, mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true }
 }
 // Prefills the edit dialog from a stored key. Scope entries are split back
 // into the two independent selections by the current route catalog; entries
@@ -186,6 +186,8 @@ export function keyEditDraft(key: ApiClientKey, routeSlugs: string[], providerNa
     modelGroups: key.model_groups ?? [],
     excludedProviders: (key.excluded_providers ?? []).map((id) => providerNames.get(id) ?? String(id)),
     enabled: key.enabled,
+    mcpEnabled: key.mcp_enabled === true,
+    mcpWrite: key.mcp_enabled === true && key.mcp_write === true,
   }
 }
 export function policyInput(policy: KeyPolicy, providers: Provider[]) {

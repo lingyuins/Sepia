@@ -14,6 +14,8 @@ const stored = {
   tpm: 1000,
   expires_at: '2099-01-01T00:00:00.000Z',
   enabled: false,
+  mcp_enabled: true,
+  mcp_write: true,
   model_groups: [3],
   ip_whitelist: ['10.0.0.1', '192.168.0.0/16'],
   model_quotas: { 'gpt-4o': { rpm: 5, tpm: 50000 } },
@@ -32,6 +34,8 @@ test('splits stored scope back into route and provider selections', () => {
   assert.deepEqual(draft.excludedProviders, ['Upstream B'])
   assert.equal(draft.enabled, false)
   assert.equal(draft.customValue, '')
+  assert.equal(draft.mcpEnabled, true)
+  assert.equal(draft.mcpWrite, true)
 })
 
 test('restores limits, quotas, whitelist and minute-precision expiry', () => {
@@ -56,12 +60,32 @@ test('an edited key round-trips to the same wire metadata', () => {
   assert.equal(wire.rpm, stored.rpm)
   assert.equal(wire.tpm, stored.tpm)
   assert.equal(wire.expires_at, '2099-01-01T00:00')
+  assert.equal(wire.mcp_enabled, stored.mcp_enabled)
+  assert.equal(wire.mcp_write, stored.mcp_write)
   const policyWire = policyInput(policy, providers)
   assert.deepEqual(policyWire.ip_whitelist, stored.ip_whitelist)
   assert.deepEqual(policyWire.model_quotas, stored.model_quotas)
   assert.deepEqual(policyWire.allowed_groups, stored.allowed_groups)
   assert.deepEqual(policyWire.model_groups, stored.model_groups)
   assert.deepEqual(policyWire.excluded_providers, stored.excluded_providers)
+})
+
+test('MCP write access never survives without read access', () => {
+  // A stored key whose read grant was revoked must not keep write access,
+  // and the wire must never carry write without read.
+  const draft = keyEditDraft({ ...stored, mcp_enabled: false, mcp_write: true }, [], new Map())
+  assert.equal(draft.mcpEnabled, false)
+  assert.equal(draft.mcpWrite, false)
+  const wire = keyInput(parseKeyPolicy(draft))
+  assert.equal(wire.mcp_enabled, false)
+  assert.equal(wire.mcp_write, false)
+  // Toggling read off in the dialog clears write on the way out.
+  const granted = keyInput(parseKeyPolicy({ ...draft, mcpEnabled: false, mcpWrite: true }))
+  assert.equal(granted.mcp_write, false)
+  // Keys stored before the MCP columns existed get no MCP access.
+  const legacy = keyEditDraft({ id: 2, name: 'legacy', models: [], token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0, expires_at: null, enabled: true }, [], new Map())
+  assert.equal(legacy.mcpEnabled, false)
+  assert.equal(legacy.mcpWrite, false)
 })
 
 test('zero budgets and missing policy fields prefill as unlimited/empty', () => {

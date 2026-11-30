@@ -42,6 +42,33 @@ pub struct AttemptRecord {
     pub latency_ms: i64,
     pub created_at: String,
 }
+/// One MCP tool call, ready to audit. `key_name` is snapshotted so the trail
+/// stays readable after the key is hard-deleted (the FK detaches to NULL).
+#[derive(Debug, Clone, Copy)]
+pub struct McpCall<'a> {
+    pub client_key_id: Option<i64>,
+    pub key_name: &'a str,
+    pub tool: &'a str,
+    pub write: bool,
+    pub ok: bool,
+    pub error: Option<&'a str>,
+    /// Caller-supplied, already redacted and length-capped argument summary.
+    pub args_summary: &'a str,
+    pub client_ip: Option<&'a str>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct McpAuditRecord {
+    pub id: i64,
+    pub client_key_id: Option<i64>,
+    pub key_name: String,
+    pub tool: String,
+    pub write: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub args_summary: String,
+    pub client_ip: Option<String>,
+    pub created_at: String,
+}
 pub struct NewAttempt<'a> {
     pub request_id: &'a str,
     pub provider_id: Option<i64>,
@@ -216,6 +243,68 @@ impl Store {
             }
         }
     }
+    pub async fn record_mcp_call(&self, call: McpCall<'_>) -> Result<(), String> {
+        sqlx::query("INSERT INTO mcp_audit (client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(call.client_key_id)
+            .bind(call.key_name)
+            .bind(call.tool)
+            .bind(call.write)
+            .bind(call.ok)
+            .bind(call.error)
+            .bind(call.args_summary)
+            .bind(call.client_ip)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Newest-first MCP audit page; `limit` is clamped so a tool cannot ask the
+    /// gateway to serialize its whole audit history.
+    pub async fn mcp_audit(&self, limit: i64) -> Result<Vec<McpAuditRecord>, String> {
+        let rows = sqlx::query("SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| McpAuditRecord {
+                id: row.get("id"),
+                client_key_id: row.get("client_key_id"),
+                key_name: row.get("key_name"),
+                tool: row.get("tool"),
+                write: row.get("write"),
+                ok: row.get("ok"),
+                error: row.get("error"),
+                args_summary: row.get("args_summary"),
+                client_ip: row.get("client_ip"),
+                created_at: row.get("created_at"),
+            })
+            .collect())
+    }
+    /// Same window and batching contract as `prune_requests`; 0 keeps forever.
+    pub async fn prune_mcp_audit(&self, days: u64) -> Result<u64, String> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let mut deleted = 0;
+        loop {
+            let affected = sqlx::query(
+                "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 500)",
+            )
+            .bind(&cutoff)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+            deleted += affected;
+            if affected < 500 {
+                return Ok(deleted);
+            }
+        }
+    }
     /// Background retention sweep: reads `body_retention_days` (0/unset keeps
     /// forever), prunes in batches and notifies open consoles when rows went.
     pub async fn enforce_retention(&self, events: &crate::events::Events) -> Result<u64, String> {
@@ -225,7 +314,7 @@ impl Store {
             .get("body_retention_days")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
-        let deleted = self.prune_requests(days).await?;
+        let deleted = self.prune_requests(days).await? + self.prune_mcp_audit(days).await?;
         if deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }

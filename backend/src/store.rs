@@ -72,6 +72,10 @@ pub struct NewProvider {
     /// Built-in outbound request rewriting (headers/params/prompt/defaults).
     pub rewrite: crate::rewrite::RewriteConfig,
 }
+
+/// The first upstream secret plus per-key model scopes, for the keyed
+/// provider-creation path. `None` means a keyless provider.
+type ProviderKeys<'a> = (&'a str, &'a [(String, Vec<String>)]);
 #[derive(Debug, Clone)]
 pub struct Provider {
     pub id: i64,
@@ -736,6 +740,30 @@ impl Store {
         key_scopes: &[(String, Vec<String>)],
         key_store: &KeyStore,
     ) -> Result<Provider, String> {
+        self.insert_provider(input, Some((secret, key_scopes)), Some(key_store))
+            .await
+    }
+    /// Creates a provider with no upstream key at all. MCP-managed channels use
+    /// this: an empty secret must never become an encrypted phantom key, and a
+    /// keyless provider simply cannot serve inference until the console adds a
+    /// key. Unified channels need a key per address, so they stay console-only.
+    pub async fn create_provider_without_keys(
+        &self,
+        input: NewProvider,
+    ) -> Result<Provider, String> {
+        if input.mode != "single" {
+            return Err("only single-address providers can be created without keys".into());
+        }
+        self.insert_provider(input, None, None).await
+    }
+    /// Shared provider insertion. `keys`/`key_store` are `None` for the keyless
+    /// path, so no encryption happens and no provider_keys row is written.
+    async fn insert_provider(
+        &self,
+        input: NewProvider,
+        keys: Option<ProviderKeys<'_>>,
+        key_store: Option<&KeyStore>,
+    ) -> Result<Provider, String> {
         if input.name.trim().is_empty() || input.models.is_empty() {
             return Err("provider name and models required".into());
         }
@@ -792,22 +820,34 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let (nonce, ciphertext) = key_store.encrypt(secret)?;
-        sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
-            .bind(id)
-            .bind(nonce)
-            .bind(ciphertext)
-            .bind(provider_key_models(key_scopes, secret)?)
-            .bind(endpoint_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let (Some((secret, key_scopes)), Some(key_store)) = (keys, key_store) {
+            let (nonce, ciphertext) = key_store.encrypt(secret)?;
+            sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
+                .bind(id)
+                .bind(nonce)
+                .bind(ciphertext)
+                .bind(provider_key_models(key_scopes, secret)?)
+                .bind(endpoint_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         transaction.commit().await.map_err(|e| e.to_string())?;
+        self.provider(id).await
+    }
+    pub async fn provider(&self, id: i64) -> Result<Provider, String> {
         self.providers()
             .await?
             .into_iter()
             .find(|provider| provider.id == id)
-            .ok_or("provider not saved".into())
+            .ok_or("provider not found".into())
+    }
+    pub async fn route_by_id(&self, id: i64) -> Result<Option<Route>, String> {
+        Ok(self
+            .routes()
+            .await?
+            .into_iter()
+            .find(|route| route.id == id))
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
         let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
@@ -1259,6 +1299,54 @@ impl Store {
         let id = sqlx::query("INSERT INTO client_keys (token_hash, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(token_hash(&plaintext)).bind(input.name).bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?).bind(input.token_limit).bind(input.max_amount_micros).bind(input.rpm).bind(input.tpm).bind(expires_at).execute(&self.pool).await.map_err(|e| e.to_string())?.last_insert_rowid();
         Ok(CreatedClientKey { id, plaintext })
     }
+    /// Creates a key with explicit MCP grants. `None` keeps the column default
+    /// (off); write without read is rejected rather than silently normalized so
+    /// a caller never believes it granted management access it did not get.
+    pub async fn create_client_key_with_mcp(
+        &self,
+        input: UpsertClientKey,
+        mcp_enabled: Option<bool>,
+        mcp_write: Option<bool>,
+    ) -> Result<CreatedClientKey, String> {
+        let (read, write) = resolved_mcp_grants(mcp_enabled, mcp_write, false, false)?;
+        let created = self.create_client_key(input).await?;
+        if read || write {
+            sqlx::query("UPDATE client_keys SET mcp_enabled = ?, mcp_write = ? WHERE id = ?")
+                .bind(read)
+                .bind(write)
+                .bind(created.id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(created)
+    }
+    /// Sets the MCP grants of an existing key. `None` keeps the stored value;
+    /// turning read off always drops write with it. Metadata edits through
+    /// `update_client_key` never touch these columns.
+    pub async fn set_client_key_mcp(
+        &self,
+        id: i64,
+        mcp_enabled: Option<bool>,
+        mcp_write: Option<bool>,
+    ) -> Result<(), String> {
+        let stored: (bool, bool) =
+            sqlx::query_as("SELECT mcp_enabled, mcp_write FROM client_keys WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "client key not found".to_string())?;
+        let (read, write) = resolved_mcp_grants(mcp_enabled, mcp_write, stored.0, stored.1)?;
+        sqlx::query("UPDATE client_keys SET mcp_enabled = ?, mcp_write = ? WHERE id = ?")
+            .bind(read)
+            .bind(write)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     /// Edits an existing client key's name, scope and budgets. The token hash
     /// and enabled state are never touched: the plaintext stays valid and
     /// enabling/disabling goes through `set_client_key_enabled`. An expiration
@@ -1340,7 +1428,7 @@ impl Store {
         Ok(updated)
     }
     pub async fn authenticate_client(&self, token: &str) -> Result<Option<ClientKey>, String> {
-        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled FROM client_keys WHERE token_hash = ? AND enabled = 1").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
+        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys WHERE token_hash = ? AND enabled = 1").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
         if row
             .get::<Option<String>, _>("expires_at")
             .map(|v| DateTime::parse_from_rfc3339(&v).map(|d| d < Utc::now()))
@@ -1370,6 +1458,8 @@ impl Store {
             tpm: row.get("tpm"),
             expires_at: row.get("expires_at"),
             enabled: row.get("enabled"),
+            mcp_enabled: row.get("mcp_enabled"),
+            mcp_write: row.get("mcp_write"),
         }))
     }
     pub async fn revoke_client_key(&self, id: i64) -> Result<(), String> {
@@ -1408,7 +1498,7 @@ impl Store {
         Ok(removed > 0)
     }
     pub async fn client_keys(&self) -> Result<Vec<ClientKey>, String> {
-        let rows = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
                 Ok(ClientKey {
@@ -1421,6 +1511,8 @@ impl Store {
                     tpm: row.get("tpm"),
                     expires_at: row.get("expires_at"),
                     enabled: row.get("enabled"),
+                    mcp_enabled: row.get("mcp_enabled"),
+                    mcp_write: row.get("mcp_write"),
                 })
             })
             .collect()
@@ -1613,6 +1705,25 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Merges optional MCP grants over the stored (or default) values. Turning read
+/// off always drops write with it; explicitly asking for write without read is
+/// an error, so a caller never believes it granted access it did not get.
+fn resolved_mcp_grants(
+    mcp_enabled: Option<bool>,
+    mcp_write: Option<bool>,
+    stored_read: bool,
+    stored_write: bool,
+) -> Result<(bool, bool), String> {
+    let read = mcp_enabled.unwrap_or(stored_read);
+    if !read {
+        if mcp_write == Some(true) {
+            return Err("mcp_write requires mcp_enabled".into());
+        }
+        return Ok((false, false));
+    }
+    Ok((true, mcp_write.unwrap_or(stored_write)))
 }
 
 fn validated_expiration(value: Option<&str>) -> Result<Option<String>, String> {

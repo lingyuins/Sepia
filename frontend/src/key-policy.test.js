@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { parseKeyPolicy, parseTokenLimit } from './key-policy.ts'
 
-const defaults = { name: 'bot', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: ['smart-route'], providerModels: ['gpt-4o'], allowedGroups: [], excludedProviders: [], enabled: true }
+const defaults = { name: 'bot', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: ['smart-route'], providerModels: ['gpt-4o'], allowedGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false }
 
 test('accepts human-friendly token limits', () => {
   assert.equal(parseTokenLimit('100w'), 1000000)

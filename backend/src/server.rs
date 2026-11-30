@@ -152,6 +152,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/messages", post(anthropic))
         .route("/v1beta/models/{*path}", post(gemini))
         .route("/v1/models/{*path}", post(gemini))
+        .merge(crate::mcp::router(state.clone()))
         .nest("/api/v1", crate::admin::router(state.clone()))
         .layer(CompressionLayer::new().gzip(true))
         .fallback_service(

@@ -182,6 +182,10 @@ pub struct KeyInput {
     expires_at: Option<String>,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default)]
+    mcp_enabled: Option<bool>,
+    #[serde(default)]
+    mcp_write: Option<bool>,
 }
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
@@ -1138,23 +1142,27 @@ async fn keys(State(state): State<AppState>) -> Response {
             Ok(policy) => policy,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        records.push(json!({"id":key.id,"name":key.name,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
+        records.push(json!({"id":key.id,"name":key.name,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
     }
     Json(records).into_response()
 }
 async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) -> Response {
     match state
         .store
-        .create_client_key(UpsertClientKey {
-            name: input.name,
-            models: input.models,
-            token_limit: input.token_limit,
-            max_amount_micros: input.max_amount_micros,
-            rpm: input.rpm,
-            tpm: input.tpm,
-            expires_at: input.expires_at,
-            secret: input.secret,
-        })
+        .create_client_key_with_mcp(
+            UpsertClientKey {
+                name: input.name,
+                models: input.models,
+                token_limit: input.token_limit,
+                max_amount_micros: input.max_amount_micros,
+                rpm: input.rpm,
+                tpm: input.tpm,
+                expires_at: input.expires_at,
+                secret: input.secret,
+            },
+            input.mcp_enabled,
+            input.mcp_write,
+        )
         .await
     {
         Ok(key) => Json(json!({"id":key.id,"plaintext":key.plaintext})).into_response(),
@@ -1166,7 +1174,7 @@ async fn update_key(
     Path(id): Path<i64>,
     Json(input): Json<KeyInput>,
 ) -> Response {
-    match state
+    if let Err(message) = state
         .store
         .update_client_key(
             id,
@@ -1183,9 +1191,19 @@ async fn update_key(
         )
         .await
     {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        return error(StatusCode::BAD_REQUEST, message);
     }
+    // Metadata edits never touch the MCP grants; only an explicit grant change
+    // does, and it is validated against the stored read flag.
+    if (input.mcp_enabled.is_some() || input.mcp_write.is_some())
+        && let Err(message) = state
+            .store
+            .set_client_key_mcp(id, input.mcp_enabled, input.mcp_write)
+            .await
+    {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
+    StatusCode::OK.into_response()
 }
 async fn delete_key(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_client_key(id).await {

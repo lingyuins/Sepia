@@ -9,4 +9,5 @@ export const defaultSettings: Settings = {
   requireApproval: true, pluginNetwork: false, pluginSecrets: false,
   normalizePrefixes: [], normalizeSuffixes: [], normalizeMappings: [],
   aiPoolEnabled: false,
+  mcpServerEnabled: true,
 }

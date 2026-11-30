@@ -14,6 +14,10 @@ export type KeyPolicy = {
   modelGroups: number[]
   excludedProviders: string[]
   enabled: boolean
+  // MCP is a separate management surface: read access is required for write
+  // access, and neither is implied by the inference model scope.
+  mcpEnabled: boolean
+  mcpWrite: boolean
 }
 export type KeyPolicyDraft = Omit<KeyPolicy, 'models' | 'maxAmount' | 'tokenLimit' | 'rpm' | 'tpm' | 'modelQuotas' | 'ipWhitelist' | 'expiresAt'> & {
   // Route slugs and provider models are edited as two independent selections;
@@ -70,6 +74,7 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   if (ipWhitelist.some((entry) => !validNetwork(entry))) throw new Error('Invalid IP whitelist')
   if (/\s/.test(draft.customValue.trim())) throw new Error('Invalid custom key')
   if (draft.expiresAt && !Number.isFinite(Date.parse(draft.expiresAt))) throw new Error('Invalid expiration date')
+  const mcpEnabled = draft.mcpEnabled === true
   return {
     ...rest,
     models: [...new Set([...routeModels, ...providerModels])],
@@ -82,5 +87,8 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
     modelQuotas: quotas,
     ipWhitelist,
     expiresAt: draft.expiresAt || null,
+    mcpEnabled,
+    // Write without read can never reach the gateway.
+    mcpWrite: mcpEnabled && draft.mcpWrite === true,
   }
 }

@@ -16,7 +16,7 @@ import { gatewayDisplayHost, gatewayUrl } from '../gateway'
 import { Modal, StatusText } from './UI'
 import { CopyButton } from './Provider'
 
-const HELP_TOPICS = ['Quick start', 'Core concepts', 'Protocols', 'Keyboard shortcuts'] as const
+const HELP_TOPICS = ['Quick start', 'Core concepts', 'Protocols', 'MCP', 'Keyboard shortcuts'] as const
 
 export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { settings, notify, routes } = useWorkspace()
@@ -27,6 +27,7 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
   const origin = gatewayUrl(settings, '').replace(/\/+$/, '')
   const exampleModel = routes.find((route) => route.active)?.slug || 'your-route'
   const code = `curl ${endpoint}/chat/completions \\\n  -H "Authorization: Bearer YOUR_CLIENT_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${exampleModel}","messages":[{"role":"user","content":"Hello, Sepia."}]}'`
+  const mcpConfig = `{\n  "mcpServers": {\n    "sepia": {\n      "url": "${window.location.origin}/mcp",\n      "headers": { "Authorization": "Bearer YOUR_CLIENT_KEY" }\n    }\n  }\n}`
 
   const download = () => {
     downloadFile('sepia-quick-start.txt', code, 'text/plain')
@@ -56,7 +57,9 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
                   ? t('coreConcepts')
                   : item === 'Protocols'
                     ? t('protocols')
-                    : t('shortcuts')}
+                    : item === 'MCP'
+                      ? t('mcpServerTitle')
+                      : t('shortcuts')}
             </button>
           ))}
         </nav>
@@ -177,6 +180,34 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
               <div className="help-note">
                 <ShieldCheck size={15} />
                 {t('protocolModelsNote')}
+              </div>
+            </>
+          )}
+
+          {topic === 'MCP' && (
+            <>
+              <span className="eyebrow">{t('mcpServerTitle')}</span>
+              <h3>{t('mcpHelpTitle')}</h3>
+              <p>{t('mcpHelpDescription')}</p>
+              <div className="protocol-row">
+                <code className="mono">POST {`${window.location.origin}/mcp`}</code>
+                <p>{t('mcpHelpTransport')}</p>
+              </div>
+              <div className="help-code">
+                <pre>{mcpConfig}</pre>
+                <CopyButton value={mcpConfig} onCopy={() => notify(t('exampleCopied'))} />
+              </div>
+              <div className="protocol-row">
+                <code className="mono">list_providers · list_routes · get_usage · list_requests · list_audit</code>
+                <p>{t('mcpHelpRead')}</p>
+              </div>
+              <div className="protocol-row">
+                <code className="mono">create_provider · update_provider · create_route · update_route · delete_route · set_provider_enabled · set_route_enabled · set_model_price · test_route</code>
+                <p>{t('mcpHelpWrite')}</p>
+              </div>
+              <div className="help-note">
+                <ShieldCheck size={15} />
+                {t('mcpHelpPrivacy')}
               </div>
             </>
           )}

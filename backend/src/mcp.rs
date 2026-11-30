@@ -1,0 +1,971 @@
+//! MCP server: the management surface an MCP client reaches over `/mcp`.
+//!
+//! Authentication is the gateway's own client key, not the console session:
+//! every HTTP request re-checks the global switch, the bearer credential and
+//! the key's `mcp_enabled` grant, so a revoked or re-scoped key cannot ride an
+//! open session. Write tools need the separate `mcp_write` grant and are
+//! hidden from `tools/list` for read-only keys.
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+
+use axum::{
+    Router,
+    extract::{ConnectInfo, Request},
+    middleware::{self, Next},
+    response::Response,
+};
+use rmcp::{
+    ErrorData, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, InitializeResult, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, Tool,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde_json::{Value, json};
+
+use crate::{
+    ClientKey,
+    server::{AppState, error},
+};
+
+/// The authenticated caller, attached to every MCP HTTP request.
+#[derive(Debug, Clone)]
+pub struct McpCaller {
+    pub key: ClientKey,
+    pub ip: std::net::IpAddr,
+}
+
+pub fn router(state: AppState) -> Router<AppState> {
+    let service = StreamableHttpService::new(
+        {
+            let state = state.clone();
+            move || Ok(McpServer::new(state.clone()))
+        },
+        Arc::new(LocalSessionManager::default()),
+        // The MCP surface authenticates with a bearer key, never a cookie, so
+        // DNS rebinding cannot borrow a browser's credentials. A Host allowlist
+        // would reject every real deployment domain without adding protection.
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .disable_allowed_origins(),
+    );
+    Router::new()
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(state, authorize))
+}
+
+async fn authorize(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    use axum::http::StatusCode;
+    match state.store.mcp_server_enabled().await {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::NOT_FOUND, "MCP server is disabled"),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "settings unavailable"),
+    }
+    let token = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return error(StatusCode::UNAUTHORIZED, "missing API key");
+    };
+    let client = match state.store.authenticate_client(token).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "key store unavailable"),
+    };
+    if !client.mcp_enabled {
+        return error(StatusCode::FORBIDDEN, "this API key has no MCP access");
+    }
+    let ip = crate::client_ip::client_ip(request.headers(), peer.ip(), state.trusted_proxy);
+    match state.store.client_policy(client.id).await {
+        Ok(policy) if crate::Store::ip_allowed(&policy, ip) => {}
+        Ok(_) => return error(StatusCode::FORBIDDEN, "client IP is not allowed"),
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "client policy unavailable",
+            );
+        }
+    }
+    request
+        .extensions_mut()
+        .insert(McpCaller { key: client, ip });
+    next.run(request).await
+}
+
+/// One tool: its schema, its write grant and its handler.
+struct McpTool {
+    name: &'static str,
+    write: bool,
+    tool: Tool,
+    handler: ToolHandler,
+}
+
+type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+type ToolHandler = Box<dyn Fn(AppState, Args, McpCaller) -> ToolFuture + Send + Sync>;
+
+pub struct McpServer {
+    state: AppState,
+    tools: Vec<McpTool>,
+}
+
+/// Tool arguments, with typed readers that name the offending field.
+struct Args(Value);
+
+impl Args {
+    fn object(&self) -> Result<&serde_json::Map<String, Value>, String> {
+        self.0
+            .as_object()
+            .ok_or_else(|| "arguments must be an object".to_string())
+    }
+    fn str(&self, key: &str) -> Result<&str, String> {
+        self.object()?
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("{key} is required"))
+    }
+    fn optional_str(&self, key: &str) -> Option<&str> {
+        self.0
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    }
+    fn i64(&self, key: &str) -> Result<i64, String> {
+        self.object()?
+            .get(key)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| format!("{key} is required"))
+    }
+    fn optional_i64(&self, key: &str) -> Result<Option<i64>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be an integer")),
+        }
+    }
+    fn bool(&self, key: &str) -> Result<bool, String> {
+        self.object()?
+            .get(key)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{key} is required"))
+    }
+    fn optional_bool(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be a boolean")),
+        }
+    }
+    fn strings(&self, key: &str) -> Result<Vec<String>, String> {
+        let items = self
+            .object()?
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{key} is required"))?;
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{key} must be an array of strings"))
+            })
+            .collect()
+    }
+    fn optional_strings(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => self.strings(key).map(Some),
+        }
+    }
+    fn optional_i64s(&self, key: &str) -> Result<Option<Vec<i64>>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_array()
+                .ok_or_else(|| format!("{key} must be an array of integers"))?
+                .iter()
+                .map(|item| {
+                    item.as_i64()
+                        .ok_or_else(|| format!("{key} must be an array of integers"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+        }
+    }
+    /// Candidate tuples: `[[provider_id, "model"], …]`, the management API shape.
+    fn optional_candidates(&self, key: &str) -> Result<Option<Vec<(i64, String)>>, String> {
+        let Some(value) = self.0.get(key) else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let items = value
+            .as_array()
+            .ok_or_else(|| format!("{key} must be an array of [provider_id, model] pairs"))?;
+        items
+            .iter()
+            .map(|item| {
+                let pair = item
+                    .as_array()
+                    .filter(|pair| pair.len() == 2)
+                    .ok_or_else(|| {
+                        format!("{key} must be an array of [provider_id, model] pairs")
+                    })?;
+                let provider_id = pair[0]
+                    .as_i64()
+                    .ok_or_else(|| format!("{key} provider_id must be an integer"))?;
+                let model = pair[1]
+                    .as_str()
+                    .ok_or_else(|| format!("{key} model must be a string"))?;
+                Ok((provider_id, model.to_string()))
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map(Some)
+    }
+}
+
+fn tool(
+    name: &'static str,
+    write: bool,
+    description: &'static str,
+    schema: Value,
+    handler: ToolHandler,
+) -> McpTool {
+    let schema = schema
+        .as_object()
+        .cloned()
+        .expect("tool schemas are JSON objects");
+    McpTool {
+        name,
+        write,
+        tool: Tool::new(name, description, schema),
+        handler,
+    }
+}
+
+/// Wraps a handler closure into the erased, owned-state future the registry
+/// stores. Handlers receive an owned `AppState` clone, so the returned future
+/// owns its state and carries no borrow of the server.
+fn handler<F, Fut>(run: F) -> ToolHandler
+where
+    F: Fn(AppState, Args, McpCaller) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, String>> + Send + 'static,
+{
+    Box::new(move |server, args, caller| Box::pin(run(server, args, caller)))
+}
+
+impl McpServer {
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            tools: definitions(),
+        }
+    }
+
+    fn caller(&self, context: &RequestContext<RoleServer>) -> Option<McpCaller> {
+        context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<McpCaller>())
+            .cloned()
+    }
+
+    async fn dispatch(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let Some(entry) = self.tools.iter().find(|entry| entry.name == name) else {
+            return Err(ErrorData::invalid_params("tool not found", None));
+        };
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let summary = args_summary(&arguments);
+        let Some(caller) = self.caller(&context) else {
+            return Ok(CallToolResult::structured_error(
+                json!({"error": "unauthenticated MCP request"}),
+            )
+            .into());
+        };
+        let outcome = if entry.write && !caller.key.mcp_write {
+            Err("this API key is read-only for MCP; enable the MCP write grant to change configuration".to_string())
+        } else {
+            (entry.handler)(self.state.clone(), Args(arguments), caller.clone()).await
+        };
+        let caller_ip = caller.ip.to_string();
+        // Auditing is best-effort: a failed audit write must not hide a real
+        // tool outcome, but it is logged so the gap is visible.
+        if let Err(message) = self
+            .state
+            .store
+            .record_mcp_call(crate::observability::McpCall {
+                client_key_id: Some(caller.key.id),
+                key_name: &caller.key.name,
+                tool: &name,
+                write: entry.write,
+                ok: outcome.is_ok(),
+                error: outcome.as_ref().err().map(String::as_str),
+                args_summary: &summary,
+                client_ip: Some(caller_ip.as_str()),
+            })
+            .await
+        {
+            eprintln!("mcp audit write failed: {message}");
+        }
+        Ok(match outcome {
+            Ok(value) => CallToolResult::structured(value),
+            Err(message) => CallToolResult::structured_error(json!({ "error": message })),
+        }
+        .into())
+    }
+}
+
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tools
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.tool.clone())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let writable = self
+            .caller(&context)
+            .map(|caller| caller.key.mcp_write)
+            .unwrap_or(false);
+        Ok(ListToolsResult::with_all_items(
+            self.tools
+                .iter()
+                .filter(|entry| !entry.write || writable)
+                .map(|entry| entry.tool.clone())
+                .collect(),
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.dispatch(request, context).await
+    }
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn string(description: &str) -> Value {
+    json!({"type": "string", "description": description})
+}
+
+fn integer(description: &str) -> Value {
+    json!({"type": "integer", "description": description})
+}
+
+fn boolean(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
+}
+
+fn strings(description: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": description})
+}
+
+fn provider_json(provider: &crate::Provider, mode: &str) -> Value {
+    json!({
+        "id": provider.id,
+        "name": provider.name,
+        "protocol": provider.protocol.as_str(),
+        "endpoint": provider.endpoint,
+        "mode": mode,
+        "models": provider.models,
+        "key_count": provider.key_count,
+        "group_id": provider.group_id,
+        "enabled": provider.enabled,
+        "plugin_id": provider.plugin_id,
+    })
+}
+
+fn route_json(route: &crate::Route) -> Value {
+    json!({
+        "id": route.id,
+        "slug": route.slug,
+        "name": route.name,
+        "description": route.description,
+        "patterns": route.patterns,
+        "is_default": route.is_default,
+        "list_members": route.list_members,
+        "enabled": route.enabled,
+        "candidates": route.candidates.iter().map(|(provider_id, model)| json!([provider_id, model])).collect::<Vec<_>>(),
+        "strategy": route.strategy,
+        "weights": route.weights,
+    })
+}
+
+fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
+    serde_json::from_value(json!(value))
+        .map_err(|_| "protocol must be openai, openai-responses, anthropic or gemini".to_string())
+}
+
+/// The 14 management tools. Read tools need the key's MCP grant; write tools
+/// additionally need `mcp_write` (checked in `dispatch`, hidden in `tools/list`).
+fn definitions() -> Vec<McpTool> {
+    vec![
+        tool(
+            "list_providers",
+            false,
+            "List configured providers with protocol, address, mode, group, enabled state, model list and upstream key count. Never returns key material.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let providers = state.store.providers().await?;
+                let mut rows = Vec::new();
+                for provider in &providers {
+                    let mode = state.store.provider_mode(provider.id).await?;
+                    rows.push(provider_json(provider, &mode));
+                }
+                Ok(json!({"providers": rows}))
+            }),
+        ),
+        tool(
+            "list_routes",
+            false,
+            "List smart routes with ordered candidates ([provider_id, model]), strategy, weights, match patterns and enabled state.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let routes = state.store.routes().await?;
+                Ok(json!({"routes": routes.iter().map(route_json).collect::<Vec<_>>()}))
+            }),
+        ),
+        tool(
+            "get_usage",
+            false,
+            "Token and cost usage over a window, grouped by key, route, provider or model. Counts each request once; provider/model groups count successful requests only. Global view: includes traffic from every key.",
+            schema(
+                json!({
+                    "period": {"type": "string", "enum": ["24 hours", "7 days", "30 days", "90 days", "all"], "description": "Time window; defaults to 7 days"},
+                    "group_by": {"type": "string", "enum": ["key", "route", "provider", "model"], "description": "Grouping dimension; defaults to route"}
+                }),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let period = args.optional_str("period").unwrap_or("7 days");
+                let group_by = args.optional_str("group_by").unwrap_or("route");
+                state.store.usage_for(period, group_by).await
+            }),
+        ),
+        tool(
+            "list_requests",
+            false,
+            "Recent inference requests (newest 200), optionally filtered by key name, route slug or status. Global view: includes other keys' traffic and client IPs.",
+            schema(
+                json!({
+                    "key": string("Filter by client key name"),
+                    "route": string("Filter by route slug"),
+                    "status": {"type": "string", "enum": ["success", "failed", "cancelled", "pending"], "description": "Filter by request status"},
+                    "limit": integer("Maximum rows, 1-200; defaults to 50")
+                }),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let records = state.store.requests().await?;
+                let key = args.optional_str("key");
+                let route = args.optional_str("route");
+                let status = args.optional_str("status");
+                let limit = args.optional_i64("limit")?.unwrap_or(50).clamp(1, 200) as usize;
+                let rows = records
+                    .iter()
+                    .filter(|record| key.is_none_or(|name| record.key.as_deref() == Some(name)))
+                    .filter(|record| route.is_none_or(|slug| record.route.as_deref() == Some(slug)))
+                    .filter(|record| status.is_none_or(|value| record.status == value))
+                    .take(limit)
+                    .collect::<Vec<_>>();
+                Ok(json!({"requests": rows, "window": 200}))
+            }),
+        ),
+        tool(
+            "list_audit",
+            false,
+            "MCP call audit log: which key called which tool, when, with what masked arguments and outcome. Global view across every MCP-enabled key.",
+            schema(
+                json!({"limit": integer("Maximum rows, 1-500; defaults to 50")}),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let limit = args.optional_i64("limit")?.unwrap_or(50);
+                let rows = state.store.mcp_audit(limit).await?;
+                Ok(json!({"audit": rows}))
+            }),
+        ),
+        tool(
+            "create_provider",
+            true,
+            "Create a single-address provider without upstream keys (add keys in the console before it can serve inference). Models are required and non-empty.",
+            schema(
+                json!({
+                    "name": string("Provider display name"),
+                    "protocol": {"type": "string", "enum": ["openai", "openai-responses", "anthropic", "gemini"], "description": "Upstream protocol"},
+                    "endpoint": string("HTTP(S) base URL, e.g. https://api.example.com/v1"),
+                    "models": strings("Model ids this provider serves"),
+                    "group_id": string("Channel group id; defaults to the empty group"),
+                    "enabled": boolean("Defaults to true")
+                }),
+                &["name", "protocol", "endpoint", "models"],
+            ),
+            handler(|state, args, _caller| async move {
+                let models = args.strings("models")?;
+                if models.is_empty() {
+                    return Err("models must not be empty".into());
+                }
+                let provider = state
+                    .store
+                    .create_provider_without_keys(crate::NewProvider {
+                        name: args.str("name")?.to_string(),
+                        protocol: parse_protocol(args.str("protocol")?)?,
+                        endpoint: args.str("endpoint")?.to_string(),
+                        models,
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    })
+                    .await?;
+                let enabled = args.optional_bool("enabled")?.unwrap_or(true);
+                if !enabled {
+                    state.store.set_provider_enabled(provider.id, false).await?;
+                }
+                if let Some(group) = args.optional_str("group_id") {
+                    state
+                        .store
+                        .patch_provider(
+                            provider.id,
+                            crate::updates::ProviderPatch {
+                                group: Some(group),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                }
+                publish(&state, &["providers", "routes"]).await;
+                let provider = state.store.provider(provider.id).await?;
+                Ok(provider_json(&provider, "single"))
+            }),
+        ),
+        tool(
+            "update_provider",
+            true,
+            "Partially update a provider: only the fields you pass change. Protocol, keys, plugin binding, rewrite rules and enabled state stay as stored; unified-channel addresses must be edited in the console.",
+            schema(
+                json!({
+                    "id": integer("Provider id"),
+                    "name": string("New display name"),
+                    "endpoint": string("New HTTP(S) base URL (single-address providers only)"),
+                    "models": strings("Replacement model list; prunes route candidates that no longer exist"),
+                    "group_id": string("New channel group id")
+                }),
+                &["id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let models = args.optional_strings("models")?;
+                let provider = state
+                    .store
+                    .patch_provider(
+                        id,
+                        crate::updates::ProviderPatch {
+                            name: args.optional_str("name"),
+                            endpoint: args.optional_str("endpoint"),
+                            models: models.as_deref(),
+                            group: args.optional_str("group_id"),
+                        },
+                    )
+                    .await?;
+                publish(&state, &["providers", "routes"]).await;
+                let mode = state.store.provider_mode(id).await?;
+                Ok(provider_json(&provider, &mode))
+            }),
+        ),
+        tool(
+            "create_route",
+            true,
+            "Create a smart route. Candidates are [provider_id, model] pairs in preference order; patterns default to the slug. Keys that already selected every route are auto-granted the new slug.",
+            schema(
+                json!({
+                    "slug": string("Route id clients request, e.g. gpt-4o-mini"),
+                    "name": string("Display name; defaults to the slug"),
+                    "description": string("Optional description"),
+                    "candidates": {"type": "array", "items": {"type": "array", "items": [{"type": "integer"}, {"type": "string"}], "minItems": 2, "maxItems": 2}, "description": "[provider_id, model] pairs in preference order"},
+                    "patterns": strings("Glob match patterns; defaults to [slug]"),
+                    "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"], "description": "Candidate ordering; defaults to priority"},
+                    "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100 (weighted strategy); must match candidates"},
+                    "list_members": boolean("List member models in /v1/models; defaults to false"),
+                    "enabled": boolean("Defaults to true")
+                }),
+                &["slug", "candidates"],
+            ),
+            handler(|state, args, _caller| async move {
+                let slug = args.str("slug")?.to_string();
+                let candidates = args
+                    .optional_candidates("candidates")?
+                    .filter(|candidates| !candidates.is_empty())
+                    .ok_or("at least one candidate required")?;
+                let strategy = args.optional_str("strategy").unwrap_or("priority");
+                if crate::strategy::Strategy::parse(strategy).is_none() {
+                    return Err(format!("unknown route strategy: {strategy}"));
+                }
+                let weights = args.optional_i64s("weights")?.unwrap_or_default();
+                if !weights.is_empty() && weights.len() != candidates.len() {
+                    return Err("weights must match candidates".into());
+                }
+                let patterns = args
+                    .optional_strings("patterns")?
+                    .filter(|patterns| !patterns.is_empty())
+                    .unwrap_or_else(|| vec![slug.clone()]);
+                let (provider_id, model) = candidates[0].clone();
+                let route = state
+                    .store
+                    .create_route(crate::NewRoute {
+                        slug: slug.clone(),
+                        name: args.optional_str("name").unwrap_or(&slug).to_string(),
+                        description: args.optional_str("description").unwrap_or("").to_string(),
+                        patterns,
+                        provider_id,
+                        model,
+                        is_default: false,
+                        list_members: args.optional_bool("list_members")?.unwrap_or(false),
+                        candidates,
+                        rewrite: Default::default(),
+                    })
+                    .await?;
+                let enabled = args.optional_bool("enabled")?.unwrap_or(true);
+                state.store.set_route_enabled(route.id, enabled).await?;
+                state
+                    .store
+                    .set_route_strategy(route.id, strategy, &weights)
+                    .await?;
+                publish(&state, &["routes"]).await;
+                if state
+                    .store
+                    .auto_grant_route_slug(route.id, &route.slug)
+                    .await?
+                    > 0
+                {
+                    state.events.publish(&["keys"]);
+                }
+                let route = state
+                    .store
+                    .route_by_id(route.id)
+                    .await?
+                    .ok_or("route not saved")?;
+                Ok(route_json(&route))
+            }),
+        ),
+        tool(
+            "update_route",
+            true,
+            "Partially update a route: only the fields you pass change. Default-route flag, model-list visibility, enabled state and rewrite rules stay as stored.",
+            schema(
+                json!({
+                    "id": integer("Route id"),
+                    "slug": string("New route id"),
+                    "name": string("New display name"),
+                    "description": string("New description"),
+                    "patterns": strings("Replacement glob patterns"),
+                    "candidates": {"type": "array", "items": {"type": "array", "items": [{"type": "integer"}, {"type": "string"}], "minItems": 2, "maxItems": 2}, "description": "Replacement [provider_id, model] pairs"},
+                    "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
+                    "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"}
+                }),
+                &["id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let existing = state
+                    .store
+                    .route_by_id(id)
+                    .await?
+                    .ok_or("route not found")?;
+                let candidates = args
+                    .optional_candidates("candidates")?
+                    .unwrap_or_else(|| existing.candidates.clone());
+                let weights = args.optional_i64s("weights")?;
+                if let Some(weights) = weights.as_deref()
+                    && weights.len() != candidates.len()
+                {
+                    return Err("weights must match candidates".into());
+                }
+                let patterns = args
+                    .optional_strings("patterns")?
+                    .unwrap_or_else(|| existing.patterns.clone());
+                state
+                    .store
+                    .update_route(
+                        id,
+                        crate::updates::RouteUpdate {
+                            slug: args.optional_str("slug").unwrap_or(&existing.slug),
+                            name: args.optional_str("name").unwrap_or(&existing.name),
+                            description: args
+                                .optional_str("description")
+                                .unwrap_or(&existing.description),
+                            patterns: &patterns,
+                            is_default: existing.is_default,
+                            list_members: existing.list_members,
+                            enabled: existing.enabled,
+                            candidates: &candidates,
+                            strategy: args.optional_str("strategy"),
+                            weights: weights.as_deref(),
+                            rewrite: &existing.rewrite,
+                        },
+                    )
+                    .await?;
+                publish(&state, &["routes"]).await;
+                let route = state
+                    .store
+                    .route_by_id(id)
+                    .await?
+                    .ok_or("route not found")?;
+                Ok(route_json(&route))
+            }),
+        ),
+        tool(
+            "delete_route",
+            true,
+            "Delete one route and its candidates. Request history keeps the recorded slug.",
+            schema(json!({"id": integer("Route id")}), &["id"]),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let route = state
+                    .store
+                    .route_by_id(id)
+                    .await?
+                    .ok_or("route not found")?;
+                state.store.delete_route(id).await?;
+                publish(&state, &["routes"]).await;
+                Ok(json!({"deleted": route.slug}))
+            }),
+        ),
+        tool(
+            "set_provider_enabled",
+            true,
+            "Enable or disable a provider. Disabled providers are skipped by routing and reported unavailable in route tests.",
+            schema(
+                json!({"id": integer("Provider id"), "enabled": boolean("Target state")}),
+                &["id", "enabled"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let enabled = args.bool("enabled")?;
+                state.store.provider(id).await?;
+                state.store.set_provider_enabled(id, enabled).await?;
+                publish(&state, &["providers", "routes"]).await;
+                Ok(json!({"id": id, "enabled": enabled}))
+            }),
+        ),
+        tool(
+            "set_route_enabled",
+            true,
+            "Enable or disable a route. Disabled routes are not matched by inference and not listed in /v1/models.",
+            schema(
+                json!({"id": integer("Route id"), "enabled": boolean("Target state")}),
+                &["id", "enabled"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let enabled = args.bool("enabled")?;
+                state
+                    .store
+                    .route_by_id(id)
+                    .await?
+                    .ok_or("route not found")?;
+                state.store.set_route_enabled(id, enabled).await?;
+                publish(&state, &["routes"]).await;
+                Ok(json!({"id": id, "enabled": enabled}))
+            }),
+        ),
+        tool(
+            "set_model_price",
+            true,
+            "Set a channel's configured prices in USD micros per million tokens. Input and output must be positive; cache_read_price_micros 0 means unset (billed at the input price).",
+            schema(
+                json!({
+                    "provider_id": integer("Provider id"),
+                    "model": string("Model id served by that provider"),
+                    "input_price_micros": integer("USD micros per million input tokens"),
+                    "output_price_micros": integer("USD micros per million output tokens"),
+                    "cache_read_price_micros": integer("USD micros per million cached input tokens; 0 = unset")
+                }),
+                &[
+                    "provider_id",
+                    "model",
+                    "input_price_micros",
+                    "output_price_micros",
+                ],
+            ),
+            handler(|state, args, _caller| async move {
+                let provider_id = args.i64("provider_id")?;
+                let model = args.str("model")?;
+                let provider = state.store.provider(provider_id).await?;
+                if !provider.models.iter().any(|stored| stored == model) {
+                    return Err(format!(
+                        "provider {} does not serve model {model}",
+                        provider.name
+                    ));
+                }
+                let cache = args.optional_i64("cache_read_price_micros")?.unwrap_or(0);
+                state
+                    .store
+                    .set_model_price(
+                        provider_id,
+                        model,
+                        args.i64("input_price_micros")?,
+                        args.i64("output_price_micros")?,
+                        cache,
+                    )
+                    .await?;
+                publish(&state, &["providers", "routes"]).await;
+                Ok(
+                    json!({"provider_id": provider_id, "model": model, "cache_read_price_micros": cache}),
+                )
+            }),
+        ),
+        tool(
+            "test_route",
+            true,
+            "Send one real minimal inference ping per route candidate through the same legs and rewriting as inference. Costs a small amount of upstream usage; writes no request log.",
+            schema(json!({"id": integer("Route id")}), &["id"]),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let route = state
+                    .store
+                    .route_by_id(id)
+                    .await?
+                    .ok_or("route not found")?;
+                let providers = state.store.providers().await?;
+                let mut results = Vec::new();
+                for (provider_id, model) in &route.candidates {
+                    let Some(provider) = providers
+                        .iter()
+                        .find(|provider| provider.id == *provider_id)
+                    else {
+                        results.push(json!({"provider_id": provider_id, "provider": null, "model": model, "enabled": false, "result": {"ok": false, "error": "provider not found"}}));
+                        continue;
+                    };
+                    if !provider.enabled {
+                        results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": false, "result": {"ok": false, "error": "provider disabled"}}));
+                        continue;
+                    }
+                    let secret = match state
+                        .store
+                        .upstream_key_for_attempt(
+                            provider.id,
+                            None,
+                            model,
+                            0,
+                            &Default::default(),
+                            &state.keys,
+                        )
+                        .await
+                    {
+                        Ok(Some((_, secret))) => secret,
+                        Ok(None) => {
+                            results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": {"ok": false, "error": "no key serves this model"}}));
+                            continue;
+                        }
+                        Err(message) => {
+                            results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": {"ok": false, "error": message}}));
+                            continue;
+                        }
+                    };
+                    let legs = crate::server::candidate_protocols(
+                        provider,
+                        &crate::server::InboundProtocol::Provider(
+                            crate::protocol::Protocol::OpenAI,
+                        ),
+                    );
+                    let outcome = crate::probe::probe_model_for(
+                        &state,
+                        provider,
+                        &secret,
+                        model,
+                        &legs,
+                        &route.rewrite,
+                    )
+                    .await;
+                    results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": outcome.to_json()}));
+                }
+                Ok(json!({"route": route.slug, "candidates": results}))
+            }),
+        ),
+    ]
+}
+
+/// Masked, bounded argument summary stored with every audit row.
+pub fn args_summary(arguments: &Value) -> String {
+    let mut masked = arguments.clone();
+    mask_secrets(&mut masked);
+    let text = masked.to_string();
+    const LIMIT: usize = 1024;
+    if text.len() <= LIMIT {
+        return text;
+    }
+    let mut end = LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn mask_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                let lowered = key.to_ascii_lowercase();
+                if ["secret", "token", "key", "password", "authorization"]
+                    .iter()
+                    .any(|needle| lowered.contains(needle))
+                {
+                    *entry = json!("***");
+                } else {
+                    mask_secrets(entry);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_secrets),
+        _ => {}
+    }
+}
+
+/// Every mutating tool refreshes the runtime snapshot and publishes the same
+/// live-refresh domains the console's management API uses, so an open console
+/// reflects MCP edits without polling.
+pub async fn publish(state: &AppState, domains: &[&'static str]) {
+    let _ = state.snapshots.refresh(&state.store).await;
+    state.events.publish(domains);
+}

@@ -85,6 +85,7 @@ const serverSettingsKeys: (keyof Settings)[] = [
   'normalizeSuffixes',
   'normalizeMappings',
   'aiPoolEnabled',
+  'mcpServerEnabled',
 ]
 
 function SettingRow({
@@ -194,6 +195,7 @@ export default function SettingsView() {
   )
   const [updateError, setUpdateError] = useState('')
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
+  const [mcpBusy, setMcpBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
 
@@ -294,6 +296,7 @@ export default function SettingsView() {
               model_normalize_functional_suffixes: nextSettings.normalizeSuffixes,
               model_normalize_explicit_mappings: nextSettings.normalizeMappings,
               ai_pool_enabled: nextSettings.aiPoolEnabled,
+              mcp_server_enabled: nextSettings.mcpServerEnabled,
             }),
           }), ['settings'],
         )
@@ -327,6 +330,27 @@ export default function SettingsView() {
     }
   }
 
+  // The MCP switch persists immediately for the same reason as the AI pool
+  // switch: the shown state must never diverge from the gateway's.
+  const toggleMcpServer = async () => {
+    const next = !draft.mcpServerEnabled
+    setMcpBusy(true)
+    try {
+      await run(() =>
+        api('/api/v1/settings', {
+          method: 'POST',
+          body: JSON.stringify({ mcp_server_enabled: next }),
+        }), ['settings'],
+      )
+      setDraft((current) => ({ ...current, mcpServerEnabled: next }))
+      notify(t('settingsSaved'))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setMcpBusy(false)
+    }
+  }
+
   const copy = async (id: number, value: string) => {
     try {
       await navigator.clipboard.writeText(value)
@@ -342,6 +366,21 @@ export default function SettingsView() {
       await navigator.clipboard.writeText(gatewayUrl(draft))
       setEndpointCopied(true)
       setTimeout(() => setEndpointCopied(false), 1500)
+      notify(t('endpointCopied'))
+    } catch {
+      notify(t('clipboardUnavailable'))
+    }
+  }
+
+  const [mcpEndpointCopied, setMcpEndpointCopied] = useState(false)
+  const copyMcpEndpoint = async () => {
+    try {
+      // The console is served by the gateway itself, so its own origin is the
+      // endpoint an MCP client must reach — not the stored inference address,
+      // which may point at a different port or a reverse-proxied host.
+      await navigator.clipboard.writeText(`${window.location.origin}/mcp`)
+      setMcpEndpointCopied(true)
+      setTimeout(() => setMcpEndpointCopied(false), 1500)
       notify(t('endpointCopied'))
     } catch {
       notify(t('clipboardUnavailable'))
@@ -917,6 +956,31 @@ export default function SettingsView() {
               {isAdmin && <UserManagementSection />}
               <PasskeySection />
               <section className="settings-card glass-panel">
+                <h3>{t('mcpServerTitle')}</h3>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || mcpBusy}>
+                  <SettingRow title={t('mcpServerEnable')} description={t('mcpServerEnableDescription')}>
+                    <Toggle
+                      checked={draft.mcpServerEnabled}
+                      onChange={() => void toggleMcpServer()}
+                      label={t('mcpServerEnable')}
+                    />
+                  </SettingRow>
+                </fieldset>
+                <div className="settings-fields">
+                  <label className="settings-field">
+                    <span>{t('mcpEndpoint')}</span>
+                    <code className="mono">{`${window.location.origin}/mcp`}</code>
+                    <small>{t('mcpEndpointHint')}</small>
+                  </label>
+                </div>
+                <button type="button" className="button secondary" onClick={copyMcpEndpoint}>
+                  {mcpEndpointCopied ? <Check size={14} /> : <Copy size={14} />}
+                  {mcpEndpointCopied ? t('copied') : t('copyClipboard')}
+                </button>
+                <p className="setting-note">{t('mcpServerNote')}</p>
+                {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
+              </section>
+              <section className="settings-card glass-panel">
                 <div className="settings-card-title">
                   <div>
                     <h3>{t('previewKeys')}</h3>
@@ -946,6 +1010,7 @@ export default function SettingsView() {
                         <span className="tabular">
                           {key.models.length} {t('models')} · {key.rpm} RPM
                           {!key.enabled && <> · <StatusText tone="warning">{t('disabled')}</StatusText></>}
+                          {key.mcp_enabled && <> · <StatusText tone="positive">{key.mcp_write ? t('mcpBadgeWrite') : t('mcpBadgeRead')}</StatusText></>}
                         </span>
                       </div>
                       <code className="mono">

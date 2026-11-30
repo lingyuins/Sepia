@@ -1,0 +1,972 @@
+use sepia_gateway::{Store, UpsertClientKey};
+
+fn key_input(name: &str) -> UpsertClientKey {
+    UpsertClientKey {
+        name: name.into(),
+        models: vec!["*".into()],
+        token_limit: 0,
+        max_amount_micros: 0,
+        rpm: 0,
+        tpm: 0,
+        expires_at: None,
+        secret: None,
+    }
+}
+
+#[tokio::test]
+async fn mcp_flags_round_trip_and_survive_metadata_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("mcp-flags.db"))
+        .await
+        .unwrap();
+    let created = store
+        .create_client_key_with_mcp(key_input("ops"), Some(true), Some(true))
+        .await
+        .unwrap();
+    let key = store
+        .authenticate_client(&created.plaintext)
+        .await
+        .unwrap()
+        .expect("key authenticates");
+    assert!(key.mcp_enabled);
+    assert!(key.mcp_write);
+
+    // A metadata-only edit (no MCP fields on the wire) must not clear the flags.
+    store
+        .update_client_key(created.id, key_input("ops-renamed"))
+        .await
+        .unwrap();
+    let key = store
+        .authenticate_client(&created.plaintext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.name, "ops-renamed");
+    assert!(key.mcp_enabled, "metadata edit cleared mcp_enabled");
+    assert!(key.mcp_write, "metadata edit cleared mcp_write");
+
+    // Explicitly turning access off drops write with it (write depends on read).
+    store
+        .set_client_key_mcp(created.id, Some(false), None)
+        .await
+        .unwrap();
+    let key = store
+        .authenticate_client(&created.plaintext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!key.mcp_enabled);
+    assert!(!key.mcp_write);
+
+    // Write without access is rejected, on create and on update alike.
+    assert!(
+        store
+            .create_client_key_with_mcp(key_input("bad"), None, Some(true))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .set_client_key_mcp(created.id, Some(false), Some(true))
+            .await
+            .is_err()
+    );
+    // The rejected grant must not have touched the stored flags.
+    let key = store
+        .authenticate_client(&created.plaintext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!key.mcp_enabled);
+    assert!(!key.mcp_write);
+}
+
+#[tokio::test]
+async fn keys_created_before_the_mcp_migration_have_no_mcp_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy.db");
+    let store = Store::connect(&path).await.unwrap();
+    drop(store);
+    // Rewind migration 0023 and drop its columns, leaving a pre-MCP row behind;
+    // reconnecting must re-apply the migration with both flags defaulting off.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO client_keys (token_hash, name, models, token_limit, max_amount_micros, rpm, tpm) VALUES ('legacy-hash', 'legacy', '[\"*\"]', 0, 0, 0, 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 23")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE client_keys DROP COLUMN mcp_enabled")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE client_keys DROP COLUMN mcp_write")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let store = Store::connect(&path).await.unwrap();
+    let keys = store.client_keys().await.unwrap();
+    let legacy = keys.iter().find(|key| key.name == "legacy").unwrap();
+    assert!(!legacy.mcp_enabled);
+    assert!(!legacy.mcp_write);
+}
+
+#[tokio::test]
+async fn mcp_server_enabled_setting_round_trips_and_defaults_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("mcp-setting.db"))
+        .await
+        .unwrap();
+    assert!(store.mcp_server_enabled().await.unwrap(), "default is on");
+    store
+        .set_setting("mcp_server_enabled", &serde_json::json!(false))
+        .await
+        .unwrap();
+    assert!(!store.mcp_server_enabled().await.unwrap());
+    assert!(
+        store
+            .set_setting("mcp_server_enabled", &serde_json::json!("yes"))
+            .await
+            .is_err(),
+        "non-boolean value must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn mcp_audit_records_and_prunes_with_retention() {
+    use sepia_gateway::observability::McpCall;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp-audit.db");
+    let store = Store::connect(&path).await.unwrap();
+    let created = store
+        .create_client_key_with_mcp(key_input("ops"), Some(true), Some(true))
+        .await
+        .unwrap();
+    let key = store
+        .authenticate_client(&created.plaintext)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = McpCall {
+        client_key_id: Some(key.id),
+        key_name: &key.name,
+        tool: "list_providers",
+        write: false,
+        ok: true,
+        error: None,
+        args_summary: "{}",
+        client_ip: Some("10.0.0.1"),
+    };
+    store.record_mcp_call(old).await.unwrap();
+    store
+        .record_mcp_call(McpCall {
+            tool: "create_route",
+            write: true,
+            ok: false,
+            error: Some("route slug already exists"),
+            args_summary: "{\"slug\":\"demo\"}",
+            ..old
+        })
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mcp_audit SET created_at = '2020-01-01T00:00:00+00:00' WHERE tool = 'list_providers'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let rows = store.mcp_audit(50).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].tool, "create_route", "newest first");
+    assert!(rows[0].write);
+    assert!(!rows[0].ok);
+    assert_eq!(rows[0].error.as_deref(), Some("route slug already exists"));
+    assert_eq!(rows[0].key_name, "ops");
+    assert_eq!(rows[0].client_ip.as_deref(), Some("10.0.0.1"));
+    assert_eq!(rows[1].tool, "list_providers");
+
+    // Retention 0/unset keeps the audit forever, like request history.
+    let events = sepia_gateway::events::Events::new();
+    assert_eq!(store.prune_mcp_audit(0).await.unwrap(), 0);
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    store
+        .set_setting("body_retention_days", &serde_json::json!(1))
+        .await
+        .unwrap();
+    store.enforce_retention(&events).await.unwrap();
+    let rows = store.mcp_audit(50).await.unwrap();
+    assert_eq!(rows.len(), 1, "aged audit row survived the sweep");
+    assert_eq!(rows[0].tool, "create_route");
+
+    // A hard-deleted key detaches the audit row but keeps its snapshotted name.
+    store.delete_client_key(key.id).await.unwrap();
+    let rows = store.mcp_audit(50).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client_key_id, None);
+    assert_eq!(rows[0].key_name, "ops");
+}
+
+#[tokio::test]
+async fn mcp_provider_create_has_no_phantom_key_and_partial_update_preserves_config() {
+    use sepia_gateway::updates::ProviderPatch;
+    use sepia_gateway::{KeyStore, NewProvider, ProviderProtocol};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("mcp-provider.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider_without_keys(NewProvider {
+            name: "relay".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1/".into(),
+            models: vec!["m".into(), "n".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.key_count, 0,
+        "an empty secret became a phantom key"
+    );
+    assert!(provider.enabled);
+    assert_eq!(provider.endpoint, "http://127.0.0.1:9/v1");
+    // A keyless provider cannot serve inference until the console adds a key.
+    assert!(
+        store
+            .upstream_key_for_attempt(
+                provider.id,
+                None,
+                "m",
+                0,
+                &Default::default(),
+                &KeyStore::testing(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Unified channels need a key per address: that semantics lives in the console.
+    assert!(
+        store
+            .create_provider_without_keys(NewProvider {
+                name: "unified".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "unified".into(),
+                rewrite: Default::default(),
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .create_provider_without_keys(NewProvider {
+                name: "empty".into(),
+                models: vec![],
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            })
+            .await
+            .is_err()
+    );
+
+    // A configured provider: renaming through a partial patch must not erase
+    // the plugin binding, rewrite rules, protocol or enabled state.
+    let configured = store
+        .create_provider(
+            NewProvider {
+                name: "configured".into(),
+                protocol: ProviderProtocol::Anthropic,
+                endpoint: "http://127.0.0.1:9".into(),
+                models: vec!["m".into(), "n".into()],
+                plugin_id: Some("echo".into()),
+                mode: "single".into(),
+                rewrite: sepia_gateway::rewrite::RewriteConfig {
+                    param_defaults: vec![sepia_gateway::rewrite::ParamDefaultRule {
+                        field: "temperature".into(),
+                        value: serde_json::json!(0.2),
+                    }],
+                    ..Default::default()
+                },
+            },
+            "secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_provider_enabled(configured.id, false)
+        .await
+        .unwrap();
+    store
+        .patch_provider(
+            configured.id,
+            ProviderPatch {
+                name: Some("renamed"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = store.provider(configured.id).await.unwrap();
+    assert_eq!(after.name, "renamed");
+    assert_eq!(after.plugin_id.as_deref(), Some("echo"));
+    assert_eq!(after.protocol, ProviderProtocol::Anthropic);
+    assert!(
+        !after.enabled,
+        "partial update re-enabled a disabled provider"
+    );
+    assert_eq!(after.rewrite.param_defaults.len(), 1);
+    assert_eq!(after.models, vec!["m".to_string(), "n".to_string()]);
+    assert_eq!(after.key_count, 1);
+
+    // An address edit must reach the row inference reads, not just providers.endpoint.
+    store
+        .patch_provider(
+            provider.id,
+            ProviderPatch {
+                endpoint: Some("http://127.0.0.1:10/v1/"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let endpoints = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].endpoint, "http://127.0.0.1:10/v1");
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().endpoint,
+        "http://127.0.0.1:10/v1"
+    );
+
+    // Removing a model prunes its route candidates and the route left empty.
+    let route = store
+        .create_route(sepia_gateway::NewRoute {
+            slug: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            patterns: vec!["demo".into()],
+            provider_id: provider.id,
+            model: "n".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "n".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    store
+        .patch_provider(
+            provider.id,
+            ProviderPatch {
+                models: Some(&["m".to_string()][..]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.route_by_id(route.id).await.unwrap().is_none(),
+        "the route left without candidates survived"
+    );
+}
+
+#[tokio::test]
+async fn usage_groups_attribute_tokens_once_per_request() {
+    use sepia_gateway::observability::NewAttempt;
+    use sepia_gateway::{KeyStore, NewProvider, ProviderProtocol};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("mcp-usage.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let mut providers = Vec::new();
+    for name in ["first", "second"] {
+        providers.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: "http://127.0.0.1:9/v1".into(),
+                        models: vec!["m".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "secret",
+                    &[],
+                    &keys,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    let client = store
+        .create_client_key_with_mcp(key_input("ops"), Some(true), None)
+        .await
+        .unwrap();
+    let other = store.create_client_key(key_input("plain")).await.unwrap();
+
+    // A retried request: the failed leg carries tokens too, but only the
+    // successful provider may be billed for the request's totals.
+    let retried = store
+        .begin_request(client.id, ProviderProtocol::OpenAI, "")
+        .await
+        .unwrap();
+    store.set_request_route(&retried, "demo").await.unwrap();
+    for (index, status) in [(0, "retry"), (1, "success")] {
+        store
+            .record_attempt(NewAttempt {
+                request_id: &retried,
+                provider_id: Some(providers[index].id),
+                provider_key_id: None,
+                model: "resolved",
+                status,
+                error: if status == "retry" {
+                    Some("boom")
+                } else {
+                    None
+                },
+                input_tokens: 100,
+                output_tokens: 100,
+                latency_ms: 10,
+            })
+            .await
+            .unwrap();
+    }
+    store.set_request_details(&retried, 5, 40, 7).await.unwrap();
+    store
+        .finish_request_with_cost(&retried, "success", 100, 50, 900, 20)
+        .await
+        .unwrap();
+    // A failed request contributes request counts, never tokens or cost.
+    let failed = store
+        .begin_request(other.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_route(&failed, "demo").await.unwrap();
+    store
+        .finish_request_with_cost(&failed, "failed", 0, 0, 0, 5)
+        .await
+        .unwrap();
+    // A cancelled request is excluded from every usage group.
+    let cancelled = store
+        .begin_request(other.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&cancelled, "cancelled", 0, 0, 0, 0)
+        .await
+        .unwrap();
+
+    let usage = store.usage_for("all", "provider").await.unwrap();
+    let groups = usage["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "the failed leg was billed too: {groups:?}");
+    assert_eq!(groups[0]["provider"], "second");
+    assert_eq!(groups[0]["provider_id"], providers[1].id);
+    assert_eq!(groups[0]["requests"], 1);
+    assert_eq!(groups[0]["input_tokens"], 100);
+    assert_eq!(groups[0]["output_tokens"], 50);
+    assert_eq!(groups[0]["cost_micros"], 900);
+    assert_eq!(usage["totals"]["requests"], 1);
+    assert_eq!(usage["totals"]["cached_tokens"], 40);
+    assert_eq!(usage["totals"]["reasoning_tokens"], 7);
+
+    let by_model = store.usage_for("all", "model").await.unwrap();
+    let groups = by_model["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["model"], "resolved");
+    assert_eq!(groups[0]["input_tokens"], 100);
+
+    let by_key = store.usage_for("all", "key").await.unwrap();
+    let groups = by_key["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "cancelled rows leaked into by_key");
+    let ops = groups.iter().find(|row| row["key"] == "ops").unwrap();
+    assert_eq!(ops["requests"], 1);
+    assert_eq!(ops["successful"], 1);
+    assert_eq!(ops["cost_micros"], 900);
+    let plain = groups.iter().find(|row| row["key"] == "plain").unwrap();
+    assert_eq!(plain["requests"], 1);
+    assert_eq!(plain["successful"], 0);
+    assert_eq!(plain["input_tokens"], 0);
+    assert_eq!(by_key["totals"]["requests"], 2);
+
+    let by_route = store.usage_for("all", "route").await.unwrap();
+    let groups = by_route["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["route"], "demo");
+    assert_eq!(groups[0]["requests"], 2);
+    assert_eq!(groups[0]["successful"], 1);
+    assert_eq!(groups[0]["output_tokens"], 50);
+
+    // Every group dimension answers the same shape for a windowed period.
+    for group in ["key", "route", "provider", "model"] {
+        let windowed = store.usage_for("7 days", group).await.unwrap();
+        assert!(windowed["totals"].is_object());
+        assert!(windowed["groups"].is_array());
+        assert_eq!(windowed["period"], "7 days");
+        assert_eq!(windowed["group_by"], group);
+    }
+    assert!(store.usage_for("1 hour", "key").await.is_err());
+    assert!(store.usage_for("all", "protocol").await.is_err());
+}
+
+// --- MCP HTTP surface -------------------------------------------------------
+
+struct McpGateway {
+    address: std::net::SocketAddr,
+    store: Store,
+    client: reqwest::Client,
+    session: String,
+}
+
+impl McpGateway {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("mcp-http.db"))
+            .await
+            .unwrap();
+        let state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                sepia_gateway::server::app(state)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .into_future(),
+        );
+        Self {
+            address,
+            store,
+            client: reqwest::Client::new(),
+            session: String::new(),
+        }
+    }
+
+    /// One JSON-RPC POST to /mcp. Returns (status, parsed SSE data payloads).
+    async fn post(&self, token: &str, body: serde_json::Value) -> (u16, Vec<serde_json::Value>) {
+        let mut request = self
+            .client
+            .post(format!("http://{}/mcp", self.address))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&body);
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        if !self.session.is_empty() {
+            request = request.header("mcp-session-id", &self.session);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        let messages = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|payload| serde_json::from_str(payload.trim()).ok())
+            .collect();
+        (status, messages)
+    }
+
+    async fn handshake(&mut self, token: &str) {
+        let request = self
+            .client
+            .post(format!("http://{}/mcp", self.address))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"}
+                }
+            }));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200, "initialize failed");
+        self.session = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!self.session.is_empty(), "no session id issued");
+        let _ = response.text().await.unwrap();
+        let (status, _) = self
+            .post(
+                token,
+                serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            )
+            .await;
+        assert_eq!(status, 202, "initialized notification rejected");
+    }
+
+    async fn call(&self, token: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        let (status, messages) = self
+            .post(
+                token,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "tool call rejected: {messages:?}");
+        messages
+            .iter()
+            .find(|message| message.get("id").is_some())
+            .cloned()
+            .unwrap_or_else(|| panic!("no response for {tool}: {messages:?}"))
+    }
+
+    async fn tools(&self, token: &str) -> Vec<String> {
+        let (status, messages) = self
+            .post(
+                token,
+                serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/list"}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        messages
+            .iter()
+            .find_map(|message| message["result"]["tools"].as_array())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| tool["name"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn tool_payload(response: &serde_json::Value) -> serde_json::Value {
+    response["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn mcp_http_requires_the_key_grant_and_the_global_switch() {
+    let mut gateway = McpGateway::start().await;
+    let plain = gateway
+        .store
+        .create_client_key(key_input("plain"))
+        .await
+        .unwrap();
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+
+    let (status, _) = gateway
+        .post(
+            "",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 401, "missing bearer accepted");
+    let (status, _) = gateway
+        .post(
+            "sk-sepia-nope",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 401, "unknown key accepted");
+    let (status, _) = gateway
+        .post(
+            &plain.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 403, "a key without the MCP grant was let in");
+
+    gateway.handshake(&reader.plaintext).await;
+    assert!(
+        gateway
+            .tools(&reader.plaintext)
+            .await
+            .contains(&"list_providers".to_string())
+    );
+
+    // The global switch turns the endpoint off for every key, including a live session.
+    gateway
+        .store
+        .set_setting("mcp_server_enabled", &serde_json::json!(false))
+        .await
+        .unwrap();
+    let (status, _) = gateway
+        .post(
+            &reader.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 404, "disabled MCP server still answered");
+    gateway
+        .store
+        .set_setting("mcp_server_enabled", &serde_json::json!(true))
+        .await
+        .unwrap();
+    let (status, _) = gateway
+        .post(
+            &reader.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 200, "re-enabling did not restore the session");
+}
+
+#[tokio::test]
+async fn mcp_http_honours_the_key_ip_whitelist() {
+    let gateway = McpGateway::start().await;
+    let key = gateway
+        .store
+        .create_client_key_with_mcp(key_input("locked"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                ip_whitelist: vec!["10.0.0.0/8".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (status, _) = gateway
+        .post(
+            &key.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 403, "IP whitelist was not applied to MCP");
+}
+
+#[tokio::test]
+async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&reader.plaintext).await;
+
+    let read_tools = gateway.tools(&reader.plaintext).await;
+    assert_eq!(
+        read_tools.len(),
+        5,
+        "read-only key saw write tools: {read_tools:?}"
+    );
+    assert!(read_tools.contains(&"get_usage".to_string()));
+    assert!(!read_tools.contains(&"create_route".to_string()));
+
+    // Calling a hidden write tool directly still fails, as a tool-level error.
+    let response = gateway
+        .call(
+            &reader.plaintext,
+            "set_route_enabled",
+            serde_json::json!({"id": 1, "enabled": false}),
+        )
+        .await;
+    assert_eq!(response["result"]["isError"], true);
+    assert!(
+        tool_payload(&response)["error"]
+            .as_str()
+            .unwrap()
+            .contains("read-only")
+    );
+
+    let write_tools = gateway.tools(&writer.plaintext).await;
+    assert_eq!(write_tools.len(), 14, "writer lost tools: {write_tools:?}");
+}
+
+#[tokio::test]
+async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({
+                "name": "relay", "protocol": "openai",
+                "endpoint": "http://127.0.0.1:9/v1", "models": ["m"]
+            }),
+        )
+        .await;
+    assert_eq!(created["result"]["isError"], false, "{created:?}");
+    let provider_id = tool_payload(&created)["id"].as_i64().unwrap();
+    assert_eq!(tool_payload(&created)["key_count"], 0);
+
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({
+                "slug": "demo", "candidates": [[provider_id, "m"]], "strategy": "weighted",
+                "weights": [7]
+            }),
+        )
+        .await;
+    assert_eq!(route["result"]["isError"], false, "{route:?}");
+    let route_id = tool_payload(&route)["id"].as_i64().unwrap();
+    assert_eq!(tool_payload(&route)["strategy"], "weighted");
+    assert_eq!(tool_payload(&route)["weights"], serde_json::json!([7]));
+
+    // A partial update must not reset fields the tool does not expose.
+    let renamed = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "name": "Demo route"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&renamed)["name"], "Demo route");
+    assert_eq!(tool_payload(&renamed)["strategy"], "weighted");
+    assert_eq!(tool_payload(&renamed)["enabled"], true);
+
+    // Unknown channel prices are a tool error, not a silent success.
+    let priced = gateway
+        .call(
+            &writer.plaintext,
+            "set_model_price",
+            serde_json::json!({"provider_id": provider_id, "model": "ghost", "input_price_micros": 1000, "output_price_micros": 2000}),
+        )
+        .await;
+    assert_eq!(priced["result"]["isError"], true);
+    let priced = gateway
+        .call(
+            &writer.plaintext,
+            "set_model_price",
+            serde_json::json!({"provider_id": provider_id, "model": "m", "input_price_micros": 1000, "output_price_micros": 2000}),
+        )
+        .await;
+    assert_eq!(priced["result"]["isError"], false, "{priced:?}");
+
+    let usage = gateway
+        .call(
+            &writer.plaintext,
+            "get_usage",
+            serde_json::json!({"period": "all", "group_by": "route"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&usage)["group_by"], "route");
+
+    let deleted = gateway
+        .call(
+            &writer.plaintext,
+            "delete_route",
+            serde_json::json!({"id": route_id}),
+        )
+        .await;
+    assert_eq!(tool_payload(&deleted)["deleted"], "demo");
+    assert!(gateway.store.route_by_id(route_id).await.unwrap().is_none());
+
+    // Every call is audited with the calling key, and secrets never land in the summary.
+    let audit = gateway.store.mcp_audit(100).await.unwrap();
+    assert!(audit.len() >= 7, "calls were not audited: {}", audit.len());
+    assert!(audit.iter().all(|row| row.key_name == "writer"));
+    assert!(audit.iter().any(|row| row.tool == "delete_route" && row.ok));
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.tool == "set_model_price" && !row.ok)
+    );
+    assert!(
+        audit
+            .iter()
+            .all(|row| !row.args_summary.contains("sk-sepia")),
+        "a key leaked into the audit summary"
+    );
+    let listed = gateway
+        .call(
+            &writer.plaintext,
+            "list_audit",
+            serde_json::json!({"limit": 5}),
+        )
+        .await;
+    assert_eq!(tool_payload(&listed)["audit"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn mcp_http_rejects_a_revoked_key_on_the_next_request() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    assert!(!gateway.tools(&writer.plaintext).await.is_empty());
+    // Disabling the key must take effect immediately, even inside a live session.
+    gateway
+        .store
+        .set_client_key_enabled(writer.id, false)
+        .await
+        .unwrap();
+    let (status, _) = gateway
+        .post(
+            &writer.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(status, 401, "a disabled key kept its MCP session");
+    // Revoking only the MCP grant keeps inference working but closes MCP.
+    gateway
+        .store
+        .set_client_key_enabled(writer.id, true)
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_key_mcp(writer.id, Some(false), None)
+        .await
+        .unwrap();
+    let (status, _) = gateway
+        .post(
+            &writer.plaintext,
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
+        )
+        .await;
+    assert_eq!(
+        status, 403,
+        "revoking the MCP grant did not close the session"
+    );
+}

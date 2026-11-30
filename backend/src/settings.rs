@@ -24,6 +24,7 @@ impl Store {
             "model_normalize_functional_suffixes",
             "model_normalize_explicit_mappings",
             "ai_pool_enabled",
+            "mcp_server_enabled",
             "workspace_name",
             "gateway_deployment",
             "gateway_protocol",
@@ -51,6 +52,11 @@ impl Store {
                 }
             }
         }
+        // The MCP switch is a plain boolean: a string like "false" must never be
+        // read back as truthy by the server-side check.
+        if key == "mcp_server_enabled" && !value.is_boolean() {
+            return Err("mcp_server_enabled must be a boolean".into());
+        }
         sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -68,6 +74,16 @@ impl Store {
                 ))
             })
             .collect()
+    }
+    /// Whether the built-in MCP server accepts requests. Absent setting = on;
+    /// per-key grants are still required, so a global off only adds a gate.
+    pub async fn mcp_server_enabled(&self) -> Result<bool, String> {
+        Ok(self
+            .settings()
+            .await?
+            .get("mcp_server_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true))
     }
     pub async fn analytics_for(&self, period: &str) -> Result<serde_json::Value, String> {
         // `None` means no time window at all: "all" aggregates every recorded request
@@ -137,5 +153,110 @@ impl Store {
         Ok(
             serde_json::json!({"requests":row.get::<i64, _>("requests"),"input_tokens":row.get::<i64, _>("input_tokens"),"output_tokens":row.get::<i64, _>("output_tokens"),"cost_micros":row.get::<i64, _>("cost_micros"),"successful":row.get::<i64, _>("successful"),"latency_ms":row.get::<f64, _>("latency_ms"),"series":series,"by_model":by_model,"by_provider":by_provider,"by_route":by_route}),
         )
+    }
+    /// Token/cost usage over one window, grouped by key, route, provider or
+    /// model. Attribution is per REQUEST row: tokens and cost are counted once,
+    /// never summed across attempts, and the provider is the last successful
+    /// attempt's provider (the one that actually served the reply).
+    /// `model`/`provider` groups count successful requests only — the same
+    /// convention the console charts use; `key`/`route` groups count every
+    /// non-cancelled request and report `successful` separately.
+    pub async fn usage_for(
+        &self,
+        period: &str,
+        group_by: &str,
+    ) -> Result<serde_json::Value, String> {
+        let window = match period {
+            "24 hours" => Some("-24 hours"),
+            "7 days" => Some("-7 days"),
+            "30 days" => Some("-30 days"),
+            "90 days" => Some("-90 days"),
+            "all" => None,
+            _ => return Err("unsupported analytics period".into()),
+        };
+        // The serving attempt, resolved once per request row.
+        let served_provider = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+        let served_model = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+        let (group_expr, group_filter, label) = match group_by {
+            "key" => (
+                "COALESCE(k.name, '(deleted key)')".to_string(),
+                "r.status != 'cancelled'".to_string(),
+                "key",
+            ),
+            "route" => (
+                "r.route".to_string(),
+                "r.status != 'cancelled' AND r.route IS NOT NULL AND r.route != ''".to_string(),
+                "route",
+            ),
+            "provider" => (
+                "COALESCE(p.name, '(deleted provider)')".to_string(),
+                format!("r.status = 'success' AND {served_provider} IS NOT NULL"),
+                "provider",
+            ),
+            "model" => (
+                format!("COALESCE(NULLIF(r.model, ''), {served_model})"),
+                format!(
+                    "r.status = 'success' AND COALESCE(NULLIF(r.model, ''), {served_model}, '') != ''"
+                ),
+                "model",
+            ),
+            _ => return Err("group_by must be key, route, provider or model".into()),
+        };
+        let time_filter = match window {
+            Some(_) => " AND r.created_at >= datetime('now', ?)",
+            None => "",
+        };
+        let measures = "COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros";
+        let joins = format!(
+            "FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {served_provider}"
+        );
+        let groups_sql = format!(
+            "SELECT {group_expr} AS label, {served_provider} AS provider_id, {measures} {joins} WHERE {group_filter}{time_filter} GROUP BY label ORDER BY requests DESC, label"
+        );
+        let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{time_filter}");
+        let mut groups = sqlx::query(&groups_sql);
+        let mut totals = sqlx::query(&totals_sql);
+        if let Some(window) = window {
+            groups = groups.bind(window);
+            totals = totals.bind(window);
+        }
+        let read = |row: &sqlx::sqlite::SqliteRow| {
+            serde_json::json!({
+                "requests": row.get::<i64, _>("requests"),
+                "successful": row.get::<i64, _>("successful"),
+                "input_tokens": row.get::<i64, _>("input_tokens"),
+                "output_tokens": row.get::<i64, _>("output_tokens"),
+                "cached_tokens": row.get::<i64, _>("cached_tokens"),
+                "reasoning_tokens": row.get::<i64, _>("reasoning_tokens"),
+                "cost_micros": row.get::<i64, _>("cost_micros"),
+            })
+        };
+        let groups = groups
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|row| {
+                let mut entry = read(row);
+                entry[label] = serde_json::json!(row.get::<String, _>("label"));
+                if group_by == "provider" {
+                    entry["provider_id"] =
+                        serde_json::json!(row.get::<Option<i64>, _>("provider_id"));
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        let totals = read(
+            &totals
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+        Ok(serde_json::json!({
+            "period": period,
+            "group_by": group_by,
+            "totals": totals,
+            "groups": groups,
+        }))
     }
 }

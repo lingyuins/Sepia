@@ -166,6 +166,7 @@ export type Settings = {
   normalizeSuffixes: string[]
   normalizeMappings: { variant: string; canonical: string }[]
   aiPoolEnabled: boolean
+  mcpServerEnabled: boolean
 }
 export const protocolTypes = ['openai', 'anthropic', 'gemini', 'openai-responses'] as const
 export type ProtocolType = typeof protocolTypes[number]

@@ -36,6 +36,7 @@ webauthn-rs-core = "0.6.2"
 zeroize = "1"
 wasmtime = "29"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 
 [dev-dependencies]
 tempfile = "3"

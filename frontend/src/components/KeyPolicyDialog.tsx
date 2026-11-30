@@ -16,7 +16,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
   const modelOptions = scopedModels(providers, routes)
   const routeModels = modelOptions.filter((model) => model.route).map((model) => model.value)
   const providerModels = modelOptions.filter((model) => !model.route).map((model) => model.value)
-  const emptyDraft = (): KeyPolicyDraft => ({ name: '', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: [...routeModels], providerModels: [...providerModels], allowedGroups: [], modelGroups: [], excludedProviders: [], enabled: true })
+  const emptyDraft = (): KeyPolicyDraft => ({ name: '', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: [...routeModels], providerModels: [...providerModels], allowedGroups: [], modelGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false })
   const [draft, setDraft] = useState<KeyPolicyDraft>(emptyDraft)
   const [limitsOpen, setLimitsOpen] = useState(false)
   const [accessTab, setAccessTab] = useState<'modelGroups' | 'routeGroups' | 'keyModels' | 'keyGroups' | 'keyExcluded'>('modelGroups')
@@ -195,6 +195,11 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           </fieldset>
         </section>
         <div className="key-enabled-row"><span>{t('keyEnabled')}</span><Toggle label={t('keyEnabled')} checked={draft.enabled} onChange={() => update('enabled', !draft.enabled)} /></div>
+        <div className="key-enabled-row"><span>{t('keyMcpEnabled')}</span><Toggle label={t('keyMcpEnabled')} checked={draft.mcpEnabled} onChange={() => setDraft((current) => ({ ...current, mcpEnabled: !current.mcpEnabled, mcpWrite: current.mcpEnabled ? false : current.mcpWrite }))} /></div>
+        {draft.mcpEnabled && (
+          <div className="key-enabled-row"><span>{t('keyMcpWrite')}</span><Toggle label={t('keyMcpWrite')} checked={draft.mcpWrite} onChange={() => update('mcpWrite', !draft.mcpWrite)} /></div>
+        )}
+        {draft.mcpEnabled && <p className="setting-note">{t(draft.mcpWrite ? 'keyMcpWriteNote' : 'keyMcpReadNote')}</p>}
         {error && <p className="key-policy-error" role="alert">{error}</p>}
       </div>
       <DialogActions onClose={close} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
