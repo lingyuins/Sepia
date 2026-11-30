@@ -22,6 +22,10 @@ pub struct ModelGroup {
     pub created_at: String,
     pub updated_at: String,
 }
+/// Virtual built-in group: every enabled route slug plus its candidate models,
+/// recomputed on each read so new routes and candidates are granted live.
+/// Id -1 can never collide with a SQLite rowid; it is never stored.
+pub const ALL_ROUTES_GROUP_ID: i64 = -1;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ModelQuota {
     pub rpm: i64,
@@ -113,23 +117,54 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Current members of the virtual all-routes group (slugs first, then
+    /// candidate models, deduplicated).
+    async fn all_routes_members(&self) -> Result<Vec<String>, String> {
+        let mut members = Vec::new();
+        for route in self.routes().await? {
+            if !route.enabled {
+                continue;
+            }
+            if !members.contains(&route.slug) {
+                members.push(route.slug);
+            }
+            for (_, model) in route.candidates {
+                if !members.contains(&model) {
+                    members.push(model);
+                }
+            }
+        }
+        Ok(members)
+    }
     pub async fn model_groups(&self) -> Result<Vec<ModelGroup>, String> {
-        sqlx::query("SELECT id, name, description, members, created_at, updated_at FROM model_groups ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|row| {
-                Ok(ModelGroup {
-                    id: row.get("id"),
-                    name: row.get("name"),
-                    description: row.get("description"),
-                    members: serde_json::from_str(row.get("members")).map_err(|e| e.to_string())?,
-                    created_at: row.get("created_at"),
-                    updated_at: row.get("updated_at"),
+        let members = self.all_routes_members().await?;
+        let mut groups = vec![ModelGroup {
+            id: ALL_ROUTES_GROUP_ID,
+            name: String::new(),
+            description: String::new(),
+            members,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        groups.extend(
+            sqlx::query("SELECT id, name, description, members, created_at, updated_at FROM model_groups ORDER BY id")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    Ok(ModelGroup {
+                        id: row.get("id"),
+                        name: row.get("name"),
+                        description: row.get("description"),
+                        members: serde_json::from_str(row.get("members")).map_err(|e| e.to_string())?,
+                        created_at: row.get("created_at"),
+                        updated_at: row.get("updated_at"),
+                    })
                 })
-            })
-            .collect()
+                .collect::<Result<Vec<_>, String>>()?,
+        );
+        Ok(groups)
     }
     fn validate_model_group(name: &str, members: &[String]) -> Result<(), String> {
         if name.trim().is_empty() {
@@ -169,6 +204,9 @@ impl Store {
         description: &str,
         members: &[String],
     ) -> Result<ModelGroup, String> {
+        if id == ALL_ROUTES_GROUP_ID {
+            return Err("built-in model group cannot be edited".into());
+        }
         Self::validate_model_group(name, members)?;
         let result = sqlx::query("UPDATE model_groups SET name = ?, description = ?, members = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(name.trim())
@@ -190,6 +228,9 @@ impl Store {
     /// Deleting a group still referenced by a client-key policy is rejected;
     /// references are stored by id so renames never orphan them.
     pub async fn delete_model_group(&self, id: i64) -> Result<(), String> {
+        if id == ALL_ROUTES_GROUP_ID {
+            return Err("built-in model group cannot be deleted".into());
+        }
         let rows = sqlx::query("SELECT client_key_id, model_groups FROM client_key_policies")
             .fetch_all(&self.pool)
             .await

@@ -1103,6 +1103,8 @@ export const translations = {
   modelGroupDeleted: ['Model group deleted', '模型分组已删除', 'モデルグループを削除しました'],
   modelGroupReferenced: ['This group is referenced by a client key and cannot be deleted.', '该分组已被客户端密钥引用，无法删除。', 'このグループはクライアントキーから参照されているため削除できません。'],
   modelGroupFromGroup: ['via {name}', '来自 {name}', '{name} 経由'],
+  allRoutesGroupName: ['All route models', '全部路由模型', 'すべてのルートモデル'],
+  allRoutesGroupHint: ['Built-in group: every enabled route and its candidate models, including ones added later. Cannot be edited or deleted.', '内置分组：全部启用的路由及其候选模型，后续新增的路由和模型自动包含。不可编辑或删除。', '組み込みグループ：有効なすべてのルートとその候補モデル。今後追加されるものも自動的に含まれます。編集・削除はできません。'],
   aiServiceSource: ['Source', '来源', 'ソース'],
   aiServiceSourceCustom: ['Custom service', '自定义服务', 'カスタムサービス'],
   aiServiceSourceProvider: ['Gateway provider', '网关供应商', 'ゲートウェイプロバイダー'],

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
 import { parseKeyPolicy, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
-import { scopedModels } from '../key-models'
+import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Modal, Toggle } from './UI'
 
@@ -36,7 +36,11 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
   const groupGranted = new Map<string, string>()
   for (const group of modelGroups) {
     if (!draft.modelGroups.includes(group.id)) continue
-    for (const member of group.members) if (!groupGranted.has(member)) groupGranted.set(member, group.name)
+    const name = group.id === ALL_ROUTES_GROUP_ID ? t('allRoutesGroupName') : group.name
+    // The built-in group's members are recomputed from the live route catalog
+    // so newly created routes/candidates show as granted immediately.
+    const members = group.id === ALL_ROUTES_GROUP_ID ? allRouteModels(routes) : group.members
+    for (const member of members) if (!groupGranted.has(member)) groupGranted.set(member, name)
   }
   const close = () => { setError(''); onClose() }
   const submit = async (event: React.FormEvent) => {
@@ -112,17 +116,18 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           </div>
           <fieldset className="key-policy-field" hidden={accessTab !== 'modelGroups'}>
             <legend className="sr-only">{t('modelGroups')}</legend>
-            {modelGroups.length ? (
-              <div className="key-option-grid">
-                {modelGroups.map((group) => (
+            <div className="key-option-grid">
+              {modelGroups.map((group) => {
+                const builtin = group.id === ALL_ROUTES_GROUP_ID
+                return (
                   <label className={draft.modelGroups.includes(group.id) ? 'selected' : ''} key={group.id}>
                     <input type="checkbox" checked={draft.modelGroups.includes(group.id)} onChange={() => toggleModelGroup(group.id)} />
-                    <span>{group.name}<small>{group.members.length} {t('models')}</small></span>
+                    <span>{builtin ? t('allRoutesGroupName') : group.name}<small>{builtin ? t('allRoutesGroupHint') : `${group.members.length} ${t('models')}`}</small></span>
                     {draft.modelGroups.includes(group.id) && <Check size={13} />}
                   </label>
-                ))}
-              </div>
-            ) : <p className="key-empty-options">{t('modelGroupsEmpty')}</p>}
+                )
+              })}
+            </div>
             <small>{t('modelGroupsHint')}</small>
           </fieldset>
           <fieldset className="key-policy-field" hidden={accessTab !== 'routeGroups'}>

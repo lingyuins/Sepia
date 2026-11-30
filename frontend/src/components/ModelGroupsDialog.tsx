@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Check, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { scopedModels } from '../key-models'
+import { ALL_ROUTES_GROUP_ID, scopedModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Field, Modal } from './UI'
 
@@ -92,9 +92,18 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
         <div className="key-selection-actions">
           <button type="button" className="button secondary" onClick={startCreate}><Plus size={14} />{t('modelGroupAdd')}</button>
         </div>
-        {modelGroups.length ? (
+        <div className="model-group-list">
+          <div className="model-group-row">
+            <div>
+              <strong>{t('allRoutesGroupName')}</strong>
+              <p>{t('allRoutesGroupHint')}</p>
+              <small>{t('modelsCount', { count: modelGroups.find((group) => group.id === ALL_ROUTES_GROUP_ID)?.members.length ?? 0 })}</small>
+            </div>
+          </div>
+        </div>
+        {modelGroups.some((group) => group.id !== ALL_ROUTES_GROUP_ID) ? (
           <div className="model-group-list">
-            {modelGroups.map((group) => (
+            {modelGroups.filter((group) => group.id !== ALL_ROUTES_GROUP_ID).map((group) => (
               <div className="model-group-row" key={group.id}>
                 <div>
                   <strong>{group.name}</strong>
@@ -110,7 +119,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
               </div>
             ))}
           </div>
-        ) : <p className="key-empty-options">{t('modelGroupsEmpty')}</p>}
+        ) : null}
         <DialogActions onClose={onClose} label={t('close')} />
       </div>
     </Modal>

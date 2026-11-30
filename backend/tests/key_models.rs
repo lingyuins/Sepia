@@ -741,7 +741,151 @@ async fn deleting_a_referenced_model_group_is_rejected() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed["groups"].as_array().unwrap().len(), 0);
+    // The built-in all-routes group is always listed, never a stored row.
+    assert_eq!(listed["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["groups"][0]["id"], json!(-1));
+}
+
+#[tokio::test]
+async fn builtin_all_routes_group_grants_new_routes_and_candidates_live() {
+    let (upstream, _hits) = relay_upstream().await;
+    let (store, key, _directory) = store_with_group_route("builtin_group.db", upstream).await;
+    let client = reqwest::Client::new();
+    let key_id = store.client_keys().await.unwrap()[0].id;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let provider_id = store.providers().await.unwrap()[0].id;
+    // One route whose slug is NOT a provider model, so only the group's
+    // candidate members can authorize claude-a.
+    store
+        .create_route(NewRoute {
+            slug: "smart".into(),
+            name: "smart".into(),
+            description: String::new(),
+            patterns: vec!["smart".into()],
+            provider_id,
+            model: "claude-a".into(),
+            is_default: false,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    // Store-level mutations bypass the admin middleware, so refresh the
+    // runtime snapshot exactly like a console mutation would.
+    state.snapshots.refresh(&store).await.unwrap();
+    let rewrite = sepia_gateway::rewrite::RewriteConfig::default();
+    let set_route = |slug: &'static str, enabled: bool, candidates: Vec<(i64, String)>| {
+        let state = state.clone();
+        let store = store.clone();
+        let rewrite = rewrite.clone();
+        async move {
+            let id = store
+                .routes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|route| route.slug == slug)
+                .unwrap()
+                .id;
+            store
+                .update_route(
+                    id,
+                    sepia_gateway::updates::RouteUpdate {
+                        slug,
+                        name: slug,
+                        description: "",
+                        patterns: &[slug.into()],
+                        is_default: false,
+                        list_members: true,
+                        enabled,
+                        candidates: &candidates,
+                        strategy: None,
+                        weights: None,
+                        rewrite: &rewrite,
+                    },
+                )
+                .await
+                .unwrap();
+            state.snapshots.refresh(&store).await.unwrap();
+        }
+    };
+    let chat = |model: &'static str| {
+        let client = client.clone();
+        let key = key.clone();
+        async move {
+            client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .bearer_auth(&key)
+                .json(&json!({"model":model,"messages":[{"role":"user","content":"hi"}]}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    // The built-in group is listed first with the live route catalog:
+    // enabled slugs first, then their candidate models, deduplicated.
+    let groups = store.model_groups().await.unwrap();
+    assert_eq!(groups[0].id, -1);
+    assert_eq!(
+        groups[0].members,
+        vec!["claude-a", "claude-b", "gpt-a", "smart"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    );
+    // Before referencing it, the key's gpt-a scope cannot reach claude-a.
+    assert_eq!(chat("claude-a").await, 403);
+    let mut policy = store.client_policy(key_id).await.unwrap();
+    policy.model_groups = vec![-1];
+    store.set_client_policy(key_id, &policy).await.unwrap();
+    assert_eq!(chat("claude-a").await, 200);
+    // A route created AFTER the reference is granted without touching the key.
+    store
+        .create_route(NewRoute {
+            slug: "late".into(),
+            name: "late".into(),
+            description: String::new(),
+            patterns: vec!["late".into()],
+            provider_id,
+            model: "claude-b".into(),
+            is_default: false,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let groups = store.model_groups().await.unwrap();
+    assert!(groups[0].members.iter().any(|member| member == "late"));
+    assert_eq!(chat("late").await, 200);
+    // A candidate added to an existing route is granted live as well:
+    // claude-b loses its own route but stays a candidate of claude-a's.
+    set_route(
+        "claude-a",
+        true,
+        vec![
+            (provider_id, "claude-a".into()),
+            (provider_id, "claude-b".into()),
+        ],
+    )
+    .await;
+    set_route("claude-b", false, vec![(provider_id, "claude-b".into())]).await;
+    let groups = store.model_groups().await.unwrap();
+    assert!(groups[0].members.iter().any(|member| member == "claude-b"));
+    assert_eq!(chat("claude-b").await, 200);
+    // Removing the candidate and keeping the route disabled drops the model.
+    set_route("late", false, vec![(provider_id, "claude-b".into())]).await;
+    set_route("claude-a", true, vec![(provider_id, "claude-a".into())]).await;
+    let groups = store.model_groups().await.unwrap();
+    assert!(!groups[0].members.iter().any(|member| member == "claude-b"));
+    assert_eq!(chat("claude-b").await, 403);
+    // The built-in group can never be edited or deleted.
+    assert!(store.update_model_group(-1, "x", "", &[]).await.is_err());
+    assert!(store.delete_model_group(-1).await.is_err());
 }
 
 #[tokio::test]
