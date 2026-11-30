@@ -150,7 +150,13 @@ export function RequestLogCards({
                 </span>
               ))}
             </div>
-            {row.error && <p className="log-card-error-text mono">{row.error}</p>}
+            {row.errors.length > 0 && (
+              <div className="log-card-errors">
+                {row.errors.map((error, index) => (
+                  <p key={index} className="log-card-error-text mono">{error}</p>
+                ))}
+              </div>
+            )}
           </article>
         )
       })}

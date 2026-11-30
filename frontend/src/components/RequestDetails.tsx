@@ -154,10 +154,14 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
             <dd className="mono">{request.clientIp}</dd>
           </div>
         )}
-        {request.error && (
+        {request.errors.length > 0 && (
           <div className="request-detail-wide request-detail-error">
             <dt>{t('status')}</dt>
-            <dd className="mono">{request.error}</dd>
+            <dd className="mono">
+              {request.errors.map((error, index) => (
+                <p key={index}>{error}</p>
+              ))}
+            </dd>
           </div>
         )}
         <div className="request-detail-wide">

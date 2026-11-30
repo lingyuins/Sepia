@@ -109,6 +109,8 @@ async fn failed_first_candidate_fails_over_and_records_attempts() {
     );
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
+    // A recovered retry must not leave an error label on the 200 OK row.
+    assert!(requests[0].errors.is_empty(), "{:?}", requests[0].errors);
     assert_eq!(requests[0].route.as_deref(), Some("chat"));
     assert_eq!(requests[0].model, "upstream-model");
     let attempts = store.attempts(&requests[0].id).await.unwrap();
@@ -433,4 +435,98 @@ async fn truncated_stream_is_failed_not_sticky_success() {
     let attempts = store.attempts(&requests[0].id).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status, "failed");
+    // The failed stream discloses its real cause on the ONE log row.
+    assert_eq!(
+        requests[0].errors,
+        vec!["upstream stream ended without a stop frame"]
+    );
+    assert_eq!(
+        attempts[0].error.as_deref(),
+        Some("upstream stream ended without a stop frame")
+    );
+}
+
+/// A failed request lists EVERY distinct attempt error, in attempt order, on
+/// the ONE log row: leg failures, key rotations and repeated identical errors
+/// collapse, while different upstream failures all show.
+#[tokio::test]
+async fn failed_request_lists_all_distinct_attempt_errors_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("multi-error.db"))
+        .await
+        .unwrap();
+    let provider_id = provider(
+        &store,
+        "multi",
+        ProviderProtocol::OpenAI,
+        "127.0.0.1:1".parse().unwrap(),
+    )
+    .await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider_id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let request_id = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "chat")
+        .await
+        .unwrap();
+    for (status, error) in [
+        ("retry", "upstream HTTP 529 (chat completions)"),
+        ("retry", "upstream HTTP 529 (responses)"),
+        ("retry", "upstream HTTP 529 (chat completions)"),
+        ("failed", "upstream HTTP 500 (responses)"),
+    ] {
+        store
+            .record_attempt(sepia_gateway::observability::NewAttempt {
+                request_id: &request_id,
+                provider_id: Some(provider_id),
+                provider_key_id: None,
+                model: "upstream-model",
+                status,
+                error: Some(error),
+                input_tokens: 0,
+                output_tokens: 0,
+                latency_ms: 1,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .finish_request(&request_id, "failed", 0, 0, 5)
+        .await
+        .unwrap();
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].errors,
+        vec![
+            "upstream HTTP 529 (chat completions)",
+            "upstream HTTP 529 (responses)",
+            "upstream HTTP 500 (responses)",
+        ]
+    );
 }

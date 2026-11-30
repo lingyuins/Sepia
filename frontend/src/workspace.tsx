@@ -118,7 +118,7 @@ export type RequestRecord = {
   reasoningTokens: number
   protocol: string
   hasBody: boolean
-  error: string | null
+  errors: string[]
 }
 export type AttemptRecord = {
   id: number

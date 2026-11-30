@@ -170,7 +170,7 @@ async fn records_ip_first_byte_and_token_details_without_bodies_by_default() {
     let record = &requests[0];
     assert_eq!(record.status, "success");
     assert_eq!(record.requested_model, "gpt-test");
-    assert_eq!(record.error, None);
+    assert!(record.errors.is_empty());
     assert_eq!(record.client_ip.as_deref(), Some("127.0.0.1"));
     assert!(record.first_byte_ms.is_some_and(|ms| ms >= 0));
     assert!(
@@ -201,9 +201,10 @@ async fn records_ip_first_byte_and_token_details_without_bodies_by_default() {
 }
 
 #[tokio::test]
-async fn failed_requests_keep_the_requested_model_and_the_last_attempt_error() {
+async fn failed_requests_keep_the_requested_model_and_all_attempt_errors() {
     // Upstream that always answers 529: the request fails on every leg, so the
-    // stored model cannot be resolved from a successful attempt.
+    // stored model cannot be resolved from a successful attempt. Both legs
+    // fail with DISTINCT endpoint labels, so both errors show on the one row.
     let upstream = serve(Router::new().fallback(any(|| async {
         axum::response::Response::builder()
             .status(529)
@@ -223,8 +224,12 @@ async fn failed_requests_keep_the_requested_model_and_the_last_attempt_error() {
     let record = &requests[0];
     assert_eq!(record.status, "failed");
     assert_eq!(record.requested_model, "gpt-test");
-    let error = record.error.as_deref().unwrap();
-    assert!(error.contains("529"), "error was {error}");
+    assert_eq!(record.errors.len(), 2, "errors were {:?}", record.errors);
+    assert!(
+        record.errors.iter().all(|error| error.contains("529")),
+        "errors were {:?}",
+        record.errors
+    );
 }
 
 #[tokio::test]
@@ -248,8 +253,12 @@ async fn exhausted_budget_reports_the_last_attempt_error_instead_of_an_empty_one
     let record = store.requests().await.unwrap().remove(0);
     assert_eq!(record.status, "failed");
     assert_eq!(record.requested_model, "gpt-test");
-    let error = record.error.as_deref().unwrap();
-    assert!(error.contains("500"), "error was {error}");
+    assert!(!record.errors.is_empty(), "errors were empty");
+    assert!(
+        record.errors.iter().any(|error| error.contains("500")),
+        "errors were {:?}",
+        record.errors
+    );
 }
 
 #[tokio::test]

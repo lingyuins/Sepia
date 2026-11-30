@@ -293,14 +293,18 @@ pub fn stream_response(
         let mut terminal = None;
         let mut usage = (0, 0, 0, 0);
         let mut failed = false;
+        let mut failure_reason: Option<String> = None;
         let mut decoder = SseDecoder::new(outbound);
         loop {
             let chunk = match tokio::time::timeout(std::time::Duration::from_secs(context.stream_idle_seconds), bytes.next()).await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                Err(_) => { failed = true; break; },
+                Err(_) => { failed = true; failure_reason = Some("upstream stream idle timeout".into()); break; },
             };
-            let Ok(chunk) = chunk else { failed = true; break; };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => { failed = true; failure_reason = Some(format!("upstream stream error: {error}")); break; },
+            };
             buffer.extend_from_slice(&chunk);
             let mut start = 0;
             while let Some((index, separator_length)) = sse_boundary(&buffer[start..]) {
@@ -326,7 +330,7 @@ pub fn stream_response(
                         }
                         yield Ok(encode(&inbound, &events, &mut responses));
                     },
-                    Err(_) => { failed = true; break; },
+                    Err(error) => { failed = true; failure_reason = Some(format!("upstream stream decode error: {error}")); break; },
                 }
             }
             buffer.drain(..start);
@@ -344,6 +348,11 @@ pub fn stream_response(
             yield Ok(encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses));
         }
         let status = if stopped && !failed { "success" } else { "failed" };
+        let attempt_error = if status == "failed" {
+            Some(failure_reason.unwrap_or_else(|| "upstream stream ended without a stop frame".into()))
+        } else {
+            None
+        };
         // Sticky/latency telemetry only once the stream actually finished;
         // headers alone never marked this candidate successful.
         routing_stats.record(route_id, provider_id, &model, stopped && !failed, first_byte_ms);
@@ -371,7 +380,7 @@ pub fn stream_response(
             });
             let _ = context.store.save_response_body(&context.request_id, &capped_body(&value.to_string())).await;
         }
-        let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: None, input_tokens: usage.0, output_tokens: usage.1, latency_ms: context.started.elapsed().as_millis() as i64 }).await;
+        let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: context.started.elapsed().as_millis() as i64 }).await;
         let cost = context.store.model_cost(&context.model, usage.0, usage.1, usage.2, outbound != Protocol::Anthropic).await.unwrap_or(0);
         let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
     };
