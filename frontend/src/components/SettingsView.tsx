@@ -233,13 +233,15 @@ export default function SettingsView() {
       return
     }
     const numericRanges: [keyof Settings, number][] = [
-      ['retries', 16],
       ['connectTimeout', 60],
       ['firstByteTimeout', 600],
       ['streamIdleTimeout', 600],
       ['retryAfterCap', 60],
     ]
+    // Attempts allow 0 (unlimited retries); the other budgets start at 1.
+    const retries = Number(nextSettings.retries)
     if (
+      !Number.isInteger(retries) || retries < 0 || retries > 16 ||
       numericRanges.some(([key, max]) => {
         const value = Number(nextSettings[key])
         return !Number.isInteger(value) || value < 1 || value > max
@@ -810,7 +812,8 @@ export default function SettingsView() {
                     <SelectField
                       label={t('maximumAttempts')}
                       value={draft.retries}
-                      options={Array.from({ length: 16 }, (_, index) => String(index + 1))}
+                      options={['0', ...Array.from({ length: 16 }, (_, index) => String(index + 1))]}
+                      optionLabels={{ '0': t('unlimitedAttempts') }}
                       onChange={(v) => update('retries', v)}
                     />
                     <SettingsField

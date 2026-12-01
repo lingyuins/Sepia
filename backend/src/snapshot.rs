@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub struct ConfigSnapshot {
     pub providers: Vec<Provider>,
     pub routes: Vec<Route>,
+    /// Per-request attempt budget; 0 = unlimited (retry all candidates in rounds).
     pub max_attempts: usize,
     /// TCP connect timeout for the shared outbound client.
     pub connect_timeout_seconds: u64,
@@ -35,6 +36,17 @@ pub fn bounded_seconds(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(default)
         .clamp(1, max)
+}
+/// Attempt budget: 0 is legal (unlimited), so this cannot use `bounded_seconds`
+/// which clamps to a minimum of 1. Out-of-range persisted values fall back to 3.
+fn bounded_attempts(settings: &HashMap<String, serde_json::Value>) -> usize {
+    match settings
+        .get("max_attempts")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(number) if number <= 16 => number as usize,
+        _ => 3,
+    }
 }
 fn log_bodies(settings: &std::collections::HashMap<String, serde_json::Value>) -> bool {
     settings
@@ -73,7 +85,7 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
             .into_iter()
             .filter(|route| route.enabled)
             .collect(),
-        max_attempts: bounded_seconds(&settings, "max_attempts", 3, 16) as usize,
+        max_attempts: bounded_attempts(&settings),
         connect_timeout_seconds: bounded_seconds(&settings, "connect_timeout_seconds", 10, 60),
         first_byte_timeout_seconds: bounded_seconds(
             &settings,

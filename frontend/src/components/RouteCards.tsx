@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useTranslation, type RouteRule } from '../workspace'
 import { InfoTip, StatusText, Toggle } from './UI'
+import { Dropdown } from './Dropdown'
 import { routeDisplayCandidates } from '../route-display'
 import {
   ROUTE_STRATEGY_IDS,
@@ -19,6 +20,8 @@ import {
   strategyLabelKey,
   strategyUsesWeights,
   clampWeight,
+  attemptBudgetValue,
+  parseAttemptBudget,
 } from '../route-strategy'
 import { ModelAvatar } from '../model-brand'
 
@@ -135,6 +138,23 @@ export function RouteCards({
                 {strategyUsesWeights(route.strategy) && (
                   <p className="route-card-hint-row"><InfoTip size={12} text={t('strategyWeightHint')} /></p>
                 )}
+                <div className="route-card-budget">
+                  <span>{t('routeMaxAttempts')}<InfoTip size={12} text={t('routeMaxAttemptsHint')} /></span>
+                  <Dropdown
+                    variant="compact"
+                    label={t('routeMaxAttempts')}
+                    value={attemptBudgetValue(route.maxAttempts)}
+                    options={[
+                      { value: 'inherit', label: t('routeMaxAttemptsInherit') },
+                      { value: '0', label: t('unlimitedAttempts') },
+                      ...Array.from({ length: 16 }, (_, index) => ({ value: String(index + 1), label: String(index + 1) })),
+                    ]}
+                    onChange={(value) => {
+                      const next = parseAttemptBudget(value)
+                      if (next !== (route.maxAttempts ?? null)) onPersist(route, { maxAttempts: next })
+                    }}
+                  />
+                </div>
                 <ol className="route-card-candidates">
                   {candidates.map((candidate, index) => (
                     <li

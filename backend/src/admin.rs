@@ -148,6 +148,11 @@ pub struct RouteInput {
     /// Per-candidate weights parallel to `candidates`; omitted defaults to 1.
     #[serde(default)]
     weights: Option<Vec<i64>>,
+    /// Per-route attempt-budget override. Three-state: omitted preserves the
+    /// stored value (imports and partial edits never clear it), null clears it
+    /// (inherit the gateway setting), 0-16 sets it (0 = unlimited).
+    #[serde(default, deserialize_with = "double_option")]
+    max_attempts: Option<Option<i64>>,
     /// Built-in outbound request rewriting; overrides the provider's rules.
     #[serde(default)]
     headers: Vec<crate::rewrite::HeaderRule>,
@@ -157,6 +162,15 @@ pub struct RouteInput {
     prompt_replace: Vec<crate::rewrite::PromptReplaceRule>,
     #[serde(default)]
     param_defaults: Vec<crate::rewrite::ParamDefaultRule>,
+}
+/// Deserialize a three-state optional field: missing → None, null → Some(None),
+/// value → Some(Some(value)).
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
 }
 #[derive(Deserialize)]
 pub struct PriceInput {
@@ -888,7 +902,7 @@ async fn create_provider(
     }
 }
 async fn routes(State(state): State<AppState>) -> Response {
-    match state.store.routes().await { Ok(routes) => Json(json!(routes.into_iter().map(|route| json!({"id":route.id,"slug":route.slug,"name":route.name,"description":route.description,"patterns":route.patterns,"is_default":route.is_default,"list_members":route.list_members,"enabled":route.enabled,"candidates":route.candidates,"strategy":route.strategy,"weights":route.weights,"headers":route.rewrite.headers,"param_replace":route.rewrite.param_replace,"prompt_replace":route.rewrite.prompt_replace,"param_defaults":route.rewrite.param_defaults})).collect::<Vec<_>>())).into_response(), Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message) }
+    match state.store.routes().await { Ok(routes) => Json(json!(routes.into_iter().map(|route| json!({"id":route.id,"slug":route.slug,"name":route.name,"description":route.description,"patterns":route.patterns,"is_default":route.is_default,"list_members":route.list_members,"enabled":route.enabled,"candidates":route.candidates,"strategy":route.strategy,"weights":route.weights,"max_attempts":route.max_attempts,"headers":route.rewrite.headers,"param_replace":route.rewrite.param_replace,"prompt_replace":route.rewrite.prompt_replace,"param_defaults":route.rewrite.param_defaults})).collect::<Vec<_>>())).into_response(), Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message) }
 }
 async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInput>) -> Response {
     let rewrite = crate::rewrite::RewriteConfig {
@@ -937,6 +951,13 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
             if let Err(message) = state
                 .store
                 .set_route_strategy(route.id, strategy, &weights)
+                .await
+            {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            if let Err(message) = state
+                .store
+                .set_route_max_attempts(route.id, input.max_attempts.flatten())
                 .await
             {
                 return error(StatusCode::BAD_REQUEST, message);
@@ -1125,6 +1146,11 @@ async fn update_route(
         .await
     {
         Ok(()) => {
+            if let Some(max_attempts) = input.max_attempts
+                && let Err(message) = state.store.set_route_max_attempts(id, max_attempts).await
+            {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
             let _ = state.snapshots.refresh(&state.store).await;
             StatusCode::OK.into_response()
         }

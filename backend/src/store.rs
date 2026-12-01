@@ -128,6 +128,10 @@ pub struct Route {
     pub candidates: Vec<(i64, String)>,
     /// Built-in candidate ordering algorithm (see `crate::strategy`).
     pub strategy: String,
+    /// Per-route attempt-budget override: None inherits the gateway setting,
+    /// Some(0) retries all candidates in rounds until success, Some(1-16) is a
+    /// fixed budget for this route only.
+    pub max_attempts: Option<i64>,
     /// Per-candidate weights, parallel to `candidates`; default 1.
     pub weights: Vec<i64>,
     /// Built-in outbound request rewriting; overrides the provider's rules.
@@ -1249,9 +1253,30 @@ impl Store {
         }
         transaction.commit().await.map_err(|e| e.to_string())
     }
+    /// Set (or clear, with None) this route's attempt-budget override.
+    pub async fn set_route_max_attempts(
+        &self,
+        id: i64,
+        max_attempts: Option<i64>,
+    ) -> Result<(), String> {
+        if let Some(number) = max_attempts
+            && !(0..=16).contains(&number)
+        {
+            return Err(
+                "route max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+            );
+        }
+        sqlx::query("UPDATE routes SET max_attempts = ? WHERE id = ?")
+            .bind(max_attempts)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub async fn routes(&self) -> Result<Vec<Route>, String> {
         let rows = sqlx::query(
-            "SELECT id, slug, name, description, patterns, is_default, list_members, enabled, strategy, headers, param_replace, prompt_replace, param_defaults FROM routes ORDER BY position",
+            "SELECT id, slug, name, description, patterns, is_default, list_members, enabled, strategy, max_attempts, headers, param_replace, prompt_replace, param_defaults FROM routes ORDER BY position",
         )
         .fetch_all(&self.pool)
         .await
@@ -1273,6 +1298,7 @@ impl Store {
                 patterns: serde_json::from_str(row.get("patterns")).map_err(|e| e.to_string())?,
                 is_default: row.get("is_default"),
                 list_members: row.get("list_members"),
+                max_attempts: row.get("max_attempts"),
                 enabled: row.get("enabled"),
                 candidates,
                 strategy: row.get("strategy"),

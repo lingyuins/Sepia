@@ -1,8 +1,9 @@
 //! Built-in route candidate ordering strategies.
 //!
 //! Every strategy only reorders the candidate list; the shared failover loop
-//! still walks the ordered list under the per-request `max_attempts` budget,
-//! so a strategy's preferred candidate failing always falls back to the rest.
+//! still walks the ordered list under the per-request attempt budget (which may
+//! be unlimited — 0 retries all candidates in rounds), so a strategy's preferred
+//! candidate failing always falls back to the rest.
 //! `priority` keeps the saved order (and any plugin `relay.strategy` output).
 
 use rand::Rng;

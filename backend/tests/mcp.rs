@@ -891,7 +891,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
             "create_route",
             serde_json::json!({
                 "slug": "demo", "candidates": [[provider_id, "m"]], "strategy": "weighted",
-                "weights": [7]
+                "weights": [7], "max_attempts": 0
             }),
         )
         .await;
@@ -899,6 +899,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
     let route_id = tool_payload(&route)["id"].as_i64().unwrap();
     assert_eq!(tool_payload(&route)["strategy"], "weighted");
     assert_eq!(tool_payload(&route)["weights"], serde_json::json!([7]));
+    assert_eq!(tool_payload(&route)["max_attempts"], serde_json::json!(0));
 
     // A partial update must not reset fields the tool does not expose.
     let renamed = gateway
@@ -910,6 +911,37 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
         .await;
     assert_eq!(tool_payload(&renamed)["name"], "Demo route");
     assert_eq!(tool_payload(&renamed)["strategy"], "weighted");
+    assert_eq!(tool_payload(&renamed)["max_attempts"], serde_json::json!(0));
+
+    // max_attempts null clears the override; omitting it preserves the stored value.
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "max_attempts": serde_json::Value::Null}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false, "{cleared:?}");
+    assert_eq!(
+        tool_payload(&cleared)["max_attempts"],
+        serde_json::Value::Null
+    );
+    let bounded = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "max_attempts": 5}),
+        )
+        .await;
+    assert_eq!(tool_payload(&bounded)["max_attempts"], serde_json::json!(5));
+    let kept = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "name": "Demo route"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&kept)["max_attempts"], serde_json::json!(5));
     assert_eq!(tool_payload(&renamed)["enabled"], true);
 
     // Unknown channel prices are a tool error, not a silent success.

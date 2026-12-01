@@ -1,4 +1,4 @@
-use axum::{Router, routing::post};
+use axum::{Router, response::IntoResponse, routing::post};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     server::{AppState, app},
@@ -44,7 +44,6 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
         ("connect_timeout_seconds", 60u64),
         ("first_byte_timeout_seconds", 600),
         ("stream_idle_timeout_seconds", 600),
-        ("max_attempts", 16),
         ("retry_after_cap_seconds", 60),
     ] {
         for invalid in [json!(0), json!(max + 1), json!("4"), json!(1.5)] {
@@ -55,6 +54,14 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
         }
         store.set_setting(key, &json!(max)).await.unwrap();
     }
+    // Attempts allow 0 (unlimited); 1-16 stay bounded.
+    for invalid in [json!(17), json!(-1), json!("4"), json!(1.5)] {
+        assert!(
+            store.set_setting("max_attempts", &invalid).await.is_err(),
+            "max_attempts accepted {invalid}"
+        );
+    }
+    store.set_setting("max_attempts", &json!(16)).await.unwrap();
     snapshots.refresh(&store).await.unwrap();
     let configured = snapshots.get();
     assert_eq!(configured.max_attempts, 16);
@@ -62,6 +69,166 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
     assert_eq!(configured.first_byte_timeout_seconds, 600);
     assert_eq!(configured.stream_idle_timeout_seconds, 600);
     assert_eq!(configured.retry_after_cap_seconds, 60);
+}
+
+#[tokio::test]
+async fn unlimited_attempts_retry_in_rounds_until_the_upstream_recovers() {
+    // The upstream fails its first four requests, then succeeds. With the
+    // default budget (3) the request fails; with 0 it walks candidates in
+    // rounds (5s apart) until the fifth attempt succeeds.
+    let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = failures.clone();
+    let flaky = serve(Router::new().fallback(post(move || {
+        let counter = counter.clone();
+        async move {
+            let seen = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen < 5 {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error":{"message":"overloaded"}})),
+                )
+                    .into_response()
+            } else {
+                axum::Json(chat_reply()).into_response()
+            }
+        }
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("unlimited.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "flaky".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{flaky}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let snapshots = sepia_gateway::snapshot::Snapshots::load(&store)
+        .await
+        .unwrap();
+    assert_eq!(snapshots.get().max_attempts, 0);
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    // At least one inter-round pause separated the failing rounds.
+    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert!(attempts.len() >= 5, "attempts: {attempts:?}");
+    assert_eq!(attempts.last().unwrap().status, "success");
+    assert!(
+        attempts[..attempts.len() - 1]
+            .iter()
+            .all(|attempt| attempt.status == "retry"),
+        "attempts: {attempts:?}"
+    );
+    // A per-route override wins over the unlimited gateway setting: budget 1
+    // fails after the very first attempt even though the gateway allows 0.
+    // Reset the counter so the upstream fails again for the bounded request.
+    failures.store(0, std::sync::atomic::Ordering::SeqCst);
+    store
+        .set_route_max_attempts(route.id, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .route_by_id(route.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .max_attempts,
+        Some(1)
+    );
+    let bounded = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{bounded}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "retry");
+    // Clearing the override returns to the gateway's unlimited budget.
+    store.set_route_max_attempts(route.id, None).await.unwrap();
+    assert_eq!(
+        store
+            .route_by_id(route.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .max_attempts,
+        None
+    );
+    assert!(
+        store
+            .set_route_max_attempts(route.id, Some(17))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .set_route_max_attempts(route.id, Some(-1))
+            .await
+            .is_err()
+    );
 }
 
 // Keep the TempDir alive in the caller while pooled connections use the files.

@@ -61,7 +61,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 领域 | 能力 |
 | --- | --- |
 | 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、统一多渠道地址故障转移、启停与分组；内置请求改写（静态请求头、参数正则替换、参数默认值、系统提示词替换） |
-| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加有界故障转移；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
+| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移（尝试次数可设为无限，按轮循环全部候选直到成功，并支持每路由单独覆盖）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
@@ -466,7 +466,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Area | What you can do |
 | --- | --- |
 | Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, unified multi-address channels with address failover, enablement, and groups; built-in request rewriting (static headers, regex parameter replacement, parameter defaults, system-prompt replacement) |
-| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) layered over bounded failover with multi-key rotation, failure cooldowns, and final upstream-model recording; route tests send one real minimal inference probe per candidate |
+| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) layered over failover (the attempt budget can be unlimited — candidates are retried in rounds until one succeeds — with a per-route override); multi-key rotation, failure cooldowns, and final upstream-model recording; route tests send one real minimal inference probe per candidate |
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |

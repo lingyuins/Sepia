@@ -61,6 +61,7 @@ export type RouteRule = {
   match: string
   strategy: string
   active: boolean
+  maxAttempts?: number | null
   requests: string
   slug?: string
   candidates?: RouteCandidate[]

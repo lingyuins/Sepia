@@ -41,7 +41,7 @@ test('serializes editor data for the real management API', () => {
   const provider = mapProvider(remoteProvider)
   const route = mapRoute(remoteRoute, [provider])
   assert.deepEqual(providerInput(provider, [{ value: 'secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'secret', secrets: ['secret'], key_models: [], group_id: 'official', enabled: true, mode: 'single', headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
-  assert.deepEqual(routeInput(route, [provider]), { slug: 'chat', name: 'Chat route', description: 'Real description', patterns: ['chat-*'], is_default: true, list_members: true, enabled: true, candidates: [[7, 'local-model']], strategy: 'priority', weights: [1], headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
+  assert.deepEqual(routeInput(route, [provider]), { slug: 'chat', name: 'Chat route', description: 'Real description', patterns: ['chat-*'], is_default: true, list_members: true, enabled: true, candidates: [[7, 'local-model']], strategy: 'priority', weights: [1], max_attempts: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
   // Unspecified listing defaults to group-only so member models stay hidden.
   assert.equal(routeInput({ ...route, listMembers: undefined }, [provider]).list_members, false)
 })
@@ -80,6 +80,21 @@ test('round-trips strategy and per-candidate weights through the route API shape
   const legacy = mapRoute(remoteRoute, [provider])
   assert.equal(legacy.strategy, 'priority')
   assert.deepEqual(routeInput(legacy, [provider]).weights, [1])
+})
+
+test('round-trips the per-route attempt budget through the route API shapes', () => {
+  const provider = mapProvider(remoteProvider)
+  // Legacy records without max_attempts inherit the gateway setting (null).
+  const legacy = mapRoute(remoteRoute, [provider])
+  assert.equal(legacy.maxAttempts, null)
+  assert.equal(routeInput(legacy, [provider]).max_attempts, null)
+  // 0 (unlimited) and a fixed budget survive the round trip.
+  const unlimited = mapRoute({ ...remoteRoute, max_attempts: 0 }, [provider])
+  assert.equal(unlimited.maxAttempts, 0)
+  assert.equal(routeInput(unlimited, [provider]).max_attempts, 0)
+  const bounded = mapRoute({ ...remoteRoute, max_attempts: 5 }, [provider])
+  assert.equal(bounded.maxAttempts, 5)
+  assert.equal(routeInput(bounded, [provider]).max_attempts, 5)
 })
 
 test('routes retain every candidate without primary/fallback copies', () => {

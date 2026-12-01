@@ -2,12 +2,12 @@ use crate::Store;
 use serde_json::Value;
 use sqlx::Row;
 
-/// (key, inclusive maximum); minimum is always 1.
+/// (key, inclusive maximum); minimum is always 1. `max_attempts` is validated
+/// separately because 0 is legal there (unlimited retries).
 const NUMERIC_SETTINGS: &[(&str, u64)] = &[
     ("connect_timeout_seconds", 60),
     ("first_byte_timeout_seconds", 600),
     ("stream_idle_timeout_seconds", 600),
-    ("max_attempts", 16),
     ("retry_after_cap_seconds", 60),
 ];
 impl Store {
@@ -43,7 +43,19 @@ impl Store {
                 _ => return Err(format!("{key} must be an integer between 1 and {max}")),
             }
         }
-        // Retention is the one numeric setting where 0 is legal: keep forever.
+        // 0 = unlimited: the failover loop walks every candidate in rounds
+        // until one succeeds. Range contract shared with snapshot.rs.
+        if key == "max_attempts" {
+            match value.as_u64() {
+                Some(number) if number <= 16 => {}
+                _ => {
+                    return Err(
+                        "max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+                    );
+                }
+            }
+        }
+        // Retention also allows 0: keep forever.
         if key == "body_retention_days" {
             match value.as_u64() {
                 Some(number) if number <= 3650 => {}

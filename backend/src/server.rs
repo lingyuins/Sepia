@@ -667,185 +667,195 @@ pub async fn relay(
     );
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
-    'candidates: for (provider_id, model) in &candidates {
-        let Some(provider) = providers
-            .iter()
-            .find(|provider| provider.id == *provider_id)
-        else {
-            continue;
-        };
-        if !state
-            .store
-            .provider_allowed(client.id, provider.id)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        // Unified-channel providers fail over across their addresses; a
-        // single-channel provider has exactly one address, so the loop below
-        // behaves exactly like the address-less path.
-        let addresses = match state.store.provider_endpoints(provider.id).await {
-            Ok(addresses) if !addresses.is_empty() => addresses,
-            _ => vec![crate::store::ProviderEndpoint {
-                id: 0,
-                endpoint: provider.endpoint.clone(),
-            }],
-        };
-        let protocols = candidate_protocols(provider, &inbound);
-        'addresses: for (address_index, address) in addresses.iter().enumerate() {
-            let last_address = address_index + 1 == addresses.len();
-            let target = crate::Provider {
-                endpoint: address.endpoint.clone(),
-                ..provider.clone()
+    // 0 = unlimited: walk every candidate in rounds until one succeeds. A
+    // per-route override (if set) wins over the gateway setting.
+    let max_attempts = route
+        .max_attempts
+        .map(|number| number as usize)
+        .unwrap_or(snapshot.max_attempts);
+    loop {
+        let attempts_before_round = attempts_used;
+        'candidates: for (provider_id, model) in &candidates {
+            let Some(provider) = providers
+                .iter()
+                .find(|provider| provider.id == *provider_id)
+            else {
+                continue;
             };
-            'legs: for (leg, protocol) in protocols.iter().enumerate() {
-                let last_leg = leg + 1 == protocols.len();
-                let endpoint = crate::relay::endpoint_label(*protocol);
-                // Auth failures rotate keys within this leg only, bounded by the
-                // number of keys so a fully unauthorized provider still reaches
-                // the other endpoint and later candidates. Each leg restarts at
-                // the provider's first key.
-                let mut key_attempts = 0usize;
-                let key_count = state
-                    .store
-                    .provider_keys(provider.id)
-                    .await
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|key| {
-                        key.endpoint_id
-                            .is_none_or(|endpoint_id| endpoint_id == address.id)
-                            && key
-                                .models
-                                .as_ref()
-                                .is_none_or(|models| models.iter().any(|item| item == model))
-                    })
-                    .count();
-                loop {
-                    if let Some(lifecycle) = &response_state
-                        && state
-                            .store
-                            .response(lifecycle.client_key, &lifecycle.id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|response| response.cancel_requested)
-                    {
-                        let _ = guard.complete("cancelled", 0, 0, 0).await;
-                        return error(StatusCode::CONFLICT, "response was cancelled");
-                    }
-                    if attempts_used >= snapshot.max_attempts {
-                        break 'candidates;
-                    }
-                    let (key_id, secret) = {
-                        let health = state.key_health.lock().await;
-                        match state
-                            .store
-                            .upstream_key_for_attempt(
-                                provider.id,
-                                Some(address.id),
-                                model,
-                                key_attempts,
-                                &health.cooldowns,
-                                &state.keys,
-                            )
-                            .await
+            if !state
+                .store
+                .provider_allowed(client.id, provider.id)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // Unified-channel providers fail over across their addresses; a
+            // single-channel provider has exactly one address, so the loop below
+            // behaves exactly like the address-less path.
+            let addresses = match state.store.provider_endpoints(provider.id).await {
+                Ok(addresses) if !addresses.is_empty() => addresses,
+                _ => vec![crate::store::ProviderEndpoint {
+                    id: 0,
+                    endpoint: provider.endpoint.clone(),
+                }],
+            };
+            let protocols = candidate_protocols(provider, &inbound);
+            'addresses: for (address_index, address) in addresses.iter().enumerate() {
+                let last_address = address_index + 1 == addresses.len();
+                let target = crate::Provider {
+                    endpoint: address.endpoint.clone(),
+                    ..provider.clone()
+                };
+                'legs: for (leg, protocol) in protocols.iter().enumerate() {
+                    let last_leg = leg + 1 == protocols.len();
+                    let endpoint = crate::relay::endpoint_label(*protocol);
+                    // Auth failures rotate keys within this leg only, bounded by the
+                    // number of keys so a fully unauthorized provider still reaches
+                    // the other endpoint and later candidates. Each leg restarts at
+                    // the provider's first key.
+                    let mut key_attempts = 0usize;
+                    let key_count = state
+                        .store
+                        .provider_keys(provider.id)
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|key| {
+                            key.endpoint_id
+                                .is_none_or(|endpoint_id| endpoint_id == address.id)
+                                && key
+                                    .models
+                                    .as_ref()
+                                    .is_none_or(|models| models.iter().any(|item| item == model))
+                        })
+                        .count();
+                    loop {
+                        if let Some(lifecycle) = &response_state
+                            && state
+                                .store
+                                .response(lifecycle.client_key, &lifecycle.id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|response| response.cancel_requested)
                         {
-                            Ok(Some(key)) => key,
-                            _ => {
-                                if last_leg {
-                                    continue 'addresses;
+                            let _ = guard.complete("cancelled", 0, 0, 0).await;
+                            return error(StatusCode::CONFLICT, "response was cancelled");
+                        }
+                        if max_attempts != 0 && attempts_used >= max_attempts {
+                            break 'candidates;
+                        }
+                        let (key_id, secret) = {
+                            let health = state.key_health.lock().await;
+                            match state
+                                .store
+                                .upstream_key_for_attempt(
+                                    provider.id,
+                                    Some(address.id),
+                                    model,
+                                    key_attempts,
+                                    &health.cooldowns,
+                                    &state.keys,
+                                )
+                                .await
+                            {
+                                Ok(Some(key)) => key,
+                                _ => {
+                                    if last_leg {
+                                        continue 'addresses;
+                                    }
+                                    continue 'legs;
                                 }
-                                continue 'legs;
                             }
-                        }
-                    };
-                    attempts_used += 1;
-                    let attempt_started = Instant::now();
-                    let inflight = state.routing_stats.inflight_slot(provider.id);
-                    // Built-in provider+route rewriting runs before the plugin
-                    // upstream hook: prompt rules touch only system text, param
-                    // rules rewrite the encoded body, and the effective upstream
-                    // model drives the Gemini URL path. Key scopes, logs, strategy
-                    // stats and quotas keep the original candidate model.
-                    let rewrite = crate::rewrite::merge(&provider.rewrite, &route.rewrite);
-                    let mut rewritten_request = request.clone();
-                    crate::rewrite::apply_prompt(&mut rewritten_request, &rewrite.prompt_replace);
-                    // Gemini carries the model in the URL path, not the body, so
-                    // its `model` rules have to run on the model string itself;
-                    // every other protocol rewrites the encoded body field.
-                    let gemini_model = (*protocol == Protocol::Gemini)
-                        .then(|| crate::rewrite::effective_model_for(model, &rewrite));
-                    let encode_model = gemini_model.as_deref().unwrap_or(model);
-                    let mut encoded_body = match crate::protocol::encode_request(
-                        *protocol,
-                        &rewritten_request,
-                        encode_model,
-                    ) {
-                        Ok(body) => body,
-                        Err(message) => {
-                            let _ = guard.complete("failed", 0, 0, 0).await;
-                            return error(StatusCode::BAD_GATEWAY, message);
-                        }
-                    };
-                    crate::rewrite::apply_params(&mut encoded_body, &rewrite, *protocol);
-                    let effective_model = match gemini_model {
-                        Some(rewritten) => rewritten,
-                        None => crate::rewrite::effective_model(&encoded_body, model),
-                    };
-                    let (out_body, plugin_headers) = match crate::plugin::rewrite_upstream(
-                        &state,
-                        &target,
-                        model,
-                        &encoded_body,
-                        &[],
-                    )
-                    .await
-                    {
-                        Ok(value) => value,
-                        Err(message) => {
-                            let _ = guard.complete("failed", 0, 0, 0).await;
-                            return error(StatusCode::BAD_GATEWAY, message);
-                        }
-                    };
-                    let out_headers = crate::rewrite::merge_headers(
-                        crate::rewrite::header_pairs(&rewrite),
-                        plugin_headers,
-                    );
-                    let upstream = if provider.plugin_id.is_some() {
-                        crate::plugin::provider_fetch(
+                        };
+                        attempts_used += 1;
+                        let attempt_started = Instant::now();
+                        let inflight = state.routing_stats.inflight_slot(provider.id);
+                        // Built-in provider+route rewriting runs before the plugin
+                        // upstream hook: prompt rules touch only system text, param
+                        // rules rewrite the encoded body, and the effective upstream
+                        // model drives the Gemini URL path. Key scopes, logs, strategy
+                        // stats and quotas keep the original candidate model.
+                        let rewrite = crate::rewrite::merge(&provider.rewrite, &route.rewrite);
+                        let mut rewritten_request = request.clone();
+                        crate::rewrite::apply_prompt(
+                            &mut rewritten_request,
+                            &rewrite.prompt_replace,
+                        );
+                        // Gemini carries the model in the URL path, not the body, so
+                        // its `model` rules have to run on the model string itself;
+                        // every other protocol rewrites the encoded body field.
+                        let gemini_model = (*protocol == Protocol::Gemini)
+                            .then(|| crate::rewrite::effective_model_for(model, &rewrite));
+                        let encode_model = gemini_model.as_deref().unwrap_or(model);
+                        let mut encoded_body = match crate::protocol::encode_request(
+                            *protocol,
+                            &rewritten_request,
+                            encode_model,
+                        ) {
+                            Ok(body) => body,
+                            Err(message) => {
+                                let _ = guard.complete("failed", 0, 0, 0).await;
+                                return error(StatusCode::BAD_GATEWAY, message);
+                            }
+                        };
+                        crate::rewrite::apply_params(&mut encoded_body, &rewrite, *protocol);
+                        let effective_model = match gemini_model {
+                            Some(rewritten) => rewritten,
+                            None => crate::rewrite::effective_model(&encoded_body, model),
+                        };
+                        let (out_body, plugin_headers) = match crate::plugin::rewrite_upstream(
                             &state,
                             &target,
-                            &secret,
-                            &rewritten_request,
-                            &effective_model,
-                            *protocol,
-                            &rewrite,
-                            &out_headers,
+                            model,
+                            &encoded_body,
+                            &[],
                         )
                         .await
-                    } else {
-                        crate::relay::call_with_overrides(
-                            &state.http(),
-                            &target,
-                            &secret,
-                            &rewritten_request,
-                            &effective_model,
-                            *protocol,
-                            &crate::relay::Overrides {
-                                body: Some(out_body),
-                                headers: out_headers,
-                            },
-                            crate::relay::Timeouts {
-                                first_byte_seconds: snapshot.first_byte_timeout_seconds,
-                                stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
-                            },
-                        )
-                        .await
-                    };
-                    let response =
-                        match upstream {
+                        {
+                            Ok(value) => value,
+                            Err(message) => {
+                                let _ = guard.complete("failed", 0, 0, 0).await;
+                                return error(StatusCode::BAD_GATEWAY, message);
+                            }
+                        };
+                        let out_headers = crate::rewrite::merge_headers(
+                            crate::rewrite::header_pairs(&rewrite),
+                            plugin_headers,
+                        );
+                        let upstream = if provider.plugin_id.is_some() {
+                            crate::plugin::provider_fetch(
+                                &state,
+                                &target,
+                                &secret,
+                                &rewritten_request,
+                                &effective_model,
+                                *protocol,
+                                &rewrite,
+                                &out_headers,
+                            )
+                            .await
+                        } else {
+                            crate::relay::call_with_overrides(
+                                &state.http(),
+                                &target,
+                                &secret,
+                                &rewritten_request,
+                                &effective_model,
+                                *protocol,
+                                &crate::relay::Overrides {
+                                    body: Some(out_body),
+                                    headers: out_headers,
+                                },
+                                crate::relay::Timeouts {
+                                    first_byte_seconds: snapshot.first_byte_timeout_seconds,
+                                    stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
+                                },
+                            )
+                            .await
+                        };
+                        let response = match upstream {
                             Ok(response) => response,
                             Err(message) => {
                                 state.routing_stats.record(
@@ -880,136 +890,8 @@ pub async fn relay(
                                 continue 'addresses;
                             }
                         };
-                    let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
-                    if !response.status().is_success() {
-                        state.routing_stats.record(
-                            route.id,
-                            provider.id,
-                            model,
-                            false,
-                            first_byte_ms,
-                        );
-                    }
-                    if !response.status().is_success() {
-                        let status = response.status();
-                        let retry = status == StatusCode::TOO_MANY_REQUESTS
-                            || status == StatusCode::REQUEST_TIMEOUT
-                            || matches!(status.as_u16(), 500 | 502 | 503 | 504)
-                            || status == StatusCode::UNAUTHORIZED
-                            || status == StatusCode::FORBIDDEN;
-                        let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
-                        record_attempt(
-                            &state,
-                            crate::observability::NewAttempt {
-                                request_id: &request_id,
-                                provider_id: Some(provider.id),
-                                provider_key_id: Some(key_id),
-                                model,
-                                status: if retry
-                                    || !last_leg
-                                    || !last_address
-                                    || endpoint_unsupported
-                                {
-                                    "retry"
-                                } else {
-                                    "failed"
-                                },
-                                error: Some(&format!("upstream HTTP {status} ({endpoint})")),
-                                input_tokens: 0,
-                                output_tokens: 0,
-                                latency_ms: attempt_started.elapsed().as_millis() as i64,
-                            },
-                        )
-                        .await;
-                        if retry {
-                            if status == StatusCode::TOO_MANY_REQUESTS {
-                                state.key_health.lock().await.cooldowns.insert(
-                                    key_id,
-                                    chrono::Utc::now() + chrono::Duration::seconds(60),
-                                );
-                                let delay = response
-                                    .headers()
-                                    .get("retry-after")
-                                    .and_then(|value| value.to_str().ok())
-                                    .and_then(|value| value.parse::<u64>().ok())
-                                    .unwrap_or(0)
-                                    .min(snapshot.retry_after_cap_seconds);
-                                if delay > 0 {
-                                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-                                }
-                            }
-                            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
-                            {
-                                key_attempts += 1;
-                                if key_count > 0 && key_attempts < key_count {
-                                    continue;
-                                }
-                                if !last_leg {
-                                    continue 'legs;
-                                }
-                                continue 'addresses;
-                            }
-                            if !last_leg {
-                                continue 'legs;
-                            }
-                            continue 'addresses;
-                        }
-                        // An unsupported endpoint often surfaces as 404/405/501; try
-                        // the other leg, then later candidates, before failing terminally.
-                        if !last_leg {
-                            continue 'legs;
-                        }
-                        if endpoint_unsupported {
-                            continue 'addresses;
-                        }
-                        let _ = guard.complete("failed", 0, 0, 0).await;
-                        return error(StatusCode::BAD_GATEWAY, "upstream request failed");
-                    }
-                    crate::plugin::observe_completion(
-                        &state,
-                        json!({
-                            "request_id": request_id,
-                            "model": model,
-                            "provider_id": provider.id,
-                            "success": true,
-                            "stream": request.stream,
-                        }),
-                    );
-                    if request.stream {
-                        let start = StreamEvent::Start {
-                            id: request_id.clone(),
-                            model: request.model.clone(),
-                        };
-                        let stream = stream_response(
-                            inbound,
-                            *protocol,
-                            response,
-                            start,
-                            crate::relay::StreamContext {
-                                store: state.store.clone(),
-                                routing_stats: state.routing_stats.clone(),
-                                route_id: route.id,
-                                request_id,
-                                provider_id: provider.id,
-                                provider_key_id: key_id,
-                                model: model.clone(),
-                                guard,
-                                started,
-                                first_byte_ms,
-                                inflight: Some(inflight),
-                                stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
-                                log_bodies: snapshot.log_bodies,
-                                inbound_protocol,
-                                response_context,
-                                response_state: response_state
-                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id)),
-                            },
-                        );
-                        return stream;
-                    }
-                    let value = match response.json().await {
-                        Ok(value) => value,
-                        Err(_) => {
+                        let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
+                        if !response.status().is_success() {
                             state.routing_stats.record(
                                 route.id,
                                 provider.id,
@@ -1017,6 +899,15 @@ pub async fn relay(
                                 false,
                                 first_byte_ms,
                             );
+                        }
+                        if !response.status().is_success() {
+                            let status = response.status();
+                            let retry = status == StatusCode::TOO_MANY_REQUESTS
+                                || status == StatusCode::REQUEST_TIMEOUT
+                                || matches!(status.as_u16(), 500 | 502 | 503 | 504)
+                                || status == StatusCode::UNAUTHORIZED
+                                || status == StatusCode::FORBIDDEN;
+                            let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
                             record_attempt(
                                 &state,
                                 crate::observability::NewAttempt {
@@ -1024,121 +915,283 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
-                                    status: "retry",
-                                    error: Some(&format!("invalid upstream JSON ({endpoint})")),
+                                    status: if retry
+                                        || !last_leg
+                                        || !last_address
+                                        || endpoint_unsupported
+                                    {
+                                        "retry"
+                                    } else {
+                                        "failed"
+                                    },
+                                    error: Some(&format!("upstream HTTP {status} ({endpoint})")),
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
                                 },
                             )
                             .await;
+                            if retry {
+                                if status == StatusCode::TOO_MANY_REQUESTS {
+                                    state.key_health.lock().await.cooldowns.insert(
+                                        key_id,
+                                        chrono::Utc::now() + chrono::Duration::seconds(60),
+                                    );
+                                    let delay = response
+                                        .headers()
+                                        .get("retry-after")
+                                        .and_then(|value| value.to_str().ok())
+                                        .and_then(|value| value.parse::<u64>().ok())
+                                        .unwrap_or(0)
+                                        .min(snapshot.retry_after_cap_seconds);
+                                    if delay > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_secs(delay))
+                                            .await;
+                                    }
+                                }
+                                if status == StatusCode::UNAUTHORIZED
+                                    || status == StatusCode::FORBIDDEN
+                                {
+                                    key_attempts += 1;
+                                    if key_count > 0 && key_attempts < key_count {
+                                        continue;
+                                    }
+                                    if !last_leg {
+                                        continue 'legs;
+                                    }
+                                    continue 'addresses;
+                                }
+                                if !last_leg {
+                                    continue 'legs;
+                                }
+                                continue 'addresses;
+                            }
+                            // An unsupported endpoint often surfaces as 404/405/501; try
+                            // the other leg, then later candidates, before failing terminally.
                             if !last_leg {
                                 continue 'legs;
                             }
-                            if !last_address {
+                            if endpoint_unsupported {
                                 continue 'addresses;
                             }
-                            continue;
-                        }
-                    };
-                    let value = match crate::plugin::rewrite_response(&state, model, &value).await {
-                        Ok(value) => value,
-                        Err(message) => {
-                            state.routing_stats.record(
-                                route.id,
-                                provider.id,
-                                model,
-                                false,
-                                first_byte_ms,
-                            );
                             let _ = guard.complete("failed", 0, 0, 0).await;
-                            return error(StatusCode::BAD_GATEWAY, message);
+                            return error(StatusCode::BAD_GATEWAY, "upstream request failed");
                         }
-                    };
-                    let decoded: ChatResponse = match decode_response(*protocol, value) {
-                        Ok(response) => response,
-                        Err(_) => {
-                            state.routing_stats.record(
-                                route.id,
-                                provider.id,
-                                model,
-                                false,
-                                first_byte_ms,
+                        crate::plugin::observe_completion(
+                            &state,
+                            json!({
+                                "request_id": request_id,
+                                "model": model,
+                                "provider_id": provider.id,
+                                "success": true,
+                                "stream": request.stream,
+                            }),
+                        );
+                        if request.stream {
+                            let start = StreamEvent::Start {
+                                id: request_id.clone(),
+                                model: request.model.clone(),
+                            };
+                            let stream = stream_response(
+                                inbound,
+                                *protocol,
+                                response,
+                                start,
+                                crate::relay::StreamContext {
+                                    store: state.store.clone(),
+                                    routing_stats: state.routing_stats.clone(),
+                                    route_id: route.id,
+                                    request_id,
+                                    provider_id: provider.id,
+                                    provider_key_id: key_id,
+                                    model: model.clone(),
+                                    guard,
+                                    started,
+                                    first_byte_ms,
+                                    inflight: Some(inflight),
+                                    stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
+                                    log_bodies: snapshot.log_bodies,
+                                    inbound_protocol,
+                                    response_context,
+                                    response_state: response_state
+                                        .map(|lifecycle| (lifecycle.client_key, lifecycle.id)),
+                                },
                             );
-                            if !last_leg {
-                                continue 'legs;
-                            }
-                            if !last_address {
-                                continue 'addresses;
-                            }
-                            continue;
+                            return stream;
                         }
-                    };
-                    // Success telemetry only after the body decoded: headers alone
-                    // must not mark the candidate healthy or sticky.
-                    state
-                        .routing_stats
-                        .record(route.id, provider.id, model, true, first_byte_ms);
-                    let _ = state
-                        .store
-                        .set_request_details(
-                            &request_id,
+                        let value = match response.json().await {
+                            Ok(value) => value,
+                            Err(_) => {
+                                state.routing_stats.record(
+                                    route.id,
+                                    provider.id,
+                                    model,
+                                    false,
+                                    first_byte_ms,
+                                );
+                                record_attempt(
+                                    &state,
+                                    crate::observability::NewAttempt {
+                                        request_id: &request_id,
+                                        provider_id: Some(provider.id),
+                                        provider_key_id: Some(key_id),
+                                        model,
+                                        status: "retry",
+                                        error: Some(&format!("invalid upstream JSON ({endpoint})")),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    },
+                                )
+                                .await;
+                                if !last_leg {
+                                    continue 'legs;
+                                }
+                                if !last_address {
+                                    continue 'addresses;
+                                }
+                                continue 'candidates;
+                            }
+                        };
+                        let value =
+                            match crate::plugin::rewrite_response(&state, model, &value).await {
+                                Ok(value) => value,
+                                Err(message) => {
+                                    state.routing_stats.record(
+                                        route.id,
+                                        provider.id,
+                                        model,
+                                        false,
+                                        first_byte_ms,
+                                    );
+                                    let _ = guard.complete("failed", 0, 0, 0).await;
+                                    return error(StatusCode::BAD_GATEWAY, message);
+                                }
+                            };
+                        let decoded: ChatResponse = match decode_response(*protocol, value) {
+                            Ok(response) => response,
+                            Err(_) => {
+                                state.routing_stats.record(
+                                    route.id,
+                                    provider.id,
+                                    model,
+                                    false,
+                                    first_byte_ms,
+                                );
+                                if !last_leg {
+                                    continue 'legs;
+                                }
+                                if !last_address {
+                                    continue 'addresses;
+                                }
+                                continue 'candidates;
+                            }
+                        };
+                        // Success telemetry only after the body decoded: headers alone
+                        // must not mark the candidate healthy or sticky.
+                        state.routing_stats.record(
+                            route.id,
+                            provider.id,
+                            model,
+                            true,
                             first_byte_ms,
-                            decoded.cached_tokens,
-                            decoded.reasoning_tokens,
+                        );
+                        let _ = state
+                            .store
+                            .set_request_details(
+                                &request_id,
+                                first_byte_ms,
+                                decoded.cached_tokens,
+                                decoded.reasoning_tokens,
+                            )
+                            .await;
+                        record_attempt(
+                            &state,
+                            crate::observability::NewAttempt {
+                                request_id: &request_id,
+                                provider_id: Some(provider.id),
+                                provider_key_id: Some(key_id),
+                                model,
+                                status: "success",
+                                error: None,
+                                input_tokens: decoded.input_tokens,
+                                output_tokens: decoded.output_tokens,
+                                latency_ms: attempt_started.elapsed().as_millis() as i64,
+                            },
                         )
                         .await;
-                    record_attempt(
-                        &state,
-                        crate::observability::NewAttempt {
-                            request_id: &request_id,
-                            provider_id: Some(provider.id),
-                            provider_key_id: Some(key_id),
-                            model,
-                            status: "success",
-                            error: None,
-                            input_tokens: decoded.input_tokens,
-                            output_tokens: decoded.output_tokens,
-                            latency_ms: attempt_started.elapsed().as_millis() as i64,
-                        },
-                    )
-                    .await;
-                    let cost = state
-                        .store
-                        .model_cost(
-                            model,
-                            decoded.input_tokens,
-                            decoded.output_tokens,
-                            decoded.cached_tokens,
-                            *protocol != Protocol::Anthropic,
+                        let cost = state
+                            .store
+                            .model_cost(
+                                model,
+                                decoded.input_tokens,
+                                decoded.output_tokens,
+                                decoded.cached_tokens,
+                                *protocol != Protocol::Anthropic,
+                            )
+                            .await
+                            .unwrap_or(0);
+                        if guard
+                            .complete("success", decoded.input_tokens, decoded.output_tokens, cost)
+                            .await
+                            .is_err()
+                        {
+                            return error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "request settlement unavailable",
+                            );
+                        }
+                        return json_response(
+                            inbound,
+                            ChatResponse {
+                                id: request_id.clone(),
+                                ..decoded
+                            },
+                            response_context.as_ref(),
+                            response_state
+                                .as_ref()
+                                .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                            &state,
                         )
-                        .await
-                        .unwrap_or(0);
-                    if guard
-                        .complete("success", decoded.input_tokens, decoded.output_tokens, cost)
-                        .await
-                        .is_err()
-                    {
-                        return error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "request settlement unavailable",
-                        );
+                        .await;
                     }
-                    return json_response(
-                        inbound,
-                        ChatResponse {
-                            id: request_id.clone(),
-                            ..decoded
-                        },
-                        response_context.as_ref(),
-                        response_state
-                            .as_ref()
-                            .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
-                        &state,
-                    )
-                    .await;
                 }
             }
+        }
+        if max_attempts != 0 {
+            break;
+        }
+        if attempts_used > attempts_before_round {
+            // Every candidate failed this round; wait before the next round so
+            // an all-down upstream is not hammered. Retry-After and key cooldowns
+            // are still honored inside the round.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            continue;
+        }
+        // No attempt ran: every key is cooling down (429/transport errors). Wait
+        // for the earliest cooldown to expire and try again; without any cooldown
+        // the candidates are permanently unavailable (no key / all excluded).
+        let next_ready = state
+            .key_health
+            .lock()
+            .await
+            .cooldowns
+            .values()
+            .filter(|until| **until > chrono::Utc::now())
+            .min()
+            .copied();
+        match next_ready {
+            Some(until) => {
+                let wait = (until - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or(std::time::Duration::from_secs(1))
+                    .clamp(
+                        std::time::Duration::from_secs(1),
+                        std::time::Duration::from_secs(60),
+                    );
+                tokio::time::sleep(wait).await;
+            }
+            None => break,
         }
     }
     let _ = guard.complete("failed", 0, 0, 0).await;

@@ -41,6 +41,8 @@ import {
   strategyLabelKey,
   strategyUsesWeights,
   clampWeight,
+  attemptBudgetValue,
+  parseAttemptBudget,
   type RouteStrategyId,
 } from '../route-strategy'
 import { themeSkin } from '../theme'
@@ -113,6 +115,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
   const [modelListing, setModelListing] = useState(route ? (route.listMembers === false ? 'group' : 'members') : 'group')
   const [strategy, setStrategy] = useState<RouteStrategyId>(normalizeRouteStrategy(route?.strategy))
   const [active, setActive] = useState(route?.active ?? true)
+  const [maxAttempts, setMaxAttempts] = useState(attemptBudgetValue(route?.maxAttempts))
   const [modelGroupsOpen, setModelGroupsOpen] = useState(false)
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(route))
 
@@ -203,6 +206,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
       patterns: finalPatterns,
       listMembers: modelListing === 'members',
       isDefault: route?.isDefault || false,
+      maxAttempts: parseAttemptBudget(maxAttempts),
       ...rewrite,
     }
     try {
@@ -276,6 +280,20 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               />
             </div>
           </div>
+        </div>
+        <div className="route-group-field route-group-budget">
+          <span>{t('routeMaxAttempts')}<InfoTip text={t('routeMaxAttemptsHint')} /></span>
+          <Dropdown
+            variant="compact"
+            label={t('routeMaxAttempts')}
+            value={maxAttempts}
+            options={[
+              { value: 'inherit', label: t('routeMaxAttemptsInherit') },
+              { value: '0', label: t('unlimitedAttempts') },
+              ...Array.from({ length: 16 }, (_, index) => ({ value: String(index + 1), label: String(index + 1) })),
+            ]}
+            onChange={setMaxAttempts}
+          />
         </div>
 
         <div className="route-group-patterns">

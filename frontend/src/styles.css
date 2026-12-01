@@ -877,6 +877,11 @@ kbd { font-family: var(--font-mono); }
 .route-group-field > span { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; }
 .route-group-field .dropdown-field.compact { display: block; }
 .route-group-field .dropdown-trigger { width: 100%; }
+.route-group-budget { margin-top: 14px; }
+.route-card-budget { display: flex; align-items: center; gap: 10px; }
+.route-card-budget > span { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; color: var(--text-secondary); font-size: 12px; }
+.route-card-budget .dropdown-field.compact { flex: 1; min-width: 0; }
+.route-card-budget .dropdown-trigger { width: 100%; }
 .route-group-patterns { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border); }
 .route-group-label { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; }
 .route-group-label-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
