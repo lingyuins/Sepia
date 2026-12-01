@@ -777,10 +777,14 @@ async fn forward(
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     // 0 = unlimited: walk every candidate in rounds until one succeeds. Pinned
-    // async polls stay bounded (one pass over the submitting provider); the
-    // per-route override (if set) wins over the gateway setting otherwise.
+    // async polls always stay on one bounded pass over the submitting provider
+    // (gateway 0 falls back to 3); the per-route override wins otherwise.
     let max_attempts = if pinned.is_some() {
-        snapshot.max_attempts
+        if snapshot.max_attempts == 0 {
+            3
+        } else {
+            snapshot.max_attempts
+        }
     } else {
         route
             .and_then(|route| route.max_attempts)

@@ -6,7 +6,11 @@ use sepia_gateway::{
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
 
@@ -869,4 +873,81 @@ async fn video_generations_poll_pins_submitting_channel() {
         .await
         .unwrap();
     assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
+async fn pinned_poll_stays_bounded_when_the_gateway_budget_is_unlimited() {
+    // First call (the submit) succeeds and records the task; every later call
+    // (the pinned poll) fails with 500.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counting = calls.clone();
+    let upstream = serve(Router::new().fallback(any(move || {
+        let counting = counting.clone();
+        async move {
+            if counting.fetch_add(1, Ordering::SeqCst) == 0 {
+                axum::Json(json!({"id":"vid-1","status":"queued"})).into_response()
+            } else {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "always failing",
+                )
+                    .into_response()
+            }
+        }
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("bounded-poll.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "flaky".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["sora-2".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "sora-2".into())]).await;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let plaintext = client_key(&store, vec!["*".into()]).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let _ = state.snapshots.refresh(&store).await;
+    let address = serve(app(state)).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://{address}/v1/videos"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"sora-2","prompt":"a cat"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let before = calls.load(Ordering::SeqCst);
+    let started = Instant::now();
+    let response = client
+        .get(format!("http://{address}/v1/videos/vid-1"))
+        .bearer_auth(&plaintext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    // One bounded pass — never the unlimited round loop (which would keep
+    // polling every 5 s forever against the always-500 upstream).
+    assert_eq!(calls.load(Ordering::SeqCst) - before, 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "retry");
 }
