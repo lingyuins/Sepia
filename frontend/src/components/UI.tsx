@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
-import { X, type LucideIcon } from 'lucide-react'
+import { AlertCircle, X, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
 import { ProviderMark } from './Provider'
 
@@ -56,6 +56,16 @@ export function StatusDot() {
   return <span className="status-dot" aria-hidden="true" />
 }
 
+// Circle-exclamation hint: explanatory copy lives in the native hover title,
+// never as an inline paragraph (same mechanism as the normalize editor legends).
+export function InfoTip({ text, size = 13 }: { text: string; size?: number }) {
+  return (
+    <span className="info-tip" title={text}>
+      <AlertCircle size={size} aria-label={text} />
+    </span>
+  )
+}
+
 export function StatusText({
   tone = 'neutral',
   children,
@@ -86,6 +96,7 @@ export function Modal({
   onClose,
   title,
   description,
+  descriptionTip = false,
   children,
   size = '',
 }: {
@@ -93,6 +104,7 @@ export function Modal({
   onClose: () => void
   title: string
   description?: string
+  descriptionTip?: boolean
   children: ReactNode
   size?: string
 }) {
@@ -110,8 +122,12 @@ export function Modal({
           >
             <X size={18} />
           </button>
-          <Dialog.Title>{title}</Dialog.Title>
-          {description && <Dialog.Description>{description}</Dialog.Description>}
+          {description && (descriptionTip
+            ? <h2 className="dialog-title-tip">{title}<InfoTip text={description} /></h2>
+            : <>
+                <Dialog.Title>{title}</Dialog.Title>
+                <Dialog.Description>{description}</Dialog.Description>
+              </>)}
           {children}
         </Dialog.Panel>
       </div>
@@ -142,7 +158,7 @@ export function Field({
 }) {
   return (
     <label className="form-field">
-      <span className="field-label">{label}</span>
+      <span className="field-label">{label}{hint && <InfoTip text={hint} />}</span>
       <input
         className="field"
         value={value}
@@ -153,7 +169,6 @@ export function Field({
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
       />
-      {hint && <small className="field-hint">{hint}</small>}
     </label>
   )
 }

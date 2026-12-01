@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ChevronDown, Plus, X } from 'lucide-react'
 import { useTranslation } from '../workspace'
+import { InfoTip } from './UI'
 import {
   formatParamValue,
   isReservedHeader,
@@ -86,23 +87,21 @@ export function RewriteEditor({
           onClick={() => setOpen(!open)}
         >
           <span>{t('rewriteSection')}</span>
+          <InfoTip text={t('rewriteSectionHint')} />
           {count > 0 && <small className="rewrite-count tabular">{count}</small>}
           <ChevronDown size={15} />
         </button>
       </h3>
       {open && (
         <div className="rewrite-body">
-          <p className="rewrite-hint">{t('rewriteSectionHint')}</p>
-
           <div className="rewrite-block">
             <div className="rewrite-block-head">
-              <strong>{t('rewriteHeaders')}</strong>
+              <strong>{t('rewriteHeaders')}<InfoTip text={t('rewriteHeadersHint')} /></strong>
               <button type="button" className="button text-button" onClick={() => onChange({ ...value, headers: [...value.headers, { name: '', value: '' }] })}>
                 <Plus size={12} />
                 {t('rewriteAddRow')}
               </button>
             </div>
-            <p className="rewrite-hint">{t('rewriteHeadersHint')}</p>
             <div className="rewrite-rows">
               {value.headers.map((rule, index) => (
                 <div className="rewrite-row" key={index}>
@@ -136,13 +135,12 @@ export function RewriteEditor({
 
           <div className="rewrite-block">
             <div className="rewrite-block-head">
-              <strong>{t('rewriteParamReplace')}</strong>
+              <strong>{t('rewriteParamReplace')}<InfoTip text={`${t('rewriteParamReplaceHint')} ${t('rewriteModelHint')}`} /></strong>
               <button type="button" className="button text-button" onClick={addParam}>
                 <Plus size={12} />
                 {t('rewriteAddRow')}
               </button>
             </div>
-            <p className="rewrite-hint">{t('rewriteParamReplaceHint')}</p>
             <div className="rewrite-rows">
               {value.paramReplace.map((rule, index) => (
                 <div className="rewrite-rule" key={index}>
@@ -198,18 +196,16 @@ export function RewriteEditor({
                 </div>
               ))}
             </div>
-            <small className="rewrite-hint">{t('rewriteModelHint')}</small>
           </div>
 
           <div className="rewrite-block">
             <div className="rewrite-block-head">
-              <strong>{t('rewriteParamDefaults')}</strong>
+              <strong>{t('rewriteParamDefaults')}<InfoTip text={t('rewriteParamDefaultsHint')} /></strong>
               <button type="button" className="button text-button" onClick={addDefault}>
                 <Plus size={12} />
                 {t('rewriteAddRow')}
               </button>
             </div>
-            <p className="rewrite-hint">{t('rewriteParamDefaultsHint')}</p>
             <div className="rewrite-rows">
               {value.paramDefaults.map((rule, index) => (
                 <div className="rewrite-row" key={index}>
@@ -243,13 +239,12 @@ export function RewriteEditor({
 
           <div className="rewrite-block">
             <div className="rewrite-block-head">
-              <strong>{t('rewritePromptReplace')}</strong>
+              <strong>{t('rewritePromptReplace')}<InfoTip text={`${t('rewritePromptReplaceHint')} ${t('rewriteRegexCompat')}`} /></strong>
               <button type="button" className="button text-button" onClick={addPrompt}>
                 <Plus size={12} />
                 {t('rewriteAddRow')}
               </button>
             </div>
-            <p className="rewrite-hint">{t('rewritePromptReplaceHint')}</p>
             <p className="rewrite-warning">{t('rewritePromptSystemOnly')}</p>
             <div className="rewrite-rows">
               {value.promptReplace.map((rule, index) => (
@@ -299,7 +294,6 @@ export function RewriteEditor({
                 </div>
               ))}
             </div>
-            <small className="rewrite-hint">{t('rewriteRegexCompat')}</small>
           </div>
 
           {!!issues.length && (

@@ -13,6 +13,7 @@ import { useWorkspace, useTranslation, useLocale, type Provider, type RequestRec
 import { gatewayUrl } from '../gateway'
 import { CopyButton } from '../components/Provider'
 import {
+  InfoTip,
   MetricCard,
   ProviderCell,
   SectionHeading,
@@ -231,8 +232,7 @@ export function OverviewView({
       <section className="route-chain-panel glass-panel">
         <div className="panel-heading">
           <div>
-            <h2>{t('routeChain')}</h2>
-            <p>{t('routePreviewHint')}</p>
+            <h2>{t('routeChain')}<InfoTip text={t('routePreviewHint')} /></h2>
           </div>
           <div className="route-chain-actions">
             {selectedRoute && (

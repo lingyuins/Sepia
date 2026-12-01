@@ -11,10 +11,11 @@ import {
   X,
 } from 'lucide-react'
 import { useTranslation, type RouteRule } from '../workspace'
-import { StatusText, Toggle } from './UI'
+import { InfoTip, StatusText, Toggle } from './UI'
 import { routeDisplayCandidates } from '../route-display'
 import {
   ROUTE_STRATEGY_IDS,
+  strategyDescriptionKey,
   strategyLabelKey,
   strategyUsesWeights,
   clampWeight,
@@ -120,7 +121,7 @@ export function RouteCards({
                       <button
                         key={id}
                         type="button"
-                        title={label}
+                        title={t(strategyDescriptionKey(id))}
                         className={route.strategy === id ? 'selected' : ''}
                         onClick={() => {
                           if (route.strategy !== id) onPersist(route, { strategy: id })
@@ -131,6 +132,9 @@ export function RouteCards({
                     )
                   })}
                 </div>
+                {strategyUsesWeights(route.strategy) && (
+                  <p className="route-card-hint-row"><InfoTip size={12} text={t('strategyWeightHint')} /></p>
+                )}
                 <ol className="route-card-candidates">
                   {candidates.map((candidate, index) => (
                     <li

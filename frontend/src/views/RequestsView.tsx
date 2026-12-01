@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  AlertCircle,
   ArrowDownRight,
   Bot,
   ChevronLeft,
@@ -11,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { downloadFile, useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { ProviderCell, SectionHeading, StatusText } from '../components/UI'
+import { InfoTip, ProviderCell, SectionHeading, StatusText } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api } from '../api'
 import { formatRequestTime } from '../analytics'
@@ -234,9 +233,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       <div className="request-summary tabular">
         <span>
           {t('localHistory')}
-          <span className="request-window-info" title={t('requestWindowNote')}>
-            <AlertCircle size={13} aria-label={t('requestWindowNote')} />
-          </span>
+          <InfoTip text={t('requestWindowNote')} />
         </span>
         <span>
           {requests.length.toLocaleString(locale)} {t('records')} · {t('metadataShort')}

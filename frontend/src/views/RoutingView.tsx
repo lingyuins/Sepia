@@ -26,7 +26,7 @@ import {
   type RouteRule,
 } from '../workspace'
 import { api, routeInput } from '../api'
-import { DialogActions, Field, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
+import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { RouteChain } from '../components/RouteChain'
 import { latestSuccessfulRouteRequest, routeDisplayCandidates } from '../route-display'
@@ -239,7 +239,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               placeholder={t('routeNamePlaceholder')}
             />
             <div className="route-group-field">
-              <span>{t('routingStrategy')}</span>
+              <span>{t('routingStrategy')}<InfoTip text={`${t(strategyDescriptionKey(strategy))} ${t('strategyFailoverNote')}`} /></span>
               <Dropdown
                 variant="compact"
                 label={t('routingStrategy')}
@@ -247,6 +247,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                 options={ROUTE_STRATEGY_IDS.map((id) => ({
                   value: id,
                   label: t(strategyLabelKey(id)),
+                  title: t(strategyDescriptionKey(id)),
                 }))}
                 onChange={(value) => setStrategy(normalizeRouteStrategy(value))}
               />
@@ -259,10 +260,10 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               onChange={setSlug}
               required
               placeholder="auto-route"
-              hint={`${t('agentModelId')}: ${slug || 'route'}`}
+              hint={t('agentModelId')}
             />
             <div className="route-group-field">
-              <span>{t('modelList')}</span>
+              <span>{t('modelList')}<InfoTip text={t('modelListHint')} /></span>
               <Dropdown
                 variant="compact"
                 label={t('modelList')}
@@ -277,13 +278,9 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
           </div>
         </div>
 
-        <p className="route-section-hint">
-          {t(strategyDescriptionKey(strategy))} {t('strategyFailoverNote')} {t('modelListHint')}
-        </p>
-
         <div className="route-group-patterns">
           <div className="route-group-label-row">
-            <span className="route-group-label">{t('matchPatterns')}</span>
+            <span className="route-group-label">{t('matchPatterns')}<InfoTip text={t('patternHint')} /></span>
             <button type="button" className="button secondary compact" onClick={() => setModelGroupsOpen(true)}>
               <Layers size={13} />
               {t('modelGroupManage')}
@@ -326,13 +323,12 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               ))}
             </div>
           )}
-          <p className="route-section-hint">{t('patternHint')}</p>
         </div>
       </section>
 
       <section className="route-editor-section route-candidate-section">
         <div className="route-editor-section-title">
-          <h3>{t('candidateModels')}</h3>
+          <h3>{t('candidateModels')}<InfoTip text={t('candidateOrderHint')} /></h3>
           <span className="tabular">{candidates.length}</span>
         </div>
         <div className="route-candidate-workspace">
@@ -481,7 +477,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                   </div>
                   {strategyUsesWeights(strategy) && (
                     <label className="candidate-weight">
-                      <span>{t('candidateWeight')}</span>
+                      <span>{t('candidateWeight')}<InfoTip size={12} text={t('strategyWeightHint')} /></span>
                       <input
                         type="number"
                         min={1}
@@ -539,10 +535,6 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
             </div>
             {!candidates.length && (
               <div className="candidate-selection-empty">{t('routeNeedsModel')}</div>
-            )}
-            <p className="route-section-hint">{t('candidateOrderHint')}</p>
-            {strategyUsesWeights(strategy) && !!candidates.length && (
-              <p className="route-section-hint">{t('strategyWeightHint')}</p>
             )}
           </div>
         </div>
@@ -776,7 +768,7 @@ export function RoutingView() {
             <div className="route-detail-head">
               <div>
                 <div className="route-detail-title">
-                  <h2>{selectedRoute.name || selectedRoute.slug}</h2>
+                  <h2>{selectedRoute.name || selectedRoute.slug}<InfoTip text={t('routePreviewHint')} /></h2>
                   <StatusText tone={selectedRoute.active ? 'positive' : 'neutral'}>
                     {selectedRoute.active ? t('routeActive') : t('routePaused')}
                   </StatusText>
@@ -804,7 +796,6 @@ export function RoutingView() {
               route={selectedRoute}
               latestRequest={latestSuccessfulRouteRequest(selectedRoute, requests)}
             />
-            <p className="route-preview-hint">{t('routePreviewHint')}</p>
 
             <div className="route-detail-foot">
               <span className="tabular">
@@ -870,6 +861,7 @@ export function RoutingView() {
         onClose={close}
         title={editing ? t('refineRoute') : t('createSmarterRoute')}
         description={t('routeDialogSubtitle')}
+        descriptionTip
         size="route-dialog"
       >
         <RouteForm key={editing?.id || 'new'} route={editing} onClose={close} />
@@ -904,7 +896,8 @@ export function RoutingView() {
         open={!!testing}
         onClose={closeTest}
         title={t('routeTestTitle')}
-        description={t('routeTestSubtitle')}
+        description={t('routeTestNote')}
+        descriptionTip
       >
         <div className="route-test-result">
           <div>
@@ -945,7 +938,6 @@ export function RoutingView() {
               </small>
             </div>
           ))}
-          <p className="route-section-hint">{t('routeTestNote')}</p>
           {testing && (
             <div className="route-test-actions">
               <button

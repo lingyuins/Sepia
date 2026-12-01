@@ -3,7 +3,7 @@ import { Check, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { ALL_ROUTES_GROUP_ID, scopedModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
-import { DialogActions, Field, Modal } from './UI'
+import { DialogActions, Field, InfoTip, Modal } from './UI'
 
 type EditorState = { id: number | null; name: string; description: string; members: string[] }
 
@@ -55,14 +55,14 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
 
   if (editor) {
     return (
-      <Modal open={open} onClose={() => setEditor(null)} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupsHint')} size="key-policy-dialog">
+      <Modal open={open} onClose={() => setEditor(null)} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupsHint')} descriptionTip size="key-policy-dialog">
         <form className="model-group-editor" onSubmit={save}>
           <div className="key-policy-grid">
             <Field label={t('modelGroupName')} value={editor.name} onChange={(value) => setEditor((current) => current && ({ ...current, name: value }))} required />
             <Field label={t('modelGroupDescription')} value={editor.description} onChange={(value) => setEditor((current) => current && ({ ...current, description: value }))} />
           </div>
           <fieldset className="key-policy-field">
-            <legend>{t('modelGroupMembers')}</legend>
+            <legend>{t('modelGroupMembers')}<InfoTip text={t('modelGroupMembersHint')} /></legend>
             <div className="key-selection-actions">
               <button type="button" onClick={() => setEditor((current) => current && ({ ...current, members: options.map((option) => option.value) }))}>{t('selectAll')}</button>
               <button type="button" onClick={() => setEditor((current) => current && ({ ...current, members: [] }))}>{t('clear')}</button>
@@ -77,7 +77,6 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
                 </label>
               ))}
             </div>
-            <small>{t('modelGroupMembersHint')}</small>
           </fieldset>
           {error && <p className="key-policy-error" role="alert">{error}</p>}
           <DialogActions onClose={() => setEditor(null)} label={t('saveChanges')} disabled={busy} />
@@ -87,7 +86,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
   }
 
   return (
-    <Modal open={open} onClose={onClose} title={t('modelGroups')} description={t('modelGroupsHint')} size="key-policy-dialog">
+    <Modal open={open} onClose={onClose} title={t('modelGroups')} description={t('modelGroupsHint')} descriptionTip size="key-policy-dialog">
       <div className="model-group-editor">
         <div className="key-selection-actions">
           <button type="button" className="button secondary" onClick={startCreate}><Plus size={14} />{t('modelGroupAdd')}</button>
@@ -95,8 +94,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
         <div className="model-group-list">
           <div className="model-group-row">
             <div>
-              <strong>{t('allRoutesGroupName')}</strong>
-              <p>{t('allRoutesGroupHint')}</p>
+              <strong>{t('allRoutesGroupName')}<InfoTip text={t('allRoutesGroupHint')} /></strong>
               <small>{t('modelsCount', { count: modelGroups.find((group) => group.id === ALL_ROUTES_GROUP_ID)?.members.length ?? 0 })}</small>
             </div>
           </div>
