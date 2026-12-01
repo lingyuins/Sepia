@@ -122,12 +122,11 @@ export function Modal({
           >
             <X size={18} />
           </button>
-          {description && (descriptionTip
-            ? <h2 className="dialog-title-tip">{title}<InfoTip text={description} /></h2>
-            : <>
-                <Dialog.Title>{title}</Dialog.Title>
-                <Dialog.Description>{description}</Dialog.Description>
-              </>)}
+          <Dialog.Title className={description && descriptionTip ? 'dialog-title-tip' : undefined}>
+            {title}
+            {description && descriptionTip && <InfoTip text={description} />}
+          </Dialog.Title>
+          {description && !descriptionTip && <Dialog.Description>{description}</Dialog.Description>}
           {children}
         </Dialog.Panel>
       </div>
