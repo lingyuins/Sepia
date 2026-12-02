@@ -43,7 +43,7 @@ import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
 import { PasskeySection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
-import { ProxyPoolSection } from './ProxyPoolSection'
+import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
 
 type SettingsTab =
   | 'General'
@@ -937,6 +937,7 @@ export default function SettingsView() {
               <section className="settings-card glass-panel">
                 <h3>{t('tunnelTitle')}</h3>
                 <p className="setting-note">{t('tunnelDescription')}</p>
+                <TunnelStatusCard />
                 <fieldset className="settings-readonly-group" disabled={!isAdmin}>
                   <Field
                     label={t('singBoxPath')}

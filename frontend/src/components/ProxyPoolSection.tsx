@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
 import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
-import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
+import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import {
@@ -24,6 +24,7 @@ import {
   proxySubscriptionInput,
   proxySchemes,
   validateProxyEntryDraft,
+  validateProxyImportBody,
   validateProxyPoolDraft,
   validateProxySubscriptionDraft,
   type ProxyEntry,
@@ -126,6 +127,30 @@ function SubscriptionForm({ poolId, subscription, onClose, onSaved }: { poolId: 
   </form>
 }
 
+function ImportForm({ poolId, onClose, onSaved }: { poolId: number; onClose: () => void; onSaved: () => Promise<void> }) {
+  const { notify } = useWorkspace()
+  const t = useTranslation()
+  const [body, setBody] = useState('')
+  const [busy, setBusy] = useState(false)
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const invalid = validateProxyImportBody(body)
+    if (invalid) { notify(t(invalid.key as TranslationKey)); return }
+    setBusy(true)
+    try {
+      const result = await api<{ imported: number; skipped: number }>(`/api/v1/proxy-pools/${poolId}/entries/import`, { method: 'POST', body: JSON.stringify({ body }) })
+      await onSaved()
+      notify(t('proxyImportResult', { imported: result.imported, skipped: result.skipped }))
+      onClose()
+    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy(false) }
+  }
+  return <form className="ai-service-form" onSubmit={save}>
+    <label className="form-field"><span className="field-label">{t('proxyImportBody')}<InfoTip size={12} text={t('proxyImportHint')} /></span><textarea className="field proxy-import-body" rows={6} value={body} onChange={(event) => setBody(event.target.value)} placeholder={t('proxyImportPlaceholder')} spellCheck={false} /></label>
+    <DialogActions onClose={onClose} label={t('proxyImportSubmit')} disabled={busy} />
+  </form>
+}
+
 export function ProxyPoolSection() {
   const { notify } = useWorkspace()
   const t = useTranslation()
@@ -138,16 +163,12 @@ export function ProxyPoolSection() {
   const [poolFormOpen, setPoolFormOpen] = useState(false)
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
   const [subscriptionForm, setSubscriptionForm] = useState<{ poolId: number; subscription: ProxySubscription | null } | null>(null)
+  const [importForm, setImportForm] = useState<number | null>(null)
   const [refreshingSub, setRefreshingSub] = useState<number | null>(null)
-  const [tunnel, setTunnel] = useState<ApiTunnelStatus | null>(null)
   const load = async () => {
     try {
-      const [list, tunnelStatus] = await Promise.all([
-        api<ApiProxyPool[]>('/api/v1/proxy-pools'),
-        api<ApiTunnelStatus>('/api/v1/proxy-pools/tunnel'),
-      ])
+      const list = await api<ApiProxyPool[]>('/api/v1/proxy-pools')
       setPools(list.map(mapProxyPool))
-      setTunnel(tunnelStatus)
     }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -211,10 +232,7 @@ export function ProxyPoolSection() {
   const now = Date.now()
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('proxyPoolServices')}</h3><p>{t('proxyPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setPoolEditing(null); setPoolFormOpen(true) }}><Plus size={14} />{t('proxyPoolAdd')}</button></div>
-    {tunnel && tunnel.entries > 0 && <div className="proxy-tunnel-status">
-      <span>{t(tunnel.state === 'running' ? 'tunnelStatusRunning' : tunnel.state === 'downloading' ? 'tunnelStatusDownloading' : tunnel.state === 'error' ? 'tunnelStatusError' : 'tunnelStatusIdle')} · {t('tunnelReadySummary', { ready: tunnel.ready, entries: tunnel.entries })}</span>
-      {tunnel.error && <span className="proxy-entry-error">{tunnel.error}</span>}
-    </div>}
+    {/* sing-box status lives in the Settings → Proxy tunnel card (TunnelStatusCard). */}
     {pools.map((pool) => <div className="proxy-pool-card" key={pool.id}>
       <div className="api-key-row">
         <button type="button" className="icon-button proxy-pool-expand" onClick={() => toggleExpand(pool.id)} aria-label={t('proxyPoolEntries')} aria-expanded={expanded.has(pool.id)}>{expanded.has(pool.id) ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</button>
@@ -237,7 +255,7 @@ export function ProxyPoolSection() {
           </div>)}
           {(subscriptions[pool.id] || []).length === 0 && <div className="empty-state">{t('proxySubscriptionEmpty')}</div>}
         </div>
-        <div className="proxy-pool-entries-head"><button type="button" className="button text-button" onClick={() => setEntryForm({ poolId: pool.id, entry: null })}><Plus size={12} />{t('proxyEntryAdd')}</button><button type="button" className="button text-button" onClick={() => void loadEntries(pool.id)}><RefreshCw size={12} />{t('proxyHealthRefresh')}</button></div>
+        <div className="proxy-pool-entries-head"><button type="button" className="button text-button" onClick={() => setEntryForm({ poolId: pool.id, entry: null })}><Plus size={12} />{t('proxyEntryAdd')}</button><button type="button" className="button text-button" onClick={() => setImportForm(pool.id)}><ClipboardPaste size={12} />{t('proxyImportTitle')}</button><button type="button" className="button text-button" onClick={() => void loadEntries(pool.id)}><RefreshCw size={12} />{t('proxyHealthRefresh')}</button></div>
         {(entries[pool.id] || []).map((entry) => {
           const entryHealth = health[pool.id]?.[String(entry.id)]
           const cooling = proxyCoolingDown(entryHealth, now)
@@ -261,5 +279,36 @@ export function ProxyPoolSection() {
     <Modal open={subscriptionForm !== null} onClose={() => setSubscriptionForm(null)} title={t(subscriptionForm?.subscription ? 'proxySubscriptionEdit' : 'proxySubscriptionAdd')} description={t('proxySubscriptionHint')}>
       {subscriptionForm && <SubscriptionForm key={`${subscriptionForm.poolId}-${subscriptionForm.subscription?.id || 'new'}`} poolId={subscriptionForm.poolId} subscription={subscriptionForm.subscription} onClose={() => setSubscriptionForm(null)} onSaved={async () => { await loadEntries(subscriptionForm.poolId); await load() }} />}
     </Modal>
+    <Modal open={importForm !== null} onClose={() => setImportForm(null)} title={t('proxyImportTitle')} description={t('proxyImportHint')}>
+      {importForm !== null && <ImportForm key={importForm} poolId={importForm} onClose={() => setImportForm(null)} onSaved={async () => { await loadEntries(importForm); await load() }} />}
+    </Modal>
   </section>
+}
+
+// Always-visible sing-box sidecar status: state, version, binary path and inlet
+// readiness, polled every 5 s to match the supervisor's reconcile cadence.
+export function TunnelStatusCard() {
+  const t = useTranslation()
+  const [tunnel, setTunnel] = useState<ApiTunnelStatus | null>(null)
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const status = await api<ApiTunnelStatus>('/api/v1/proxy-pools/tunnel')
+        if (active) setTunnel(status)
+      } catch { /* transient poll failure keeps the last known state */ }
+    }
+    void load()
+    const timer = window.setInterval(() => void load(), 5000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [])
+  return <div className="proxy-tunnel-status">
+    {tunnel ? <>
+      <span><StatusText tone={tunnel.state === 'running' ? 'positive' : tunnel.state === 'error' ? 'danger' : tunnel.state === 'downloading' ? 'warning' : 'neutral'}>{t(tunnel.state === 'running' ? 'tunnelStatusRunning' : tunnel.state === 'downloading' ? 'tunnelStatusDownloading' : tunnel.state === 'error' ? 'tunnelStatusError' : 'tunnelStatusIdle')}</StatusText>{tunnel.entries > 0 && <> · {t('tunnelReadySummary', { ready: tunnel.ready, entries: tunnel.entries })}</>}</span>
+      {tunnel.version && <span className="proxy-tunnel-detail">{t('tunnelVersion')}: <code>{tunnel.version}</code></span>}
+      {tunnel.binary_path && <span className="proxy-tunnel-detail">{t('tunnelBinaryPath')}: <code>{tunnel.binary_path}</code></span>}
+      {tunnel.error && <span className="proxy-entry-error">{tunnel.error}</span>}
+    </> : <span>{t('loading')}</span>}
+    <InfoTip size={12} text={t('tunnelStatusHint')} />
+  </div>
 }

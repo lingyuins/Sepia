@@ -552,13 +552,15 @@ impl Store {
             .collect())
     }
 
-    /// Insert one tunnel entry parsed from a subscription feed. The outbound
-    /// spec is encrypted exactly like credentials; the inlet port is assigned
-    /// after insertion so it never collides with another entry's.
+    /// Insert one tunnel node parsed from a feed or a pasted share link. The
+    /// outbound spec is encrypted exactly like credentials; the inlet port is
+    /// assigned after insertion so it never collides with another entry's.
+    /// `subscription_id` is `None` for manually imported (static) nodes, which
+    /// subscription deletion must never remove.
     pub async fn add_tunnel_entry(
         &self,
         pool_id: i64,
-        subscription_id: i64,
+        subscription_id: Option<i64>,
         node: &crate::proxy_feed::FeedNode,
         keys: &crate::KeyStore,
     ) -> Result<ProxyEntry, String> {
@@ -577,7 +579,7 @@ impl Store {
         let id = sqlx::query(
             "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
              tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
-             VALUES (?, ?, ?, ?, '', ?, ?, 'subscription', ?, ?)",
+             VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
         )
         .bind(pool_id)
         .bind(&node.scheme)
@@ -585,6 +587,11 @@ impl Store {
         .bind(node.port)
         .bind(nonce)
         .bind(ciphertext)
+        .bind(if subscription_id.is_some() {
+            "subscription"
+        } else {
+            "static"
+        })
         .bind(subscription_id)
         .bind(position)
         .execute(&self.pool)
@@ -593,6 +600,58 @@ impl Store {
         .last_insert_rowid();
         self.ensure_tunnel_port(id).await?;
         self.proxy_entry(pool_id, id).await
+    }
+
+    /// Import pasted share links (vmess/vless/trojan/ss and plain proxy URIs)
+    /// into a pool as static entries. The body is parsed exactly like a
+    /// subscription feed; nodes already present in the pool (same merge
+    /// identity) are skipped, so re-pasting the same links is idempotent.
+    pub async fn import_proxy_nodes(
+        &self,
+        pool_id: i64,
+        body: &str,
+        keys: &crate::KeyStore,
+    ) -> Result<(usize, usize), String> {
+        self.ensure_pool(pool_id).await?;
+        let feed = crate::proxy_feed::parse_feed("auto", body)?;
+        let existing = self.proxy_entries(pool_id).await?;
+        let mut identities: std::collections::HashSet<(String, String, i64, String)> = existing
+            .iter()
+            .map(|entry| {
+                let account = match entry.tunnel_spec(keys) {
+                    Ok(Some(spec)) => fingerprint(&spec.to_string()),
+                    _ => entry.username.clone(),
+                };
+                (
+                    entry.scheme.clone(),
+                    entry.host.clone(),
+                    entry.port,
+                    account,
+                )
+            })
+            .collect();
+        let mut imported = 0usize;
+        for node in &feed.nodes {
+            if !identities.insert(node.identity()) {
+                continue;
+            }
+            if node.tunnel.is_some() {
+                self.add_tunnel_entry(pool_id, None, node, keys).await?;
+            } else {
+                self.add_proxy_entry(
+                    pool_id,
+                    &node.scheme,
+                    &node.host,
+                    node.port,
+                    &node.username,
+                    Some(node.password.as_str()).filter(|value| !value.is_empty()),
+                    keys,
+                )
+                .await?;
+            }
+            imported += 1;
+        }
+        Ok((imported, feed.skipped))
     }
 
     async fn ensure_pool(&self, pool_id: i64) -> Result<(), String> {
@@ -1050,7 +1109,7 @@ impl Store {
                     .await
                     .map_err(|e| e.to_string())?;
                 } else {
-                    self.add_tunnel_entry(subscription.pool_id, subscription.id, node, keys)
+                    self.add_tunnel_entry(subscription.pool_id, Some(subscription.id), node, keys)
                         .await?;
                 }
                 continue;
@@ -1318,6 +1377,12 @@ pub struct EntryInput {
     pub secret: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportInput {
+    /// Pasted share links / subscription body, parsed like a feed (`auto`).
+    pub body: String,
 }
 
 #[derive(Debug, Deserialize)]

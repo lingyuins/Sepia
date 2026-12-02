@@ -17,6 +17,7 @@ import {
   proxySubscriptionDraftFrom,
   proxySubscriptionInput,
   validateProxyEntryDraft,
+  validateProxyImportBody,
   validateProxyPoolDraft,
   validateProxySubscriptionDraft,
 } from './proxy-pool.ts'
@@ -126,4 +127,11 @@ test('subscription mapper round-trips the masked wire shape and never pre-fills 
   const entry = mapProxyEntry({ id: 9, pool_id: 1, scheme: 'socks5', host: '127.0.0.1', port: 1080, username: '', has_secret: false, enabled: true, source: 'subscription', subscription_id: 4, position: 0 })
   assert.equal(entry.subscriptionId, 4)
   assert.equal(mapProxyEntry({ id: 10, pool_id: 1, scheme: 'http', host: 'h', port: 80, username: '', has_secret: false, enabled: true, source: 'static', subscription_id: null, position: 1 }).subscriptionId, null)
+})
+
+test('import body validation only requires non-empty pasted links', () => {
+  assert.equal(validateProxyImportBody('   ').key, 'proxyImportBodyRequired')
+  assert.equal(validateProxyImportBody('').key, 'proxyImportBodyRequired')
+  assert.equal(validateProxyImportBody('vmess://eyJhZGQiOiJ4In0='), null)
+  assert.equal(validateProxyImportBody('trojan://pass@edge.example:8443\nhttp://127.0.0.1:8080'), null)
 })

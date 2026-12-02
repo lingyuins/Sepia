@@ -43,6 +43,8 @@ struct SupervisorState {
     running_fingerprint: String,
     /// Inlets confirmed listening (TCP connect probe).
     ready: HashSet<i64>,
+    /// Binary path whose `sing-box version` output is cached in `status.version`.
+    version_path: String,
     downloading: bool,
 }
 
@@ -169,9 +171,20 @@ impl TunnelSupervisor {
                 return;
             }
         };
-        {
+        let cached_version = {
             let mut inner = self.inner.lock().unwrap();
             inner.status.binary_path = binary.display().to_string();
+            if inner.version_path == inner.status.binary_path {
+                Some(inner.status.version.clone())
+            } else {
+                None
+            }
+        };
+        if cached_version.is_none() {
+            let version = binary_version(&binary).await;
+            let mut inner = self.inner.lock().unwrap();
+            inner.status.version = version;
+            inner.version_path = inner.status.binary_path.clone();
         }
         let needs_restart = {
             let inner = self.inner.lock().unwrap();
@@ -394,6 +407,35 @@ fn spawn(binary: &Path, config_path: &Path) -> Result<Child, String> {
     command
         .spawn()
         .map_err(|e| format!("sing-box spawn failed: {e}"))
+}
+
+/// Best-effort `sing-box version` probe for the status panel: the first
+/// output line, capped. A failure leaves the version blank rather than
+/// blocking the reconcile.
+async fn binary_version(binary: &Path) -> String {
+    let mut command = Command::new(binary);
+    command.arg("version");
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: never flash a console window on Windows.
+        command.creation_flags(0x0800_0000);
+    }
+    let Ok(output) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await
+    else {
+        return String::new();
+    };
+    let Ok(output) = output else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
 }
 
 async fn probe_port(port: i64) -> bool {
@@ -848,7 +890,7 @@ mod tests {
                 })),
             };
             store
-                .add_tunnel_entry(pool.id, 0, &node, &keys)
+                .add_tunnel_entry(pool.id, Some(0), &node, &keys)
                 .await
                 .unwrap();
         }
@@ -963,7 +1005,7 @@ mod tests {
             })),
         };
         store
-            .add_tunnel_entry(pool.id, 0, &node, &keys)
+            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
             .await
             .unwrap();
         let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);

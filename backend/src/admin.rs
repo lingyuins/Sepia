@@ -2318,6 +2318,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(proxy_entries).post(add_proxy_entry),
         )
         .route(
+            "/proxy-pools/{id}/entries/import",
+            post(import_proxy_entries),
+        )
+        .route(
             "/proxy-pools/{id}/entries/{entry_id}",
             axum::routing::put(update_proxy_entry).delete(delete_proxy_entry),
         )
@@ -2450,6 +2454,24 @@ async fn add_proxy_entry(
         .await
     {
         Ok(entry) => Json(json!(entry)).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Paste-import share links into a pool as static entries. Reuses the feed
+/// parser; the response reports imported/skipped counts like a refresh.
+async fn import_proxy_entries(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<crate::proxy::ImportInput>,
+) -> Response {
+    match state
+        .store
+        .import_proxy_nodes(id, &input.body, &state.keys)
+        .await
+    {
+        Ok((imported, skipped)) => {
+            Json(json!({"imported": imported, "skipped": skipped})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

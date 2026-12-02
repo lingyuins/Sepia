@@ -1049,3 +1049,146 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         .unwrap();
     assert!(entries.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn paste_import_creates_static_nodes_and_is_idempotent() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("import.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+
+    // A valid vmess share link (v2rayN base64 JSON), a trojan link, a plain
+    // http proxy URI, and an unsupported scheme that must be skipped.
+    let vmess_json = json!({"add":"node.example","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":0,"scy":"auto","net":"tcp","tls":""});
+    use base64::Engine;
+    let vmess = format!(
+        "vmess://{}",
+        base64::engine::general_purpose::STANDARD.encode(vmess_json.to_string())
+    );
+    let body = format!(
+        "{vmess}\ntrojan://pass@edge.example:8443\nhttp://u:p@127.0.0.1:8080\nftp://nope/x\n"
+    );
+    let (imported, skipped) = store
+        .import_proxy_nodes(pool.id, &body, &keys)
+        .await
+        .unwrap();
+    assert_eq!(imported, 3);
+    assert_eq!(skipped, 1);
+
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    let tunnel = entries
+        .iter()
+        .find(|entry| entry.scheme == "vmess")
+        .unwrap();
+    assert!(tunnel.is_tunnel);
+    assert_eq!(tunnel.source, "static");
+    assert_eq!(tunnel.subscription_id, None);
+    assert!(tunnel.local_port.is_some(), "inlet port assigned at import");
+    let spec = tunnel.tunnel_spec(&keys).unwrap().unwrap();
+    assert_eq!(spec["type"], "vmess");
+    assert_eq!(spec["server"], "node.example");
+    let plain = entries.iter().find(|entry| entry.scheme == "http").unwrap();
+    assert!(!plain.is_tunnel);
+    assert!(plain.has_secret);
+
+    // Re-pasting the same links is idempotent: same identity, nothing new.
+    let (imported_again, _) = store
+        .import_proxy_nodes(pool.id, &body, &keys)
+        .await
+        .unwrap();
+    assert_eq!(imported_again, 0);
+    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 3);
+
+    // Empty body is rejected; unknown pool is rejected.
+    assert!(
+        store
+            .import_proxy_nodes(pool.id, "   ", &keys)
+            .await
+            .is_err()
+    );
+    assert!(store.import_proxy_nodes(9999, &body, &keys).await.is_err());
+}
+
+#[tokio::test]
+async fn paste_import_admin_api_round_trips_and_requires_admin() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("import-api.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let pool: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"airport"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_id = pool["id"].as_i64().unwrap();
+
+    let body = "trojan://pass@edge.example:8443\nhttp://127.0.0.1:8080\n";
+    let anonymous = reqwest::Client::new()
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/entries/import"
+        ))
+        .json(&json!({"body":body}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let imported: Value = client
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/entries/import"
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"body":body}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported["imported"], json!(2));
+    assert_eq!(imported["skipped"], json!(0));
+
+    let entries: Value = client
+        .get(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let array = entries.as_array().unwrap();
+    assert_eq!(array.len(), 2);
+    let tunnel = array
+        .iter()
+        .find(|entry| entry["scheme"] == "trojan")
+        .unwrap();
+    assert_eq!(tunnel["is_tunnel"], json!(true));
+    assert_eq!(tunnel["source"], "static");
+    assert!(tunnel["local_port"].as_i64().unwrap() >= 19000);
+    assert!(tunnel.get("tunnel_nonce").is_none(), "spec never exposed");
+
+    // Empty body is a 400.
+    let empty = client
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/entries/import"
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"body":"  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 400);
+}

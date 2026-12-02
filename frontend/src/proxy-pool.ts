@@ -75,6 +75,13 @@ export const emptyProxyPoolDraft: ProxyPoolDraft = { name: '', failThreshold: '3
 export const emptyProxyEntryDraft: ProxyEntryDraft = { scheme: 'http', host: '', port: '', username: '', secret: '', enabled: true }
 export const emptyProxySubscriptionDraft: ProxySubscriptionDraft = { url: '', format: 'auto', refreshSeconds: '3600', enabled: true }
 
+// Pasted share links are parsed server-side exactly like a subscription feed;
+// the only client-side rule is a non-empty body.
+export function validateProxyImportBody(body: string): ProxyDraftError | null {
+  if (!body.trim()) return { key: 'proxyImportBodyRequired' }
+  return null
+}
+
 export type ProxyDraftError = { key: string; params?: Record<string, string> }
 
 // Mirrors backend proxy::validate_pool_policy: name required, fail_threshold
