@@ -613,3 +613,185 @@ async fn inference_routes_through_the_bound_proxy_pool() {
     assert_eq!(entry_health.consecutive_failures, 0);
     assert!(entry_health.last_latency_ms.is_some());
 }
+
+#[tokio::test]
+async fn concurrent_failures_increment_atomically_to_eject() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("race.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    // Threshold 4: a SELECT-then-UPSERT race would let concurrent failures read
+    // the same streak and overwrite it, so the count could stall below 4 forever.
+    let pool = store.create_proxy_pool("edge", 4, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 8080, "", None, &keys)
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let store = store.clone();
+        let entry_id = entry.id;
+        tasks.push(tokio::spawn(async move {
+            store
+                .record_proxy_outcome(entry_id, false, 5, "connect error", 4, 60)
+                .await
+                .unwrap();
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 4,
+        "every concurrent failure must increment the streak exactly once"
+    );
+    assert!(
+        health[&entry.id].cooldown_until.is_some(),
+        "reaching the threshold ejects the entry"
+    );
+}
+
+#[tokio::test]
+async fn slow_upstream_timeout_never_ejects_a_healthy_proxy() {
+    // The forward proxy accepts the absolute-form request and then hangs: the
+    // proxy forwarded fine, the upstream is just slow. The first-byte timeout
+    // must not count against proxy health.
+    let proxy_hits = Hits::default();
+    let handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            hits.0.lock().unwrap().push(request.uri().to_string());
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            axum::Json(json!({"never":"sent"})).into_response()
+        },
+    );
+    let proxy_addr = serve(
+        Router::new()
+            .fallback(handler)
+            .with_state(proxy_hits.clone()),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("timeout.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "edge".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://slow-target.test/v1".into(),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let plaintext = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let pool = store.create_proxy_pool("edge", 1, 60).await.unwrap();
+    store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let models = vec!["upstream-model".to_string()];
+    let rewrite = Default::default();
+    store
+        .update_provider(ProviderUpdate {
+            id: provider.id,
+            name: "edge",
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "http://slow-target.test/v1",
+            models: &models,
+            group: "official",
+            enabled: true,
+            plugin_id: None,
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &rewrite,
+        })
+        .await
+        .unwrap();
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    store
+        .set_setting("first_byte_timeout_seconds", &json!(1))
+        .await
+        .unwrap();
+    // One attempt only, so the single timeout is observed in isolation.
+    store.set_setting("max_attempts", &json!(1)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    {
+        let seen = proxy_hits.0.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the proxy must have forwarded the request");
+    }
+    // The proxy forwarded; a slow upstream must leave its health untouched.
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    let health = store.proxy_health(pool.id).await.unwrap();
+    // No row at all means no failure was recorded; a row with streak 0 and no
+    // cooldown would also be acceptable. Either way the proxy was never ejected.
+    match health.get(&entries[0].id) {
+        None => {}
+        Some(entry_health) => {
+            assert_eq!(
+                entry_health.consecutive_failures, 0,
+                "a first-byte timeout must never count against a healthy proxy"
+            );
+            assert!(entry_health.cooldown_until.is_none());
+        }
+    }
+}

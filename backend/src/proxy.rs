@@ -497,31 +497,29 @@ impl Store {
             .map_err(|e| e.to_string())?;
             return Ok(());
         }
-        let failures: i64 =
-            sqlx::query_scalar("SELECT consecutive_failures FROM proxy_health WHERE entry_id = ?")
-                .bind(entry_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?
-                .unwrap_or(0)
-                + 1;
-        let cooldown_until = if failures >= fail_threshold {
-            Some((Utc::now() + chrono::Duration::seconds(cooldown_seconds)).to_rfc3339())
-        } else {
-            None
-        };
+        // One atomic UPSERT: the streak increments in SQL so concurrent failures
+        // can never read the same count and overwrite each other (a lost increment
+        // would let the threshold never be reached). The cooldown decision uses
+        // the post-increment value in the same statement.
+        let cooldown_until =
+            (Utc::now() + chrono::Duration::seconds(cooldown_seconds)).to_rfc3339();
         sqlx::query(
             "INSERT INTO proxy_health (entry_id, consecutive_failures, cooldown_until, last_error, \
-             last_latency_ms, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now')) \
-             ON CONFLICT(entry_id) DO UPDATE SET consecutive_failures = excluded.consecutive_failures, \
-             cooldown_until = excluded.cooldown_until, last_error = excluded.last_error, \
-             last_latency_ms = excluded.last_latency_ms, updated_at = datetime('now')",
+             last_latency_ms, updated_at) \
+             VALUES (?, 1, CASE WHEN 1 >= ? THEN ? ELSE NULL END, ?, ?, datetime('now')) \
+             ON CONFLICT(entry_id) DO UPDATE SET \
+             consecutive_failures = proxy_health.consecutive_failures + 1, \
+             cooldown_until = CASE WHEN proxy_health.consecutive_failures + 1 >= ? THEN ? ELSE NULL END, \
+             last_error = excluded.last_error, last_latency_ms = excluded.last_latency_ms, \
+             updated_at = datetime('now')",
         )
         .bind(entry_id)
-        .bind(failures)
-        .bind(cooldown_until)
+        .bind(fail_threshold)
+        .bind(&cooldown_until)
         .bind(error)
         .bind(latency_ms)
+        .bind(fail_threshold)
+        .bind(&cooldown_until)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;

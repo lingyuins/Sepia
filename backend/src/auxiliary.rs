@@ -943,16 +943,21 @@ async fn forward(
                                 .await;
                         }
                         Err(error) => {
-                            state
-                                .proxies
-                                .record(
-                                    &state.store,
-                                    &selection,
-                                    false,
-                                    proxy_latency,
-                                    &error.to_string(),
-                                )
-                                .await;
+                            // Only a connection-level failure (proxy/upstream
+                            // unreachable) counts against the proxy; a timeout
+                            // means the proxy forwarded and the upstream was slow.
+                            if error.is_connect() {
+                                state
+                                    .proxies
+                                    .record(
+                                        &state.store,
+                                        &selection,
+                                        false,
+                                        proxy_latency,
+                                        &error.to_string(),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     let response =

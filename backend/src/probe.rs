@@ -18,6 +18,10 @@ pub struct ProbeOutcome {
     pub effective_model: String,
     /// Static rewrite headers applied to this probe, masked for display.
     pub headers: Vec<(String, String)>,
+    /// Whether this outcome reflects on the proxy entry: a success (or any
+    /// response that reached us) clears the streak, a connection-level failure
+    /// or 407 counts against it, and a timeout/decode error is neutral.
+    pub proxy_health: Option<bool>,
 }
 
 fn failure(started: Instant, endpoint: &'static str, error: String) -> ProbeOutcome {
@@ -29,6 +33,7 @@ fn failure(started: Instant, endpoint: &'static str, error: String) -> ProbeOutc
         reply: None,
         effective_model: String::new(),
         headers: Vec::new(),
+        proxy_health: None,
     }
 }
 
@@ -104,16 +109,18 @@ pub async fn probe_model_for(
             &rewrite,
         )
         .await;
-        state
-            .proxies
-            .record(
-                &state.store,
-                &selection,
-                outcome.ok,
-                outcome.latency_ms,
-                &outcome.error.clone().unwrap_or_default(),
-            )
-            .await;
+        if let Some(proxy_ok) = outcome.proxy_health {
+            state
+                .proxies
+                .record(
+                    &state.store,
+                    &selection,
+                    proxy_ok,
+                    outcome.latency_ms,
+                    &outcome.error.clone().unwrap_or_default(),
+                )
+                .await;
+        }
         outcome.headers = headers;
         return outcome;
     }
@@ -175,6 +182,7 @@ pub async fn probe_model_for(
                 reply: None,
                 effective_model: effective_model.clone(),
                 headers: headers.clone(),
+                proxy_health: Some(status.as_u16() != 407),
             });
             return last.unwrap();
         }
@@ -199,6 +207,7 @@ pub async fn probe_model_for(
                     reply: Some(decoded.text.chars().take(200).collect()),
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
+                    proxy_health: Some(true),
                 };
             }
             Err(message) => {
@@ -267,8 +276,10 @@ pub async fn probe_model(
         .await
         {
             Ok(response) => response,
-            Err(message) => {
-                last = Some(failure(started, endpoint, message));
+            Err(error) => {
+                let mut outcome = failure(started, endpoint, error.message);
+                outcome.proxy_health = error.proxy_fault.then_some(false);
+                last = Some(outcome);
                 continue;
             }
         };
@@ -290,6 +301,7 @@ pub async fn probe_model(
                 reply: None,
                 effective_model: effective_model.clone(),
                 headers: Vec::new(),
+                proxy_health: Some(status.as_u16() != 407),
             });
             // A missing endpoint may exist on the other leg of a universal
             // OpenAI provider; anything else is a real answer about this key.
@@ -319,6 +331,7 @@ pub async fn probe_model(
                     reply: Some(decoded.text.chars().take(200).collect()),
                     effective_model,
                     headers: Vec::new(),
+                    proxy_health: Some(true),
                 };
             }
             Err(message) => {

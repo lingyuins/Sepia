@@ -854,6 +854,7 @@ pub async fn relay(
                                 &out_headers,
                             )
                             .await
+                            .map_err(crate::relay::RelayError::upstream)
                         } else {
                             crate::relay::call_with_overrides(
                                 &selection.client,
@@ -874,9 +875,12 @@ pub async fn relay(
                             .await
                         };
                         // Attribute proxy health from the attempt outcome. A
-                        // transport failure or a 407 counts against the entry;
-                        // any response that reached us (even an upstream 5xx)
-                        // proves the proxy forwarded, so it clears the streak.
+                        // connection-level transport failure or a 407 counts
+                        // against the entry; any response that reached us (even
+                        // an upstream 5xx) proves the proxy forwarded, so it
+                        // clears the streak. A first-byte timeout means the proxy
+                        // already forwarded and the upstream was slow — it must
+                        // never damage a healthy proxy.
                         let proxy_latency = attempt_started.elapsed().as_millis() as i64;
                         match &upstream {
                             Ok(response) => {
@@ -893,16 +897,24 @@ pub async fn relay(
                                     )
                                     .await;
                             }
-                            Err(message) => {
-                                state
-                                    .proxies
-                                    .record(&state.store, &selection, false, proxy_latency, message)
-                                    .await;
+                            Err(error) => {
+                                if error.proxy_fault {
+                                    state
+                                        .proxies
+                                        .record(
+                                            &state.store,
+                                            &selection,
+                                            false,
+                                            proxy_latency,
+                                            &error.message,
+                                        )
+                                        .await;
+                                }
                             }
                         }
                         let response = match upstream {
                             Ok(response) => response,
-                            Err(message) => {
+                            Err(error) => {
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -922,7 +934,7 @@ pub async fn relay(
                                         provider_key_id: Some(key_id),
                                         model,
                                         status: "retry",
-                                        error: Some(&format!("{message} ({endpoint})")),
+                                        error: Some(&format!("{} ({endpoint})", error.message)),
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,

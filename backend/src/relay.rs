@@ -90,6 +90,38 @@ pub struct Overrides {
     pub body: Option<serde_json::Value>,
     pub headers: Vec<(String, String)>,
 }
+/// A relay leg failure with its proxy attribution. `proxy_fault` is true ONLY
+/// for connection-level transport errors (the proxy or upstream could not be
+/// reached); a first-byte timeout or an encode error means the proxy already
+/// forwarded the request, so it must never count against proxy health.
+#[derive(Debug)]
+pub struct RelayError {
+    pub message: String,
+    pub proxy_fault: bool,
+}
+impl std::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl RelayError {
+    pub fn upstream(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            proxy_fault: false,
+        }
+    }
+    pub fn transport(error: &reqwest::Error) -> Self {
+        Self {
+            message: if error.is_timeout() {
+                "upstream timed out".into()
+            } else {
+                "upstream unavailable".into()
+            },
+            proxy_fault: error.is_connect(),
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)] // One outbound leg: target, credentials, request, protocol, plugin overrides, budgets.
 pub async fn call_with_overrides(
     client: &reqwest::Client,
@@ -100,10 +132,10 @@ pub async fn call_with_overrides(
     protocol: Protocol,
     overrides: &Overrides,
     timeouts: Timeouts,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, RelayError> {
     let body = match &overrides.body {
         Some(value) => value.clone(),
-        None => encode_request(protocol, request, model)?,
+        None => encode_request(protocol, request, model).map_err(RelayError::upstream)?,
     };
     let mut outgoing = client
         .post(upstream_url(protocol, provider, model, request.stream))
@@ -121,20 +153,14 @@ pub async fn call_with_overrides(
             outgoing.send(),
         )
         .await
-        .map_err(|_| "upstream timed out".to_string())?
+        .map_err(|_| RelayError::upstream("upstream timed out"))?
     } else {
         outgoing
             .timeout(std::time::Duration::from_secs(timeouts.first_byte_seconds))
             .send()
             .await
     };
-    sent.map_err(|error| {
-        if error.is_timeout() {
-            "upstream timed out".into()
-        } else {
-            "upstream unavailable".into()
-        }
-    })
+    sent.map_err(|error| RelayError::transport(&error))
 }
 /// Bodies are stored verbatim up to a hard cap so one huge multimodal payload
 /// cannot bloat the log database; truncation is explicit, never silent.
