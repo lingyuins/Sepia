@@ -741,6 +741,13 @@ kbd { font-family: var(--font-mono); }
 .api-key-row code { color: var(--text-secondary); font-size: 12px; }
 .api-key-row.is-disabled .key-icon { color: var(--text-muted); background: var(--surface); }
 .api-key-row.is-disabled strong, .api-key-row.is-disabled code { color: var(--text-muted); }
+.proxy-pool-card { border-bottom: 1px solid var(--border); }
+.proxy-pool-card:last-of-type { border-bottom: none; }
+.proxy-pool-expand { flex-shrink: 0; }
+.proxy-pool-entries { padding: 4px 0 14px 45px; }
+.proxy-pool-entries-head { display: flex; gap: 14px; padding: 6px 0; }
+.proxy-entry-row { padding: 10px 0; }
+.proxy-entry-row > div > span.proxy-entry-error { color: var(--danger, #d9534f); }
 .passkey-add-row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
 .passkey-add-row .field { flex: 1; min-width: 0; }
 .passkey-add-row .button { flex-shrink: 0; white-space: nowrap; }

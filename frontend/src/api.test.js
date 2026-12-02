@@ -40,7 +40,7 @@ test('maps real backend records to existing UI shapes', () => {
 test('serializes editor data for the real management API', () => {
   const provider = mapProvider(remoteProvider)
   const route = mapRoute(remoteRoute, [provider])
-  assert.deepEqual(providerInput(provider, [{ value: 'secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'secret', secrets: ['secret'], key_models: [], group_id: 'official', enabled: true, mode: 'single', headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
+  assert.deepEqual(providerInput(provider, [{ value: 'secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'secret', secrets: ['secret'], key_models: [], group_id: 'official', enabled: true, mode: 'single', proxy_pool_id: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
   assert.deepEqual(routeInput(route, [provider]), { slug: 'chat', name: 'Chat route', description: 'Real description', patterns: ['chat-*'], is_default: true, list_members: true, enabled: true, candidates: [[7, 'local-model']], strategy: 'priority', weights: [1], max_attempts: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
   // Unspecified listing defaults to group-only so member models stay hidden.
   assert.equal(routeInput({ ...route, listMembers: undefined }, [provider]).list_members, false)
@@ -110,7 +110,7 @@ test('routes retain every candidate without primary/fallback copies', () => {
 
 test('uses the first entered secret for discovery and retains additional keys', () => {
   const provider = mapProvider(remoteProvider)
-  assert.deepEqual(providerInput(provider, [{ value: 'first-secret', models: ['claude-a'] }, { value: 'second-secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'first-secret', secrets: ['first-secret', 'second-secret'], key_models: [{ secret: 'first-secret', models: ['claude-a'] }], group_id: 'official', enabled: true, mode: 'single', headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
+  assert.deepEqual(providerInput(provider, [{ value: 'first-secret', models: ['claude-a'] }, { value: 'second-secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'first-secret', secrets: ['first-secret', 'second-secret'], key_models: [{ secret: 'first-secret', models: ['claude-a'] }], group_id: 'official', enabled: true, mode: 'single', proxy_pool_id: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
 })
 
 test('preserves the plugin binding through provider map and save payloads', () => {
@@ -120,6 +120,17 @@ test('preserves the plugin binding through provider map and save payloads', () =
   // Plain HTTP providers keep the wire shape unchanged (no plugin_id key).
   assert.equal(mapProvider(remoteProvider).pluginId, undefined)
   assert.equal('plugin_id' in providerInput(mapProvider(remoteProvider)), false)
+})
+
+test('round-trips the per-channel proxy pool binding', () => {
+  const direct = mapProvider(remoteProvider)
+  assert.equal(direct.proxyPoolId, null)
+  assert.equal(providerInput(direct).proxy_pool_id, null)
+  const bound = mapProvider({ ...remoteProvider, proxy_pool_id: 5 })
+  assert.equal(bound.proxyPoolId, 5)
+  assert.equal(providerInput(bound).proxy_pool_id, 5)
+  const cleared = mapProvider({ ...remoteProvider, proxy_pool_id: null })
+  assert.equal(providerInput(cleared).proxy_pool_id, null)
 })
 
 test('maps unified channel addresses and serializes per-address keys', () => {

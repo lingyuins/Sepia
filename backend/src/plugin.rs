@@ -861,6 +861,25 @@ pub async fn subscribers(store: &Store, event: &str) -> Vec<PluginRecord> {
     records
 }
 
+/// Generic plugin hooks (relay rewrites, completion observation, migration,
+/// RPC) have no provider binding: their host HTTP capability uses the
+/// gateway-level default pool. Plugin host HTTP never follows redirects,
+/// matching the direct `state.http()` contract it replaces.
+pub async fn host_http_client(state: &crate::server::AppState) -> reqwest::Client {
+    let snapshot = state.snapshots.get();
+    state
+        .proxies
+        .select_default(
+            &state.store,
+            &state.keys,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            false,
+            state.http(),
+        )
+        .await
+}
+
 /// Rewrite hooks fail closed: a plugin error aborts the request. The first
 /// plugin returning `{"request": {...}}` / `{"response": {...}}` wins.
 pub async fn rewrite_request(
@@ -873,13 +892,14 @@ pub async fn rewrite_request(
     }
     let mut current = request.clone();
     let runtime = state.plugins.read().await;
+    let http = host_http_client(state).await;
     for record in records {
         let payload = request_json(&current);
         let output = runtime
             .invoke(
                 &state.store,
                 &state.keys,
-                &state.http(),
+                &http,
                 &record,
                 "relay.request.before_route",
                 json!({"request": payload}),
@@ -903,6 +923,7 @@ pub async fn filter_candidates(
 ) -> Result<Vec<(i64, String)>, String> {
     let mut current = candidates.to_vec();
     let runtime = state.plugins.read().await;
+    let http = host_http_client(state).await;
     for event in ["relay.route.filter", "relay.strategy"] {
         for record in subscribers(&state.store, event).await {
             let payload = json!({
@@ -916,7 +937,7 @@ pub async fn filter_candidates(
                 .invoke(
                     &state.store,
                     &state.keys,
-                    &state.http(),
+                    &http,
                     &record,
                     event,
                     payload,
@@ -969,6 +990,7 @@ pub async fn rewrite_upstream(
     let mut current_body = body.clone();
     let mut current_headers = headers.to_vec();
     let runtime = state.plugins.read().await;
+    let http = host_http_client(state).await;
     for record in records {
         let visible_headers: Vec<Value> = current_headers
             .iter()
@@ -979,7 +1001,7 @@ pub async fn rewrite_upstream(
             .invoke(
                 &state.store,
                 &state.keys,
-                &state.http(),
+                &http,
                 &record,
                 "relay.request.before_upstream",
                 json!({
@@ -1035,12 +1057,13 @@ pub async fn rewrite_response(
     }
     let mut current = response.clone();
     let runtime = state.plugins.read().await;
+    let http = host_http_client(state).await;
     for record in records {
         let output = runtime
             .invoke(
                 &state.store,
                 &state.keys,
-                &state.http(),
+                &http,
                 &record,
                 "relay.response.before_send",
                 json!({"model": model, "response": current}),
@@ -1064,12 +1087,13 @@ pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
             return;
         }
         let runtime = state.plugins.read().await;
+        let http = host_http_client(&state).await;
         for record in records {
             let _ = runtime
                 .invoke(
                     &state.store,
                     &state.keys,
-                    &state.http(),
+                    &http,
                     &record,
                     "relay.completed",
                     payload.clone(),
@@ -1191,11 +1215,24 @@ pub async fn provider_models(
         ));
     }
     let runtime = state.plugins.read().await;
+    // Plugin host HTTP shares the provider's outbound proxy pool.
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
     let output = runtime
         .invoke(
             &state.store,
             &state.keys,
-            &state.http(),
+            &selection.client,
             &record,
             "provider.models",
             json!({
@@ -1250,11 +1287,23 @@ pub async fn provider_fetch(
         return Err(format!("plugin {plugin_id} does not handle provider.fetch"));
     }
     let runtime = state.plugins.read().await;
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
     let output = runtime
         .invoke(
             &state.store,
             &state.keys,
-            &state.http(),
+            &selection.client,
             &record,
             "provider.fetch",
             provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),
@@ -1381,6 +1430,7 @@ mod tests {
             group_id: String::new(),
             enabled: true,
             plugin_id: Some("echo".into()),
+            proxy_pool_id: None,
             rewrite: Default::default(),
         };
         let rewrite = crate::rewrite::RewriteConfig {
@@ -1453,6 +1503,7 @@ mod tests {
             group_id: String::new(),
             enabled: true,
             plugin_id: Some("echo".into()),
+            proxy_pool_id: None,
             rewrite: Default::default(),
         };
         let rewrite = crate::rewrite::RewriteConfig {

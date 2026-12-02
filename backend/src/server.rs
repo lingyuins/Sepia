@@ -43,6 +43,9 @@ pub struct AppState {
     pub openrouter_source: String,
     pub plugins: crate::plugin::SharedRuntime,
     pub routing_stats: std::sync::Arc<crate::strategy::RoutingStats>,
+    /// Outbound proxy selection + per-entry client cache (inference, discovery,
+    /// probes, plugin HTTP, self-update). The master switch lives in the snapshot.
+    pub proxies: crate::proxy::ProxyRuntime,
     /// Workspace change fan-out for the console SSE stream.
     pub events: crate::events::Events,
 }
@@ -108,6 +111,7 @@ impl AppState {
             openrouter_source: String::new(),
             plugins: crate::plugin::shared(crate::plugin::PluginRuntime::new().unwrap()),
             routing_stats: crate::strategy::RoutingStats::shared(),
+            proxies: crate::proxy::ProxyRuntime::shared(),
             events: Default::default(),
         }
     }
@@ -772,6 +776,20 @@ pub async fn relay(
                         attempts_used += 1;
                         let attempt_started = Instant::now();
                         let inflight = state.routing_stats.inflight_slot(provider.id);
+                        // Outbound proxy selection: a bound, enabled pool with a
+                        // healthy entry routes this attempt through it; otherwise
+                        // the shared direct client. Health is recorded per outcome.
+                        let selection = state
+                            .proxies
+                            .select(
+                                &state.store,
+                                &state.keys,
+                                provider.proxy_pool_id,
+                                snapshot.proxy_pool_enabled,
+                                snapshot.connect_timeout_seconds,
+                                state.http(),
+                            )
+                            .await;
                         // Built-in provider+route rewriting runs before the plugin
                         // upstream hook: prompt rules touch only system text, param
                         // rules rewrite the encoded body, and the effective upstream
@@ -838,7 +856,7 @@ pub async fn relay(
                             .await
                         } else {
                             crate::relay::call_with_overrides(
-                                &state.http(),
+                                &selection.client,
                                 &target,
                                 &secret,
                                 &rewritten_request,
@@ -855,6 +873,33 @@ pub async fn relay(
                             )
                             .await
                         };
+                        // Attribute proxy health from the attempt outcome. A
+                        // transport failure or a 407 counts against the entry;
+                        // any response that reached us (even an upstream 5xx)
+                        // proves the proxy forwarded, so it clears the streak.
+                        let proxy_latency = attempt_started.elapsed().as_millis() as i64;
+                        match &upstream {
+                            Ok(response) => {
+                                let proxy_ok =
+                                    response.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+                                state
+                                    .proxies
+                                    .record(
+                                        &state.store,
+                                        &selection,
+                                        proxy_ok,
+                                        proxy_latency,
+                                        "proxy authentication required",
+                                    )
+                                    .await;
+                            }
+                            Err(message) => {
+                                state
+                                    .proxies
+                                    .record(&state.store, &selection, false, proxy_latency, message)
+                                    .await;
+                            }
+                        }
                         let response = match upstream {
                             Ok(response) => response,
                             Err(message) => {

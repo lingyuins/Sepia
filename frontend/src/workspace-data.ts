@@ -66,6 +66,7 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
     normalizeMappings: server.model_normalize_explicit_mappings ?? current.normalizeMappings,
     aiPoolEnabled: server.ai_pool_enabled ?? current.aiPoolEnabled,
     mcpServerEnabled: server.mcp_server_enabled ?? current.mcpServerEnabled,
+    proxyPoolEnabled: server.proxy_pool_enabled ?? current.proxyPoolEnabled,
     workspace: server.workspace_name ?? current.workspace,
     deployment: server.gateway_deployment ?? current.deployment,
     protocol: server.gateway_protocol ?? current.protocol,

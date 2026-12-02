@@ -38,6 +38,7 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
             enabled: true,
             plugin_id: None,
             mode: "single",
+            proxy_pool_id: None,
             rewrite: &Default::default(),
         })
         .await

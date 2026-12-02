@@ -18,6 +18,9 @@ pub struct ConfigSnapshot {
     /// Upper bound on honoring an upstream `Retry-After` header.
     pub retry_after_cap_seconds: u64,
     pub log_bodies: bool,
+    /// Master switch for the outbound proxy pool. Off by default; when off,
+    /// every provider connects directly regardless of its pool binding.
+    pub proxy_pool_enabled: bool,
     /// Configured channel prices in micros/token; only fully priced entries.
     pub prices: HashMap<(i64, String), (i64, i64)>,
     /// Known context windows from synced Model Plaza metadata (bare model id).
@@ -101,6 +104,10 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
         ),
         retry_after_cap_seconds: bounded_seconds(&settings, "retry_after_cap_seconds", 5, 60),
         log_bodies: log_bodies(&settings),
+        proxy_pool_enabled: settings
+            .get("proxy_pool_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         prices,
         contexts,
     })

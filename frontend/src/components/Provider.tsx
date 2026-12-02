@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Activity, AlertCircle, Check, Copy, Play, Plus, RefreshCw, Search, Settings2, X } from 'lucide-react'
 import { DialogActions, Field, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { api, type ProviderKeyDraft } from '../api'
+import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
 import { protocolOf, useTranslation, useWorkspace, type ChannelGroup, type ProtocolType, type Provider, type ProviderEndpoint } from '../workspace'
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
@@ -64,6 +64,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [probing, setProbing] = useState(false)
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
+  const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
+  const [proxyPools, setProxyPools] = useState<ApiProxyPool[]>([])
   useEffect(() => {
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
@@ -85,7 +87,16 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setGroupOpen(false)
     setTesting(false)
     setRewrite(rewriteOf(provider))
+    setProxyPoolId(provider?.proxyPoolId ?? null)
   }, [open, provider])
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    void api<ApiProxyPool[]>('/api/v1/proxy-pools')
+      .then((pools) => { if (active) setProxyPools(pools) })
+      .catch(() => { if (active) setProxyPools([]) })
+    return () => { active = false }
+  }, [open])
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
@@ -245,7 +256,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         }
       }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: provider?.pluginId, ...rewrite }
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: provider?.pluginId, proxyPoolId, ...rewrite }
       await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? endpointDrafts.find((entry) => entry.id === key.endpointId)?.id })), removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -312,6 +323,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         <Dropdown label={t('providerType')} value={type} options={protocolOptions} onChange={changeType} />
         <Dropdown label={t('channelGroup')} value={group} options={channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id), description: item.id === 'official' ? t('officialGroupHint') : item.id === 'free' ? t('freeGroupHint') : item.id === 'team' ? t('teamGroupHint') : item.description }))} onChange={setGroup} onCreate={() => setGroupOpen(true)} />
         <Dropdown label={t('channelMode')} value={mode} options={[{ value: 'single', label: t('singleChannel'), description: t('singleChannelHint') }, { value: 'unified', label: t('unifiedChannel'), description: t('unifiedChannelHint') }]} onChange={(value) => setMode(value as 'single' | 'unified')} />
+        <Dropdown label={t('proxyPoolBinding')} value={proxyPoolId === null ? 'direct' : String(proxyPoolId)} options={[{ value: 'direct', label: t('proxyPoolDirect'), description: t('proxyPoolDirectHint') }, ...proxyPools.map((pool) => ({ value: String(pool.id), label: pool.name, description: t('proxyPoolEntryCount', { count: pool.entry_count }) }))]} onChange={(value) => setProxyPoolId(value === 'direct' ? null : Number(value))} />
       </div>
       {mode === 'single' && <div className="channel-connection-fields">
         <div className="key-manager">

@@ -87,6 +87,8 @@ pub struct Provider {
     pub group_id: String,
     pub enabled: bool,
     pub plugin_id: Option<String>,
+    /// Optional outbound proxy pool; `None` connects directly.
+    pub proxy_pool_id: Option<i64>,
     /// Built-in outbound request rewriting (headers/params/prompt/defaults).
     pub rewrite: crate::rewrite::RewriteConfig,
 }
@@ -854,7 +856,7 @@ impl Store {
             .find(|route| route.id == id))
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
-        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         let mut providers = Vec::new();
         for row in rows {
             let id = row.get("id");
@@ -878,6 +880,7 @@ impl Store {
                 group_id: row.get("group_id"),
                 enabled: row.get("enabled"),
                 plugin_id: row.get("plugin_id"),
+                proxy_pool_id: row.get("proxy_pool_id"),
                 rewrite: crate::rewrite::RewriteConfig {
                     headers: parse_rewrite_column(row.get::<String, _>("headers"))?,
                     param_replace: parse_rewrite_column(row.get::<String, _>("param_replace"))?,

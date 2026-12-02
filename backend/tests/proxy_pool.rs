@@ -1,0 +1,615 @@
+//! Outbound proxy pool: storage validation, passive health/ejection, provider
+//! binding lifecycle, the admin API auth boundary, and real inference traffic
+//! routed through a forward proxy. The forward-proxy trick mirrors the plugin
+//! test: a reqwest client with `Proxy::all` sends `http://` targets to the proxy
+//! in absolute form, so a server bound as the proxy entry sees the request only
+//! when traffic actually went through the pool.
+use axum::{Router, extract::State, response::IntoResponse, routing::any};
+use sepia_gateway::{
+    KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
+    proxy::ProxyRuntime,
+    server::{AppState, app},
+    updates::ProviderUpdate,
+};
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::net::TcpListener;
+
+async fn serve(router: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
+    address
+}
+
+#[derive(Clone, Default)]
+struct Hits(Arc<Mutex<Vec<String>>>);
+
+/// A forward proxy that answers absolute-form requests itself. The recorded URI
+/// is absolute (`http://target/...`) only when the client used it as a proxy.
+async fn forward_proxy() -> (SocketAddr, Hits) {
+    let hits = Hits::default();
+    let handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            hits.0.lock().unwrap().push(request.uri().to_string());
+            axum::Json(json!({
+                "id":"chat_1","model":"upstream-model",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"proxied"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":2,"completion_tokens":1}
+            }))
+            .into_response()
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
+    (address, hits)
+}
+
+async fn admin(address: SocketAddr, state: &AppState) -> (reqwest::Client, String) {
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}");
+    client
+        .post(format!("{url}/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":state.bootstrap_token}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(format!("{url}/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (client, cookie)
+}
+
+#[tokio::test]
+async fn pool_and_entry_validation_and_secret_lifecycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("proxy.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+
+    // Pool policy bounds and name requirement.
+    assert!(store.create_proxy_pool("", 3, 60).await.is_err());
+    assert!(store.create_proxy_pool("p", 0, 60).await.is_err());
+    assert!(store.create_proxy_pool("p", 101, 60).await.is_err());
+    assert!(store.create_proxy_pool("p", 3, 0).await.is_err());
+    assert!(store.create_proxy_pool("p", 3, 3601).await.is_err());
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    assert_eq!(pool.entry_count, 0);
+    assert!(pool.enabled);
+
+    // Entry scheme/host/port validation.
+    assert!(
+        store
+            .add_proxy_entry(pool.id, "ftp", "127.0.0.1", 8080, "", None, &keys)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .add_proxy_entry(pool.id, "http", "bad host", 8080, "", None, &keys)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .add_proxy_entry(pool.id, "http", "a/b", 8080, "", None, &keys)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .add_proxy_entry(pool.id, "http", "127.0.0.1", 0, "", None, &keys)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .add_proxy_entry(pool.id, "http", "127.0.0.1", 65536, "", None, &keys)
+            .await
+            .is_err()
+    );
+    // Adding to a missing pool is rejected.
+    assert!(
+        store
+            .add_proxy_entry(9999, "http", "127.0.0.1", 8080, "", None, &keys)
+            .await
+            .is_err()
+    );
+
+    // Secret three-state: create with a password, keep on None, clear on "",
+    // replace on a value. The credential never leaves the gateway (has_secret
+    // only), and the serialized entry must not carry nonce/ciphertext.
+    let entry = store
+        .add_proxy_entry(
+            pool.id,
+            "socks5",
+            "127.0.0.1",
+            1080,
+            "user",
+            Some("p@ss"),
+            &keys,
+        )
+        .await
+        .unwrap();
+    assert!(entry.has_secret);
+    let wire = serde_json::to_value(&entry).unwrap();
+    assert!(wire.get("secret_nonce").is_none());
+    assert!(wire.get("secret_ciphertext").is_none());
+    assert_eq!(wire["has_secret"], json!(true));
+
+    store
+        .update_proxy_entry(
+            pool.id,
+            entry.id,
+            "socks5",
+            "127.0.0.1",
+            1080,
+            "user",
+            None,
+            true,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let kept = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    assert!(kept.has_secret, "None keeps the stored credential");
+
+    store
+        .update_proxy_entry(
+            pool.id,
+            entry.id,
+            "socks5",
+            "127.0.0.1",
+            1080,
+            "user",
+            Some(""),
+            true,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let cleared = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    assert!(!cleared.has_secret, "empty string clears the credential");
+
+    store
+        .update_proxy_entry(
+            pool.id,
+            entry.id,
+            "socks5",
+            "127.0.0.1",
+            1080,
+            "user",
+            Some("new"),
+            true,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let replaced = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    assert!(replaced.has_secret);
+
+    // Disabled entries are skipped by selection.
+    store
+        .update_proxy_entry(
+            pool.id,
+            entry.id,
+            "socks5",
+            "127.0.0.1",
+            1080,
+            "user",
+            None,
+            false,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let runtime = ProxyRuntime::shared();
+    let direct = reqwest::Client::new();
+    let selection = runtime
+        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
+        .await;
+    assert!(
+        selection.entry_id.is_none(),
+        "disabled entry falls back to direct"
+    );
+
+    // Deleting an entry then the pool succeeds; unknown ids error.
+    store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
+    assert!(store.delete_proxy_entry(pool.id, entry.id).await.is_err());
+    assert!(store.proxy_entries(pool.id).await.unwrap().is_empty());
+    store.delete_proxy_pool(pool.id).await.unwrap();
+    assert!(store.delete_proxy_pool(pool.id).await.is_err());
+    assert!(store.proxy_pool(pool.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn passive_health_ejects_then_recovers_and_selection_falls_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("health.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 8080, "", None, &keys)
+        .await
+        .unwrap();
+    let runtime = ProxyRuntime::shared();
+    let direct = reqwest::Client::new();
+
+    // Below threshold: still selectable, no cooldown.
+    for _ in 0..2 {
+        store
+            .record_proxy_outcome(entry.id, false, 5, "connect error", 3, 60)
+            .await
+            .unwrap();
+    }
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(health[&entry.id].consecutive_failures, 2);
+    assert!(health[&entry.id].cooldown_until.is_none());
+    let selection = runtime
+        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
+        .await;
+    assert_eq!(selection.entry_id, Some(entry.id));
+
+    // Third failure ejects: cooldown set, selection falls back to direct.
+    store
+        .record_proxy_outcome(entry.id, false, 5, "connect error", 3, 60)
+        .await
+        .unwrap();
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(health[&entry.id].consecutive_failures, 3);
+    assert!(health[&entry.id].cooldown_until.is_some());
+    let selection = runtime
+        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
+        .await;
+    assert!(
+        selection.entry_id.is_none(),
+        "ejected entry falls back to direct"
+    );
+
+    // A success clears the streak and cooldown; selectable again.
+    store
+        .record_proxy_outcome(entry.id, true, 12, "", 3, 60)
+        .await
+        .unwrap();
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(health[&entry.id].consecutive_failures, 0);
+    assert!(health[&entry.id].cooldown_until.is_none());
+    assert_eq!(health[&entry.id].last_latency_ms, Some(12));
+    let selection = runtime
+        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
+        .await;
+    assert_eq!(selection.entry_id, Some(entry.id));
+
+    // The master switch off always connects directly even with a healthy entry.
+    let selection = runtime
+        .select(&store, &keys, Some(pool.id), false, 10, direct.clone())
+        .await;
+    assert!(selection.entry_id.is_none());
+    // No binding also connects directly.
+    let selection = runtime
+        .select(&store, &keys, None, true, 10, direct.clone())
+        .await;
+    assert!(selection.entry_id.is_none());
+}
+
+#[tokio::test]
+async fn deleting_a_pool_detaches_bound_providers() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("detach.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "edge".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider.proxy_pool_id, None);
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let models = vec!["m".to_string()];
+    let rewrite = Default::default();
+    store
+        .update_provider(ProviderUpdate {
+            id: provider.id,
+            name: "edge",
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1",
+            models: &models,
+            group: "official",
+            enabled: true,
+            plugin_id: None,
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &rewrite,
+        })
+        .await
+        .unwrap();
+    let bound = store.providers().await.unwrap().remove(0);
+    assert_eq!(bound.proxy_pool_id, Some(pool.id));
+
+    // Deleting the pool detaches the provider in the same transaction.
+    store.delete_proxy_pool(pool.id).await.unwrap();
+    let detached = store.providers().await.unwrap().remove(0);
+    assert_eq!(detached.proxy_pool_id, None);
+}
+
+#[tokio::test]
+async fn proxy_pool_admin_api_requires_admin_and_round_trips() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("api.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+
+    // Anonymous mutations are rejected.
+    let denied = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .json(&json!({"name":"edge"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+
+    let (client, cookie) = admin(address, &state).await;
+    let created: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"edge","fail_threshold":3,"cooldown_seconds":60}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_id = created["id"].as_i64().unwrap();
+    assert_eq!(created["name"], "edge");
+
+    // Invalid policy is a 400, never persisted.
+    let invalid = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"bad","fail_threshold":0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+
+    let entry: Value = client
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
+        .header("cookie", &cookie)
+        .json(&json!({"scheme":"http","host":"127.0.0.1","port":8080,"username":"u","secret":"p"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry_id = entry["id"].as_i64().unwrap();
+    assert_eq!(entry["has_secret"], json!(true));
+    assert!(entry.get("secret_nonce").is_none());
+
+    // Omitting secret on update keeps it; the list never exposes credentials.
+    client
+        .put(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/entries/{entry_id}"
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"scheme":"http","host":"127.0.0.1","port":8080,"username":"u"}))
+        .send()
+        .await
+        .unwrap();
+    let entries: Value = client
+        .get(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entries[0]["has_secret"], json!(true));
+
+    // Health endpoint responds (empty before any traffic).
+    let health: Value = client
+        .get(format!("{base}/api/v1/proxy-pools/{pool_id}/health"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(health.as_object().unwrap().is_empty());
+
+    // Disable then delete the pool.
+    client
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/enabled"))
+        .header("cookie", &cookie)
+        .json(&json!({"enabled":false}))
+        .send()
+        .await
+        .unwrap();
+    let deleted = client
+        .delete(format!("{base}/api/v1/proxy-pools/{pool_id}"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    let pools: Value = client
+        .get(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pools.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn inference_routes_through_the_bound_proxy_pool() {
+    let (proxy_addr, proxy_hits) = forward_proxy().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("inference.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    // The provider endpoint is a target the forward proxy answers itself; it
+    // need not be reachable because proxied requests never connect to it.
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "edge".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://inference-target.test/v1".into(),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let plaintext = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let models = vec!["upstream-model".to_string()];
+    let rewrite = Default::default();
+    store
+        .update_provider(ProviderUpdate {
+            id: provider.id,
+            name: "edge",
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "http://inference-target.test/v1",
+            models: &models,
+            group: "official",
+            enabled: true,
+            plugin_id: None,
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &rewrite,
+        })
+        .await
+        .unwrap();
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "proxied");
+
+    // The forward proxy saw the inference request in absolute form.
+    {
+        let seen = proxy_hits.0.lock().unwrap();
+        assert_eq!(seen.len(), 1, "inference must go through the bound pool");
+        assert!(
+            seen[0].starts_with("http://inference-target.test/v1/chat/completions"),
+            "expected absolute-form proxy request, got {}",
+            seen[0]
+        );
+    }
+
+    // A successful proxied attempt records health against the entry.
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    let health = store.proxy_health(pool.id).await.unwrap();
+    let entry_health = &health[&entries[0].id];
+    assert_eq!(entry_health.consecutive_failures, 0);
+    assert!(entry_health.last_latency_ms.is_some());
+}

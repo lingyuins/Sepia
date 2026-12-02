@@ -534,11 +534,23 @@ fn error(status: StatusCode, message: impl Into<String>) -> axum::response::Resp
 pub async fn version() -> axum::response::Response {
     Json(json!({"version": CURRENT_VERSION})).into_response()
 }
-pub async fn check_update() -> axum::response::Response {
+pub async fn check_update(State(state): State<AppState>) -> axum::response::Response {
     let client = match github_client() {
         Ok(client) => client,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
+    let snapshot = state.snapshots.get();
+    let client = state
+        .proxies
+        .select_default(
+            &state.store,
+            &state.keys,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            true,
+            client,
+        )
+        .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
     match fetch_release(&client, &update_source(), token.as_deref()).await {
         Ok(release) => Json(json!({
@@ -562,6 +574,18 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
         Ok(client) => client,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
+    let snapshot = state.snapshots.get();
+    let client = state
+        .proxies
+        .select_default(
+            &state.store,
+            &state.keys,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            true,
+            client,
+        )
+        .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
     let release = match fetch_release(&client, &update_source(), token.as_deref()).await {
         Ok(release) => release,

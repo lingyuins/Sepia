@@ -79,8 +79,20 @@ pub async fn probe_model_for(
     let headers = masked_headers(&rewrite);
     if provider.plugin_id.is_none() {
         let snapshot = state.snapshots.get();
+        // Probes share the inference outbound path, including the proxy pool.
+        let selection = state
+            .proxies
+            .select(
+                &state.store,
+                &state.keys,
+                provider.proxy_pool_id,
+                snapshot.proxy_pool_enabled,
+                snapshot.connect_timeout_seconds,
+                state.http(),
+            )
+            .await;
         let mut outcome = probe_model(
-            &state.http(),
+            &selection.client,
             provider,
             secret,
             model,
@@ -92,6 +104,16 @@ pub async fn probe_model_for(
             &rewrite,
         )
         .await;
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                outcome.ok,
+                outcome.latency_ms,
+                &outcome.error.clone().unwrap_or_default(),
+            )
+            .await;
         outcome.headers = headers;
         return outcome;
     }

@@ -122,6 +122,7 @@ async fn main() -> Result<(), String> {
                 .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
             plugins,
             routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
+            proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
             events,
         })
         .into_make_service_with_connect_info::<std::net::SocketAddr>(),

@@ -843,3 +843,121 @@ async fn rpc_secret_roundtrip_and_http_origin_guard() {
     assert_eq!(blocked["ok"], json!(false));
     assert!(blocked["error"].as_str().unwrap().contains("http_origins"));
 }
+
+/// A forward proxy that answers absolute-form requests itself. When a reqwest
+/// client is configured with `Proxy::all`, an `http://` target is sent to the
+/// proxy in absolute form (`GET http://target/... HTTP/1.1`), so this server
+/// sees the request only if the plugin host HTTP actually went through the
+/// proxy. A direct client would send origin-form (`GET /...`) to the target
+/// instead and never reach here.
+async fn forward_proxy() -> (SocketAddr, Hits) {
+    let hits = Hits::default();
+    let handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            let path = request.uri().to_string();
+            hits.0.lock().unwrap().push((path, Value::Null));
+            axum::Json(json!({"proxied": true})).into_response()
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
+    (address, hits)
+}
+
+#[tokio::test]
+async fn plugin_host_http_routes_through_the_default_proxy_pool() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-proxy.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let (proxy_addr, proxy_hits) = forward_proxy().await;
+    // A target origin the plugin is allowed to call. It need not be reachable:
+    // the forward proxy answers the absolute-form request itself.
+    let target = "http://plugin-target.test";
+    let mut manifest = manifest_json();
+    manifest["http_origins"] = json!([target]);
+    let installed = install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes(&manifest, Some("<html>echo</html>")),
+    )
+    .await;
+    assert_eq!(
+        installed.status(),
+        200,
+        "{}",
+        installed.text().await.unwrap()
+    );
+    client
+        .post(format!("{base}/api/v1/plugins/echo/enabled"))
+        .header("cookie", &cookie)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+
+    // Pool off (default): the fetch goes direct to the target origin-form,
+    // never through the forward proxy (regardless of whether the target is
+    // reachable on this machine).
+    let _direct: Value = client
+        .post(format!("{base}/api/v1/plugins/echo/rpc/fetch"))
+        .header("cookie", &cookie)
+        .json(&json!({"url": format!("{target}/ping")}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(proxy_hits.0.lock().unwrap().is_empty());
+
+    // Enable the gateway pool switch and bind a proxy entry.
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store
+        .create_proxy_pool("plugin-default", 3, 60)
+        .await
+        .unwrap();
+    store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+
+    // Now the same RPC fetch must reach the forward proxy in absolute form.
+    let proxied: Value = client
+        .post(format!("{base}/api/v1/plugins/echo/rpc/fetch"))
+        .header("cookie", &cookie)
+        .json(&json!({"url": format!("{target}/ping")}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxied["ok"], json!(true), "{proxied}");
+    assert_eq!(proxied["result"]["status"], json!(200));
+    assert_eq!(proxied["result"]["body"], json!("{\"proxied\":true}"));
+    let seen = proxy_hits.0.lock().unwrap();
+    assert_eq!(seen.len(), 1, "plugin host HTTP must go through the pool");
+    assert!(
+        seen[0].0.starts_with("http://plugin-target.test/ping"),
+        "expected absolute-form proxy request, got {}",
+        seen[0].0
+    );
+}

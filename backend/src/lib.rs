@@ -16,6 +16,7 @@ pub mod plugin;
 pub mod policy;
 pub mod probe;
 pub mod protocol;
+pub mod proxy;
 pub mod quota;
 pub mod relay;
 pub mod response_api;

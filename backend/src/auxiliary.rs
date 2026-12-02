@@ -552,14 +552,14 @@ fn passthrough(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response unavailable"))
 }
 fn build_request(
-    state: &AppState,
+    client: &reqwest::Client,
     provider: &crate::Provider,
     secret: &str,
     prepared: &Prepared,
     rewrite: &crate::rewrite::RewriteConfig,
 ) -> reqwest::RequestBuilder {
     let url = upstream_url(provider, prepared);
-    let http = state.http();
+    let http = client.clone();
     let mut builder = if prepared.get {
         http.get(url)
     } else {
@@ -909,9 +909,52 @@ async fn forward(
                     attempts_used += 1;
                     let attempt_started = Instant::now();
                     let _inflight = state.routing_stats.inflight_slot(provider.id);
-                    let upstream = build_request(&state, &target, &secret, &prepared, &rewrite)
-                        .send()
+                    // Outbound proxy selection mirrors inference: a bound, enabled
+                    // pool with a healthy entry routes this attempt through it.
+                    let selection = state
+                        .proxies
+                        .select(
+                            &state.store,
+                            &state.keys,
+                            provider.proxy_pool_id,
+                            snapshot.proxy_pool_enabled,
+                            snapshot.connect_timeout_seconds,
+                            state.http(),
+                        )
                         .await;
+                    let upstream =
+                        build_request(&selection.client, &target, &secret, &prepared, &rewrite)
+                            .send()
+                            .await;
+                    let proxy_latency = attempt_started.elapsed().as_millis() as i64;
+                    match &upstream {
+                        Ok(response) => {
+                            let proxy_ok =
+                                response.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+                            state
+                                .proxies
+                                .record(
+                                    &state.store,
+                                    &selection,
+                                    proxy_ok,
+                                    proxy_latency,
+                                    "proxy authentication required",
+                                )
+                                .await;
+                        }
+                        Err(error) => {
+                            state
+                                .proxies
+                                .record(
+                                    &state.store,
+                                    &selection,
+                                    false,
+                                    proxy_latency,
+                                    &error.to_string(),
+                                )
+                                .await;
+                        }
+                    }
                     let response =
                         match upstream {
                             Ok(response) => response,

@@ -25,6 +25,7 @@ impl Store {
             "model_normalize_explicit_mappings",
             "ai_pool_enabled",
             "mcp_server_enabled",
+            "proxy_pool_enabled",
             "workspace_name",
             "gateway_deployment",
             "gateway_protocol",
@@ -68,6 +69,9 @@ impl Store {
         // read back as truthy by the server-side check.
         if key == "mcp_server_enabled" && !value.is_boolean() {
             return Err("mcp_server_enabled must be a boolean".into());
+        }
+        if key == "proxy_pool_enabled" && !value.is_boolean() {
+            return Err("proxy_pool_enabled must be a boolean".into());
         }
         sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())

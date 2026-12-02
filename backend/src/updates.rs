@@ -27,6 +27,8 @@ pub struct ProviderUpdate<'a> {
     pub enabled: bool,
     pub plugin_id: Option<&'a str>,
     pub mode: &'a str,
+    /// Outbound proxy pool binding; `None` connects directly.
+    pub proxy_pool_id: Option<i64>,
     /// Built-in outbound request rewriting (replaces the stored config).
     pub rewrite: &'a crate::rewrite::RewriteConfig,
 }
@@ -54,11 +56,12 @@ impl Store {
             enabled,
             plugin_id,
             mode,
+            proxy_pool_id,
             rewrite,
         } = input;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query(
-            "UPDATE providers SET name = ?, protocol = ?, endpoint = ?, group_id = ?, enabled = ?, plugin_id = ?, mode = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?",
+            "UPDATE providers SET name = ?, protocol = ?, endpoint = ?, group_id = ?, enabled = ?, plugin_id = ?, mode = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ?, proxy_pool_id = ? WHERE id = ?",
         )
         .bind(name)
         .bind(protocol.as_str())
@@ -71,6 +74,7 @@ impl Store {
         .bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?)
         .bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?)
         .bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?)
+        .bind(proxy_pool_id)
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -152,6 +156,7 @@ impl Store {
             enabled: existing.enabled,
             plugin_id: existing.plugin_id.as_deref(),
             mode: &mode,
+            proxy_pool_id: existing.proxy_pool_id,
             rewrite: &existing.rewrite,
         })
         .await?;

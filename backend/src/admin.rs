@@ -64,6 +64,10 @@ pub struct ProviderInput {
     enabled: bool,
     #[serde(default)]
     plugin_id: Option<String>,
+    /// Outbound proxy pool binding: omitted keeps the stored value (create:
+    /// direct), null clears it, a value binds the pool.
+    #[serde(default, deserialize_with = "double_option")]
+    proxy_pool_id: Option<Option<i64>>,
     #[serde(default = "default_mode")]
     mode: String,
     /// Unified-channel providers: ordered addresses, each with its own keys.
@@ -90,6 +94,9 @@ pub struct ProviderPreviewInput {
     secrets: Vec<String>,
     #[serde(default)]
     plugin_id: Option<String>,
+    /// Preview discovery may run through a pool before the provider is saved.
+    #[serde(default)]
+    proxy_pool_id: Option<i64>,
 }
 #[derive(Deserialize, Clone)]
 pub struct KeyModelsInput {
@@ -328,6 +335,7 @@ async fn auth(
                     || path == "/keys"
                     || path.starts_with("/keys/")
                     || path.starts_with("/plugins/")
+                    || path.starts_with("/proxy-pools")
                     || (path.starts_with("/requests")
                         && request.method() == axum::http::Method::DELETE)
                     || (path == "/routes" && request.method() == axum::http::Method::DELETE);
@@ -419,7 +427,7 @@ async fn providers(State(state): State<AppState>) -> Response {
             Ok(endpoints) => endpoints,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"mode":mode,"headers":provider.rewrite.headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"mode":mode,"headers":provider.rewrite.headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
     }
     Json(output).into_response()
 }
@@ -674,12 +682,25 @@ async fn preview_provider_models(
         group_id: String::new(),
         enabled: false,
         plugin_id: input.plugin_id.clone(),
+        proxy_pool_id: input.proxy_pool_id,
         rewrite: Default::default(),
     };
     let result = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(&state, &provider, secret).await
     } else {
-        crate::discovery::discover_models(&state.http(), &provider, secret).await
+        let snapshot = state.snapshots.get();
+        let selection = state
+            .proxies
+            .select(
+                &state.store,
+                &state.keys,
+                provider.proxy_pool_id,
+                snapshot.proxy_pool_enabled,
+                snapshot.connect_timeout_seconds,
+                state.http(),
+            )
+            .await;
+        crate::discovery::discover_models(&selection.client, &provider, secret).await
     };
     match result {
         Ok(models) => Json(json!({"models":models})).into_response(),
@@ -701,6 +722,7 @@ async fn create_provider(
         group_id,
         enabled,
         plugin_id,
+        proxy_pool_id,
         mode,
         endpoints,
         headers,
@@ -772,6 +794,7 @@ async fn create_provider(
             group_id: group_id.clone(),
             enabled,
             plugin_id: plugin_id.clone(),
+            proxy_pool_id: proxy_pool_id.flatten(),
             rewrite: rewrite.clone(),
         };
         let mut discovered = Vec::new();
@@ -788,7 +811,20 @@ async fn create_provider(
             let discovery = if candidate.plugin_id.is_some() {
                 crate::plugin::provider_models(&state, &candidate, candidate_secret).await
             } else {
-                crate::discovery::discover_models(&state.http(), &candidate, candidate_secret).await
+                let snapshot = state.snapshots.get();
+                let selection = state
+                    .proxies
+                    .select(
+                        &state.store,
+                        &state.keys,
+                        candidate.proxy_pool_id,
+                        snapshot.proxy_pool_enabled,
+                        snapshot.connect_timeout_seconds,
+                        state.http(),
+                    )
+                    .await;
+                crate::discovery::discover_models(&selection.client, &candidate, candidate_secret)
+                    .await
             };
             match discovery {
                 Ok(models) => {
@@ -842,6 +878,7 @@ async fn create_provider(
                     enabled,
                     plugin_id: plugin_id.as_deref(),
                     mode: &mode,
+                    proxy_pool_id: proxy_pool_id.flatten(),
                     rewrite: &rewrite,
                 })
                 .await
@@ -1007,6 +1044,22 @@ async fn update_provider(
     // unbind a plugin-backed provider, and dropping it would silently turn
     // the channel into a plain HTTP provider.
     let plugin_id = input.plugin_id.clone().or(existing.plugin_id.clone());
+    // Proxy pool binding is three-state: omitted preserves the stored binding,
+    // null clears it, a value binds (validated to exist).
+    let proxy_pool_id = match input.proxy_pool_id {
+        None => existing.proxy_pool_id,
+        Some(value) => value,
+    };
+    if let Some(pool_id) = proxy_pool_id
+        && state
+            .store
+            .proxy_pool(pool_id)
+            .await
+            .unwrap_or(None)
+            .is_none()
+    {
+        return error(StatusCode::BAD_REQUEST, "proxy pool not found");
+    }
     let mut endpoint = input.endpoint.clone();
     if input.mode == "unified" {
         let addresses: Vec<String> = input
@@ -1073,6 +1126,7 @@ async fn update_provider(
             enabled: input.enabled,
             plugin_id: plugin_id.as_deref(),
             mode: &input.mode,
+            proxy_pool_id,
             rewrite: &rewrite,
         })
         .await
@@ -1298,7 +1352,19 @@ async fn test_provider(
     let result = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(&state, &provider, &secret).await
     } else {
-        crate::discovery::discover_models(&state.http(), &provider, &secret).await
+        let snapshot = state.snapshots.get();
+        let selection = state
+            .proxies
+            .select(
+                &state.store,
+                &state.keys,
+                provider.proxy_pool_id,
+                snapshot.proxy_pool_enabled,
+                snapshot.connect_timeout_seconds,
+                state.http(),
+            )
+            .await;
+        crate::discovery::discover_models(&selection.client, &provider, &secret).await
     };
     match result {
         Ok(models) => Json(json!({"models":models})).into_response(),
@@ -1915,11 +1981,12 @@ async fn install_plugin(
     }
     if replace && record.enabled {
         let runtime = state.plugins.read().await;
+        let http = crate::plugin::host_http_client(&state).await;
         let _ = runtime
             .invoke(
                 &state.store,
                 &state.keys,
-                &state.http(),
+                &http,
                 &record,
                 "plugin.migrate",
                 json!({"from_version": previous_version.clone().unwrap_or_default()}),
@@ -2069,11 +2136,12 @@ async fn plugin_rpc(
         None
     };
     let runtime = state.plugins.read().await;
+    let http = crate::plugin::host_http_client(&state).await;
     match runtime
         .invoke(
             &state.store,
             &state.keys,
-            &state.http(),
+            &http,
             &record,
             "http.rpc",
             json!({"path": path, "body": input}),
@@ -2099,6 +2167,7 @@ const MUTATION_DOMAINS: &[(&str, &[&str])] = &[
     ("/model-groups", &["modelGroups"]),
     ("/settings", &["settings"]),
     ("/plugins", &["plugins"]),
+    ("/proxy-pools", &["providers", "routes"]),
 ];
 
 fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static [&'static str]> {
@@ -2238,6 +2307,21 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/plugins/{id}", axum::routing::delete(delete_plugin))
         .route("/plugins/{id}/ui-bundle", get(plugin_ui_bundle))
         .route("/plugins/{id}/rpc/{*path}", post(plugin_rpc))
+        .route("/proxy-pools", get(proxy_pools).post(create_proxy_pool))
+        .route(
+            "/proxy-pools/{id}",
+            axum::routing::put(update_proxy_pool).delete(delete_proxy_pool),
+        )
+        .route("/proxy-pools/{id}/enabled", post(set_proxy_pool_enabled))
+        .route(
+            "/proxy-pools/{id}/entries",
+            get(proxy_entries).post(add_proxy_entry),
+        )
+        .route(
+            "/proxy-pools/{id}/entries/{entry_id}",
+            axum::routing::put(update_proxy_entry).delete(delete_proxy_entry),
+        )
+        .route("/proxy-pools/{id}/health", get(proxy_pool_health))
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
@@ -2268,4 +2352,130 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .layer(middleware::from_fn(public_origin))
         .merge(protected)
+}
+
+async fn proxy_pools(State(state): State<AppState>) -> Response {
+    match state.store.proxy_pools().await {
+        Ok(pools) => Json(json!(pools)).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+async fn create_proxy_pool(
+    State(state): State<AppState>,
+    Json(input): Json<crate::proxy::PoolInput>,
+) -> Response {
+    match state
+        .store
+        .create_proxy_pool(&input.name, input.fail_threshold, input.cooldown_seconds)
+        .await
+    {
+        Ok(pool) => Json(json!(pool)).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn update_proxy_pool(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<crate::proxy::PoolInput>,
+) -> Response {
+    match state
+        .store
+        .update_proxy_pool(
+            id,
+            &input.name,
+            input.fail_threshold,
+            input.cooldown_seconds,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({"id":id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn delete_proxy_pool(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.delete_proxy_pool(id).await {
+        Ok(()) => Json(json!({"id":id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn set_proxy_pool_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<serde_json::Value>,
+) -> Response {
+    let enabled = input
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    match state.store.set_proxy_pool_enabled(id, enabled).await {
+        Ok(()) => Json(json!({"id":id,"enabled":enabled})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn proxy_entries(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.proxy_entries(id).await {
+        Ok(entries) => Json(json!(entries)).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+async fn add_proxy_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<crate::proxy::EntryInput>,
+) -> Response {
+    match state
+        .store
+        .add_proxy_entry(
+            id,
+            &input.scheme,
+            &input.host,
+            input.port,
+            &input.username,
+            input.secret.as_deref(),
+            &state.keys,
+        )
+        .await
+    {
+        Ok(entry) => Json(json!(entry)).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn update_proxy_entry(
+    State(state): State<AppState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+    Json(input): Json<crate::proxy::EntryInput>,
+) -> Response {
+    match state
+        .store
+        .update_proxy_entry(
+            id,
+            entry_id,
+            &input.scheme,
+            &input.host,
+            input.port,
+            &input.username,
+            input.secret.as_deref(),
+            input.enabled,
+            &state.keys,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({"id":entry_id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn delete_proxy_entry(
+    State(state): State<AppState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.store.delete_proxy_entry(id, entry_id).await {
+        Ok(()) => Json(json!({"id":entry_id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn proxy_pool_health(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.proxy_health(id).await {
+        Ok(health) => Json(json!(health)).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }

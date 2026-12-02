@@ -43,12 +43,14 @@ import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
 import { PasskeySection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
+import { ProxyPoolSection } from './ProxyPoolSection'
 
 type SettingsTab =
   | 'General'
   | 'Gateway'
   | 'Routing'
   | 'AI'
+  | 'Proxy'
   | 'Appearance'
   | 'Security'
   | 'About'
@@ -63,6 +65,7 @@ const tabs = [
     description: 'routingDefaultsDescription',
   },
   { name: 'AI', icon: Bot, key: 'ai', description: 'aiDescription' },
+  { name: 'Proxy', icon: Network, key: 'proxy', description: 'proxyDescription' },
   { name: 'Appearance', icon: Sun, key: 'appearance', description: 'appearanceDescription' },
   { name: 'Security', icon: ShieldCheck, key: 'security', description: 'securityDescription' },
   { name: 'About', icon: Info, key: 'about', description: 'aboutDescription' },
@@ -86,6 +89,7 @@ const serverSettingsKeys: (keyof Settings)[] = [
   'normalizeMappings',
   'aiPoolEnabled',
   'mcpServerEnabled',
+  'proxyPoolEnabled',
 ]
 
 function SettingRow({
@@ -196,6 +200,7 @@ export default function SettingsView() {
   const [updateError, setUpdateError] = useState('')
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
   const [mcpBusy, setMcpBusy] = useState(false)
+  const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
 
@@ -299,6 +304,7 @@ export default function SettingsView() {
               model_normalize_explicit_mappings: nextSettings.normalizeMappings,
               ai_pool_enabled: nextSettings.aiPoolEnabled,
               mcp_server_enabled: nextSettings.mcpServerEnabled,
+              proxy_pool_enabled: nextSettings.proxyPoolEnabled,
             }),
           }), ['settings'],
         )
@@ -350,6 +356,27 @@ export default function SettingsView() {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setMcpBusy(false)
+    }
+  }
+
+  // The proxy switch persists immediately for the same reason as the AI pool
+  // switch: the shown state must never diverge from the gateway's.
+  const toggleProxyPool = async () => {
+    const next = !draft.proxyPoolEnabled
+    setProxyBusy(true)
+    try {
+      await run(() =>
+        api('/api/v1/settings', {
+          method: 'POST',
+          body: JSON.stringify({ proxy_pool_enabled: next }),
+        }), ['settings'],
+      )
+      setDraft((current) => ({ ...current, proxyPoolEnabled: next }))
+      notify(t('settingsSaved'))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setProxyBusy(false)
     }
   }
 
@@ -884,6 +911,29 @@ export default function SettingsView() {
               </section>
               {isAdmin && <AiPoolSection />}
               {!isAdmin && <p className="setting-note">{t('aiPoolAdminOnly')}</p>}
+            </>
+          )}
+
+          {tab === 'Proxy' && (
+            <>
+              <section className="settings-card glass-panel">
+                <h3>{t('proxyPoolTitle')}</h3>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || proxyBusy}>
+                  <SettingRow
+                    title={t('proxyPoolEnable')}
+                    description={t('proxyPoolEnableDescription')}
+                  >
+                    <Toggle
+                      checked={draft.proxyPoolEnabled}
+                      onChange={() => void toggleProxyPool()}
+                      label={t('proxyPoolEnable')}
+                    />
+                  </SettingRow>
+                </fieldset>
+                <p className="setting-note">{t('proxyPoolScopeNote')}</p>
+              </section>
+              {isAdmin && <ProxyPoolSection />}
+              {!isAdmin && <p className="setting-note">{t('proxyPoolAdminOnly')}</p>}
             </>
           )}
 

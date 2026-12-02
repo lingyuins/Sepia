@@ -41,6 +41,7 @@ export type Provider = {
   keyCount?: number
   keyScopes?: ProviderKeyScope[]
   pluginId?: string
+  proxyPoolId?: number | null
   headers?: HeaderRule[]
   paramReplace?: ParamReplaceRule[]
   promptReplace?: PromptReplaceRule[]
@@ -168,6 +169,7 @@ export type Settings = {
   normalizeMappings: { variant: string; canonical: string }[]
   aiPoolEnabled: boolean
   mcpServerEnabled: boolean
+  proxyPoolEnabled: boolean
 }
 export const protocolTypes = ['openai', 'anthropic', 'gemini', 'openai-responses'] as const
 export type ProtocolType = typeof protocolTypes[number]

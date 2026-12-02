@@ -10,4 +10,5 @@ export const defaultSettings: Settings = {
   normalizePrefixes: [], normalizeSuffixes: [], normalizeMappings: [],
   aiPoolEnabled: false,
   mcpServerEnabled: true,
+  proxyPoolEnabled: false,
 }
