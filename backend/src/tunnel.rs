@@ -120,11 +120,9 @@ impl TunnelSupervisor {
             self.set_status("idle", "");
             return;
         }
-        // Build the desired config: one socks inlet + one outbound per node.
-        let mut inlets = Vec::new();
-        let mut outbounds = Vec::new();
-        let mut spec_fingerprint = String::new();
-        let mut ports: Vec<(i64, i64)> = Vec::new();
+        // Build the desired config: one socks inlet + one outbound per node,
+        // each inlet bound to its own outbound by an explicit route rule.
+        let mut nodes: Vec<(i64, Value, i64)> = Vec::new();
         for entry in &desired {
             let Some(spec) = (match entry.tunnel_spec(keys) {
                 Ok(spec) => spec,
@@ -145,33 +143,19 @@ impl TunnelSupervisor {
                     }
                 },
             };
-            let tag = format!("node-{}", entry.id);
-            let mut outbound = spec;
-            outbound["tag"] = json!(tag);
-            inlets.push(json!({
-                "type": "socks",
-                "tag": format!("in-{tag}"),
-                "listen": "127.0.0.1",
-                "listen_port": port,
-            }));
-            spec_fingerprint.push_str(&format!("{tag}:{port}:{}\n", outbound));
-            outbounds.push(outbound);
-            ports.push((entry.id, port));
+            nodes.push((entry.id, spec, port));
         }
-        if inlets.is_empty() {
+        if nodes.is_empty() {
             self.stop_child();
             proxies.set_ready(HashSet::new());
             self.set_status("idle", "");
             return;
         }
-        let config = json!({
-            "log": {"level": "warn"},
-            "inbounds": inlets,
-            "outbounds": outbounds,
-        });
+        let config = build_config(&nodes);
+        let ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
         let fingerprint = {
             use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(spec_fingerprint.as_bytes()))
+            hex::encode(Sha256::digest(config.to_string().as_bytes()))
         };
         // Resolve the binary (download on first use when no path is configured).
         let binary = match self.resolve_binary(&configured_path, data_directory).await {
@@ -281,6 +265,47 @@ impl TunnelSupervisor {
         self.inner.lock().unwrap().downloading = false;
         result.map(|_| path)
     }
+}
+
+/// Build the sing-box config for a set of `(entry_id, outbound_spec, port)`
+/// nodes. Each node gets one loopback SOCKS inlet and one outbound, bound
+/// together by an explicit `route` rule — sing-box does NOT pair inbounds to
+/// outbounds by index, and an empty `route.final` would send every inlet
+/// through the FIRST outbound, so per-inlet rules are mandatory for the pool's
+/// round-robin to actually switch nodes. `route.final` falls back to the first
+/// node for any inlet without a matching rule.
+fn build_config(nodes: &[(i64, Value, i64)]) -> Value {
+    let mut inbounds = Vec::new();
+    let mut outbounds = Vec::new();
+    let mut rules = Vec::new();
+    for (id, spec, port) in nodes {
+        let tag = format!("node-{id}");
+        let inbound_tag = format!("in-{tag}");
+        let mut outbound = spec.clone();
+        outbound["tag"] = json!(tag);
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": inbound_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port,
+        }));
+        outbounds.push(outbound);
+        rules.push(json!({
+            "inbound": [inbound_tag],
+            "action": "route",
+            "outbound": tag,
+        }));
+    }
+    let final_tag = nodes
+        .first()
+        .map(|(id, _, _)| format!("node-{id}"))
+        .unwrap_or_default();
+    json!({
+        "log": {"level": "warn"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": final_tag},
+    })
 }
 
 pub fn sing_box_directory(data_directory: &Path) -> PathBuf {
@@ -527,4 +552,307 @@ pub fn spawn_sweep(
             tokio::time::sleep(std::time::Duration::from_secs(RECONCILE_SECONDS)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The core routing contract: every inlet must carry an explicit route rule
+    /// binding it to its OWN outbound. Without rules sing-box sends all inlets
+    /// through the first outbound (route.final), so the pool's round-robin
+    /// would only switch ports, never nodes.
+    #[test]
+    fn build_config_binds_each_inlet_to_its_own_outbound() {
+        let nodes = vec![
+            (
+                7i64,
+                json!({"type": "trojan", "server": "a.test", "server_port": 443, "password": "p1"}),
+                19001i64,
+            ),
+            (
+                9i64,
+                json!({"type": "vmess", "server": "b.test", "server_port": 443, "uuid": "u2"}),
+                19002i64,
+            ),
+        ];
+        let config = build_config(&nodes);
+        let inbounds = config["inbounds"].as_array().unwrap();
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(outbounds.len(), 2);
+        assert_eq!(rules.len(), 2);
+        // Inlet i listens on node i's port and is tagged in-node-{id}.
+        assert_eq!(inbounds[0]["tag"], json!("in-node-7"));
+        assert_eq!(inbounds[0]["listen_port"], json!(19001));
+        assert_eq!(inbounds[1]["tag"], json!("in-node-9"));
+        assert_eq!(inbounds[1]["listen_port"], json!(19002));
+        // Outbound i keeps node i's spec and is tagged node-{id}.
+        assert_eq!(outbounds[0]["tag"], json!("node-7"));
+        assert_eq!(outbounds[0]["server"], json!("a.test"));
+        assert_eq!(outbounds[1]["tag"], json!("node-9"));
+        assert_eq!(outbounds[1]["server"], json!("b.test"));
+        // Rule i binds inlet i to outbound i (NOT every inlet to the first).
+        assert_eq!(rules[0]["inbound"], json!(["in-node-7"]));
+        assert_eq!(rules[0]["action"], json!("route"));
+        assert_eq!(rules[0]["outbound"], json!("node-7"));
+        assert_eq!(rules[1]["inbound"], json!(["in-node-9"]));
+        assert_eq!(rules[1]["outbound"], json!("node-9"));
+        // final is a fallback only; it must not be the sole routing mechanism.
+        assert_eq!(config["route"]["final"], json!("node-7"));
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// A minimal SOCKS5 server that answers CONNECT itself with a one-byte
+    /// body identifying the exit ("A"/"B"), counting every CONNECT it serves.
+    /// Used as a sing-box `socks` outbound target so the test can prove which
+    /// node an inlet's traffic actually left through.
+    async fn mock_socks_exit(label: &'static str) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut header = [0u8; 2];
+                    if socket.read_exact(&mut header).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; header[1] as usize];
+                    if socket.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut request = [0u8; 4];
+                    if socket.read_exact(&mut request).await.is_err() {
+                        return;
+                    }
+                    let address_len = match request[3] {
+                        1 => 4,
+                        3 => {
+                            let mut length = [0u8; 1];
+                            if socket.read_exact(&mut length).await.is_err() {
+                                return;
+                            }
+                            length[0] as usize
+                        }
+                        4 => 16,
+                        _ => return,
+                    };
+                    let mut rest = vec![0u8; address_len + 2];
+                    if socket.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    if socket
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let mut buffer = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buffer.ends_with(b"\r\n\r\n") {
+                        if socket.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        buffer.push(byte[0]);
+                        if buffer.len() > 8192 {
+                            return;
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{label}"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    /// Real sing-box end-to-end: two inlets, two distinct SOCKS exits. Each
+    /// inlet's request must leave through its OWN node — without per-inlet
+    /// route rules sing-box sends everything through the first outbound and
+    /// both requests would answer "A". Gated on SEPIA_TEST_SING_BOX pointing
+    /// at a sing-box executable (>= 1.11 for rule actions); skipped otherwise.
+    #[tokio::test]
+    async fn real_sing_box_routes_each_inlet_to_its_own_outbound() {
+        let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+            eprintln!(
+                "skipping real sing-box routing test: set SEPIA_TEST_SING_BOX to a sing-box executable"
+            );
+            return;
+        };
+        let binary = PathBuf::from(configured);
+        assert!(binary.is_file(), "SEPIA_TEST_SING_BOX is not a file");
+        let (exit_a, hits_a) = mock_socks_exit("A").await;
+        let (exit_b, hits_b) = mock_socks_exit("B").await;
+        let inlet_a = free_port();
+        let inlet_b = free_port();
+        let nodes = vec![
+            (
+                1i64,
+                json!({"type": "socks", "server": "127.0.0.1", "server_port": exit_a, "version": "5"}),
+                inlet_a as i64,
+            ),
+            (
+                2i64,
+                json!({"type": "socks", "server": "127.0.0.1", "server_port": exit_b, "version": "5"}),
+                inlet_b as i64,
+            ),
+        ];
+        let config = build_config(&nodes);
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        write_config(&config_path, &config).await.unwrap();
+        let _child = spawn(&binary, &config_path).unwrap();
+        let mut up = false;
+        for _ in 0..100 {
+            if probe_port(inlet_a as i64).await && probe_port(inlet_b as i64).await {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(up, "sing-box inlets never came up");
+        for (inlet, expected, hits) in [(inlet_a, "A", &hits_a), (inlet_b, "B", &hits_b)] {
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{inlet}")).unwrap())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let body = client
+                .get("http://exit-test.invalid/")
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(
+                body, expected,
+                "inlet {inlet} exited through the wrong node"
+            );
+            assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        }
+        assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Production-path end-to-end: the supervisor reconciles real tunnel
+    /// entries against a real sing-box, and the client comes from
+    /// `ProxyRuntime::select` (i.e. `Store::candidates`' URL). The target host
+    /// does not resolve on this machine, so a `socks5://` candidate URL would
+    /// fail with a local DNS error — only `socks5h://` hands the hostname to
+    /// the tunnel exit. Round-robin must also switch nodes, not just ports.
+    #[tokio::test]
+    async fn production_tunnel_selection_hands_the_hostname_to_the_exit() {
+        let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+            eprintln!(
+                "skipping production tunnel test: set SEPIA_TEST_SING_BOX to a sing-box executable"
+            );
+            return;
+        };
+        let (exit_a, hits_a) = mock_socks_exit("A").await;
+        let (exit_b, hits_b) = mock_socks_exit("B").await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        store
+            .set_setting("sing_box_path", &json!(configured))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        for (host, port) in [("a.example", exit_a), ("b.example", exit_b)] {
+            let node = crate::proxy_feed::FeedNode {
+                scheme: "ss".into(),
+                host: host.into(),
+                port: port as i64,
+                username: String::new(),
+                password: String::new(),
+                tunnel: Some(json!({
+                    "type": "socks",
+                    "server": "127.0.0.1",
+                    "server_port": port,
+                    "version": "5",
+                })),
+            };
+            store
+                .add_tunnel_entry(pool.id, 0, &node, &keys)
+                .await
+                .unwrap();
+        }
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        let mut up = false;
+        for _ in 0..100 {
+            if proxies.tunnel_ready().len() == 2 {
+                up = true;
+                break;
+            }
+            supervisor
+                .reconcile(&store, &keys, &proxies, directory.path())
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(up, "supervisor never brought both inlets up");
+        for expected in ["A", "B"] {
+            let selection = proxies
+                .select(
+                    &store,
+                    &keys,
+                    Some(pool.id),
+                    true,
+                    10,
+                    reqwest::Client::new(),
+                )
+                .await;
+            assert!(
+                selection.entry_id.is_some(),
+                "selection fell back to direct"
+            );
+            let body = selection
+                .client
+                .get("http://exit-test.invalid/")
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, expected, "round-robin did not switch nodes");
+        }
+        assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

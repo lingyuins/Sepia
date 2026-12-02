@@ -723,6 +723,8 @@ impl Store {
             }
             // Tunnel nodes route through their sing-box inlet; an inlet that
             // is not up yet is simply not a candidate (direct fallback).
+            // socks5h: the target hostname must be resolved by the tunnel
+            // exit, never on the gateway host (leak/pollution/unreachable).
             let url = if entry.is_tunnel {
                 let Some(port) = entry
                     .local_port
@@ -730,7 +732,7 @@ impl Store {
                 else {
                     continue;
                 };
-                format!("socks5://127.0.0.1:{port}")
+                format!("socks5h://127.0.0.1:{port}")
             } else {
                 entry.url(keys)?
             };
