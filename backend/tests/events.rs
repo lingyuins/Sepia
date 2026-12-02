@@ -26,6 +26,7 @@ async fn start_gateway() -> (String, tempfile::TempDir) {
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
+        tunnels: sepia_gateway::tunnel::shared(),
         events: Default::default(),
         secure_cookie: false,
         trusted_proxy: false,

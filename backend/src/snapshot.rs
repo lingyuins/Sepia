@@ -21,6 +21,9 @@ pub struct ConfigSnapshot {
     /// Master switch for the outbound proxy pool. Off by default; when off,
     /// every provider connects directly regardless of its pool binding.
     pub proxy_pool_enabled: bool,
+    /// Optional local sing-box executable for tunnel nodes; empty = the
+    /// supervisor auto-downloads into the data directory on demand.
+    pub sing_box_path: String,
     /// Configured channel prices in micros/token; only fully priced entries.
     pub prices: HashMap<(i64, String), (i64, i64)>,
     /// Known context windows from synced Model Plaza metadata (bare model id).
@@ -108,6 +111,11 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
             .get("proxy_pool_enabled")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        sing_box_path: settings
+            .get("sing_box_path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         prices,
         contexts,
     })

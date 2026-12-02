@@ -35,7 +35,7 @@ import {
   waitForRestart,
   type UpdateCheckResult,
 } from '../self-update'
-import { DialogActions, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
+import { DialogActions, Field, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
 import { Dropdown } from './Dropdown'
 import KeyPolicyDialog, { type PreviewKey } from './KeyPolicyDialog'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
@@ -90,6 +90,7 @@ const serverSettingsKeys: (keyof Settings)[] = [
   'aiPoolEnabled',
   'mcpServerEnabled',
   'proxyPoolEnabled',
+  'singBoxPath',
 ]
 
 function SettingRow({
@@ -305,6 +306,7 @@ export default function SettingsView() {
               ai_pool_enabled: nextSettings.aiPoolEnabled,
               mcp_server_enabled: nextSettings.mcpServerEnabled,
               proxy_pool_enabled: nextSettings.proxyPoolEnabled,
+              sing_box_path: nextSettings.singBoxPath,
             }),
           }), ['settings'],
         )
@@ -931,6 +933,19 @@ export default function SettingsView() {
                   </SettingRow>
                 </fieldset>
                 <p className="setting-note">{t('proxyPoolScopeNote')}</p>
+              </section>
+              <section className="settings-card glass-panel">
+                <h3>{t('tunnelTitle')}</h3>
+                <p className="setting-note">{t('tunnelDescription')}</p>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin}>
+                  <Field
+                    label={t('singBoxPath')}
+                    value={draft.singBoxPath}
+                    onChange={(value) => update('singBoxPath', value)}
+                    placeholder={t('singBoxPathPlaceholder')}
+                    hint={t('singBoxPathHint')}
+                  />
+                </fieldset>
               </section>
               {isAdmin && <ProxyPoolSection />}
               {!isAdmin && <p className="setting-note">{t('proxyPoolAdminOnly')}</p>}

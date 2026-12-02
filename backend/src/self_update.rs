@@ -58,6 +58,11 @@ fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Redirect-following GitHub client reused by the sing-box sidecar downloader.
+pub fn github_client_for_tunnel() -> Result<reqwest::Client, String> {
+    github_client()
+}
+
 #[derive(Debug, Clone)]
 pub struct Release {
     pub version: semver::Version,
@@ -118,6 +123,14 @@ async fn capped_body(response: reqwest::Response, cap: u64) -> Result<Vec<u8>, S
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Capped body reader reused by the sing-box release-JSON fetch.
+pub async fn capped_body_for_tunnel(
+    response: reqwest::Response,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    capped_body(response, cap).await
 }
 pub async fn fetch_release(
     client: &reqwest::Client,
@@ -458,6 +471,15 @@ async fn download_archive(
         .await
         .map_err(|error| format!("update download: {error}"))?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Streamed SHA256-hashing download reused by the sing-box archive fetch.
+pub async fn download_archive_for_tunnel(
+    client: &reqwest::Client,
+    url: &str,
+    destination: &Path,
+) -> Result<String, String> {
+    download_archive(client, url, destination).await
 }
 /// Download, verify and extract the release for this platform into
 /// `<data>/updates/<version>/`, then atomically publish the update marker.

@@ -72,6 +72,21 @@ test('proxy address shows username but never the password', () => {
   assert.equal(proxyAddress({ scheme: 'socks5', host: '127.0.0.1', port: 1080, username: 'u' }), 'socks5://u@127.0.0.1:1080')
 })
 
+test('tunnel entries map their local inlet and address, never the tunnel credential', () => {
+  const entry = mapProxyEntry({ id: 11, pool_id: 1, scheme: 'vmess', host: 'airport.example', port: 443, username: '', has_secret: true, enabled: true, source: 'subscription', subscription_id: 4, position: 0, is_tunnel: true, local_port: 19001 })
+  assert.equal(entry.isTunnel, true)
+  assert.equal(entry.localPort, 19001)
+  // Traffic actually flows through the local sing-box SOCKS inlet.
+  assert.equal(proxyAddress(entry), 'socks5://127.0.0.1:19001')
+  // A tunnel with no inlet yet falls back to the remote endpoint display.
+  assert.equal(proxyAddress({ ...entry, localPort: null }), 'vmess://airport.example:443')
+  // Plain entries default to non-tunnel even when the wire omits the fields.
+  const plain = mapProxyEntry({ id: 12, pool_id: 1, scheme: 'http', host: 'h', port: 80, username: '', has_secret: false, enabled: true, source: 'static', position: 0 })
+  assert.equal(plain.isTunnel, false)
+  assert.equal(plain.localPort, null)
+  assert.equal(proxyAddress(plain), 'http://h:80')
+})
+
 test('cooling down reflects a future cooldown timestamp', () => {
   const now = Date.parse('2026-12-02T12:00:00Z')
   assert.equal(proxyCoolingDown(undefined, now), false)

@@ -22,6 +22,8 @@ export type ProxyEntry = {
   source: string
   subscriptionId: number | null
   position: number
+  isTunnel: boolean
+  localPort: number | null
 }
 
 export type ProxyHealth = {
@@ -150,7 +152,7 @@ export function mapProxyPool(pool: ApiProxyPool): ProxyPool {
 }
 
 export function mapProxyEntry(entry: ApiProxyEntry): ProxyEntry {
-  return { id: entry.id, poolId: entry.pool_id, scheme: entry.scheme, host: entry.host, port: entry.port, username: entry.username, hasSecret: entry.has_secret, enabled: entry.enabled, source: entry.source, subscriptionId: entry.subscription_id ?? null, position: entry.position }
+  return { id: entry.id, poolId: entry.pool_id, scheme: entry.scheme, host: entry.host, port: entry.port, username: entry.username, hasSecret: entry.has_secret, enabled: entry.enabled, source: entry.source, subscriptionId: entry.subscription_id ?? null, position: entry.position, isTunnel: entry.is_tunnel ?? false, localPort: entry.local_port ?? null }
 }
 
 export function mapProxyHealth(health: ApiProxyHealth): ProxyHealth {
@@ -173,8 +175,11 @@ export function proxySubscriptionDraftFrom(subscription: ProxySubscription): Pro
   return { url: '', format: subscription.format, refreshSeconds: String(subscription.refreshSeconds), enabled: subscription.enabled }
 }
 
-// The proxy address shown in the UI never includes the password.
-export function proxyAddress(entry: Pick<ProxyEntry, 'scheme' | 'host' | 'port' | 'username'>): string {
+// The proxy address shown in the UI never includes the password. Tunnel
+// entries route through their local sing-box SOCKS inlet, so that is the
+// address that actually carries traffic.
+export function proxyAddress(entry: Pick<ProxyEntry, 'scheme' | 'host' | 'port' | 'username' | 'isTunnel' | 'localPort'>): string {
+  if (entry.isTunnel && entry.localPort) return `socks5://127.0.0.1:${entry.localPort}`
   const auth = entry.username ? `${entry.username}@` : ''
   return `${entry.scheme}://${auth}${entry.host}:${entry.port}`
 }

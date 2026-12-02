@@ -30,6 +30,7 @@ pub mod settings;
 pub mod snapshot;
 pub mod store;
 pub mod strategy;
+pub mod tunnel;
 pub mod updates;
 pub mod webauthn;
 

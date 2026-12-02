@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
-import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription } from '../api'
+import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
@@ -139,8 +139,16 @@ export function ProxyPoolSection() {
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
   const [subscriptionForm, setSubscriptionForm] = useState<{ poolId: number; subscription: ProxySubscription | null } | null>(null)
   const [refreshingSub, setRefreshingSub] = useState<number | null>(null)
+  const [tunnel, setTunnel] = useState<ApiTunnelStatus | null>(null)
   const load = async () => {
-    try { setPools((await api<ApiProxyPool[]>('/api/v1/proxy-pools')).map(mapProxyPool)) }
+    try {
+      const [list, tunnelStatus] = await Promise.all([
+        api<ApiProxyPool[]>('/api/v1/proxy-pools'),
+        api<ApiTunnelStatus>('/api/v1/proxy-pools/tunnel'),
+      ])
+      setPools(list.map(mapProxyPool))
+      setTunnel(tunnelStatus)
+    }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const loadEntries = async (poolId: number) => {
@@ -203,6 +211,10 @@ export function ProxyPoolSection() {
   const now = Date.now()
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('proxyPoolServices')}</h3><p>{t('proxyPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setPoolEditing(null); setPoolFormOpen(true) }}><Plus size={14} />{t('proxyPoolAdd')}</button></div>
+    {tunnel && tunnel.entries > 0 && <div className="proxy-tunnel-status">
+      <span>{t(tunnel.state === 'running' ? 'tunnelStatusRunning' : tunnel.state === 'downloading' ? 'tunnelStatusDownloading' : tunnel.state === 'error' ? 'tunnelStatusError' : 'tunnelStatusIdle')} · {t('tunnelReadySummary', { ready: tunnel.ready, entries: tunnel.entries })}</span>
+      {tunnel.error && <span className="proxy-entry-error">{tunnel.error}</span>}
+    </div>}
     {pools.map((pool) => <div className="proxy-pool-card" key={pool.id}>
       <div className="api-key-row">
         <button type="button" className="icon-button proxy-pool-expand" onClick={() => toggleExpand(pool.id)} aria-label={t('proxyPoolEntries')} aria-expanded={expanded.has(pool.id)}>{expanded.has(pool.id) ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</button>
@@ -230,9 +242,9 @@ export function ProxyPoolSection() {
           const entryHealth = health[pool.id]?.[String(entry.id)]
           const cooling = proxyCoolingDown(entryHealth, now)
           return <div className={`api-key-row proxy-entry-row ${entry.enabled ? '' : 'is-disabled'}`} key={entry.id}>
-            <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.source === 'subscription' ? `${t('proxyEntryFromSubscription')} · ` : ''}{entry.hasSecret ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
+            <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.isTunnel ? `${entry.scheme} · ${entry.host}:${entry.port} · ` : ''}{entry.source === 'subscription' ? `${t('proxyEntryFromSubscription')} · ` : ''}{entry.hasSecret || entry.isTunnel ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
             <Toggle checked={entry.enabled} onChange={() => void toggleEntry(pool.id, entry)} label={t('toggleNamed', { name: proxyAddress(entry) })} />
-            <button type="button" className="icon-button" onClick={() => setEntryForm({ poolId: pool.id, entry })} aria-label={t('editNamed', { name: proxyAddress(entry) })}><Pencil size={15} /></button>
+            {!entry.isTunnel && <button type="button" className="icon-button" onClick={() => setEntryForm({ poolId: pool.id, entry })} aria-label={t('editNamed', { name: proxyAddress(entry) })}><Pencil size={15} /></button>}
             <button type="button" className="icon-button danger-icon" onClick={() => void removeEntry(pool.id, entry)} aria-label={t('deleteNamed', { name: proxyAddress(entry) })}><Trash2 size={15} /></button>
           </div>
         })}

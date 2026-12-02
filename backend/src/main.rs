@@ -135,36 +135,45 @@ async fn main() -> Result<(), String> {
             }
         });
     }
+    let state = AppState {
+        store,
+        keys,
+        http: std::sync::Arc::new(std::sync::Mutex::new((
+            snapshots.get().connect_timeout_seconds,
+            sepia_gateway::relay::protected_http_client(snapshots.get().connect_timeout_seconds)?,
+        ))),
+        bootstrap_token,
+        data_directory: directory,
+        frontend_directory,
+        snapshots,
+        key_health: Default::default(),
+        secure_cookie,
+        trusted_proxy,
+        metadata_source: std::env::var("SEPIA_METADATA_SOURCE")
+            .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_SOURCE.into()),
+        litellm_source: std::env::var("SEPIA_LITELLM_SOURCE")
+            .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_LITELLM_SOURCE.into()),
+        openrouter_source: std::env::var("SEPIA_OPENROUTER_SOURCE")
+            .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
+        plugins,
+        routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
+        proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
+        tunnels: sepia_gateway::tunnel::shared(),
+        events,
+    };
+    // sing-box sidecar sweep: keeps the local tunnel inlets in sync with the
+    // enabled tunnel entries (spawn/respawn/restart on spec change, download
+    // the binary on first use). No tunnel entries = no child process.
+    sepia_gateway::tunnel::spawn_sweep(
+        state.tunnels.clone(),
+        state.store.clone(),
+        state.keys.clone(),
+        state.proxies.clone(),
+        state.data_directory.clone(),
+    );
     axum::serve(
         listener,
-        app(AppState {
-            store,
-            keys,
-            http: std::sync::Arc::new(std::sync::Mutex::new((
-                snapshots.get().connect_timeout_seconds,
-                sepia_gateway::relay::protected_http_client(
-                    snapshots.get().connect_timeout_seconds,
-                )?,
-            ))),
-            bootstrap_token,
-            data_directory: directory,
-            frontend_directory,
-            snapshots,
-            key_health: Default::default(),
-            secure_cookie,
-            trusted_proxy,
-            metadata_source: std::env::var("SEPIA_METADATA_SOURCE")
-                .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_SOURCE.into()),
-            litellm_source: std::env::var("SEPIA_LITELLM_SOURCE")
-                .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_LITELLM_SOURCE.into()),
-            openrouter_source: std::env::var("SEPIA_OPENROUTER_SOURCE")
-                .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
-            plugins,
-            routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
-            proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
-            events,
-        })
-        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
     .map_err(|e| e.to_string())
@@ -243,7 +252,7 @@ fn process_running(pid: u32) -> bool {
 async fn pool_entry_fingerprint(
     store: &sepia_gateway::Store,
     pool_id: i64,
-) -> Vec<(i64, String, String, i64, String, bool)> {
+) -> Vec<(i64, String, String, i64, String, bool, bool, Option<i64>)> {
     store
         .proxy_entries(pool_id)
         .await
@@ -257,6 +266,8 @@ async fn pool_entry_fingerprint(
                 entry.port,
                 entry.username,
                 entry.has_secret,
+                entry.is_tunnel,
+                entry.local_port,
             )
         })
         .collect()

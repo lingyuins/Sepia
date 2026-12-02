@@ -46,6 +46,9 @@ pub struct AppState {
     /// Outbound proxy selection + per-entry client cache (inference, discovery,
     /// probes, plugin HTTP, self-update). The master switch lives in the snapshot.
     pub proxies: crate::proxy::ProxyRuntime,
+    /// sing-box sidecar supervisor for airport tunnel nodes (vmess/vless/
+    /// trojan/ss); it publishes the live inlet set into `proxies`.
+    pub tunnels: crate::tunnel::TunnelSupervisor,
     /// Workspace change fan-out for the console SSE stream.
     pub events: crate::events::Events,
 }
@@ -112,6 +115,7 @@ impl AppState {
             plugins: crate::plugin::shared(crate::plugin::PluginRuntime::new().unwrap()),
             routing_stats: crate::strategy::RoutingStats::shared(),
             proxies: crate::proxy::ProxyRuntime::shared(),
+            tunnels: crate::tunnel::shared(),
             events: Default::default(),
         }
     }

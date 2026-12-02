@@ -11,4 +11,5 @@ export const defaultSettings: Settings = {
   aiPoolEnabled: false,
   mcpServerEnabled: true,
   proxyPoolEnabled: false,
+  singBoxPath: '',
 }

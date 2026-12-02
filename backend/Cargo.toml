@@ -29,7 +29,7 @@ semver = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "migrate", "macros"] }
 thiserror = "2"
 tar = "0.4"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs", "process"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
 url = "2"

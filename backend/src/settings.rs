@@ -26,6 +26,7 @@ impl Store {
             "ai_pool_enabled",
             "mcp_server_enabled",
             "proxy_pool_enabled",
+            "sing_box_path",
             "workspace_name",
             "gateway_deployment",
             "gateway_protocol",
@@ -72,6 +73,12 @@ impl Store {
         }
         if key == "proxy_pool_enabled" && !value.is_boolean() {
             return Err("proxy_pool_enabled must be a boolean".into());
+        }
+        // sing_box_path is an optional local executable path (empty = auto
+        // download into the data directory); it must be a string, never a
+        // number/boolean that would stringify into a bogus path.
+        if key == "sing_box_path" && !value.is_string() {
+            return Err("sing_box_path must be a string".into());
         }
         sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())

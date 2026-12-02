@@ -50,6 +50,14 @@ pub struct ProxyEntry {
     pub source: String,
     pub subscription_id: Option<i64>,
     pub position: i64,
+    /// Tunnel node (vmess/vless/trojan/ss): the sing-box sidecar exposes a
+    /// loopback SOCKS inlet on this port; the entry connects through it.
+    pub is_tunnel: bool,
+    pub local_port: Option<i64>,
+    #[serde(skip)]
+    tunnel_nonce: Option<String>,
+    #[serde(skip)]
+    tunnel_ciphertext: Option<String>,
     #[serde(skip)]
     secret_nonce: Option<String>,
     #[serde(skip)]
@@ -84,11 +92,11 @@ pub struct ProxySubscription {
 }
 
 /// A decrypted entry plus the pool's health policy, ready for selection.
-struct Candidate {
-    entry_id: i64,
-    url: String,
-    fail_threshold: i64,
-    cooldown_seconds: i64,
+pub struct Candidate {
+    pub entry_id: i64,
+    pub url: String,
+    pub fail_threshold: i64,
+    pub cooldown_seconds: i64,
 }
 
 #[derive(Default)]
@@ -98,6 +106,9 @@ struct Runtime {
     /// Cached outbound clients keyed by (entry id, url fingerprint, connect
     /// budget). A credential/address edit changes the fingerprint and rebuilds.
     clients: HashMap<(i64, String, u64), reqwest::Client>,
+    /// Tunnel entries whose sing-box inlet is currently listening; filled by
+    /// the supervisor, consulted (never mutated) during selection.
+    ready: std::collections::HashSet<i64>,
 }
 
 /// Process-wide proxy selection + client cache. Cheap to clone (Arc).
@@ -127,10 +138,10 @@ impl Selection {
 }
 
 pub fn validate_scheme(scheme: &str) -> Result<(), String> {
-    if SCHEMES.contains(&scheme) {
+    if SCHEMES.contains(&scheme) || is_tunnel_scheme(scheme) {
         Ok(())
     } else {
-        Err("proxy scheme must be http, https, socks5 or socks5h".into())
+        Err("proxy scheme must be http, https, socks5, socks5h, vmess, vless, trojan or ss".into())
     }
 }
 
@@ -159,6 +170,12 @@ fn fingerprint(url: &str) -> String {
     hex::encode(Sha256::digest(url.as_bytes()))
 }
 
+/// Whether a scheme is served by the local sing-box sidecar rather than by
+/// reqwest directly.
+pub fn is_tunnel_scheme(scheme: &str) -> bool {
+    crate::proxy_feed::TUNNEL_SCHEMES.contains(&scheme)
+}
+
 impl ProxyEntry {
     /// Decrypt and assemble the proxy URL. Credentials are percent-encoded so
     /// special characters survive reqwest's URL parser.
@@ -184,6 +201,19 @@ impl ProxyEntry {
             );
         }
         Ok(url)
+    }
+
+    /// Decrypt the sing-box outbound spec for a tunnel node.
+    pub fn tunnel_spec(&self, keys: &crate::KeyStore) -> Result<Option<serde_json::Value>, String> {
+        match (&self.tunnel_nonce, &self.tunnel_ciphertext) {
+            (Some(nonce), Some(ciphertext)) => {
+                let plain = keys.decrypt(nonce, ciphertext)?;
+                let value = serde_json::from_str(&plain)
+                    .map_err(|e| format!("tunnel spec unreadable: {e}"))?;
+                Ok(Some(value))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -314,7 +344,8 @@ impl Store {
     pub async fn proxy_entries(&self, pool_id: i64) -> Result<Vec<ProxyEntry>, String> {
         let rows = sqlx::query(
             "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
-             enabled, source, subscription_id, position FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
+             enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
+             FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
         )
         .bind(pool_id)
         .fetch_all(&self.pool)
@@ -337,6 +368,11 @@ impl Store {
                     source: row.get("source"),
                     subscription_id: row.get("subscription_id"),
                     position: row.get("position"),
+                    is_tunnel: crate::proxy_feed::TUNNEL_SCHEMES
+                        .contains(&row.get::<String, _>("scheme").as_str()),
+                    local_port: row.get("local_port"),
+                    tunnel_nonce: row.get("tunnel_nonce"),
+                    tunnel_ciphertext: row.get("tunnel_ciphertext"),
                     secret_nonce: nonce,
                     secret_ciphertext: ciphertext,
                 }
@@ -451,6 +487,114 @@ impl Store {
         Ok(())
     }
 
+    /// Assign a stable loopback inlet port to a tunnel entry (never reuses a
+    /// port already assigned anywhere; plain entries keep NULL).
+    pub async fn ensure_tunnel_port(&self, entry_id: i64) -> Result<i64, String> {
+        let existing: Option<i64> =
+            sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
+                .bind(entry_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .flatten();
+        if let Some(port) = existing {
+            return Ok(port);
+        }
+        let max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(local_port), 0) FROM proxy_entries")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = if max >= 19000 { max + 1 } else { 19000 };
+        sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ? AND local_port IS NULL")
+            .bind(port)
+            .bind(entry_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(port)
+    }
+
+    /// Every tunnel entry across all pools, for the sing-box supervisor.
+    pub async fn tunnel_entries(&self) -> Result<Vec<ProxyEntry>, String> {
+        let rows = sqlx::query(
+            "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
+             enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
+             FROM proxy_entries WHERE tunnel_ciphertext IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let nonce: Option<String> = row.get("secret_nonce");
+                let ciphertext: Option<String> = row.get("secret_ciphertext");
+                ProxyEntry {
+                    id: row.get("id"),
+                    pool_id: row.get("pool_id"),
+                    scheme: row.get("scheme"),
+                    host: row.get("host"),
+                    port: row.get("port"),
+                    username: row.get("username"),
+                    has_secret: nonce.is_some() && ciphertext.is_some(),
+                    enabled: row.get("enabled"),
+                    source: row.get("source"),
+                    subscription_id: row.get("subscription_id"),
+                    position: row.get("position"),
+                    is_tunnel: true,
+                    local_port: row.get("local_port"),
+                    tunnel_nonce: row.get("tunnel_nonce"),
+                    tunnel_ciphertext: row.get("tunnel_ciphertext"),
+                    secret_nonce: nonce,
+                    secret_ciphertext: ciphertext,
+                }
+            })
+            .collect())
+    }
+
+    /// Insert one tunnel entry parsed from a subscription feed. The outbound
+    /// spec is encrypted exactly like credentials; the inlet port is assigned
+    /// after insertion so it never collides with another entry's.
+    pub async fn add_tunnel_entry(
+        &self,
+        pool_id: i64,
+        subscription_id: i64,
+        node: &crate::proxy_feed::FeedNode,
+        keys: &crate::KeyStore,
+    ) -> Result<ProxyEntry, String> {
+        let spec = node
+            .tunnel
+            .as_ref()
+            .ok_or_else(|| String::from("tunnel node has no outbound spec"))?;
+        let (nonce, ciphertext) = keys.encrypt(&spec.to_string())?;
+        let position: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM proxy_entries WHERE pool_id = ?",
+        )
+        .bind(pool_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let id = sqlx::query(
+            "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
+             tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
+             VALUES (?, ?, ?, ?, '', ?, ?, 'subscription', ?, ?)",
+        )
+        .bind(pool_id)
+        .bind(&node.scheme)
+        .bind(&node.host)
+        .bind(node.port)
+        .bind(nonce)
+        .bind(ciphertext)
+        .bind(subscription_id)
+        .bind(position)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+        self.ensure_tunnel_port(id).await?;
+        self.proxy_entry(pool_id, id).await
+    }
+
     async fn ensure_pool(&self, pool_id: i64) -> Result<(), String> {
         if self.proxy_pool(pool_id).await?.is_none() {
             return Err("proxy pool not found".into());
@@ -549,10 +693,11 @@ impl Store {
 
     /// Load healthy candidates for a pool: enabled entries whose cooldown has
     /// expired, ordered by position. Decrypts credentials for URL assembly.
-    async fn candidates(
+    pub async fn candidates(
         &self,
         pool_id: i64,
         keys: &crate::KeyStore,
+        tunnel_ready: &std::collections::HashSet<i64>,
     ) -> Result<Vec<Candidate>, String> {
         let pool = self
             .proxy_pool(pool_id)
@@ -562,9 +707,10 @@ impl Store {
             return Ok(Vec::new());
         }
         let health = self.proxy_health(pool_id).await?;
+        let entries = self.proxy_entries(pool_id).await?;
         let now = Utc::now();
         let mut candidates = Vec::new();
-        for entry in self.proxy_entries(pool_id).await? {
+        for entry in entries {
             if !entry.enabled {
                 continue;
             }
@@ -575,9 +721,22 @@ impl Store {
             {
                 continue;
             }
+            // Tunnel nodes route through their sing-box inlet; an inlet that
+            // is not up yet is simply not a candidate (direct fallback).
+            let url = if entry.is_tunnel {
+                let Some(port) = entry
+                    .local_port
+                    .filter(|_| tunnel_ready.contains(&entry.id))
+                else {
+                    continue;
+                };
+                format!("socks5://127.0.0.1:{port}")
+            } else {
+                entry.url(keys)?
+            };
             candidates.push(Candidate {
                 entry_id: entry.id,
-                url: entry.url(keys)?,
+                url,
                 fail_threshold: pool.fail_threshold,
                 cooldown_seconds: pool.cooldown_seconds,
             });
@@ -847,12 +1006,18 @@ impl Store {
             .into_iter()
             .filter(|entry| entry.subscription_id == Some(subscription.id))
             .map(|entry| {
+                // Tunnel credentials live inside the encrypted spec, so the
+                // merge identity must use the same spec hash the feed uses.
+                let account = match entry.tunnel_spec(keys) {
+                    Ok(Some(spec)) => fingerprint(&spec.to_string()),
+                    _ => entry.username.clone(),
+                };
                 (
                     (
                         entry.scheme.clone(),
                         entry.host.clone(),
                         entry.port,
-                        entry.username.clone(),
+                        account,
                     ),
                     entry,
                 )
@@ -868,6 +1033,26 @@ impl Store {
         let mut imported = 0usize;
         for node in nodes {
             imported += 1;
+            if let Some(spec) = &node.tunnel {
+                // Tunnel node: the whole outbound spec is the credential.
+                let (nonce, ciphertext) = keys.encrypt(&spec.to_string())?;
+                if let Some(entry) = owned.remove(&node.identity()) {
+                    sqlx::query(
+                        "UPDATE proxy_entries SET tunnel_nonce = ?, tunnel_ciphertext = ? \
+                         WHERE id = ?",
+                    )
+                    .bind(nonce)
+                    .bind(ciphertext)
+                    .bind(entry.id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    self.add_tunnel_entry(subscription.pool_id, subscription.id, node, keys)
+                        .await?;
+                }
+                continue;
+            }
             let (nonce, ciphertext) = if node.password.is_empty() {
                 (None, None)
             } else {
@@ -933,6 +1118,16 @@ impl ProxyRuntime {
         Self::default()
     }
 
+    /// Snapshot which tunnel entries have a live inlet right now.
+    pub fn tunnel_ready(&self) -> std::collections::HashSet<i64> {
+        self.inner.lock().unwrap().ready.clone()
+    }
+
+    /// Supervisor-only: publish the set of live tunnel inlets.
+    pub fn set_ready(&self, ready: std::collections::HashSet<i64>) {
+        self.inner.lock().unwrap().ready = ready;
+    }
+
     /// Pick the outbound client for one provider attempt. Returns a direct
     /// selection when the pool switch is off, the provider has no binding, the
     /// pool is disabled/missing, or no entry is currently healthy.
@@ -948,7 +1143,8 @@ impl ProxyRuntime {
         let Some(pool_id) = pool_id.filter(|_| enabled) else {
             return Selection::direct(direct);
         };
-        let candidates = match store.candidates(pool_id, keys).await {
+        let ready = self.tunnel_ready();
+        let candidates = match store.candidates(pool_id, keys, &ready).await {
             Ok(candidates) if !candidates.is_empty() => candidates,
             _ => return Selection::direct(direct),
         };
@@ -1042,7 +1238,8 @@ impl ProxyRuntime {
             Err(_) => return direct,
         };
         for pool in pools.into_iter().filter(|pool| pool.enabled) {
-            let candidates = match store.candidates(pool.id, keys).await {
+            let ready = self.tunnel_ready();
+            let candidates = match store.candidates(pool.id, keys, &ready).await {
                 Ok(candidates) if !candidates.is_empty() => candidates,
                 _ => continue,
             };

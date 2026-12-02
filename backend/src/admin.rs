@@ -2322,6 +2322,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             axum::routing::put(update_proxy_entry).delete(delete_proxy_entry),
         )
         .route("/proxy-pools/{id}/health", get(proxy_pool_health))
+        .route("/proxy-pools/tunnel", get(proxy_tunnel_status))
         .route(
             "/proxy-pools/{id}/subscriptions",
             get(proxy_subscriptions).post(create_proxy_subscription),
@@ -2490,6 +2491,9 @@ async fn proxy_pool_health(State(state): State<AppState>, Path(id): Path<i64>) -
         Ok(health) => Json(json!(health)).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
+}
+async fn proxy_tunnel_status(State(state): State<AppState>) -> Response {
+    Json(json!(state.tunnels.status())).into_response()
 }
 async fn proxy_subscriptions(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.proxy_subscriptions(id).await {

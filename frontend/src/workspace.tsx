@@ -170,6 +170,7 @@ export type Settings = {
   aiPoolEnabled: boolean
   mcpServerEnabled: boolean
   proxyPoolEnabled: boolean
+  singBoxPath: string
 }
 export const protocolTypes = ['openai', 'anthropic', 'gemini', 'openai-responses'] as const
 export type ProtocolType = typeof protocolTypes[number]
