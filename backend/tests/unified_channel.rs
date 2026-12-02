@@ -72,7 +72,7 @@ async fn failing_upstream() -> (SocketAddr, Hits) {
     let address = serve(
         Router::new()
             .fallback(inference)
-            .route("/models", handler)
+            .route("/v1/models", handler)
             .with_state(hits.clone()),
     )
     .await;
@@ -114,7 +114,7 @@ async fn healthy_upstream() -> (SocketAddr, Hits) {
     let address = serve(
         Router::new()
             .fallback(inference)
-            .route("/models", handler)
+            .route("/v1/models", handler)
             .with_state(hits.clone()),
     )
     .await;

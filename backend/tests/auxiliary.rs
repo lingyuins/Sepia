@@ -951,3 +951,62 @@ async fn pinned_poll_stays_bounded_when_the_gateway_budget_is_unlimited() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status, "retry");
 }
+
+// Auxiliary forwarding accepts the raw host too: the /v1 prefix is added by
+// the gateway, and Suno paths stay version-less.
+#[tokio::test]
+async fn auxiliary_accepts_raw_host_endpoints() {
+    let (upstream, hits) = upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("raw-aux.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "raw-aux".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into(), "suno_music".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    default_route(
+        &store,
+        vec![
+            (provider.id, "upstream-model".into()),
+            (provider.id, "suno_music".into()),
+        ],
+    )
+    .await;
+    let plaintext = client_key(&store, vec!["*".into()]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://{address}/v1/embeddings"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"upstream-model","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client
+        .post(format!("http://{address}/suno/submit/music"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"prompt":"a song","mv":"chirp-v4"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let paths = hits.0.lock().unwrap().clone();
+    let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(names, vec!["/v1/embeddings", "/suno/submit/music"]);
+}

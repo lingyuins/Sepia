@@ -124,7 +124,7 @@ docker pull lingyuins/sepia:latest
 
 ### 发出第一个请求
 
-1. 在控制台添加供应商：填写上游地址与 API 密钥，用「获取模型」批量检测并勾选可用模型，保存；已保存供应商可另用「推理测试」验证真实推理链路。
+1. 在控制台添加供应商：填写上游地址与 API 密钥，用「获取模型」批量检测并勾选可用模型，保存；已保存供应商可另用「推理测试」验证真实推理链路。上游地址可直接填原始域名（如 `https://api.example.com`），也可填带版本号的地址（如 `https://api.example.com/v1`）——网关会自动补全各协议的路径（Gemini 亦接受 `…/v1beta`）。
 2. 创建路由：按顺序选择候选模型，启用路由；可用路由测试逐候选验证连通性。
 3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。明文仅显示一次。
 4. 将客户端基础地址指向 `http://127.0.0.1:5000/v1`，使用 **Sepia 签发的客户端密钥**（不是上游密钥）。
@@ -529,7 +529,7 @@ docker pull lingyuins/sepia:latest
 
 ### Make your first request
 
-1. Add a provider in the console: enter the upstream endpoint and API key, use "Fetch models" to detect every key's catalog and check the models to add, then save; saved providers also offer an "Inference test" that probes real inference independently of catalog discovery.
+1. Add a provider in the console: enter the upstream endpoint and API key, use "Fetch models" to detect every key's catalog and check the models to add, then save; saved providers also offer an "Inference test" that probes real inference independently of catalog discovery. The endpoint accepts the raw host (`https://api.example.com`) or the versioned base (`https://api.example.com/v1`) — the gateway completes each protocol's path automatically (Gemini also accepts `…/v1beta`).
 2. Create a route: select ordered candidate models and enable it; the route test verifies each candidate with a real probe.
 3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Plaintext is shown only once.
 4. Point your client's base URL at `http://127.0.0.1:5000/v1` and use the **Sepia-issued client key** (not the upstream key).

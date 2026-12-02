@@ -345,14 +345,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           </div>}
           <small className="field-hint">{t('multipleKeysHint')} {t('keyScopeHint')}</small>
         </div>
-        <Field label={t('baseUrl')} type="url" value={firstEndpoint.endpoint} onChange={(value) => updateEndpoint(firstEndpoint.id, value)} placeholder="https://api.example.com/v1" />
+        <Field label={t('baseUrl')} type="url" value={firstEndpoint.endpoint} onChange={(value) => updateEndpoint(firstEndpoint.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
       </div>}
       {mode === 'unified' && <div className="unified-endpoints">
         <div className="key-manager-heading"><span className="field-label">{t('unifiedAddresses')}</span><div className="key-manager-actions"><button type="button" className="button text-button" disabled={busy || !endpoint.trim() || (!provider && !firstKeys.some((key) => key.value.trim()))} onClick={testKeys}><Play size={12} />{testing ? t('keyTesting') : t('testKeys')}</button><button type="button" className="button text-button" onClick={addEndpoint}><Plus size={12} />{t('addEndpoint')}</button></div></div>
         <small className="field-hint">{t('unifiedChannelHint')}</small>
         {endpointDrafts.map((entry, addressIndex) => <section className="unified-endpoint-card" key={entry.id}>
           <div className="unified-endpoint-head"><strong>{t('endpointNumber', { number: addressIndex + 1 })}</strong><button type="button" className="icon-button" disabled={endpointDrafts.length === 1} onClick={() => removeEndpoint(entry.id)} aria-label={t('removeEndpoint', { number: addressIndex + 1 })}><X size={14} /></button></div>
-          <Field label={t('baseUrl')} type="url" value={entry.endpoint} onChange={(value) => updateEndpoint(entry.id, value)} placeholder="https://api.example.com/v1" />
+          <Field label={t('baseUrl')} type="url" value={entry.endpoint} onChange={(value) => updateEndpoint(entry.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
           <div className="key-manager-heading"><span className="field-label">{t('apiKeys')}</span><button type="button" className="button text-button" onClick={() => addKey(entry.id)}><Plus size={12} />{t('addKey')}</button></div>
           {renderKeys(entry.id)}
         </section>)}

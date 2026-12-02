@@ -90,7 +90,7 @@ async fn a_candidate_permission_exposes_its_route_slug() {
         axum::serve(
             listener,
             Router::new().route(
-                "/chat/completions",
+                "/v1/chat/completions",
                 post(|| async {
                     Json(json!({"id":"chat_test","model":"GLM-5.3-Premium","choices":[{"index":0,"message":{"role":"assistant","content":"Hello from route"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
                 }),

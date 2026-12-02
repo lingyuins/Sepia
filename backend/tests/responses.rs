@@ -80,7 +80,7 @@ async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::Temp
 #[tokio::test]
 async fn response_string_input_becomes_an_upstream_user_message() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|Json(body): Json<Value>| async move {
             assert_eq!(body["messages"], json!([{"role":"user","content":"Hello Responses"}]));
             assert_eq!(body["max_tokens"], 64);
@@ -113,7 +113,7 @@ async fn response_string_input_becomes_an_upstream_user_message() {
 #[tokio::test]
 async fn response_structured_input_preserves_roles_instructions_and_text_parts() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|Json(body): Json<Value>| async move {
             assert_eq!(body["messages"], json!([
                 {"role":"system","content":"Follow the instructions\nBe concise"},
@@ -147,7 +147,7 @@ async fn response_structured_input_preserves_roles_instructions_and_text_parts()
 #[tokio::test]
 async fn response_input_stream_emits_response_events_with_usage() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|| async {
             let stream = concat!(
                 "data: {\"id\":\"chat_stream\",\"model\":\"upstream-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}],\"usage\":null}\n\n",
@@ -212,7 +212,7 @@ async fn response_input_stream_emits_response_events_with_usage() {
 #[tokio::test]
 async fn response_input_image_is_forwarded_to_the_upstream() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|Json(body): Json<Value>| async move {
             assert!(body["messages"][0]["content"].as_array().unwrap().iter().any(|part| part["type"] == "image_url" && part["image_url"]["url"] == "https://example.test/cat.png"));
             Json(json!({"id":"chat_image","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"A cat"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}))

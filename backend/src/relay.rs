@@ -29,12 +29,35 @@ pub fn outbound_protocol(provider: &Provider) -> Protocol {
         crate::ProviderProtocol::OpenAIResponses => Protocol::OpenAIResponses,
     }
 }
+/// The protocol version segment a provider endpoint may already carry.
+/// Operators paste either the raw host (`https://api.example.com`) or the
+/// versioned base (`https://api.example.com/v1`); both must reach the same
+/// upstream paths, so a trailing version segment is stripped before the
+/// protocol path (which carries its own version where the protocol needs it)
+/// is appended. Gemini endpoints conventionally end in `/v1beta`.
+fn version_suffix(protocol: Protocol) -> &'static [&'static str] {
+    match protocol {
+        Protocol::OpenAI | Protocol::OpenAIResponses | Protocol::Anthropic => &["/v1"],
+        Protocol::Gemini => &["/v1beta", "/v1"],
+    }
+}
+/// Trim trailing slashes and one trailing protocol version segment.
+pub fn api_base(endpoint: &str, protocol: Protocol) -> String {
+    let mut base = endpoint.trim_end_matches('/');
+    for suffix in version_suffix(protocol) {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped;
+            break;
+        }
+    }
+    base.trim_end_matches('/').to_string()
+}
 pub fn upstream_url(protocol: Protocol, provider: &Provider, model: &str, stream: bool) -> String {
     let path = match protocol {
-        Protocol::OpenAI => "chat/completions".into(),
+        Protocol::OpenAI => "v1/chat/completions".into(),
         Protocol::Anthropic => "v1/messages".into(),
         Protocol::Gemini => format!(
-            "models/{}:{}",
+            "v1beta/models/{}:{}",
             url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>(),
             if stream {
                 "streamGenerateContent?alt=sse"
@@ -42,9 +65,9 @@ pub fn upstream_url(protocol: Protocol, provider: &Provider, model: &str, stream
                 "generateContent"
             }
         ),
-        Protocol::OpenAIResponses => "responses".into(),
+        Protocol::OpenAIResponses => "v1/responses".into(),
     };
-    format!("{}/{path}", provider.endpoint.trim_end_matches('/'))
+    format!("{}/{path}", api_base(&provider.endpoint, protocol))
 }
 pub fn endpoint_label(protocol: Protocol) -> &'static str {
     match protocol {
@@ -415,4 +438,97 @@ pub fn stream_response(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(stream))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(endpoint: &str, protocol: crate::ProviderProtocol) -> Provider {
+        Provider {
+            id: 1,
+            name: "test".into(),
+            protocol,
+            endpoint: endpoint.into(),
+            models: vec![],
+            key_count: 1,
+            group_id: "official".into(),
+            enabled: true,
+            plugin_id: None,
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        }
+    }
+
+    #[test]
+    fn raw_and_versioned_endpoints_reach_the_same_upstream_url() {
+        for protocol in [
+            crate::ProviderProtocol::OpenAI,
+            crate::ProviderProtocol::OpenAIResponses,
+            crate::ProviderProtocol::Anthropic,
+        ] {
+            let outbound = outbound_protocol(&provider("", protocol));
+            for suffix in ["", "/", "/v1", "/v1/"] {
+                assert_eq!(
+                    upstream_url(
+                        outbound,
+                        &provider(&format!("https://api.example.com{suffix}"), protocol),
+                        "m",
+                        false
+                    ),
+                    upstream_url(
+                        outbound,
+                        &provider("https://api.example.com", protocol),
+                        "m",
+                        false
+                    ),
+                    "protocol {outbound:?} suffix {suffix:?}"
+                );
+            }
+        }
+        // Gemini endpoints conventionally end in /v1beta; bare hosts and /v1
+        // must normalize to the same v1beta path.
+        let gemini = crate::ProviderProtocol::Gemini;
+        for suffix in ["", "/v1beta", "/v1beta/", "/v1"] {
+            assert_eq!(
+                upstream_url(
+                    Protocol::Gemini,
+                    &provider(&format!("https://api.example.com{suffix}"), gemini),
+                    "m",
+                    false
+                ),
+                "https://api.example.com/v1beta/models/m:generateContent"
+            );
+        }
+    }
+
+    #[test]
+    fn api_base_strips_one_version_segment_and_keeps_other_paths() {
+        assert_eq!(
+            api_base("https://api.example.com/v1/", Protocol::OpenAI),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            api_base("https://api.example.com/v1", Protocol::Anthropic),
+            "https://api.example.com"
+        );
+        // A non-version path prefix (gateway deployments) is preserved.
+        assert_eq!(
+            api_base("https://gw.example.com/openai/v1", Protocol::OpenAI),
+            "https://gw.example.com/openai"
+        );
+        assert_eq!(
+            api_base("https://gw.example.com/proxy", Protocol::OpenAI),
+            "https://gw.example.com/proxy"
+        );
+        // /v1beta is only a Gemini version segment.
+        assert_eq!(
+            api_base("https://api.example.com/v1beta", Protocol::OpenAI),
+            "https://api.example.com/v1beta"
+        );
+        assert_eq!(
+            api_base("https://api.example.com/v1beta/", Protocol::Gemini),
+            "https://api.example.com"
+        );
+    }
 }

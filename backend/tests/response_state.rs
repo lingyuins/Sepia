@@ -83,7 +83,7 @@ fn reply(text: &str) -> Json<Value> {
 
 #[tokio::test]
 async fn previous_response_replays_ordered_tool_history() {
-    let upstream = Router::new().route("/chat/completions", post(|Json(body): Json<Value>| async move {
+    let upstream = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
         if body["messages"].as_array().unwrap().len() == 1 {
             Json(json!({"id":"chat_1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}))
         } else {
@@ -125,7 +125,7 @@ async fn previous_response_replays_ordered_tool_history() {
 #[tokio::test]
 async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|| async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             reply("Background done")
@@ -185,7 +185,7 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
 #[tokio::test]
 async fn running_background_response_can_be_cancelled() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             reply("too late")
@@ -249,7 +249,7 @@ async fn running_background_response_can_be_cancelled() {
 #[tokio::test]
 async fn background_upstream_failure_reaches_failed_state() {
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|| async { axum::http::StatusCode::BAD_GATEWAY }),
     );
     let (address, _, key, _directory) = gateway(upstream).await;
@@ -285,7 +285,7 @@ async fn background_upstream_failure_reaches_failed_state() {
 
 #[tokio::test]
 async fn cancelling_a_terminal_response_preserves_its_outcome() {
-    let upstream = Router::new().route("/chat/completions", post(|| async { reply("done") }));
+    let upstream = Router::new().route("/v1/chat/completions", post(|| async { reply("done") }));
     let (address, store, key, _directory) = gateway(upstream).await;
     let client = reqwest::Client::new();
     let created: Value = client
@@ -341,7 +341,7 @@ async fn cancel_storage_failure_returns_500_instead_of_a_stale_status() {
     // An injected UPDATE failure must surface as 500, never a 200 carrying
     // the stale queued/in_progress status the client would mistake for truth.
     let upstream = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             reply("late")
@@ -410,7 +410,7 @@ async fn cancel_storage_failure_returns_500_instead_of_a_stale_status() {
 #[tokio::test]
 async fn unstored_response_cannot_be_retrieved() {
     let (address, _, key, _directory) =
-        gateway(Router::new().route("/chat/completions", post(|| async { reply("private") })))
+        gateway(Router::new().route("/v1/chat/completions", post(|| async { reply("private") })))
             .await;
     let client = reqwest::Client::new();
     let created: Value = client
@@ -440,7 +440,7 @@ async fn unstored_response_cannot_be_retrieved() {
 #[tokio::test]
 async fn conversation_items_are_scoped_and_paginated() {
     let (address, store, key, _directory) =
-        gateway(Router::new().route("/chat/completions", post(|| async { reply("ok") }))).await;
+        gateway(Router::new().route("/v1/chat/completions", post(|| async { reply("ok") }))).await;
     let client = reqwest::Client::new();
     let created = client.post(format!("http://{address}/v1/conversations")).bearer_auth(&key).json(&json!({"metadata":{"topic":"test"},"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}]})).send().await.unwrap();
     assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());

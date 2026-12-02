@@ -542,7 +542,10 @@ async fn pool_chat(
     timeout_seconds: i64,
     user_content: &str,
 ) -> Result<String, String> {
-    let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+    let url = format!(
+        "{}/v1/chat/completions",
+        crate::relay::api_base(endpoint, crate::protocol::Protocol::OpenAI)
+    );
     let response = client
         .post(url)
         .bearer_auth(secret)

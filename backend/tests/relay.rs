@@ -242,3 +242,93 @@ async fn all_native_protocols_relay_to_all_provider_protocols() {
                 && body["input"][0]["content"][0]["text"] == "Hello")
     );
 }
+
+// Operators may paste the raw host instead of the versioned base: inference
+// must reach the same /v1 upstream paths either way.
+#[tokio::test]
+async fn raw_host_endpoints_reach_the_versioned_upstream_paths() {
+    let (upstream, captured) = spawn_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("raw.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    for (name, protocol) in [
+        ("raw-openai", sepia_gateway::ProviderProtocol::OpenAI),
+        ("raw-anthropic", sepia_gateway::ProviderProtocol::Anthropic),
+        ("raw-gemini", sepia_gateway::ProviderProtocol::Gemini),
+    ] {
+        store
+            .create_provider(
+                NewProvider {
+                    name: name.into(),
+                    protocol,
+                    endpoint: format!("http://{upstream}"),
+                    models: vec!["example".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                "upstream-secret",
+                &[],
+                &keys,
+            )
+            .await
+            .unwrap();
+    }
+    let providers = store.providers().await.unwrap();
+    for (index, provider) in providers.iter().enumerate() {
+        store
+            .create_route(NewRoute {
+                slug: format!("raw-{index}"),
+                name: format!("raw-{index}"),
+                description: String::new(),
+                patterns: vec![format!("raw-{index}")],
+                provider_id: provider.id,
+                model: "example".into(),
+                is_default: false,
+                list_members: true,
+                candidates: vec![],
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(AppState::for_testing(store.clone()).await)
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
+    for inbound in ["openai", "anthropic", "gemini"] {
+        let model = match inbound {
+            "openai" => "raw-0",
+            "anthropic" => "raw-1",
+            _ => "raw-2",
+        };
+        request(address, inbound, model, &key).await;
+    }
+    let calls = captured.0.lock().unwrap();
+    let paths: Vec<&str> = calls.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert!(paths.contains(&"/v1/chat/completions"));
+    assert!(paths.contains(&"/v1/messages"));
+    assert!(paths.contains(&"/v1beta/models/example:generateContent"));
+}

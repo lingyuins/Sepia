@@ -534,12 +534,11 @@ fn usage_tokens(value: &Value) -> (u64, u64, u64) {
     }
 }
 fn upstream_url(provider: &crate::Provider, prepared: &Prepared) -> String {
-    let endpoint = provider.endpoint.trim_end_matches('/');
+    let base = crate::relay::api_base(&provider.endpoint, crate::protocol::Protocol::OpenAI);
     if prepared.suno {
-        let base = endpoint.strip_suffix("/v1").unwrap_or(endpoint);
         format!("{base}/{}", prepared.path)
     } else {
-        format!("{endpoint}/{}", prepared.path)
+        format!("{base}/v1/{}", prepared.path)
     }
 }
 fn passthrough(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -> Response {

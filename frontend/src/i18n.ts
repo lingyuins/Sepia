@@ -126,6 +126,7 @@ export const translations = {
   notStored: ['Stored securely by the gateway, not returned to the browser', '由网关安全保存，不会返回浏览器', 'ゲートウェイで安全に保存され、ブラウザには返されません'],
   credentialsHint: ['Credentials are encrypted and stored by the gateway; the browser never receives the saved secret.', '凭证由网关加密保存，浏览器不会读取已保存的密钥。', '認証情報はゲートウェイで暗号化され、保存済みの秘密情報はブラウザに返されません。'],
   baseUrl: ['Base URL', '接口地址', 'ベース URL'],
+  baseUrlHint: ['Paste the raw host (https://api.example.com) or the versioned base (…/v1); the gateway completes the protocol path automatically. Gemini also accepts …/v1beta.', '可直接填原始地址（https://api.example.com）或带版本号的地址（…/v1），网关会自动补全协议路径。Gemini 也支持 …/v1beta。', '生のホスト（https://api.example.com）でもバージョン付きベース（…/v1）でも貼り付けられます。ゲートウェイがプロトコルパスを自動補完します。Gemini は …/v1beta も受け付けます。'],
   enableProvider: ['Enable provider', '启用供应商', 'プロバイダーを有効化'],
   fetchModels: ['Fetch models', '获取模型', 'モデルを取得'],
   fetchingModels: ['Fetching models…', '正在获取模型…', 'モデルを取得中…'],

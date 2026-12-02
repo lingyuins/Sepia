@@ -9,11 +9,10 @@ pub async fn discover_models(
     let protocol = crate::relay::outbound_protocol(provider);
     let url = format!(
         "{}/{}",
-        provider.endpoint.trim_end_matches('/'),
+        crate::relay::api_base(&provider.endpoint, protocol),
         match protocol {
-            Protocol::OpenAI | Protocol::OpenAIResponses => "models",
-            Protocol::Anthropic => "v1/models",
-            Protocol::Gemini => "models",
+            Protocol::OpenAI | Protocol::OpenAIResponses | Protocol::Anthropic => "v1/models",
+            Protocol::Gemini => "v1beta/models",
         }
     );
     let mut request = client.get(url);

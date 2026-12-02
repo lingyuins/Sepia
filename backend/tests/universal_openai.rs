@@ -143,7 +143,7 @@ async fn chat_request_retries_to_responses_on_responses_only_upstream() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, vec!["/chat/completions", "/responses"]);
+    assert_eq!(paths, vec!["/v1/chat/completions", "/v1/responses"]);
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
     assert_eq!(requests[0].route.as_deref(), Some("chat"));
@@ -184,7 +184,7 @@ async fn responses_request_retries_to_chat_on_chat_only_upstream() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, vec!["/responses", "/chat/completions"]);
+    assert_eq!(paths, vec!["/v1/responses", "/v1/chat/completions"]);
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
     let attempts = store.attempts(&requests[0].id).await.unwrap();
@@ -214,7 +214,7 @@ async fn responses_request_targets_responses_endpoint_first_when_available() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, vec!["/responses"]);
+    assert_eq!(paths, vec!["/v1/responses"]);
 }
 
 #[tokio::test]
@@ -248,7 +248,7 @@ async fn anthropic_request_converts_to_responses_when_chat_unavailable() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, vec!["/chat/completions", "/responses"]);
+    assert_eq!(paths, vec!["/v1/chat/completions", "/v1/responses"]);
 }
 
 #[tokio::test]
@@ -277,7 +277,7 @@ async fn gemini_request_converts_to_responses_when_chat_unavailable() {
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    assert_eq!(paths, vec!["/chat/completions", "/responses"]);
+    assert_eq!(paths, vec!["/v1/chat/completions", "/v1/responses"]);
 }
 
 #[tokio::test]
@@ -371,15 +371,21 @@ async fn authentication_failures_rotate_keys_before_switching_endpoint() {
         seen,
         vec![
             (
-                "/chat/completions".to_string(),
+                "/v1/chat/completions".to_string(),
                 "Bearer first-secret".to_string()
             ),
             (
-                "/chat/completions".to_string(),
+                "/v1/chat/completions".to_string(),
                 "Bearer second-secret".to_string()
             ),
-            ("/responses".to_string(), "Bearer first-secret".to_string()),
-            ("/responses".to_string(), "Bearer second-secret".to_string()),
+            (
+                "/v1/responses".to_string(),
+                "Bearer first-secret".to_string()
+            ),
+            (
+                "/v1/responses".to_string(),
+                "Bearer second-secret".to_string()
+            ),
         ]
     );
 }
