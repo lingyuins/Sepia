@@ -117,6 +117,7 @@ impl TunnelSupervisor {
         if !enabled || desired.is_empty() {
             self.stop_child();
             proxies.set_ready(HashSet::new());
+            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             self.set_status("idle", "");
             return;
         }
@@ -148,6 +149,7 @@ impl TunnelSupervisor {
         if nodes.is_empty() {
             self.stop_child();
             proxies.set_ready(HashSet::new());
+            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             self.set_status("idle", "");
             return;
         }
@@ -163,6 +165,7 @@ impl TunnelSupervisor {
             Err(message) => {
                 self.set_status("error", &message);
                 proxies.set_ready(HashSet::new());
+                remove_config(&sing_box_directory(data_directory).join("config.json")).await;
                 return;
             }
         };
@@ -176,9 +179,14 @@ impl TunnelSupervisor {
         };
         if needs_restart {
             self.stop_child();
+            // The old inlets are dead the moment the child is killed: clear the
+            // runtime's ready set NOW so every failure path below falls back to
+            // direct instead of selecting dead ports until the next probe.
+            proxies.set_ready(HashSet::new());
             let config_path = sing_box_directory(data_directory).join("config.json");
             if let Err(message) = write_config(&config_path, &config).await {
                 self.set_status("error", &message);
+                remove_config(&config_path).await;
                 return;
             }
             match spawn(&binary, &config_path) {
@@ -190,6 +198,7 @@ impl TunnelSupervisor {
                 }
                 Err(message) => {
                     self.set_status("error", &message);
+                    remove_config(&config_path).await;
                     return;
                 }
             }
@@ -208,6 +217,7 @@ impl TunnelSupervisor {
         };
         if dead {
             self.stop_child();
+            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             proxies.set_ready(HashSet::new());
             self.set_status("error", "sing-box exited; will respawn");
             return;
@@ -218,6 +228,12 @@ impl TunnelSupervisor {
             if probe_port(*port).await {
                 ready.insert(*entry_id);
             }
+        }
+        // Once an inlet is listening, sing-box has parsed the config at startup
+        // — the plaintext file (decrypted uuid/passwords) is no longer needed
+        // and is removed so credentials never persist on disk beside the DB.
+        if !ready.is_empty() {
+            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
         }
         proxies.set_ready(ready.clone());
         {
@@ -320,6 +336,9 @@ fn default_binary_path(data_directory: &Path) -> PathBuf {
     })
 }
 
+/// Write the sing-box config atomically with owner-only permissions (0600 on
+/// Unix): it carries decrypted node credentials while sing-box reads it at
+/// startup. The file is removed again once the inlets are up (see reconcile).
 async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -327,9 +346,34 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
             .map_err(|e| format!("sing-box directory: {e}"))?;
     }
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    tokio::fs::write(path, text)
+    let temporary = path.with_extension("json.tmp");
+    tokio::fs::write(&temporary, text)
+        .await
+        .map_err(|e| format!("sing-box config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|e| format!("sing-box config permissions: {e}"))?;
+    }
+    tokio::fs::rename(&temporary, path)
         .await
         .map_err(|e| format!("sing-box config: {e}"))
+}
+
+/// Best-effort removal of the plaintext config (and any interrupted temp
+/// write). A leftover file would keep decrypted credentials on disk after the
+/// nodes are disabled/removed; failures are logged, never fatal.
+async fn remove_config(path: &Path) {
+    let temporary = path.with_extension("json.tmp");
+    for candidate in [path.to_path_buf(), temporary] {
+        match tokio::fs::remove_file(&candidate).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("sing-box config cleanup: {error}"),
+        }
+    }
 }
 
 fn spawn(binary: &Path, config_path: &Path) -> Result<Child, String> {
@@ -825,6 +869,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(up, "supervisor never brought both inlets up");
+        // The plaintext config (decrypted node credentials) must be gone once
+        // sing-box has parsed it and the inlets are live.
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        assert!(
+            !config_path.exists(),
+            "plaintext config must be removed once inlets are up"
+        );
+        assert!(!config_path.with_extension("json.tmp").exists());
         for expected in ["A", "B"] {
             let selection = proxies
                 .select(
@@ -854,5 +906,98 @@ mod tests {
         }
         assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Disabling the pool must drop the ready set immediately (no stale
+        // candidates pointing at killed ports) and clean up any config file.
+        store
+            .set_setting("proxy_pool_enabled", &json!(false))
+            .await
+            .unwrap();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        assert!(
+            proxies.tunnel_ready().is_empty(),
+            "disabled pool must clear the runtime ready set"
+        );
+        assert!(!config_path.exists());
+    }
+
+    /// Removing the last node must clear the runtime ready set at stop time:
+    /// the old inlet is dead, and a stale set would keep selecting the killed
+    /// port (failing every attempt) until some later successful probe. The
+    /// plaintext config must also be gone once the child is stopped.
+    #[tokio::test]
+    async fn removed_last_node_clears_the_ready_set_immediately() {
+        let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+            eprintln!(
+                "skipping removed-node test: set SEPIA_TEST_SING_BOX to a sing-box executable"
+            );
+            return;
+        };
+        let (exit, _hits) = mock_socks_exit("A").await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        store
+            .set_setting("sing_box_path", &json!(configured))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: exit as i64,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({
+                "type": "socks",
+                "server": "127.0.0.1",
+                "server_port": exit,
+                "version": "5",
+            })),
+        };
+        store
+            .add_tunnel_entry(pool.id, 0, &node, &keys)
+            .await
+            .unwrap();
+        let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let mut up = false;
+        for _ in 0..100 {
+            supervisor
+                .reconcile(&store, &keys, &proxies, directory.path())
+                .await;
+            if proxies.tunnel_ready().len() == 1 {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(up, "inlet never came up");
+        // Remove the last node: the next reconcile has no desired nodes, kills
+        // the child and must clear the ready set at stop time. A stale set
+        // would keep selecting the killed port until some later successful
+        // probe; the plaintext config must also be gone.
+        store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        assert!(
+            proxies.tunnel_ready().is_empty(),
+            "removing the last node must clear the ready set so selection falls back to direct"
+        );
+        assert_eq!(supervisor.status().state, "idle");
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        assert!(
+            !config_path.exists(),
+            "stop must not leave plaintext config"
+        );
     }
 }
