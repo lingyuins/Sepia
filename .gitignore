@@ -4,6 +4,7 @@ dist
 *.tsbuildinfo
 .vite
 .ryugi/
+.artideck/
 .memory/
 backend/plugin-sdk/target/
 plugin-examples/target/
