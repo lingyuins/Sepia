@@ -2174,9 +2174,9 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path == "/requests" && method == axum::http::Method::DELETE {
         return Some(crate::events::REQUESTS_CHANGED);
     }
-    // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe` and
-    // `/routes/{id}/test` only probe upstreams.
-    if path.ends_with("/test") || path.ends_with("/probe") {
+    // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
+    // `/routes/{id}/test` and subscription refreshes only probe upstreams.
+    if path.ends_with("/test") || path.ends_with("/probe") || path.ends_with("/refresh") {
         return None;
     }
     MUTATION_DOMAINS.iter().find_map(|(prefix, domains)| {
@@ -2322,6 +2322,18 @@ pub fn router(state: AppState) -> Router<AppState> {
             axum::routing::put(update_proxy_entry).delete(delete_proxy_entry),
         )
         .route("/proxy-pools/{id}/health", get(proxy_pool_health))
+        .route(
+            "/proxy-pools/{id}/subscriptions",
+            get(proxy_subscriptions).post(create_proxy_subscription),
+        )
+        .route(
+            "/proxy-pools/{id}/subscriptions/{subscription_id}",
+            axum::routing::put(update_proxy_subscription).delete(delete_proxy_subscription),
+        )
+        .route(
+            "/proxy-pools/{id}/subscriptions/{subscription_id}/refresh",
+            post(refresh_proxy_subscription),
+        )
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
@@ -2477,5 +2489,85 @@ async fn proxy_pool_health(State(state): State<AppState>, Path(id): Path<i64>) -
     match state.store.proxy_health(id).await {
         Ok(health) => Json(json!(health)).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+async fn proxy_subscriptions(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.proxy_subscriptions(id).await {
+        Ok(subscriptions) => Json(json!(subscriptions)).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+async fn create_proxy_subscription(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<crate::proxy::SubscriptionInput>,
+) -> Response {
+    let Some(url) = input.url.as_deref().filter(|url| !url.trim().is_empty()) else {
+        return error(StatusCode::BAD_REQUEST, "subscription url required");
+    };
+    match state
+        .store
+        .create_proxy_subscription(id, url, &input.format, input.refresh_seconds, input.enabled)
+        .await
+    {
+        Ok(subscription) => Json(json!(subscription)).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn update_proxy_subscription(
+    State(state): State<AppState>,
+    Path((id, subscription_id)): Path<(i64, i64)>,
+    Json(input): Json<crate::proxy::SubscriptionInput>,
+) -> Response {
+    match state
+        .store
+        .update_proxy_subscription(
+            id,
+            subscription_id,
+            input.url.as_deref(),
+            &input.format,
+            input.refresh_seconds,
+            input.enabled,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({"id":subscription_id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn delete_proxy_subscription(
+    State(state): State<AppState>,
+    Path((id, subscription_id)): Path<(i64, i64)>,
+) -> Response {
+    match state
+        .store
+        .delete_proxy_subscription(id, subscription_id)
+        .await
+    {
+        Ok(()) => Json(json!({"id":subscription_id})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Manual refresh: fetch + merge now. Publishes the pool domains so other
+/// consoles reload entries; the periodic sweep does the same.
+async fn refresh_proxy_subscription(
+    State(state): State<AppState>,
+    Path((id, subscription_id)): Path<(i64, i64)>,
+) -> Response {
+    let client = match crate::proxy_feed::feed_client() {
+        Ok(client) => client,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    match state
+        .store
+        .refresh_proxy_subscription(subscription_id, &client, &state.keys)
+        .await
+    {
+        Ok(subscription) if subscription.pool_id == id => {
+            state.events.publish(&["providers", "routes"]);
+            Json(json!(subscription)).into_response()
+        }
+        Ok(_) => error(StatusCode::BAD_REQUEST, "proxy subscription not found"),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

@@ -795,3 +795,257 @@ async fn slow_upstream_timeout_never_ejects_a_healthy_proxy() {
         }
     }
 }
+
+/// A subscription feed server whose body can be swapped between refreshes.
+async fn feed_server(body: Arc<Mutex<String>>) -> SocketAddr {
+    serve(
+        Router::new()
+            .fallback(any(
+                move |State(body): State<Arc<Mutex<String>>>| async move {
+                    body.lock().unwrap().clone()
+                },
+            ))
+            .with_state(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("subs.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let body = Arc::new(Mutex::new(
+        "http://u:p@127.0.0.1:8080\nsocks5://127.0.0.1:1080\nvmess://eyJhZGQiOiJ4In0=\n"
+            .to_string(),
+    ));
+    let feed = feed_server(body.clone()).await;
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    // A static entry must survive every subscription refresh and removal.
+    let static_entry = store
+        .add_proxy_entry(pool.id, "http", "static.example", 3128, "", None, &keys)
+        .await
+        .unwrap();
+    let subscription = store
+        .create_proxy_subscription(
+            pool.id,
+            &format!("http://{feed}/sub?token=secret"),
+            "auto",
+            3600,
+            true,
+        )
+        .await
+        .unwrap();
+    // The wire shape masks the token-bearing URL.
+    assert!(!subscription.url_masked.contains("secret"));
+    assert!(!subscription.url_masked.contains("token"));
+
+    let client = sepia_gateway::proxy_feed::feed_client().unwrap();
+    let refreshed = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.last_imported, 2);
+    assert_eq!(
+        refreshed.last_skipped, 1,
+        "the vmess tunnel node is skipped and counted"
+    );
+    assert!(refreshed.last_error.is_empty());
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    let http_entry = entries
+        .iter()
+        .find(|e| e.host == "127.0.0.1" && e.port == 8080)
+        .unwrap();
+    assert_eq!(http_entry.source, "subscription");
+    assert_eq!(http_entry.subscription_id, Some(subscription.id));
+    assert!(http_entry.has_secret);
+    let http_id = http_entry.id;
+    // Give the imported entry a failure streak; identity merge must keep it.
+    store
+        .record_proxy_outcome(http_id, false, 5, "boom", 3, 60)
+        .await
+        .unwrap();
+
+    // Second refresh: same http node with a rotated password, socks node gone,
+    // one new node. Identity (scheme,host,port,username) keeps the entry id and
+    // health; the vanished node is removed; the new node is appended.
+    *body.lock().unwrap() = "http://u:p2@127.0.0.1:8080\nsocks5h://127.0.0.1:1081\n".to_string();
+    let refreshed = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.last_imported, 2);
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 3, "static + rotated http + new socks5h");
+    assert!(
+        entries.iter().any(|e| e.id == http_id),
+        "identity keeps the entry id"
+    );
+    assert!(
+        entries.iter().all(|e| e.port != 1080),
+        "vanished node removed"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.scheme == "socks5h" && e.port == 1081)
+    );
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&http_id].consecutive_failures, 1,
+        "health survives the identity merge"
+    );
+
+    // A failed fetch records last_error and leaves entries untouched.
+    *body.lock().unwrap() = String::new();
+    let dead = store
+        .create_proxy_subscription(pool.id, "http://127.0.0.1:1/dead", "raw", 3600, true)
+        .await
+        .unwrap();
+    let failed = store
+        .refresh_proxy_subscription(dead.id, &client, &keys)
+        .await
+        .unwrap();
+    assert!(!failed.last_error.is_empty());
+    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 3);
+    store
+        .delete_proxy_subscription(pool.id, dead.id)
+        .await
+        .unwrap();
+
+    // Deleting the subscription removes only its own entries.
+    store
+        .delete_proxy_subscription(pool.id, subscription.id)
+        .await
+        .unwrap();
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, static_entry.id);
+}
+
+#[tokio::test]
+async fn subscription_admin_api_round_trips_and_masks_the_url() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("subs-api.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let pool: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"edge"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_id = pool["id"].as_i64().unwrap();
+
+    // Invalid URL / format / interval are 400.
+    for bad in [
+        json!({"url":"ftp://x/y"}),
+        json!({"url":"http://x/y","format":"yaml"}),
+        json!({"url":"http://x/y","refresh_seconds":5}),
+        json!({}),
+    ] {
+        let denied = client
+            .post(format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions"))
+            .header("cookie", &cookie)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 400, "bad input: {bad}");
+    }
+
+    let body = Arc::new(Mutex::new("http://127.0.0.1:8080\n".to_string()));
+    let feed = feed_server(body).await;
+    let created: Value = client
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions"))
+        .header("cookie", &cookie)
+        .json(&json!({"url":format!("http://{feed}/sub?token=secret"),"format":"auto","refresh_seconds":3600}))
+        .send().await.unwrap().json().await.unwrap();
+    let sub_id = created["id"].as_i64().unwrap();
+    assert!(
+        !created.to_string().contains("token=secret"),
+        "wire never exposes the feed token"
+    );
+
+    // Manual refresh imports the node and reports counts.
+    let refreshed: Value = client
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["last_imported"], json!(1));
+    assert_eq!(refreshed["last_skipped"], json!(0));
+
+    // Omitting url on update keeps the stored link; the entry survives.
+    client
+        .put(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}"
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"format":"raw","refresh_seconds":7200,"enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    let refreshed: Value = client
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed["last_imported"],
+        json!(1),
+        "kept URL still fetches"
+    );
+
+    // Anonymous mutations are rejected.
+    let anonymous = reqwest::Client::new()
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions"))
+        .json(&json!({"url":"http://x/y"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    // Deleting the subscription removes its imported entries.
+    client
+        .delete(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let entries: Value = client
+        .get(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(entries.as_array().unwrap().is_empty());
+}

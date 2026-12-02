@@ -96,6 +96,45 @@ async fn main() -> Result<(), String> {
             }
         });
     }
+    // Proxy subscription sweep: enabled feeds refresh on their own
+    // `refresh_seconds` cadence (checked every 60 s). A changed entry set
+    // publishes the pool domains so consoles reload without polling.
+    {
+        let store = store.clone();
+        let keys = keys.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            let client = match sepia_gateway::proxy_feed::feed_client() {
+                Ok(client) => client,
+                Err(message) => {
+                    eprintln!("proxy subscription client: {message}");
+                    return;
+                }
+            };
+            loop {
+                match store.due_proxy_subscriptions().await {
+                    Ok(due) => {
+                        for subscription in due {
+                            let before = pool_entry_fingerprint(&store, subscription.pool_id).await;
+                            if let Err(message) = store
+                                .refresh_proxy_subscription(subscription.id, &client, &keys)
+                                .await
+                            {
+                                eprintln!("proxy subscription sweep failed: {message}");
+                                continue;
+                            }
+                            let after = pool_entry_fingerprint(&store, subscription.pool_id).await;
+                            if before != after {
+                                events.publish(&["providers", "routes"]);
+                            }
+                        }
+                    }
+                    Err(message) => eprintln!("proxy subscription sweep failed: {message}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+    }
     axum::serve(
         listener,
         app(AppState {
@@ -196,4 +235,29 @@ fn process_running(pid: u32) -> bool {
         // WAIT_FAILED and anything unexpected must not hang startup.
         _ => false,
     }
+}
+
+/// Identity + credential-presence snapshot of a pool's entries: the sweep
+/// publishes SSE only when a refresh actually changed the set (including
+/// password rotations, which keep the entry id but change the outbound URL).
+async fn pool_entry_fingerprint(
+    store: &sepia_gateway::Store,
+    pool_id: i64,
+) -> Vec<(i64, String, String, i64, String, bool)> {
+    store
+        .proxy_entries(pool_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.id,
+                entry.scheme,
+                entry.host,
+                entry.port,
+                entry.username,
+                entry.has_secret,
+            )
+        })
+        .collect()
 }

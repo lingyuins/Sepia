@@ -4,16 +4,21 @@ import {
   emptyProxyEntryDraft,
   emptyProxyPoolDraft,
   mapProxyEntry,
+  emptyProxySubscriptionDraft,
   mapProxyHealth,
   mapProxyPool,
+  mapProxySubscription,
   proxyAddress,
   proxyCoolingDown,
   proxyEntryDraftFrom,
   proxyEntryInput,
   proxyPoolDraftFrom,
   proxyPoolInput,
+  proxySubscriptionDraftFrom,
+  proxySubscriptionInput,
   validateProxyEntryDraft,
   validateProxyPoolDraft,
+  validateProxySubscriptionDraft,
 } from './proxy-pool.ts'
 
 test('pool draft validation mirrors the backend policy bounds', () => {
@@ -74,4 +79,36 @@ test('cooling down reflects a future cooldown timestamp', () => {
   assert.equal(proxyCoolingDown({ consecutiveFailures: 3, cooldownUntil: '2026-12-02T12:01:00Z', lastError: '', lastLatencyMs: null }, now), true)
   assert.equal(proxyCoolingDown({ consecutiveFailures: 3, cooldownUntil: '2026-12-02T11:59:00Z', lastError: '', lastLatencyMs: null }, now), false)
   assert.equal(proxyCoolingDown({ consecutiveFailures: 3, cooldownUntil: 'not-a-date', lastError: '', lastLatencyMs: null }, now), false)
+})
+
+test('subscription draft validation mirrors the backend bounds', () => {
+  const valid = { ...emptyProxySubscriptionDraft, url: 'https://example.com/sub?token=abc' }
+  assert.equal(validateProxySubscriptionDraft(valid, false), null)
+  // Create requires a URL; edit may leave it blank (keep-stored).
+  assert.equal(validateProxySubscriptionDraft(emptyProxySubscriptionDraft, false).key, 'proxySubscriptionUrlRequired')
+  assert.equal(validateProxySubscriptionDraft(emptyProxySubscriptionDraft, true), null)
+  for (const url of ['ftp://x/y', 'not a url', 'https://a b/c']) {
+    assert.equal(validateProxySubscriptionDraft({ ...valid, url }, false).key, 'proxySubscriptionUrlInvalid')
+  }
+  assert.equal(validateProxySubscriptionDraft({ ...valid, format: 'yaml' }, false).key, 'proxySubscriptionFormatInvalid')
+  for (const refreshSeconds of ['0', '59', '86401', '1.5', 'abc']) {
+    assert.equal(validateProxySubscriptionDraft({ ...valid, refreshSeconds }, false).key, 'proxySubscriptionRefreshInvalid')
+  }
+})
+
+test('subscription input keeps the stored URL when the field is blank', () => {
+  const draft = { ...emptyProxySubscriptionDraft, url: '  ', refreshSeconds: '1800' }
+  // Blank URL omits `url` entirely (backend keep-stored on edit).
+  assert.deepEqual(proxySubscriptionInput(draft), { format: 'auto', refresh_seconds: 1800, enabled: true })
+  assert.deepEqual(proxySubscriptionInput({ ...draft, url: ' https://x/y ' }), { format: 'auto', refresh_seconds: 1800, enabled: true, url: 'https://x/y' })
+})
+
+test('subscription mapper round-trips the masked wire shape and never pre-fills the URL', () => {
+  const subscription = mapProxySubscription({ id: 4, pool_id: 1, url_masked: 'https://example.com/…', format: 'clash', refresh_seconds: 3600, enabled: true, last_refreshed_at: '2026-12-02T10:00:00Z', last_error: '', last_imported: 5, last_skipped: 12 })
+  assert.deepEqual(subscription, { id: 4, poolId: 1, urlMasked: 'https://example.com/…', format: 'clash', refreshSeconds: 3600, enabled: true, lastRefreshedAt: '2026-12-02T10:00:00Z', lastError: '', lastImported: 5, lastSkipped: 12 })
+  // The wire never returns the full URL (token), so editing starts blank.
+  assert.deepEqual(proxySubscriptionDraftFrom(subscription), { url: '', format: 'clash', refreshSeconds: '3600', enabled: true })
+  const entry = mapProxyEntry({ id: 9, pool_id: 1, scheme: 'socks5', host: '127.0.0.1', port: 1080, username: '', has_secret: false, enabled: true, source: 'subscription', subscription_id: 4, position: 0 })
+  assert.equal(entry.subscriptionId, 4)
+  assert.equal(mapProxyEntry({ id: 10, pool_id: 1, scheme: 'http', host: 'h', port: 80, username: '', has_secret: false, enabled: true, source: 'static', subscription_id: null, position: 1 }).subscriptionId, null)
 })

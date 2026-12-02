@@ -48,6 +48,7 @@ pub struct ProxyEntry {
     pub has_secret: bool,
     pub enabled: bool,
     pub source: String,
+    pub subscription_id: Option<i64>,
     pub position: i64,
     #[serde(skip)]
     secret_nonce: Option<String>,
@@ -61,6 +62,25 @@ pub struct ProxyHealth {
     pub cooldown_until: Option<String>,
     pub last_error: String,
     pub last_latency_ms: Option<i64>,
+}
+
+/// One subscription feed bound to a pool. The URL embeds account tokens, so
+/// the wire only ever carries `url_masked`; the full URL stays in the database
+/// and is used solely for fetching.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxySubscription {
+    pub id: i64,
+    pub pool_id: i64,
+    pub url_masked: String,
+    pub format: String,
+    pub refresh_seconds: i64,
+    pub enabled: bool,
+    pub last_refreshed_at: Option<String>,
+    pub last_error: String,
+    pub last_imported: i64,
+    pub last_skipped: i64,
+    #[serde(skip)]
+    url: String,
 }
 
 /// A decrypted entry plus the pool's health policy, ready for selection.
@@ -294,7 +314,7 @@ impl Store {
     pub async fn proxy_entries(&self, pool_id: i64) -> Result<Vec<ProxyEntry>, String> {
         let rows = sqlx::query(
             "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
-             enabled, source, position FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
+             enabled, source, subscription_id, position FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
         )
         .bind(pool_id)
         .fetch_all(&self.pool)
@@ -315,6 +335,7 @@ impl Store {
                     has_secret: nonce.is_some() && ciphertext.is_some(),
                     enabled: row.get("enabled"),
                     source: row.get("source"),
+                    subscription_id: row.get("subscription_id"),
                     position: row.get("position"),
                     secret_nonce: nonce,
                     secret_ciphertext: ciphertext,
@@ -563,6 +584,338 @@ impl Store {
         }
         Ok(candidates)
     }
+
+    pub async fn proxy_subscriptions(
+        &self,
+        pool_id: i64,
+    ) -> Result<Vec<ProxySubscription>, String> {
+        let rows = sqlx::query(
+            "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
+             last_error, last_imported, last_skipped FROM proxy_subscriptions \
+             WHERE pool_id = ? ORDER BY id",
+        )
+        .bind(pool_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows.into_iter().map(subscription_from_row).collect())
+    }
+
+    pub async fn proxy_subscription(
+        &self,
+        pool_id: i64,
+        subscription_id: i64,
+    ) -> Result<ProxySubscription, String> {
+        self.proxy_subscriptions(pool_id)
+            .await?
+            .into_iter()
+            .find(|subscription| subscription.id == subscription_id)
+            .ok_or_else(|| "proxy subscription not found".into())
+    }
+
+    pub async fn create_proxy_subscription(
+        &self,
+        pool_id: i64,
+        url: &str,
+        format: &str,
+        refresh_seconds: i64,
+        enabled: bool,
+    ) -> Result<ProxySubscription, String> {
+        self.ensure_pool(pool_id).await?;
+        let url = url.trim();
+        validate_subscription_url(url)?;
+        crate::proxy_feed::validate_format(format)?;
+        validate_refresh_seconds(refresh_seconds)?;
+        let id = sqlx::query(
+            "INSERT INTO proxy_subscriptions (pool_id, url, format, refresh_seconds, enabled) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(pool_id)
+        .bind(url)
+        .bind(format)
+        .bind(refresh_seconds)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+        self.proxy_subscription(pool_id, id).await
+    }
+
+    /// Edit one subscription. `url` is optional: `None` keeps the stored link
+    /// (the console never sees the full URL, only the mask).
+    pub async fn update_proxy_subscription(
+        &self,
+        pool_id: i64,
+        subscription_id: i64,
+        url: Option<&str>,
+        format: &str,
+        refresh_seconds: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let existing = self.proxy_subscription(pool_id, subscription_id).await?;
+        let url = match url.map(str::trim).filter(|url| !url.is_empty()) {
+            Some(url) => {
+                validate_subscription_url(url)?;
+                url.to_string()
+            }
+            None => existing.url,
+        };
+        crate::proxy_feed::validate_format(format)?;
+        validate_refresh_seconds(refresh_seconds)?;
+        sqlx::query(
+            "UPDATE proxy_subscriptions SET url = ?, format = ?, refresh_seconds = ?, \
+             enabled = ? WHERE id = ? AND pool_id = ?",
+        )
+        .bind(url)
+        .bind(format)
+        .bind(refresh_seconds)
+        .bind(enabled)
+        .bind(subscription_id)
+        .bind(pool_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Deleting a subscription removes only its own imported entries; static
+    /// entries and other subscriptions' entries survive. Health rows cascade.
+    pub async fn delete_proxy_subscription(
+        &self,
+        pool_id: i64,
+        subscription_id: i64,
+    ) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM proxy_entries WHERE subscription_id = ? AND pool_id = ?")
+            .bind(subscription_id)
+            .bind(pool_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = sqlx::query("DELETE FROM proxy_subscriptions WHERE id = ? AND pool_id = ?")
+            .bind(subscription_id)
+            .bind(pool_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("proxy subscription not found".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// All enabled subscriptions across pools, for the refresh sweep.
+    pub async fn due_proxy_subscriptions(&self) -> Result<Vec<ProxySubscription>, String> {
+        let rows = sqlx::query(
+            "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
+             last_error, last_imported, last_skipped FROM proxy_subscriptions \
+             WHERE enabled = 1 ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        Ok(rows
+            .into_iter()
+            .map(subscription_from_row)
+            .filter(|subscription| match &subscription.last_refreshed_at {
+                None => true,
+                Some(stamp) => DateTime::parse_from_rfc3339(stamp)
+                    .map(|last| {
+                        now - last.with_timezone(&Utc)
+                            >= chrono::Duration::seconds(subscription.refresh_seconds)
+                    })
+                    // An unparseable stamp must not wedge the feed forever.
+                    .unwrap_or(true),
+            })
+            .collect())
+    }
+
+    /// Fetch one subscription and merge its nodes into the pool. Entries are
+    /// matched by (scheme, host, port, username) identity so a refresh keeps
+    /// entry ids and health state; vanished nodes are removed, new nodes are
+    /// appended. A failed fetch records `last_error` and leaves entries alone.
+    pub async fn refresh_proxy_subscription(
+        &self,
+        subscription_id: i64,
+        client: &reqwest::Client,
+        keys: &crate::KeyStore,
+    ) -> Result<ProxySubscription, String> {
+        let subscription = self
+            .subscription_by_id(subscription_id)
+            .await?
+            .ok_or_else(|| String::from("proxy subscription not found"))?;
+        let outcome = async {
+            let response = client
+                .get(&subscription.url)
+                .send()
+                .await
+                .map_err(|e| format!("subscription fetch failed: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "subscription fetch failed: HTTP {}",
+                    response.status().as_u16()
+                ));
+            }
+            // Feeds are small node lists; cap the body so a misconfigured URL
+            // cannot stream unbounded data into memory.
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| format!("subscription fetch failed: {e}"))?;
+            if bytes.len() > 4 * 1024 * 1024 {
+                return Err("subscription body exceeds 4 MiB".into());
+            }
+            let body = String::from_utf8(bytes.to_vec())
+                .map_err(|_| "subscription body is not UTF-8".to_string())?;
+            crate::proxy_feed::parse_feed(&subscription.format, &body)
+        }
+        .await;
+        match outcome {
+            Ok(feed) => {
+                let imported = self
+                    .merge_subscription_nodes(&subscription, &feed.nodes, keys)
+                    .await?;
+                self.finish_subscription_refresh(
+                    subscription_id,
+                    "",
+                    imported as i64,
+                    feed.skipped as i64,
+                )
+                .await?;
+            }
+            Err(message) => {
+                eprintln!(
+                    "proxy subscription {} ({}) refresh failed: {message}",
+                    subscription_id,
+                    crate::proxy_feed::mask_url(&subscription.url)
+                );
+                self.finish_subscription_refresh(subscription_id, &message, 0, 0)
+                    .await?;
+            }
+        }
+        self.subscription_by_id(subscription_id)
+            .await?
+            .ok_or_else(|| "proxy subscription not found".into())
+    }
+
+    async fn subscription_by_id(&self, id: i64) -> Result<Option<ProxySubscription>, String> {
+        let row = sqlx::query(
+            "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
+             last_error, last_imported, last_skipped FROM proxy_subscriptions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(subscription_from_row))
+    }
+
+    async fn finish_subscription_refresh(
+        &self,
+        id: i64,
+        error: &str,
+        imported: i64,
+        skipped: i64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE proxy_subscriptions SET last_refreshed_at = ?, last_error = ?, \
+             last_imported = ?, last_skipped = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(error)
+        .bind(imported)
+        .bind(skipped)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn merge_subscription_nodes(
+        &self,
+        subscription: &ProxySubscription,
+        nodes: &[crate::proxy_feed::FeedNode],
+        keys: &crate::KeyStore,
+    ) -> Result<usize, String> {
+        use std::collections::HashMap;
+        let existing = self.proxy_entries(subscription.pool_id).await?;
+        let mut owned: HashMap<(String, String, i64, String), ProxyEntry> = existing
+            .into_iter()
+            .filter(|entry| entry.subscription_id == Some(subscription.id))
+            .map(|entry| {
+                (
+                    (
+                        entry.scheme.clone(),
+                        entry.host.clone(),
+                        entry.port,
+                        entry.username.clone(),
+                    ),
+                    entry,
+                )
+            })
+            .collect();
+        let mut position: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM proxy_entries WHERE pool_id = ?",
+        )
+        .bind(subscription.pool_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut imported = 0usize;
+        for node in nodes {
+            imported += 1;
+            let (nonce, ciphertext) = if node.password.is_empty() {
+                (None, None)
+            } else {
+                let (n, c) = keys.encrypt(&node.password)?;
+                (Some(n), Some(c))
+            };
+            if let Some(entry) = owned.remove(&node.identity()) {
+                sqlx::query(
+                    "UPDATE proxy_entries SET secret_nonce = ?, secret_ciphertext = ? \
+                     WHERE id = ?",
+                )
+                .bind(nonce)
+                .bind(ciphertext)
+                .bind(entry.id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
+                     secret_nonce, secret_ciphertext, source, subscription_id, position) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'subscription', ?, ?)",
+                )
+                .bind(subscription.pool_id)
+                .bind(&node.scheme)
+                .bind(&node.host)
+                .bind(node.port)
+                .bind(&node.username)
+                .bind(nonce)
+                .bind(ciphertext)
+                .bind(subscription.id)
+                .bind(position)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                position += 1;
+            }
+        }
+        // Nodes that vanished from the feed lose their entries (and health).
+        for entry in owned.values() {
+            sqlx::query("DELETE FROM proxy_entries WHERE id = ?")
+                .bind(entry.id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(imported)
+    }
 }
 
 fn validate_pool_policy(fail_threshold: i64, cooldown_seconds: i64) -> Result<(), String> {
@@ -766,4 +1119,57 @@ pub struct EntryInput {
     pub secret: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubscriptionInput {
+    /// Create: required. Update: optional — omitted keeps the stored link.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_refresh_seconds")]
+    pub refresh_seconds: i64,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+fn default_format() -> String {
+    "auto".into()
+}
+fn default_refresh_seconds() -> i64 {
+    3600
+}
+
+fn validate_subscription_url(url: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(url).map_err(|_| "subscription url must be a valid http(s) URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err("subscription url must be a valid http(s) URL".into());
+    }
+    Ok(())
+}
+
+fn validate_refresh_seconds(refresh_seconds: i64) -> Result<(), String> {
+    if (60..=86400).contains(&refresh_seconds) {
+        Ok(())
+    } else {
+        Err("refresh_seconds must be between 60 and 86400".into())
+    }
+}
+
+fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> ProxySubscription {
+    let url: String = row.get("url");
+    ProxySubscription {
+        id: row.get("id"),
+        pool_id: row.get("pool_id"),
+        url_masked: crate::proxy_feed::mask_url(&url),
+        format: row.get("format"),
+        refresh_seconds: row.get("refresh_seconds"),
+        enabled: row.get("enabled"),
+        last_refreshed_at: row.get("last_refreshed_at"),
+        last_error: row.get("last_error"),
+        last_imported: row.get("last_imported"),
+        last_skipped: row.get("last_skipped"),
+        url,
+    }
 }

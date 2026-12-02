@@ -1,30 +1,38 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Globe, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool } from '../api'
+import { ChevronDown, ChevronRight, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
+import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
-import { DialogActions, Field, Modal, Toggle } from './UI'
+import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import {
   emptyProxyEntryDraft,
   emptyProxyPoolDraft,
+  emptyProxySubscriptionDraft,
   mapProxyEntry,
   mapProxyHealth,
   mapProxyPool,
+  mapProxySubscription,
   proxyAddress,
   proxyCoolingDown,
   proxyEntryDraftFrom,
   proxyEntryInput,
   proxyPoolDraftFrom,
   proxyPoolInput,
+  proxySubscriptionDraftFrom,
+  proxySubscriptionFormats,
+  proxySubscriptionInput,
   proxySchemes,
   validateProxyEntryDraft,
   validateProxyPoolDraft,
+  validateProxySubscriptionDraft,
   type ProxyEntry,
   type ProxyEntryDraft,
   type ProxyHealth,
   type ProxyPool,
   type ProxyPoolDraft,
+  type ProxySubscription,
+  type ProxySubscriptionDraft,
 } from '../proxy-pool'
 
 function PoolForm({ pool, onClose, onSaved }: { pool: ProxyPool | null; onClose: () => void; onSaved: () => Promise<void> }) {
@@ -88,6 +96,36 @@ function EntryForm({ poolId, entry, onClose, onSaved }: { poolId: number; entry:
   </form>
 }
 
+function SubscriptionForm({ poolId, subscription, onClose, onSaved }: { poolId: number; subscription: ProxySubscription | null; onClose: () => void; onSaved: () => Promise<void> }) {
+  const { notify } = useWorkspace()
+  const t = useTranslation()
+  const [draft, setDraft] = useState<ProxySubscriptionDraft>(() => subscription ? proxySubscriptionDraftFrom(subscription) : { ...emptyProxySubscriptionDraft })
+  const [busy, setBusy] = useState(false)
+  const update = <K extends keyof ProxySubscriptionDraft>(key: K, value: ProxySubscriptionDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const invalid = validateProxySubscriptionDraft(draft, subscription !== null)
+    if (invalid) { notify(t(invalid.key as TranslationKey)); return }
+    setBusy(true)
+    try {
+      await api(subscription ? `/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}` : `/api/v1/proxy-pools/${poolId}/subscriptions`, { method: subscription ? 'PUT' : 'POST', body: JSON.stringify(proxySubscriptionInput(draft)) })
+      await onSaved()
+      notify(t(subscription ? 'proxySubscriptionUpdated' : 'proxySubscriptionAdded'))
+      onClose()
+    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy(false) }
+  }
+  return <form className="ai-service-form" onSubmit={save}>
+    <Field label={t('proxySubscriptionUrl')} value={draft.url} onChange={(v) => update('url', v)} placeholder="https://example.com/sub?token=…" required={subscription === null} hint={subscription ? t('proxySubscriptionUrlKept') : undefined} />
+    <div className="ai-service-limits">
+      <Dropdown label={t('proxySubscriptionFormat')} value={draft.format} options={proxySubscriptionFormats.map((format) => ({ value: format, label: format }))} onChange={(v) => update('format', v)} />
+      <Field label={t('proxySubscriptionRefresh')} value={draft.refreshSeconds} onChange={(v) => update('refreshSeconds', v)} type="number" hint={t('proxySubscriptionRefreshHint')} />
+    </div>
+    <div className="setting-row"><div><h4>{t('enabled')}</h4><p>{t('proxySubscriptionEnabledHint')}</p></div><div className="setting-control"><Toggle checked={draft.enabled} onChange={() => update('enabled', !draft.enabled)} label={t('enabled')} /></div></div>
+    <DialogActions onClose={onClose} label={t(subscription ? 'saveChanges' : 'proxySubscriptionAdd')} disabled={busy} />
+  </form>
+}
+
 export function ProxyPoolSection() {
   const { notify } = useWorkspace()
   const t = useTranslation()
@@ -95,21 +133,26 @@ export function ProxyPoolSection() {
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
   const [entries, setEntries] = useState<Record<number, ProxyEntry[]>>({})
   const [health, setHealth] = useState<Record<number, Record<string, ProxyHealth>>>({})
+  const [subscriptions, setSubscriptions] = useState<Record<number, ProxySubscription[]>>({})
   const [poolEditing, setPoolEditing] = useState<ProxyPool | null>(null)
   const [poolFormOpen, setPoolFormOpen] = useState(false)
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
+  const [subscriptionForm, setSubscriptionForm] = useState<{ poolId: number; subscription: ProxySubscription | null } | null>(null)
+  const [refreshingSub, setRefreshingSub] = useState<number | null>(null)
   const load = async () => {
     try { setPools((await api<ApiProxyPool[]>('/api/v1/proxy-pools')).map(mapProxyPool)) }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const loadEntries = async (poolId: number) => {
     try {
-      const [list, healthMap] = await Promise.all([
+      const [list, healthMap, subs] = await Promise.all([
         api<ApiProxyEntry[]>(`/api/v1/proxy-pools/${poolId}/entries`),
         api<Record<string, ApiProxyHealth>>(`/api/v1/proxy-pools/${poolId}/health`),
+        api<ApiProxySubscription[]>(`/api/v1/proxy-pools/${poolId}/subscriptions`),
       ])
       setEntries((current) => ({ ...current, [poolId]: list.map(mapProxyEntry) }))
       setHealth((current) => ({ ...current, [poolId]: Object.fromEntries(Object.entries(healthMap).map(([id, value]) => [id, mapProxyHealth(value)])) }))
+      setSubscriptions((current) => ({ ...current, [poolId]: subs.map(mapProxySubscription) }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   useEffect(() => { void load() }, [])
@@ -141,6 +184,22 @@ export function ProxyPoolSection() {
     try { await api(`/api/v1/proxy-pools/${poolId}/entries/${entry.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxyEntryRemoved')) }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
+  const toggleSubscription = async (poolId: number, subscription: ProxySubscription) => {
+    try {
+      await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'PUT', body: JSON.stringify(proxySubscriptionInput({ ...proxySubscriptionDraftFrom(subscription), enabled: !subscription.enabled })) })
+      await loadEntries(poolId)
+    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+  }
+  const removeSubscription = async (poolId: number, subscription: ProxySubscription) => {
+    try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRemoved')) }
+    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+  }
+  const refreshSubscription = async (poolId: number, subscription: ProxySubscription) => {
+    setRefreshingSub(subscription.id)
+    try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}/refresh`, { method: 'POST' }); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRefreshed')) }
+    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setRefreshingSub(null) }
+  }
   const now = Date.now()
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('proxyPoolServices')}</h3><p>{t('proxyPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setPoolEditing(null); setPoolFormOpen(true) }}><Plus size={14} />{t('proxyPoolAdd')}</button></div>
@@ -154,12 +213,24 @@ export function ProxyPoolSection() {
         <button type="button" className="icon-button danger-icon" onClick={() => void removePool(pool)} aria-label={t('deleteNamed', { name: pool.name })}><Trash2 size={15} /></button>
       </div>
       {expanded.has(pool.id) && <div className="proxy-pool-entries">
+        <div className="proxy-subscriptions">
+          <div className="proxy-pool-entries-head"><span className="proxy-subscriptions-title">{t('proxySubscriptionTitle')}<InfoTip size={12} text={t('proxySubscriptionHint')} /></span><button type="button" className="button text-button" onClick={() => setSubscriptionForm({ poolId: pool.id, subscription: null })}><Plus size={12} />{t('proxySubscriptionAdd')}</button></div>
+          {(subscriptions[pool.id] || []).map((subscription) => <div className={`api-key-row proxy-entry-row ${subscription.enabled ? '' : 'is-disabled'}`} key={subscription.id}>
+            <span className="key-icon"><Rss size={15} /></span>
+            <div><strong><code>{subscription.urlMasked}</code></strong><span>{subscription.format} · {t('proxySubscriptionSummary', { imported: subscription.lastImported, skipped: subscription.lastSkipped })} · {subscription.lastRefreshedAt ? subscription.lastRefreshedAt.slice(0, 16).replace('T', ' ') : t('proxySubscriptionNever')}</span>{subscription.lastError && <span className="proxy-entry-error">{subscription.lastError}</span>}</div>
+            <button type="button" className="icon-button" disabled={refreshingSub === subscription.id} onClick={() => void refreshSubscription(pool.id, subscription)} aria-label={t('proxySubscriptionRefreshNow')}><RefreshCw size={15} /></button>
+            <Toggle checked={subscription.enabled} onChange={() => void toggleSubscription(pool.id, subscription)} label={t('toggleNamed', { name: subscription.urlMasked })} />
+            <button type="button" className="icon-button" onClick={() => setSubscriptionForm({ poolId: pool.id, subscription })} aria-label={t('editNamed', { name: subscription.urlMasked })}><Pencil size={15} /></button>
+            <button type="button" className="icon-button danger-icon" onClick={() => void removeSubscription(pool.id, subscription)} aria-label={t('deleteNamed', { name: subscription.urlMasked })}><Trash2 size={15} /></button>
+          </div>)}
+          {(subscriptions[pool.id] || []).length === 0 && <div className="empty-state">{t('proxySubscriptionEmpty')}</div>}
+        </div>
         <div className="proxy-pool-entries-head"><button type="button" className="button text-button" onClick={() => setEntryForm({ poolId: pool.id, entry: null })}><Plus size={12} />{t('proxyEntryAdd')}</button><button type="button" className="button text-button" onClick={() => void loadEntries(pool.id)}><RefreshCw size={12} />{t('proxyHealthRefresh')}</button></div>
         {(entries[pool.id] || []).map((entry) => {
           const entryHealth = health[pool.id]?.[String(entry.id)]
           const cooling = proxyCoolingDown(entryHealth, now)
           return <div className={`api-key-row proxy-entry-row ${entry.enabled ? '' : 'is-disabled'}`} key={entry.id}>
-            <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.hasSecret ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
+            <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.source === 'subscription' ? `${t('proxyEntryFromSubscription')} · ` : ''}{entry.hasSecret ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
             <Toggle checked={entry.enabled} onChange={() => void toggleEntry(pool.id, entry)} label={t('toggleNamed', { name: proxyAddress(entry) })} />
             <button type="button" className="icon-button" onClick={() => setEntryForm({ poolId: pool.id, entry })} aria-label={t('editNamed', { name: proxyAddress(entry) })}><Pencil size={15} /></button>
             <button type="button" className="icon-button danger-icon" onClick={() => void removeEntry(pool.id, entry)} aria-label={t('deleteNamed', { name: proxyAddress(entry) })}><Trash2 size={15} /></button>
@@ -174,6 +245,9 @@ export function ProxyPoolSection() {
     </Modal>
     <Modal open={entryForm !== null} onClose={() => setEntryForm(null)} title={t(entryForm?.entry ? 'proxyEntryEdit' : 'proxyEntryAdd')} description={t('proxyEntryDialogSubtitle')}>
       {entryForm && <EntryForm key={`${entryForm.poolId}-${entryForm.entry?.id || 'new'}`} poolId={entryForm.poolId} entry={entryForm.entry} onClose={() => setEntryForm(null)} onSaved={async () => { await loadEntries(entryForm.poolId); await load() }} />}
+    </Modal>
+    <Modal open={subscriptionForm !== null} onClose={() => setSubscriptionForm(null)} title={t(subscriptionForm?.subscription ? 'proxySubscriptionEdit' : 'proxySubscriptionAdd')} description={t('proxySubscriptionHint')}>
+      {subscriptionForm && <SubscriptionForm key={`${subscriptionForm.poolId}-${subscriptionForm.subscription?.id || 'new'}`} poolId={subscriptionForm.poolId} subscription={subscriptionForm.subscription} onClose={() => setSubscriptionForm(null)} onSaved={async () => { await loadEntries(subscriptionForm.poolId); await load() }} />}
     </Modal>
   </section>
 }
