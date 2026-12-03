@@ -959,41 +959,44 @@ async fn forward(
                             }
                         }
                     }
-                    let response =
-                        match upstream {
-                            Ok(response) => response,
-                            Err(_) => {
-                                if let Some(route) = route {
-                                    state.routing_stats.record(
-                                        route.id,
-                                        provider.id,
-                                        model,
-                                        false,
-                                        attempt_started.elapsed().as_millis() as i64,
-                                    );
-                                }
+                    let response = match upstream {
+                        Ok(response) => response,
+                        Err(error) => {
+                            if let Some(route) = route {
+                                state.routing_stats.record(
+                                    route.id,
+                                    provider.id,
+                                    model,
+                                    false,
+                                    attempt_started.elapsed().as_millis() as i64,
+                                );
+                            }
+                            // Same gate as inference: a connect failure via a
+                            // selected proxy entry must not cool the key.
+                            if !(selection.entry_id.is_some() && error.is_connect()) {
                                 state.key_health.lock().await.cooldowns.insert(
                                     key_id,
                                     chrono::Utc::now() + chrono::Duration::seconds(60),
                                 );
-                                record_attempt(
-                                    &state,
-                                    crate::observability::NewAttempt {
-                                        request_id: &request_id,
-                                        provider_id: Some(provider.id),
-                                        provider_key_id: Some(key_id),
-                                        model,
-                                        status: "retry",
-                                        error: Some("upstream unavailable"),
-                                        input_tokens: 0,
-                                        output_tokens: 0,
-                                        latency_ms: attempt_started.elapsed().as_millis() as i64,
-                                    },
-                                )
-                                .await;
-                                continue 'addresses;
                             }
-                        };
+                            record_attempt(
+                                &state,
+                                crate::observability::NewAttempt {
+                                    request_id: &request_id,
+                                    provider_id: Some(provider.id),
+                                    provider_key_id: Some(key_id),
+                                    model,
+                                    status: "retry",
+                                    error: Some("upstream unavailable"),
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                },
+                            )
+                            .await;
+                            continue 'addresses;
+                        }
+                    };
                     let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
                     let status = response.status();
                     if !status.is_success()

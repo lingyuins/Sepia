@@ -922,10 +922,21 @@ pub async fn filter_candidates(
     candidates: &[(i64, String)],
 ) -> Result<Vec<(i64, String)>, String> {
     let mut current = candidates.to_vec();
+    // No subscribers ⇒ no plugin host HTTP is needed. Resolving the gateway
+    // default pool here would advance its round-robin cursor on EVERY request
+    // even when no plugin runs, starving the provider-bound rotation.
+    let filter_subs = subscribers(&state.store, "relay.route.filter").await;
+    let strategy_subs = subscribers(&state.store, "relay.strategy").await;
+    if filter_subs.is_empty() && strategy_subs.is_empty() {
+        return Ok(current);
+    }
     let runtime = state.plugins.read().await;
     let http = host_http_client(state).await;
-    for event in ["relay.route.filter", "relay.strategy"] {
-        for record in subscribers(&state.store, event).await {
+    for (event, records) in [
+        ("relay.route.filter", filter_subs),
+        ("relay.strategy", strategy_subs),
+    ] {
+        for record in records {
             let payload = json!({
                 "model": model,
                 "candidates": current

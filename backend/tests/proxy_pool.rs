@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::net::TcpListener;
 
@@ -40,13 +41,24 @@ async fn forward_proxy() -> (SocketAddr, Hits) {
     let hits = Hits::default();
     let handler = any(
         move |State(hits): State<Hits>, request: axum::extract::Request| async move {
-            hits.0.lock().unwrap().push(request.uri().to_string());
-            axum::Json(json!({
-                "id":"chat_1","model":"upstream-model",
-                "choices":[{"index":0,"message":{"role":"assistant","content":"proxied"},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":2,"completion_tokens":1}
-            }))
-            .into_response()
+            let uri = request.uri().to_string();
+            hits.0.lock().unwrap().push(uri.clone());
+            // An OpenAI provider tries Chat Completions then Responses; answer
+            // each leg in its own wire shape so either can decode successfully.
+            let body = if uri.contains("/responses") {
+                json!({
+                    "id":"resp_1","model":"upstream-model","status":"completed",
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"proxied"}]}],
+                    "usage":{"input_tokens":2,"output_tokens":1}
+                })
+            } else {
+                json!({
+                    "id":"chat_1","model":"upstream-model",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"proxied"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":1}
+                })
+            };
+            axum::Json(body).into_response()
         },
     );
     let address = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
@@ -1191,4 +1203,195 @@ async fn paste_import_admin_api_round_trips_and_requires_admin() {
         .await
         .unwrap();
     assert_eq!(empty.status(), 400);
+}
+
+/// Bind a single-key OpenAI provider (one route candidate) to a pool. The
+/// endpoint target need not be reachable: proxied requests never connect to it.
+async fn single_key_provider_on_pool(
+    store: &Store,
+    keys: &KeyStore,
+    endpoint: &str,
+    pool_id: Option<i64>,
+) -> (i64, String) {
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "edge".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: endpoint.into(),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let plaintext = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let models = vec!["upstream-model".to_string()];
+    let rewrite = Default::default();
+    store
+        .update_provider(ProviderUpdate {
+            id: provider.id,
+            name: "edge",
+            protocol: ProviderProtocol::OpenAI,
+            endpoint,
+            models: &models,
+            group: "official",
+            enabled: true,
+            plugin_id: None,
+            mode: "single",
+            proxy_pool_id: pool_id,
+            rewrite: &rewrite,
+        })
+        .await
+        .unwrap();
+    (provider.id, plaintext)
+}
+
+#[tokio::test]
+async fn proxy_connect_failure_rotates_nodes_without_cooling_the_single_key() {
+    // The first pool entry points at 127.0.0.1:1, which always refuses (nothing
+    // binds a privileged port; tests only bind ephemeral :0 ports). The second
+    // is a live forward proxy. With ONE provider key, cooling the key on the
+    // proxy's connect failure would strand the request for 60 s (the next leg
+    // finds no usable key) and the pool's redundancy would be useless. The
+    // gated skip must let the very next leg rotate to the healthy node.
+    let (proxy_addr, proxy_hits) = forward_proxy().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("rotate.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let dead_entry = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 1, "", None, &keys)
+        .await
+        .unwrap();
+    let live_entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let (_, plaintext) =
+        single_key_provider_on_pool(&store, &keys, "http://rotate-target.test/v1", Some(pool.id))
+            .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let started = Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "the second node must serve the request"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "proxied");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "rotation must be immediate, not a 60 s key cooldown wait"
+    );
+    // The dead entry's connect failure was recorded against the entry; the
+    // live node then served the request on the very next leg (the Responses
+    // leg, since an OpenAI provider tries Chat then Responses).
+    {
+        let seen = proxy_hits.0.lock().unwrap();
+        assert_eq!(seen.len(), 1, "only the healthy node forwards");
+        assert!(seen[0].starts_with("http://rotate-target.test/v1/responses"));
+    }
+    let health = store.proxy_health(pool.id).await.unwrap();
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(health[&dead_entry.id].consecutive_failures, 1);
+    assert_eq!(health[&live_entry.id].consecutive_failures, 0);
+    // The single key was never cooled: both attempts ran back to back.
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+    assert_eq!(attempts.len(), 2, "retry leg + success, no cooldown gap");
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(attempts[1].status, "success");
+}
+
+#[tokio::test]
+async fn direct_connect_failure_still_cools_the_key() {
+    // No proxy binding: a connection-level failure keeps the existing key
+    // cooldown semantics (the gate must not change direct behavior).
+    // Port 1 is a privileged loopback port nothing binds: a deterministic
+    // connection refusal, immune to ephemeral-port reuse by parallel tests.
+    let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("direct.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let endpoint = format!("http://{dead}");
+    let (provider_id, plaintext) =
+        single_key_provider_on_pool(&store, &keys, &endpoint, None).await;
+    store.set_setting("max_attempts", &json!(1)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let health = state.key_health.lock().await;
+    let keys = store.provider_keys(provider_id).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        health.cooldowns.contains_key(&keys[0].id),
+        "a direct connect failure must still cool the key"
+    );
 }

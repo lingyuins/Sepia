@@ -926,10 +926,17 @@ pub async fn relay(
                                     false,
                                     attempt_started.elapsed().as_millis() as i64,
                                 );
-                                state.key_health.lock().await.cooldowns.insert(
-                                    key_id,
-                                    chrono::Utc::now() + chrono::Duration::seconds(60),
-                                );
+                                // A connection failure through a selected proxy
+                                // entry says nothing about the key: cooling it
+                                // would strand single-key providers for 60 s and
+                                // defeat proxy rotation. Direct connect failures
+                                // keep the existing cooldown semantics.
+                                if !(selection.entry_id.is_some() && error.proxy_fault) {
+                                    state.key_health.lock().await.cooldowns.insert(
+                                        key_id,
+                                        chrono::Utc::now() + chrono::Duration::seconds(60),
+                                    );
+                                }
                                 record_attempt(
                                     &state,
                                     crate::observability::NewAttempt {
