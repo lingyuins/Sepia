@@ -116,11 +116,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // addresses only participate in inference failover.
   const discoverKey = (key: KeyDraft, address: string) => {
     const secret = key.value.trim()
-    if (provider && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address }, key.storedId, secret || undefined)
+    if (provider && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address, proxyPoolId }, key.storedId, secret || undefined)
     if (!secret) return Promise.reject(new Error(t('apiKeyRequired')))
     return api<{ models: string[] }>('/api/v1/providers/test', {
       method: 'POST',
-      body: JSON.stringify({ protocol: type, endpoint: address, secret }),
+      body: JSON.stringify({ protocol: type, endpoint: address, secret, proxy_pool_id: proxyPoolId }),
     }).then((result) => result.models)
   }
   const runFetch = async () => {
@@ -189,7 +189,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         try {
           const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
             method: 'POST',
-            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined }),
+            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined, proxy_pool_id: proxyPoolId }),
           })
           return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
         } catch (cause) {

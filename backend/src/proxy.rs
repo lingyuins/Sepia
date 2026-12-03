@@ -23,6 +23,27 @@ use std::sync::{Arc, Mutex};
 
 pub const SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 
+/// One atomic statement: assign the next free inlet port (≥19000) only while
+/// the entry still has none. SQLite serializes writers, so concurrent imports
+/// can never compute the same MAX+1.
+const ALLOCATE_TUNNEL_PORT_SQL: &str = "UPDATE proxy_entries SET local_port = \
+     (SELECT CASE WHEN COALESCE(MAX(local_port), 0) >= 19000 \
+             THEN MAX(local_port) + 1 ELSE 19000 END FROM proxy_entries) \
+     WHERE id = ? AND local_port IS NULL";
+
+/// Transactional variant of the same allocation, used inside subscription merges.
+async fn assign_tunnel_port(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entry_id: i64,
+) -> Result<(), String> {
+    sqlx::query(ALLOCATE_TUNNEL_PORT_SQL)
+        .bind(entry_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProxyPool {
     pub id: i64,
@@ -428,6 +449,29 @@ impl Store {
         self.proxy_entry(pool_id, id).await
     }
 
+    /// Apply the enabled flag of a freshly created entry. `add_proxy_entry`
+    /// keeps the legacy always-enabled insert so its many callers stay valid;
+    /// the admin create handler honors `EntryInput.enabled` through this call.
+    pub async fn set_proxy_entry_enabled(
+        &self,
+        pool_id: i64,
+        entry_id: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let result =
+            sqlx::query("UPDATE proxy_entries SET enabled = ? WHERE id = ? AND pool_id = ?")
+                .bind(enabled)
+                .bind(entry_id)
+                .bind(pool_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("proxy entry not found".into());
+        }
+        Ok(())
+    }
+
     /// Edit one entry. `secret` is three-state: `None` keeps the stored
     /// credential, `Some("")` clears it, `Some(value)` replaces it.
     #[allow(clippy::too_many_arguments)] // One proxy entry edit: pool, entry, scheme/host/port, credentials, enabled, keystore.
@@ -488,30 +532,22 @@ impl Store {
     }
 
     /// Assign a stable loopback inlet port to a tunnel entry (never reuses a
-    /// port already assigned anywhere; plain entries keep NULL).
+    /// port already assigned anywhere; plain entries keep NULL). The allocation
+    /// is ONE atomic UPDATE so concurrent imports can never pick the same port.
     pub async fn ensure_tunnel_port(&self, entry_id: i64) -> Result<i64, String> {
-        let existing: Option<i64> =
+        sqlx::query(ALLOCATE_TUNNEL_PORT_SQL)
+            .bind(entry_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let port: Option<i64> =
             sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
                 .bind(entry_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?
                 .flatten();
-        if let Some(port) = existing {
-            return Ok(port);
-        }
-        let max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(local_port), 0) FROM proxy_entries")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        let port = if max >= 19000 { max + 1 } else { 19000 };
-        sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ? AND local_port IS NULL")
-            .bind(port)
-            .bind(entry_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(port)
+        port.ok_or_else(|| "proxy entry not found".into())
     }
 
     /// Every tunnel entry across all pools, for the sing-box supervisor.
@@ -968,33 +1004,60 @@ impl Store {
             .await?
             .ok_or_else(|| String::from("proxy subscription not found"))?;
         let outcome = async {
-            let response = client
-                .get(&subscription.url)
-                .send()
-                .await
-                .map_err(|e| format!("subscription fetch failed: {e}"))?;
+            // reqwest's Display embeds the full request URL (with the account
+            // token). Only URL-free classifications may reach logs/last_error.
+            let response = client.get(&subscription.url).send().await.map_err(|e| {
+                format!(
+                    "subscription fetch failed: {}",
+                    if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connection failed"
+                    } else if e.is_redirect() {
+                        "too many redirects"
+                    } else {
+                        "request error"
+                    }
+                )
+            })?;
             if !response.status().is_success() {
                 return Err(format!(
                     "subscription fetch failed: HTTP {}",
                     response.status().as_u16()
                 ));
             }
-            // Feeds are small node lists; cap the body so a misconfigured URL
-            // cannot stream unbounded data into memory.
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| format!("subscription fetch failed: {e}"))?;
-            if bytes.len() > 4 * 1024 * 1024 {
+            // Feeds are small node lists; cap the body WHILE streaming so a
+            // misconfigured URL can never buffer unbounded data into memory.
+            if response
+                .content_length()
+                .is_some_and(|length| length > 4 * 1024 * 1024)
+            {
                 return Err("subscription body exceeds 4 MiB".into());
             }
-            let body = String::from_utf8(bytes.to_vec())
+            let mut response = response;
+            let mut bytes: Vec<u8> = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| "subscription fetch failed: body read error".to_string())?
+            {
+                if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+                    return Err("subscription body exceeds 4 MiB".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8(bytes)
                 .map_err(|_| "subscription body is not UTF-8".to_string())?;
             crate::proxy_feed::parse_feed(&subscription.format, &body)
         }
         .await;
         match outcome {
             Ok(feed) => {
+                // The subscription may have been deleted while the feed was
+                // downloading: never resurrect its entries as orphans.
+                if self.subscription_by_id(subscription_id).await?.is_none() {
+                    return Err("proxy subscription not found".into());
+                }
                 let imported = self
                     .merge_subscription_nodes(&subscription, &feed.nodes, keys)
                     .await?;
@@ -1062,6 +1125,19 @@ impl Store {
         keys: &crate::KeyStore,
     ) -> Result<usize, String> {
         use std::collections::HashMap;
+        // The whole merge is one transaction: concurrent refreshes of the same
+        // subscription serialize (SQLite write lock) instead of double-inserting
+        // nodes, and a deletion racing the commit can never leave orphans.
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM proxy_subscriptions WHERE id = ?")
+                .bind(subscription.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if exists.is_none() {
+            return Err("proxy subscription not found".into());
+        }
         let existing = self.proxy_entries(subscription.pool_id).await?;
         let mut owned: HashMap<(String, String, i64, String), ProxyEntry> = existing
             .into_iter()
@@ -1088,7 +1164,7 @@ impl Store {
             "SELECT COALESCE(MAX(position), -1) + 1 FROM proxy_entries WHERE pool_id = ?",
         )
         .bind(subscription.pool_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         let mut imported = 0usize;
@@ -1105,12 +1181,29 @@ impl Store {
                     .bind(nonce)
                     .bind(ciphertext)
                     .bind(entry.id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 } else {
-                    self.add_tunnel_entry(subscription.pool_id, Some(subscription.id), node, keys)
-                        .await?;
+                    let id = sqlx::query(
+                        "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
+                         tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
+                         VALUES (?, ?, ?, ?, '', ?, ?, 'subscription', ?, ?)",
+                    )
+                    .bind(subscription.pool_id)
+                    .bind(&node.scheme)
+                    .bind(&node.host)
+                    .bind(node.port)
+                    .bind(nonce)
+                    .bind(ciphertext)
+                    .bind(subscription.id)
+                    .bind(position)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .last_insert_rowid();
+                    position += 1;
+                    assign_tunnel_port(&mut tx, id).await?;
                 }
                 continue;
             }
@@ -1128,7 +1221,7 @@ impl Store {
                 .bind(nonce)
                 .bind(ciphertext)
                 .bind(entry.id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1146,7 +1239,7 @@ impl Store {
                 .bind(ciphertext)
                 .bind(subscription.id)
                 .bind(position)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
                 position += 1;
@@ -1156,10 +1249,11 @@ impl Store {
         for entry in owned.values() {
             sqlx::query("DELETE FROM proxy_entries WHERE id = ?")
                 .bind(entry.id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(imported)
     }
 }

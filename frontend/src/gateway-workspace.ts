@@ -46,6 +46,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }))
   const dataRef = useRef(data)
   const sequence = useRef(0)
+  // Bumped after every successful snapshot commit so panels that load their
+  // own admin endpoints (e.g. proxy pools) reload on SSE-driven refreshes too.
+  const [revision, setRevision] = useState(0)
   const periodRef = useRef('30 days')
   const refresh = useCallback(async (
     period = periodRef.current,
@@ -61,6 +64,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         if (current !== sequence.current) return
         dataRef.current = next
         setData(next)
+        setRevision((value) => value + 1)
         return next
       })
       if (current !== sequence.current) return
@@ -237,6 +241,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     error,
     session,
     ...data,
+    revision,
     setSettings,
     setChannelGroups,
     refresh,
@@ -253,6 +258,7 @@ export interface GatewayWorkspace extends WorkspaceData {
   initialization: boolean | null
   error: string
   session: ConsoleSession | null
+  revision: number
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
   refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>

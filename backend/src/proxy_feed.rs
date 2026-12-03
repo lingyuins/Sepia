@@ -503,7 +503,7 @@ struct ClashProxy {
     uuid: Option<String>,
     #[serde(default)]
     cipher: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "alterId")]
     alter_id: Option<serde_yaml::Value>,
     #[serde(default)]
     network: Option<String>,
@@ -515,9 +515,9 @@ struct ClashProxy {
     servername: Option<String>,
     #[serde(default)]
     flow: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "client-fingerprint", alias = "client_fingerprint")]
     client_fingerprint: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "reality-opts", alias = "reality_opts")]
     reality_opts: Option<ClashReality>,
     #[serde(default, rename = "skip-cert-verify")]
     skip_cert_verify: Option<bool>,
@@ -949,6 +949,25 @@ mod tests {
         let trojan = feed.nodes[3].tunnel.as_ref().unwrap();
         assert_eq!(trojan["password"], json!("tp"));
         assert_eq!(trojan["tls"]["server_name"], json!("t.example.com"));
+    }
+
+    #[test]
+    fn clash_meta_reality_fields_are_mapped() {
+        // clash.meta spellings: alterId (camelCase), client-fingerprint and
+        // reality-opts (hyphenated). All three must reach the sing-box spec.
+        let feed = parse_feed(
+            "clash",
+            "proxies:\n  - name: r\n    type: vless\n    server: r.example.com\n    port: 443\n    uuid: uuid-r\n    tls: true\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: PUBKEY\n      short-id: ab12\n  - name: v\n    type: vmess\n    server: v.example.com\n    port: 443\n    uuid: uuid-v\n    alterId: 2\n    cipher: auto\n",
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 2);
+        let vless = feed.nodes[0].tunnel.as_ref().unwrap();
+        assert_eq!(vless["tls"]["reality"]["enabled"], json!(true));
+        assert_eq!(vless["tls"]["reality"]["public_key"], json!("PUBKEY"));
+        assert_eq!(vless["tls"]["reality"]["short_id"], json!("ab12"));
+        assert_eq!(vless["tls"]["utls"]["fingerprint"], json!("chrome"));
+        let vmess = feed.nodes[1].tunnel.as_ref().unwrap();
+        assert_eq!(vmess["alter_id"], json!(2));
     }
 
     #[test]

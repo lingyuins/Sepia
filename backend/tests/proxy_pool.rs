@@ -1395,3 +1395,341 @@ async fn direct_connect_failure_still_cools_the_key() {
         "a direct connect failure must still cool the key"
     );
 }
+
+/// A pool entry answering 407 (proxy auth required) must rotate to the next
+/// node, not terminate the client request. The dead entry's 407 is charged to
+/// its health; the live node then serves the request.
+#[tokio::test]
+async fn pool_407_rotates_to_the_next_node() {
+    let auth_hits = Hits::default();
+    let auth_handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            hits.0.lock().unwrap().push(request.uri().to_string());
+            (
+                axum::http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                axum::Json(json!({"error":"proxy auth"})),
+            )
+                .into_response()
+        },
+    );
+    let auth_proxy = serve(
+        Router::new()
+            .fallback(auth_handler)
+            .with_state(auth_hits.clone()),
+    )
+    .await;
+    let (live_addr, live_hits) = forward_proxy().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("p407.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let auth_entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            auth_proxy.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let live_entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            live_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let (_, plaintext) =
+        single_key_provider_on_pool(&store, &keys, "http://rotate-target.test/v1", Some(pool.id))
+            .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "the 407 node must not terminate the request"
+    );
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "proxied");
+    // The 407 was charged to the auth entry; the live node cleared its streak.
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(health[&auth_entry.id].consecutive_failures, 1);
+    assert_eq!(health[&live_entry.id].consecutive_failures, 0);
+    assert_eq!(auth_hits.0.lock().unwrap().len(), 1);
+    assert_eq!(live_hits.0.lock().unwrap().len(), 1);
+}
+
+/// A direct upstream's own 407 keeps the terminal 502 semantics (the retry
+/// gate is pool-entry-only); it must never be retried as a proxy fault.
+#[tokio::test]
+async fn direct_upstream_407_is_terminal_not_retried() {
+    let hits = Hits::default();
+    let handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            hits.0
+                .lock()
+                .unwrap()
+                .push(request.uri().path().to_string());
+            (
+                axum::http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                axum::Json(json!({"error":"upstream proxy auth"})),
+            )
+                .into_response()
+        },
+    );
+    let upstream = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("d407.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let (_, plaintext) =
+        single_key_provider_on_pool(&store, &keys, &format!("http://{upstream}/v1"), None).await;
+    store.set_setting("max_attempts", &json!(4)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502, "direct 407 is terminal");
+    // Two calls are the PRE-EXISTING dual-endpoint legs (Chat then Responses):
+    // a direct 407 is not in the retry set, but a non-last leg still advances
+    // to the other endpoint. It must never enter the 407 proxy-fault retry
+    // loop (budget 4 would allow more rounds); the final leg terminates 502.
+    assert_eq!(hits.0.lock().unwrap().len(), 2);
+}
+
+/// A failed subscription fetch must never leak the account token embedded in
+/// the URL into `last_error` (readable by every role via GET subscriptions).
+#[tokio::test]
+async fn subscription_fetch_error_never_leaks_the_url_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("suberr.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    // Port 1 refuses deterministically; the URL carries a secret account token.
+    let secret_url = "http://127.0.0.1:1/feed?token=SUPERSECRETTOKEN123";
+    let subscription = store
+        .create_proxy_subscription(pool.id, secret_url, "auto", 3600, true)
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let refreshed = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap();
+    assert!(
+        !refreshed.last_error.is_empty(),
+        "a failure must be recorded"
+    );
+    assert!(
+        !refreshed.last_error.contains("SUPERSECRETTOKEN123"),
+        "last_error leaked the token: {}",
+        refreshed.last_error
+    );
+    assert!(
+        !refreshed.last_error.contains("127.0.0.1"),
+        "last_error leaked the host: {}",
+        refreshed.last_error
+    );
+    assert!(refreshed.last_error.contains("connection failed"));
+}
+
+/// Deleting a subscription while its refresh is in flight must not resurrect
+/// its entries as orphans: the merge re-checks existence inside its transaction.
+#[tokio::test]
+async fn deleting_a_subscription_mid_refresh_leaves_no_orphan_entries() {
+    // A feed server that delays its response so the deletion lands first.
+    let body = "http://127.0.0.1:8080\nsocks5://127.0.0.1:1080\n";
+    let handler = any(move || async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        body
+    });
+    let feed = serve(Router::new().fallback(handler)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("orphan.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let subscription = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}/feed"), "raw", 3600, true)
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let refresh_store = store.clone();
+    let refresh_keys = keys.clone();
+    let sub_id = subscription.id;
+    let handle = tokio::spawn(async move {
+        refresh_store
+            .refresh_proxy_subscription(sub_id, &client, &refresh_keys)
+            .await
+    });
+    // Let the fetch start, then delete the subscription before the merge.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    store
+        .delete_proxy_subscription(pool.id, subscription.id)
+        .await
+        .unwrap();
+    let result = handle.await.unwrap();
+    assert!(
+        result.is_err(),
+        "refresh of a deleted subscription must fail"
+    );
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert!(
+        entries.is_empty(),
+        "deleted subscription must leave no orphan entries, got {}",
+        entries.len()
+    );
+}
+
+/// Concurrent imports allocate distinct inlet ports (the allocation is one
+/// atomic UPDATE, not a racy SELECT MAX + UPDATE).
+#[tokio::test]
+async fn concurrent_tunnel_imports_allocate_distinct_ports() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("ports.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        let store = store.clone();
+        let keys = keys.clone();
+        handles.push(tokio::spawn(async move {
+            let node = sepia_gateway::proxy_feed::FeedNode {
+                scheme: "ss".into(),
+                host: format!("n{index}.example"),
+                port: 8388,
+                username: String::new(),
+                password: String::new(),
+                tunnel: Some(json!({
+                    "type":"socks","server":"127.0.0.1","server_port":1080,"version":"5"
+                })),
+            };
+            store.add_tunnel_entry(pool.id, None, &node, &keys).await
+        }));
+    }
+    let mut ports = Vec::new();
+    for handle in handles {
+        let entry = handle.await.unwrap().unwrap();
+        ports.push(entry.local_port.unwrap());
+    }
+    ports.sort();
+    let unique: std::collections::HashSet<_> = ports.iter().collect();
+    assert_eq!(
+        unique.len(),
+        8,
+        "duplicate inlet ports allocated: {ports:?}"
+    );
+    assert!(ports.iter().all(|port| *port >= 19000));
+}
+
+/// Creating an entry with enabled:false must persist disabled (the admin
+/// create handler honors EntryInput.enabled, not the store's always-on default).
+#[tokio::test]
+async fn created_entry_honors_disabled_flag() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("disabled.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    let base = format!("http://{address}");
+    let pool: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"edge","fail_threshold":3,"cooldown_seconds":60}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_id = pool["id"].as_i64().unwrap();
+    let entry: Value = client
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
+        .header("cookie", &cookie)
+        .json(&json!({"scheme":"http","host":"127.0.0.1","port":8080,"enabled":false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(entry["enabled"], json!(false));
+    let stored = store.proxy_entries(pool_id).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(!stored[0].enabled, "disabled flag must persist on create");
+}
+
+/// An out-of-range route attempt budget must be rejected BEFORE any write:
+/// a 400 must not leave a half-created route behind.
+#[tokio::test]
+async fn invalid_route_budget_is_rejected_before_any_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("budget.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let (provider_id, _) =
+        single_key_provider_on_pool(&store, &keys, "http://127.0.0.1:1/v1", None).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    let base = format!("http://{address}");
+    let rejected = client
+        .post(format!("{base}/api/v1/routes"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "slug":"bad-budget","name":"bad","description":"","patterns":["bad-budget"],
+            "candidates":[[provider_id,"upstream-model"]],"max_attempts":17
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let routes = store.routes().await.unwrap();
+    assert!(
+        !routes.iter().any(|route| route.slug == "bad-budget"),
+        "a rejected budget must not create the route"
+    );
+}

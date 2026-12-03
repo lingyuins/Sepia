@@ -1024,10 +1024,13 @@ async fn forward(
                             .unwrap_or(0)
                             .min(snapshot.retry_after_cap_seconds);
                         let bytes = response.bytes().await.unwrap_or_default().to_vec();
+                        // 407 is retryable only through a pool entry (proxy-auth
+                        // fault → rotate nodes); a direct upstream's 407 keeps
+                        // passing through verbatim.
                         let retry = matches!(
                             status.as_u16(),
                             429 | 408 | 500 | 502 | 503 | 504 | 401 | 403
-                        );
+                        ) || (selection.entry_id.is_some() && status.as_u16() == 407);
                         let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
                         record_attempt(
                             &state,

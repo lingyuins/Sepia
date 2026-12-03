@@ -45,6 +45,9 @@ struct SupervisorState {
     ready: HashSet<i64>,
     /// Binary path whose `sing-box version` output is cached in `status.version`.
     version_path: String,
+    /// Binary path the running child was actually spawned with. A changed
+    /// `sing_box_path` setting must restart the child, not just relabel status.
+    running_binary: String,
     downloading: bool,
 }
 
@@ -188,7 +191,9 @@ impl TunnelSupervisor {
         }
         let needs_restart = {
             let inner = self.inner.lock().unwrap();
-            inner.child.is_none() || inner.running_fingerprint != fingerprint
+            inner.child.is_none()
+                || inner.running_fingerprint != fingerprint
+                || inner.running_binary != binary.display().to_string()
         };
         if needs_restart {
             self.stop_child();
@@ -207,6 +212,7 @@ impl TunnelSupervisor {
                     let mut inner = self.inner.lock().unwrap();
                     inner.child = Some(child);
                     inner.running_fingerprint = fingerprint;
+                    inner.running_binary = binary.display().to_string();
                     inner.ready.clear();
                 }
                 Err(message) => {
@@ -254,6 +260,14 @@ impl TunnelSupervisor {
             inner.ready = ready;
         }
         self.set_status("running", "");
+    }
+
+    /// Stop the sidecar and clear its runtime bookkeeping. Public so the
+    /// self-update restart path can kill the child BEFORE exec/exit — neither
+    /// runs destructors, and a surviving sing-box would hold the inlet ports
+    /// the restarted gateway's supervisor needs.
+    pub fn shutdown(&self) {
+        self.stop_child();
     }
 
     fn stop_child(&self) {
@@ -1041,5 +1055,104 @@ mod tests {
             !config_path.exists(),
             "stop must not leave plaintext config"
         );
+    }
+
+    /// Changing `sing_box_path` must restart the child with the new binary,
+    /// not just relabel the status panel while the old process keeps running.
+    #[tokio::test]
+    async fn changing_the_binary_path_restarts_the_child() {
+        let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+            eprintln!("skipping binary-path test: set SEPIA_TEST_SING_BOX");
+            return;
+        };
+        let (exit, _hits) = mock_socks_exit("A").await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        store
+            .set_setting("sing_box_path", &json!(configured))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: exit as i64,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({
+                "type": "socks",
+                "server": "127.0.0.1",
+                "server_port": exit,
+                "version": "5",
+            })),
+        };
+        store
+            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .await
+            .unwrap();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let mut up = false;
+        for _ in 0..100 {
+            supervisor
+                .reconcile(&store, &keys, &proxies, directory.path())
+                .await;
+            if proxies.tunnel_ready().len() == 1 {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(up, "inlet never came up");
+        let original_pid = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .child
+            .as_ref()
+            .and_then(|child| child.id())
+            .expect("child running");
+        // A second copy of the binary at a different path: the config is
+        // unchanged, so only the binary-path change may trigger the restart.
+        let alternate = directory.path().join("sing-box-copy.exe");
+        std::fs::copy(&configured, &alternate).unwrap();
+        store
+            .set_setting("sing_box_path", &json!(alternate.display().to_string()))
+            .await
+            .unwrap();
+        let mut restarted = false;
+        for _ in 0..100 {
+            supervisor
+                .reconcile(&store, &keys, &proxies, directory.path())
+                .await;
+            let pid = supervisor
+                .inner
+                .lock()
+                .unwrap()
+                .child
+                .as_ref()
+                .and_then(|child| child.id());
+            if pid.is_some_and(|pid| pid != original_pid) && proxies.tunnel_ready().len() == 1 {
+                restarted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            restarted,
+            "changing sing_box_path must spawn a new child, not keep the old one"
+        );
+        assert_eq!(
+            supervisor.status().binary_path,
+            alternate.display().to_string()
+        );
+        supervisor.shutdown();
     }
 }

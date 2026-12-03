@@ -345,14 +345,23 @@ pub fn restart_process(binary: &Path, frontend_directory: &Path) -> Result<(), S
         std::process::exit(0);
     }
 }
-pub fn schedule_restart(data_directory: PathBuf) {
+pub fn schedule_restart(
+    data_directory: PathBuf,
+    tunnels: crate::tunnel::TunnelSupervisor,
+    proxies: crate::proxy::ProxyRuntime,
+) {
     tokio::spawn(async move {
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        if let Some((binary, frontend)) = handoff_target(&data_directory)
-            && let Err(message) = restart_process(&binary, &frontend)
-        {
-            eprintln!("self-update restart failed: {message}");
+        if let Some((binary, frontend)) = handoff_target(&data_directory) {
+            // exec/exit never run destructors: kill the sing-box child NOW or
+            // it survives the handoff holding the inlet ports the restarted
+            // gateway's supervisor needs.
+            tunnels.shutdown();
+            proxies.set_ready(std::collections::HashSet::new());
+            if let Err(message) = restart_process(&binary, &frontend) {
+                eprintln!("self-update restart failed: {message}");
+            }
         }
     });
 }
@@ -626,7 +635,11 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
         return error(StatusCode::BAD_GATEWAY, message);
     }
     let version = release.version.to_string();
-    schedule_restart(state.data_directory.clone());
+    schedule_restart(
+        state.data_directory.clone(),
+        state.tunnels.clone(),
+        state.proxies.clone(),
+    );
     Json(json!({"version": version, "restarting": true})).into_response()
 }
 

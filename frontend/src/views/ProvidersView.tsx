@@ -335,6 +335,8 @@ export function ProvidersView() {
                 endpoint: provider.endpoint,
                 secret,
                 key_id: secret ? undefined : keyId,
+                // Honor the dialog's current pool selection (null = direct).
+                proxy_pool_id: provider.proxyPoolId ?? null,
               }),
             })
           ).models

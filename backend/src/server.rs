@@ -856,6 +856,7 @@ pub async fn relay(
                                 *protocol,
                                 &rewrite,
                                 &out_headers,
+                                &selection.client,
                             )
                             .await
                             .map_err(crate::relay::RelayError::upstream)
@@ -970,8 +971,14 @@ pub async fn relay(
                         }
                         if !response.status().is_success() {
                             let status = response.status();
+                            // 407 counts as retryable ONLY when the attempt went
+                            // through a pool entry (proxy-auth fault → rotate
+                            // nodes). A direct upstream's own 407 keeps the
+                            // original terminal semantics.
                             let retry = status == StatusCode::TOO_MANY_REQUESTS
                                 || status == StatusCode::REQUEST_TIMEOUT
+                                || (selection.entry_id.is_some()
+                                    && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED)
                                 || matches!(status.as_u16(), 500 | 502 | 503 | 504)
                                 || status == StatusCode::UNAUTHORIZED
                                 || status == StatusCode::FORBIDDEN;

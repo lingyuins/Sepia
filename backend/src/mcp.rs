@@ -657,6 +657,16 @@ fn definitions() -> Vec<McpTool> {
                 if !weights.is_empty() && weights.len() != candidates.len() {
                     return Err("weights must match candidates".into());
                 }
+                // Validate before any write so a rejected budget never leaves
+                // a half-created route behind.
+                let max_attempts = args.optional_i64("max_attempts")?;
+                if let Some(value) = max_attempts
+                    && !(0..=16).contains(&value)
+                {
+                    return Err(
+                        "max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+                    );
+                }
                 let patterns = args
                     .optional_strings("patterns")?
                     .filter(|patterns| !patterns.is_empty())
@@ -683,7 +693,7 @@ fn definitions() -> Vec<McpTool> {
                     .store
                     .set_route_strategy(route.id, strategy, &weights)
                     .await?;
-                if let Some(max_attempts) = args.optional_i64("max_attempts")? {
+                if let Some(max_attempts) = max_attempts {
                     state
                         .store
                         .set_route_max_attempts(route.id, Some(max_attempts))
@@ -740,6 +750,20 @@ fn definitions() -> Vec<McpTool> {
                 {
                     return Err("weights must match candidates".into());
                 }
+                let max_attempts = if args.object()?.contains_key("max_attempts") {
+                    let value = args.optional_i64("max_attempts")?;
+                    if let Some(value) = value
+                        && !(0..=16).contains(&value)
+                    {
+                        return Err(
+                            "max_attempts must be an integer between 0 and 16 (0 = unlimited)"
+                                .into(),
+                        );
+                    }
+                    Some(value)
+                } else {
+                    None
+                };
                 let patterns = args
                     .optional_strings("patterns")?
                     .unwrap_or_else(|| existing.patterns.clone());
@@ -764,11 +788,8 @@ fn definitions() -> Vec<McpTool> {
                         },
                     )
                     .await?;
-                if args.object()?.contains_key("max_attempts") {
-                    state
-                        .store
-                        .set_route_max_attempts(id, args.optional_i64("max_attempts")?)
-                        .await?;
+                if let Some(max_attempts) = max_attempts {
+                    state.store.set_route_max_attempts(id, max_attempts).await?;
                 }
                 publish(&state, &["routes"]).await;
                 let route = state

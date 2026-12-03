@@ -124,6 +124,20 @@ pub async fn probe_model_for(
         outcome.headers = headers;
         return outcome;
     }
+    // Plugin-backed providers select their proxy ONCE here; provider_fetch
+    // reuses this client so the recorded entry is the one actually used.
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
     let mut request = ChatRequest {
         model: model.to_string(),
         messages: vec![Message::new(Role::User, "ping")],
@@ -161,6 +175,7 @@ pub async fn probe_model_for(
             *protocol,
             &rewrite,
             &crate::rewrite::header_pairs(&rewrite),
+            &selection.client,
         )
         .await
         {
@@ -215,7 +230,23 @@ pub async fn probe_model_for(
             }
         }
     }
-    last.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()))
+    let outcome = last.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()));
+    // The plugin's own HTTP client failures surface as error strings (never
+    // typed connect faults), so only response-level 407 attribution is exact;
+    // any reached response clears the streak, success clears it too.
+    if let Some(proxy_ok) = outcome.proxy_health {
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                proxy_ok,
+                outcome.latency_ms,
+                &outcome.error.clone().unwrap_or_default(),
+            )
+            .await;
+    }
+    outcome
 }
 
 pub async fn probe_model(

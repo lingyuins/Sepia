@@ -129,6 +129,10 @@ pub struct ProviderTestInput {
     key_id: Option<i64>,
     #[serde(default)]
     plugin_id: Option<String>,
+    // One-shot detection override: missing keeps the stored binding, null
+    // forces direct, a value selects that pool for this probe only.
+    #[serde(default, deserialize_with = "double_option")]
+    proxy_pool_id: Option<Option<i64>>,
 }
 #[derive(Deserialize, Default)]
 pub struct ProviderProbeInput {
@@ -685,21 +689,21 @@ async fn preview_provider_models(
         proxy_pool_id: input.proxy_pool_id,
         rewrite: Default::default(),
     };
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
     let result = if provider.plugin_id.is_some() {
-        crate::plugin::provider_models(&state, &provider, secret).await
+        crate::plugin::provider_models(&state, &provider, secret, &selection.client).await
     } else {
-        let snapshot = state.snapshots.get();
-        let selection = state
-            .proxies
-            .select(
-                &state.store,
-                &state.keys,
-                provider.proxy_pool_id,
-                snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
-                state.http(),
-            )
-            .await;
         crate::discovery::discover_models(&selection.client, &provider, secret).await
     };
     match result {
@@ -808,21 +812,27 @@ async fn create_provider(
                 continue;
             }
             seen.push(candidate_secret);
+            let snapshot = state.snapshots.get();
+            let selection = state
+                .proxies
+                .select(
+                    &state.store,
+                    &state.keys,
+                    candidate.proxy_pool_id,
+                    snapshot.proxy_pool_enabled,
+                    snapshot.connect_timeout_seconds,
+                    state.http(),
+                )
+                .await;
             let discovery = if candidate.plugin_id.is_some() {
-                crate::plugin::provider_models(&state, &candidate, candidate_secret).await
+                crate::plugin::provider_models(
+                    &state,
+                    &candidate,
+                    candidate_secret,
+                    &selection.client,
+                )
+                .await
             } else {
-                let snapshot = state.snapshots.get();
-                let selection = state
-                    .proxies
-                    .select(
-                        &state.store,
-                        &state.keys,
-                        candidate.proxy_pool_id,
-                        snapshot.proxy_pool_enabled,
-                        snapshot.connect_timeout_seconds,
-                        state.http(),
-                    )
-                    .await;
                 crate::discovery::discover_models(&selection.client, &candidate, candidate_secret)
                     .await
             };
@@ -964,6 +974,16 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
     let weights = input.weights.unwrap_or_default();
     if !weights.is_empty() && weights.len() != input.candidates.len() {
         return error(StatusCode::BAD_REQUEST, "weights must match candidates");
+    }
+    // Validate the attempt budget BEFORE any write: a rejected value must not
+    // leave a half-created route behind.
+    if let Some(value) = input.max_attempts.flatten()
+        && !(0..=16).contains(&value)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "route max_attempts must be an integer between 0 and 16 (0 = unlimited)",
+        );
     }
     match state
         .store
@@ -1179,6 +1199,14 @@ async fn update_route(
     if let Err(message) = crate::rewrite::validate(&rewrite) {
         return error(StatusCode::BAD_REQUEST, message);
     }
+    if let Some(Some(value)) = input.max_attempts
+        && !(0..=16).contains(&value)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "route max_attempts must be an integer between 0 and 16 (0 = unlimited)",
+        );
+    }
     match state
         .store
         .update_route(
@@ -1344,26 +1372,29 @@ async fn test_provider(
     if input.plugin_id.is_some() {
         provider.plugin_id = input.plugin_id.clone();
     }
+    if let Some(binding) = input.proxy_pool_id {
+        provider.proxy_pool_id = binding;
+    }
     let secret =
         match resolve_test_secret(&state, id, input.secret, input.key_index, input.key_id).await {
             Ok(secret) => secret,
             Err(response) => return *response,
         };
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
     let result = if provider.plugin_id.is_some() {
-        crate::plugin::provider_models(&state, &provider, &secret).await
+        crate::plugin::provider_models(&state, &provider, &secret, &selection.client).await
     } else {
-        let snapshot = state.snapshots.get();
-        let selection = state
-            .proxies
-            .select(
-                &state.store,
-                &state.keys,
-                provider.proxy_pool_id,
-                snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
-                state.http(),
-            )
-            .await;
         crate::discovery::discover_models(&selection.client, &provider, &secret).await
     };
     match result {
@@ -1413,6 +1444,9 @@ async fn probe_provider(
     }
     if input.test.plugin_id.is_some() {
         provider.plugin_id = input.test.plugin_id.clone();
+    }
+    if let Some(binding) = input.test.proxy_pool_id {
+        provider.proxy_pool_id = binding;
     }
     let secret = match resolve_test_secret(
         &state,
@@ -2453,7 +2487,21 @@ async fn add_proxy_entry(
         )
         .await
     {
-        Ok(entry) => Json(json!(entry)).into_response(),
+        Ok(mut entry) => {
+            // EntryInput.enabled must be honored on CREATE too (the store
+            // insert keeps the legacy always-enabled default for its callers).
+            if !input.enabled {
+                if let Err(message) = state
+                    .store
+                    .set_proxy_entry_enabled(id, entry.id, false)
+                    .await
+                {
+                    return error(StatusCode::BAD_REQUEST, message);
+                }
+                entry.enabled = false;
+            }
+            Json(json!(entry)).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

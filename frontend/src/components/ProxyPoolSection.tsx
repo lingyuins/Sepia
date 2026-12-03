@@ -43,7 +43,10 @@ function PoolForm({ pool, onClose, onSaved }: { pool: ProxyPool | null; onClose:
   const [busy, setBusy] = useState(false)
   const update = <K extends keyof ProxyPoolDraft>(key: K, value: ProxyPoolDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
   const save = async (event: React.FormEvent) => {
+    // The dialog portals into the Settings <form>; React events still bubble
+    // through the component tree, so stop propagation or the outer save fires.
     event.preventDefault()
+    event.stopPropagation()
     const invalid = validateProxyPoolDraft(draft)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
@@ -73,6 +76,7 @@ function EntryForm({ poolId, entry, onClose, onSaved }: { poolId: number; entry:
   const update = <K extends keyof ProxyEntryDraft>(key: K, value: ProxyEntryDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     const invalid = validateProxyEntryDraft(draft)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
@@ -105,6 +109,7 @@ function SubscriptionForm({ poolId, subscription, onClose, onSaved }: { poolId: 
   const update = <K extends keyof ProxySubscriptionDraft>(key: K, value: ProxySubscriptionDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     const invalid = validateProxySubscriptionDraft(draft, subscription !== null)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
@@ -134,6 +139,7 @@ function ImportForm({ poolId, onClose, onSaved }: { poolId: number; onClose: () 
   const [busy, setBusy] = useState(false)
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     const invalid = validateProxyImportBody(body)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
@@ -152,7 +158,7 @@ function ImportForm({ poolId, onClose, onSaved }: { poolId: number; onClose: () 
 }
 
 export function ProxyPoolSection() {
-  const { notify } = useWorkspace()
+  const { notify, revision } = useWorkspace()
   const t = useTranslation()
   const [pools, setPools] = useState<ProxyPool[]>([])
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
@@ -184,7 +190,13 @@ export function ProxyPoolSection() {
       setSubscriptions((current) => ({ ...current, [poolId]: subs.map(mapProxySubscription) }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  useEffect(() => { void load() }, [])
+  // Reload on every workspace snapshot commit (SSE-driven refreshes included),
+  // not only on mount — pools/entries changed by another browser must appear.
+  useEffect(() => {
+    void load()
+    for (const poolId of expanded) void loadEntries(poolId)
+    // load/loadEntries/expanded are intentionally read fresh, not dependencies.
+  }, [revision])
   const toggleExpand = (poolId: number) => {
     setExpanded((current) => {
       const next = new Set(current)

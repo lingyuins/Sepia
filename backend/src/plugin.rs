@@ -1207,6 +1207,7 @@ pub async fn provider_models(
     state: &crate::server::AppState,
     provider: &crate::Provider,
     secret: &str,
+    client: &reqwest::Client,
 ) -> Result<Vec<String>, String> {
     let plugin_id = provider
         .plugin_id
@@ -1226,24 +1227,13 @@ pub async fn provider_models(
         ));
     }
     let runtime = state.plugins.read().await;
-    // Plugin host HTTP shares the provider's outbound proxy pool.
-    let snapshot = state.snapshots.get();
-    let selection = state
-        .proxies
-        .select(
-            &state.store,
-            &state.keys,
-            provider.proxy_pool_id,
-            snapshot.proxy_pool_enabled,
-            snapshot.connect_timeout_seconds,
-            state.http(),
-        )
-        .await;
+    // The caller selects the provider's proxy ONCE and passes its client, so
+    // health attribution and the actual outbound request use the same entry.
     let output = runtime
         .invoke(
             &state.store,
             &state.keys,
-            &selection.client,
+            client,
             &record,
             "provider.models",
             json!({
@@ -1271,7 +1261,7 @@ pub async fn provider_models(
 /// A plugin-backed provider produces the raw upstream-protocol response through
 /// its `provider.fetch` event. The returned bytes are decoded by the normal
 /// protocol pipeline so streaming/failover/observability stay consistent.
-#[allow(clippy::too_many_arguments)] // One plugin fetch: target, credentials, request, effective model, protocol, rewrite rules, merged headers.
+#[allow(clippy::too_many_arguments)] // One plugin fetch: target, credentials, request, effective model, protocol, rewrite rules, merged headers, caller-selected proxy client.
 pub async fn provider_fetch(
     state: &crate::server::AppState,
     provider: &crate::Provider,
@@ -1281,6 +1271,7 @@ pub async fn provider_fetch(
     protocol: crate::protocol::Protocol,
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
+    client: &reqwest::Client,
 ) -> Result<reqwest::Response, String> {
     let plugin_id = provider
         .plugin_id
@@ -1298,23 +1289,14 @@ pub async fn provider_fetch(
         return Err(format!("plugin {plugin_id} does not handle provider.fetch"));
     }
     let runtime = state.plugins.read().await;
-    let snapshot = state.snapshots.get();
-    let selection = state
-        .proxies
-        .select(
-            &state.store,
-            &state.keys,
-            provider.proxy_pool_id,
-            snapshot.proxy_pool_enabled,
-            snapshot.connect_timeout_seconds,
-            state.http(),
-        )
-        .await;
+    // The caller selects the provider's proxy ONCE (its attempt loop owns the
+    // selection and its health attribution); a second select here would rotate
+    // the cursor and send through a different entry than the one recorded.
     let output = runtime
         .invoke(
             &state.store,
             &state.keys,
-            &selection.client,
+            client,
             &record,
             "provider.fetch",
             provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),

@@ -1010,3 +1010,65 @@ async fn auxiliary_accepts_raw_host_endpoints() {
     let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(names, vec!["/v1/embeddings", "/suno/submit/music"]);
 }
+
+/// A direct upstream's own 407 must pass through verbatim (the original
+/// auxiliary contract); only a pool-entry 407 rotates nodes. The gate must
+/// never globalize 407 retry to direct connections.
+#[tokio::test]
+async fn direct_upstream_407_passes_through_verbatim() {
+    let hits = Hits::default();
+    let handler = any(
+        move |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            hits.0
+                .lock()
+                .unwrap()
+                .push((request.uri().path().to_string(), String::new()));
+            (
+                axum::http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                axum::Json(json!({"error":{"message":"proxy auth required"}})),
+            )
+                .into_response()
+        },
+    );
+    let upstream = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("direct407.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "p407".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "upstream-model".into())]).await;
+    let plaintext = client_key(&store, vec!["*".into()]).await;
+    store.set_setting("max_attempts", &json!(4)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/embeddings"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"upstream-model","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 407, "direct 407 passes through verbatim");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body, json!({"error":{"message":"proxy auth required"}}));
+    // Exactly one upstream call: a direct 407 is terminal, never retried.
+    assert_eq!(hits.0.lock().unwrap().len(), 1);
+}
