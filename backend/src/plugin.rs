@@ -371,6 +371,26 @@ impl PluginRuntime {
         payload: Value,
         admin: Option<AdminContext>,
     ) -> Result<Value, String> {
+        self.invoke_tracked(store, keys, http, record, event, payload, admin, None)
+            .await
+    }
+
+    /// Like [`invoke`], but `connect_fault` (when provided) records whether the
+    /// plugin's host HTTP capability hit a CONNECTION-level transport error.
+    /// The guest only ever sees an error string; this side channel keeps the
+    /// typed `is_connect()` attribution for the caller's proxy health.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_tracked(
+        &self,
+        store: &Store,
+        keys: &KeyStore,
+        http: &reqwest::Client,
+        record: &PluginRecord,
+        event: &str,
+        payload: Value,
+        admin: Option<AdminContext>,
+        connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Value, String> {
         let module = self
             .modules
             .get(&record.id)
@@ -397,6 +417,7 @@ impl PluginRuntime {
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
+            connect_fault,
         };
         let engine = self.engine.clone();
         let module = module.clone();
@@ -521,6 +542,9 @@ struct HostState {
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
     admin: Option<AdminContext>,
+    /// Set by `host_http` when the real send fails at connection level; shared
+    /// with the caller so the typed attribution survives spawn_blocking.
+    connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 impl HostState {
     fn read_guest_string(
@@ -608,12 +632,20 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let plugin_id = state.plugin_id.clone();
     let manifest = state.manifest.clone();
     let handle = state.runtime.clone();
+    let connect_fault = state.connect_fault.clone();
     let outcome = if capability == "admin.request" {
         let admin = state.admin.clone();
         handle.block_on(host_admin(admin, &manifest, &http, payload))
     } else {
         handle.block_on(dispatch_capability(
-            &store, &keys, &http, &plugin_id, &manifest, capability, payload,
+            &store,
+            &keys,
+            &http,
+            &plugin_id,
+            &manifest,
+            capability,
+            payload,
+            connect_fault.as_deref(),
         ))
     };
     let response = match outcome {
@@ -631,6 +663,10 @@ fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
     HostState::write_guest_bytes(caller, &bytes).unwrap_or(0)
 }
 
+// The capability dispatcher carries the full host context (store/keys/http/
+// manifest) plus the optional connect-fault side channel; grouping them into a
+// struct would churn every arm for no behavioral gain.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_capability(
     store: &Store,
     keys: &KeyStore,
@@ -639,6 +675,7 @@ async fn dispatch_capability(
     manifest: &Manifest,
     capability: &str,
     payload: Value,
+    connect_fault: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, String> {
     let required = match capability {
         "kv.get" | "kv.set" | "kv.delete" | "kv.keys" => "kv",
@@ -702,7 +739,7 @@ async fn dispatch_capability(
             eprintln!("[plugin {plugin_id}] {message}");
             Ok(json!({}))
         }
-        "http.request" => host_http(http, manifest, payload).await,
+        "http.request" => host_http(http, manifest, payload, connect_fault).await,
         _ => Err(format!("unknown capability {capability}")),
     }
 }
@@ -710,6 +747,7 @@ async fn host_http(
     http: &reqwest::Client,
     manifest: &Manifest,
     payload: Value,
+    connect_fault: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, String> {
     let url = payload
         .get("url")
@@ -757,7 +795,16 @@ async fn host_http(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("http request failed: {e}"))?;
+        .map_err(|e| {
+            // Keep the typed connection-level attribution for the caller's
+            // proxy health: the guest only sees the string below.
+            if e.is_connect()
+                && let Some(flag) = connect_fault
+            {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            format!("http request failed: {e}")
+        })?;
     let status = response.status().as_u16();
     let mut headers = serde_json::Map::new();
     for (name, value) in response.headers() {
@@ -1272,28 +1319,39 @@ pub async fn provider_fetch(
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
     client: &reqwest::Client,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, crate::relay::RelayError> {
+    // The guest surfaces host HTTP failures as strings; this flag carries the
+    // typed connection-level attribution back so the caller can charge the
+    // proxy entry (and skip the upstream key cooldown) exactly as for HTTP legs.
+    let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plugin_error = |message: String| crate::relay::RelayError {
+        message,
+        proxy_fault: connect_fault.load(std::sync::atomic::Ordering::SeqCst),
+    };
     let plugin_id = provider
         .plugin_id
         .clone()
-        .ok_or("provider is not plugin-backed")?;
+        .ok_or_else(|| plugin_error("provider is not plugin-backed".into()))?;
     let record = state
         .store
         .plugin(&plugin_id)
-        .await?
-        .ok_or_else(|| format!("plugin {plugin_id} not found"))?;
+        .await
+        .map_err(plugin_error)?
+        .ok_or_else(|| plugin_error(format!("plugin {plugin_id} not found")))?;
     if !record.enabled {
-        return Err(format!("plugin {plugin_id} is disabled"));
+        return Err(plugin_error(format!("plugin {plugin_id} is disabled")));
     }
     if !record.manifest.has_event("provider.fetch") {
-        return Err(format!("plugin {plugin_id} does not handle provider.fetch"));
+        return Err(plugin_error(format!(
+            "plugin {plugin_id} does not handle provider.fetch"
+        )));
     }
     let runtime = state.plugins.read().await;
     // The caller selects the provider's proxy ONCE (its attempt loop owns the
     // selection and its health attribution); a second select here would rotate
     // the cursor and send through a different entry than the one recorded.
     let output = runtime
-        .invoke(
+        .invoke_tracked(
             &state.store,
             &state.keys,
             client,
@@ -1301,9 +1359,10 @@ pub async fn provider_fetch(
             "provider.fetch",
             provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),
             None,
+            Some(connect_fault.clone()),
         )
         .await
-        .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        .map_err(|error| plugin_error(format!("plugin {}: {error}", record.id)))?;
     let status = output.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
     let body = match output.get("body") {
         Some(Value::String(text)) => text.clone(),
@@ -1322,7 +1381,7 @@ pub async fn provider_fetch(
     builder
         .body(body)
         .map(reqwest::Response::from)
-        .map_err(|error| format!("plugin response: {error}"))
+        .map_err(|error| plugin_error(format!("plugin response: {error}")))
 }
 
 /// Payload of the `provider.fetch` hook: the shared request with built-in

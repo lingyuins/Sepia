@@ -145,8 +145,8 @@ pub async fn probe_model_for(
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
-    let mut last: Option<ProbeOutcome> = None;
-    for protocol in legs {
+    let mut outcome: Option<ProbeOutcome> = None;
+    'legs: for protocol in legs {
         let endpoint = crate::relay::endpoint_label(*protocol);
         let started = Instant::now();
         // Gemini carries the model in the URL path, so `model` rules rewrite the
@@ -157,7 +157,7 @@ pub async fn probe_model_for(
         let mut encoded = match crate::protocol::encode_request(*protocol, &request, encode_model) {
             Ok(body) => body,
             Err(message) => {
-                last = Some(failure(started, endpoint, message));
+                outcome = Some(failure(started, endpoint, message));
                 continue;
             }
         };
@@ -180,8 +180,13 @@ pub async fn probe_model_for(
         .await
         {
             Ok(response) => response,
-            Err(message) => {
-                last = Some(failure(started, endpoint, message));
+            Err(error) => {
+                let mut failed = failure(started, endpoint, error.message);
+                // A connection-level fault reached us typed from the plugin's
+                // host HTTP capability: charge it to the selected entry. Other
+                // plugin errors (guest traps, decode) stay neutral.
+                failed.proxy_health = error.proxy_fault.then_some(false);
+                outcome = Some(failed);
                 continue;
             }
         };
@@ -189,7 +194,7 @@ pub async fn probe_model_for(
         let status = response.status();
         if !status.is_success() {
             let detail = upstream_detail(&response.text().await.unwrap_or_default());
-            last = Some(ProbeOutcome {
+            outcome = Some(ProbeOutcome {
                 ok: false,
                 latency_ms,
                 endpoint,
@@ -199,12 +204,14 @@ pub async fn probe_model_for(
                 headers: headers.clone(),
                 proxy_health: Some(status.as_u16() != 407),
             });
-            return last.unwrap();
+            // A reached response is a final outcome for this probe; record it
+            // below instead of returning early (which would skip attribution).
+            break 'legs;
         }
         let value = match response.json::<serde_json::Value>().await {
             Ok(value) => value,
             Err(_) => {
-                last = Some(failure(
+                outcome = Some(failure(
                     started,
                     endpoint,
                     format!("invalid upstream JSON ({endpoint})"),
@@ -214,7 +221,7 @@ pub async fn probe_model_for(
         };
         match crate::protocol::decode_response(*protocol, value) {
             Ok(decoded) => {
-                return ProbeOutcome {
+                outcome = Some(ProbeOutcome {
                     ok: true,
                     latency_ms,
                     endpoint,
@@ -223,17 +230,19 @@ pub async fn probe_model_for(
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
                     proxy_health: Some(true),
-                };
+                });
+                break 'legs;
             }
             Err(message) => {
-                last = Some(failure(started, endpoint, message));
+                outcome = Some(failure(started, endpoint, message));
             }
         }
     }
-    let outcome = last.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()));
-    // The plugin's own HTTP client failures surface as error strings (never
-    // typed connect faults), so only response-level 407 attribution is exact;
-    // any reached response clears the streak, success clears it too.
+    let outcome =
+        outcome.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()));
+    // EVERY plugin-probe outcome passes through here: a reached response (even
+    // an upstream 5xx) clears the entry's streak, success clears it too, a 407
+    // or a typed connection fault charges it. Neutral failures record nothing.
     if let Some(proxy_ok) = outcome.proxy_health {
         state
             .proxies

@@ -961,3 +961,443 @@ async fn plugin_host_http_routes_through_the_default_proxy_pool() {
         seen[0].0
     );
 }
+
+// ---------------------------------------------------------------------------
+// Typed proxy-health attribution through the plugin host HTTP capability.
+// The proxy_probe.wasm fixture performs REAL http.request calls (provider.fetch
+// with config.fetch_url), so connection faults / 407s must reach the selected
+// proxy entry's health exactly like plain HTTP legs.
+// ---------------------------------------------------------------------------
+const PROXY_PROBE_WASM: &[u8] = include_bytes!("fixtures/proxy_probe.wasm");
+
+fn probe_package(target: &str) -> Vec<u8> {
+    let manifest = json!({
+        "id": "probe", "name": "Probe", "version": "1.0.0",
+        "events": ["provider.fetch", "provider.models", "http.rpc"],
+        "permissions": ["provider", "http", "log", "rpc:read"],
+        "http_origins": [target], "priority": 0, "timeout_ms": 2000, "memory_mib": 16,
+        "config_schema": {"type": "object"}
+    });
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options: zip::write::FileOptions<'_, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("manifest.json", options).unwrap();
+    zip.write_all(manifest.to_string().as_bytes()).unwrap();
+    zip.start_file("plugin.wasm", options).unwrap();
+    zip.write_all(PROXY_PROBE_WASM).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+/// Install the probe fixture, enable it, point provider.fetch at `fetch_url`,
+/// and create a plugin-backed provider + route + wildcard client key.
+async fn probe_plugin_gateway(
+    store: &Store,
+    state: &AppState,
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    target: &str,
+    fetch_url: &str,
+) -> (i64, String) {
+    let installed = install(client, base, cookie, probe_package(target)).await;
+    assert_eq!(
+        installed.status(),
+        200,
+        "{}",
+        installed.text().await.unwrap()
+    );
+    client
+        .post(format!("{base}/api/v1/plugins/probe/enabled"))
+        .header("cookie", cookie)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    if !fetch_url.is_empty() {
+        let configured = client
+            .put(format!("{base}/api/v1/plugins/probe/config"))
+            .header("cookie", cookie)
+            .json(&json!({"fetch_url": fetch_url}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(configured.status(), 200);
+    }
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "probe-prov".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "plugin://probe".into(),
+                models: vec!["plugin-chat".into()],
+                plugin_id: Some("probe".into()),
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "sk-probe",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "probe-chat".into(),
+            name: "probe-chat".into(),
+            description: String::new(),
+            patterns: vec!["plugin-chat".into()],
+            provider_id: provider.id,
+            model: "plugin-chat".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "plugin-chat".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    store.set_route_enabled(route.id, true).await.unwrap();
+    state.snapshots.refresh(store).await.unwrap();
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "k".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    (provider.id, key.plaintext)
+}
+
+/// A plugin provider.fetch whose host HTTP hits a DEAD proxy entry: the typed
+/// is_connect() fault must survive the guest string boundary, charge the entry
+/// (not the upstream key), and the request must fail without cooling the key.
+#[tokio::test]
+async fn plugin_fetch_connect_fault_charges_the_proxy_entry_not_the_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-fault.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://plugin-fault-target.test";
+    let (provider_id, plaintext) = probe_plugin_gateway(
+        &store,
+        &state,
+        &client,
+        &base,
+        &cookie,
+        target,
+        &format!("{target}/v1/chat/completions"),
+    )
+    .await;
+    // Bind a pool whose only entry refuses connections (port 1).
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("dead", 1, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 1, "", None, &keys)
+        .await
+        .unwrap();
+    let provider = store.provider(provider_id).await.unwrap();
+    store
+        .update_provider(sepia_gateway::updates::ProviderUpdate {
+            id: provider.id,
+            name: &provider.name,
+            protocol: provider.protocol,
+            endpoint: &provider.endpoint,
+            models: &provider.models,
+            group: &provider.group_id,
+            enabled: provider.enabled,
+            plugin_id: provider.plugin_id.as_deref(),
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &provider.rewrite,
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    store.set_setting("max_attempts", &json!(1)).await.unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"plugin-chat","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    // The entry took the failure (threshold 1 → ejected + cooldown)…
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(health[&entry.id].consecutive_failures, 1);
+    assert!(health[&entry.id].cooldown_until.is_some());
+    // …and the single upstream key was NOT cooled down (proxy fault ≠ key fault).
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+}
+
+/// A plugin provider.fetch reaching a real upstream through the proxy: success
+/// clears the entry streak; a 407 charges it. Both must be recorded — the old
+/// early-return paths skipped attribution entirely.
+#[tokio::test]
+async fn plugin_fetch_success_and_407_record_proxy_health() {
+    let hits = Hits::default();
+    let mode = Arc::new(Mutex::new("ok"));
+    let handler = any(
+        move |State((hits, mode)): State<(Hits, Arc<Mutex<&'static str>>)>,
+              request: axum::extract::Request| async move {
+            hits.0
+                .lock()
+                .unwrap()
+                .push((request.uri().to_string(), Value::Null));
+            if *mode.lock().unwrap() == "407" {
+                return (
+                    axum::http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    axum::Json(json!({"error":"proxy auth"})),
+                )
+                    .into_response();
+            }
+            axum::Json(json!({"id":"chat_1","model":"plugin-chat","choices":[{"index":0,"message":{"role":"assistant","content":"proxied pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}})).into_response()
+        },
+    );
+    let proxy_addr = serve(
+        Router::new()
+            .fallback(handler)
+            .with_state((hits.clone(), mode.clone())),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-health.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://plugin-health-target.test";
+    let (_, plaintext) = probe_plugin_gateway(
+        &store,
+        &state,
+        &client,
+        &base,
+        &cookie,
+        target,
+        &format!("{target}/v1/chat/completions"),
+    )
+    .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("live", 3, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let provider = store.providers().await.unwrap().into_iter().next().unwrap();
+    store
+        .update_provider(sepia_gateway::updates::ProviderUpdate {
+            id: provider.id,
+            name: &provider.name,
+            protocol: provider.protocol,
+            endpoint: &provider.endpoint,
+            models: &provider.models,
+            group: &provider.group_id,
+            enabled: provider.enabled,
+            plugin_id: provider.plugin_id.as_deref(),
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &provider.rewrite,
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    // Seed a failure streak, then a successful fetch must CLEAR it.
+    store
+        .record_proxy_outcome(entry.id, false, 0, "seed", 3, 60)
+        .await
+        .unwrap();
+    let chat = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"plugin-chat","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), 200, "{}", chat.text().await.unwrap());
+    let body: Value = chat.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "proxied pong");
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 0,
+        "success must clear the streak"
+    );
+    assert!(health[&entry.id].cooldown_until.is_none());
+    // Now the proxy answers 407: the entry must be charged (and, threshold 3,
+    // not yet ejected), while the client request fails over the budget.
+    *mode.lock().unwrap() = "407";
+    store.set_setting("max_attempts", &json!(1)).await.unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let denied = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"plugin-chat","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(denied.status().is_server_error());
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 1,
+        "407 must charge the entry"
+    );
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+}
+
+/// The route-test probe path shares the same attribution: a plugin probe whose
+/// host HTTP reaches the upstream clears the streak; a 407 charges it. The old
+/// probe code returned before record(), so neither ever happened.
+#[tokio::test]
+async fn plugin_probe_success_and_407_record_proxy_health() {
+    let hits = Hits::default();
+    let mode = Arc::new(Mutex::new("ok"));
+    let handler = any(
+        move |State((hits, mode)): State<(Hits, Arc<Mutex<&'static str>>)>,
+              request: axum::extract::Request| async move {
+            hits.0
+                .lock()
+                .unwrap()
+                .push((request.uri().to_string(), Value::Null));
+            if *mode.lock().unwrap() == "407" {
+                return (
+                    axum::http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    axum::Json(json!({"error":"proxy auth"})),
+                )
+                    .into_response();
+            }
+            axum::Json(json!({"id":"chat_1","model":"plugin-chat","choices":[{"index":0,"message":{"role":"assistant","content":"probe pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}})).into_response()
+        },
+    );
+    let proxy_addr = serve(
+        Router::new()
+            .fallback(handler)
+            .with_state((hits.clone(), mode.clone())),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-probe-health.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://plugin-probe-target.test";
+    let (_, _) = probe_plugin_gateway(
+        &store,
+        &state,
+        &client,
+        &base,
+        &cookie,
+        target,
+        &format!("{target}/v1/chat/completions"),
+    )
+    .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("probe-live", 3, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    let provider = store.providers().await.unwrap().into_iter().next().unwrap();
+    store
+        .update_provider(sepia_gateway::updates::ProviderUpdate {
+            id: provider.id,
+            name: &provider.name,
+            protocol: provider.protocol,
+            endpoint: &provider.endpoint,
+            models: &provider.models,
+            group: &provider.group_id,
+            enabled: provider.enabled,
+            plugin_id: provider.plugin_id.as_deref(),
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &provider.rewrite,
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let route = store.routes().await.unwrap().into_iter().next().unwrap();
+    // Seed a streak; a successful probe must clear it.
+    store
+        .record_proxy_outcome(entry.id, false, 0, "seed", 3, 60)
+        .await
+        .unwrap();
+    let tested: Value = client
+        .post(format!("{base}/api/v1/routes/{}/test", route.id))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tested["candidates"][0]["result"]["ok"],
+        json!(true),
+        "{tested}"
+    );
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 0,
+        "probe success must clear the streak"
+    );
+    // 407 through the probe must charge the entry.
+    *mode.lock().unwrap() = "407";
+    let denied: Value = client
+        .post(format!("{base}/api/v1/routes/{}/test", route.id))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied["candidates"][0]["result"]["ok"], json!(false));
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 1,
+        "probe 407 must charge the entry"
+    );
+}

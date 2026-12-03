@@ -357,7 +357,7 @@ pub fn schedule_restart(
             // exec/exit never run destructors: kill the sing-box child NOW or
             // it survives the handoff holding the inlet ports the restarted
             // gateway's supervisor needs.
-            tunnels.shutdown();
+            tunnels.shutdown().await;
             proxies.set_ready(std::collections::HashSet::new());
             if let Err(message) = restart_process(&binary, &frontend) {
                 eprintln!("self-update restart failed: {message}");

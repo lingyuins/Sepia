@@ -120,7 +120,7 @@ impl TunnelSupervisor {
             inner.status.entries = desired.len() as i64;
         }
         if !enabled || desired.is_empty() {
-            self.stop_child();
+            self.stop_child().await;
             proxies.set_ready(HashSet::new());
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             self.set_status("idle", "");
@@ -152,7 +152,7 @@ impl TunnelSupervisor {
             nodes.push((entry.id, spec, port));
         }
         if nodes.is_empty() {
-            self.stop_child();
+            self.stop_child().await;
             proxies.set_ready(HashSet::new());
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             self.set_status("idle", "");
@@ -196,7 +196,7 @@ impl TunnelSupervisor {
                 || inner.running_binary != binary.display().to_string()
         };
         if needs_restart {
-            self.stop_child();
+            self.stop_child().await;
             // The old inlets are dead the moment the child is killed: clear the
             // runtime's ready set NOW so every failure path below falls back to
             // direct instead of selecting dead ports until the next probe.
@@ -235,7 +235,7 @@ impl TunnelSupervisor {
             }
         };
         if dead {
-            self.stop_child();
+            self.stop_child().await;
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             proxies.set_ready(HashSet::new());
             self.set_status("error", "sing-box exited; will respawn");
@@ -266,17 +266,27 @@ impl TunnelSupervisor {
     /// self-update restart path can kill the child BEFORE exec/exit — neither
     /// runs destructors, and a surviving sing-box would hold the inlet ports
     /// the restarted gateway's supervisor needs.
-    pub fn shutdown(&self) {
-        self.stop_child();
+    pub async fn shutdown(&self) {
+        self.stop_child().await;
     }
 
-    fn stop_child(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(mut child) = inner.child.take() {
+    /// Kill the child AND wait for it to exit: `start_kill` alone only requests
+    /// termination, and on Windows the inlet ports are not released until the
+    /// process is really gone. Self-update spawns the replacement gateway right
+    /// after this returns, so it must not race a dying sing-box for the ports.
+    async fn stop_child(&self) {
+        let child = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.running_fingerprint.clear();
+            inner.ready.clear();
+            inner.child.take()
+        };
+        if let Some(mut child) = child {
             let _ = child.start_kill();
+            // Bounded wait: a wedged child must not block reconcile forever;
+            // the next sweep retries. The lock is NOT held across the await.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
         }
-        inner.running_fingerprint.clear();
-        inner.ready.clear();
     }
 
     async fn resolve_binary(
@@ -1153,6 +1163,6 @@ mod tests {
             supervisor.status().binary_path,
             alternate.display().to_string()
         );
-        supervisor.shutdown();
+        supervisor.shutdown().await;
     }
 }

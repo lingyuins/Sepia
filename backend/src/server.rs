@@ -859,7 +859,6 @@ pub async fn relay(
                                 &selection.client,
                             )
                             .await
-                            .map_err(crate::relay::RelayError::upstream)
                         } else {
                             crate::relay::call_with_overrides(
                                 &selection.client,

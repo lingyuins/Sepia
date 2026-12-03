@@ -158,7 +158,7 @@ function ImportForm({ poolId, onClose, onSaved }: { poolId: number; onClose: () 
 }
 
 export function ProxyPoolSection() {
-  const { notify, revision } = useWorkspace()
+  const { notify, providersRevision } = useWorkspace()
   const t = useTranslation()
   const [pools, setPools] = useState<ProxyPool[]>([])
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
@@ -190,13 +190,14 @@ export function ProxyPoolSection() {
       setSubscriptions((current) => ({ ...current, [poolId]: subs.map(mapProxySubscription) }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  // Reload on every workspace snapshot commit (SSE-driven refreshes included),
+  // Reload when a refresh touched the providers domain (SSE pushes included),
   // not only on mount — pools/entries changed by another browser must appear.
+  // Requests/analytics-only refreshes never trigger this (no request storm).
   useEffect(() => {
     void load()
     for (const poolId of expanded) void loadEntries(poolId)
     // load/loadEntries/expanded are intentionally read fresh, not dependencies.
-  }, [revision])
+  }, [providersRevision])
   const toggleExpand = (poolId: number) => {
     setExpanded((current) => {
       const next = new Set(current)
