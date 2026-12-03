@@ -44,10 +44,18 @@ struct SupervisorState {
     /// retries the wait and refuses to spawn a replacement that would race
     /// the old process for the inlet ports.
     stopping: Option<Child>,
-    /// Abort handle of the periodic sweep. Self-update aborts it BEFORE
-    /// stopping the child so an in-flight reconcile cannot respawn sing-box
-    /// after shutdown, orphaning a process that holds the inlet ports.
-    sweep: Option<tokio::task::AbortHandle>,
+    /// Cooperative stop flag for the periodic sweep. Shutdown sets the
+    /// terminal latch, then polls this until the sweep confirms it has left
+    /// reconcile — the sweep is NEVER aborted, because an abort can land
+    /// inside write_config/download and strand the plaintext credential file.
+    sweep_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by the sweep right before it exits in response to `sweep_stop`.
+    sweep_stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Config path the sweep last wrote and has not consumed (spawned sing-box
+    /// parsed it) yet. Shutdown removes it after the sweep is confirmed gone:
+    /// the cooperative stop can land between write and spawn, and the
+    /// plaintext credentials must not survive the handoff.
+    config_path: Option<PathBuf>,
     /// Spec fingerprint the running child was started with.
     running_fingerprint: String,
     /// Inlets confirmed listening (TCP connect probe).
@@ -153,6 +161,7 @@ impl TunnelSupervisor {
             self.stop_child().await;
             proxies.set_ready(HashSet::new());
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+            self.inner.lock().unwrap().config_path = None;
             self.set_status("idle", "");
             return;
         }
@@ -185,6 +194,7 @@ impl TunnelSupervisor {
             self.stop_child().await;
             proxies.set_ready(HashSet::new());
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+            self.inner.lock().unwrap().config_path = None;
             self.set_status("idle", "");
             return;
         }
@@ -204,6 +214,7 @@ impl TunnelSupervisor {
                 self.stop_child().await;
                 proxies.set_ready(HashSet::new());
                 remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+                self.inner.lock().unwrap().config_path = None;
                 self.set_status("error", &message);
                 return;
             }
@@ -243,7 +254,11 @@ impl TunnelSupervisor {
                 return;
             }
             let config_path = sing_box_directory(data_directory).join("config.json");
-            if let Err(message) = write_config(&config_path, &config).await {
+            let write = write_config(&config_path, &config).await;
+            // Track the plaintext file from the moment the write STARTS (it
+            // may have failed halfway, leaving a credential-bearing tmp).
+            self.inner.lock().unwrap().config_path = Some(config_path.clone());
+            if let Err(message) = write {
                 self.set_status("error", &message);
                 remove_config(&config_path).await;
                 return;
@@ -278,14 +293,20 @@ impl TunnelSupervisor {
             match spawned {
                 None => {
                     remove_config(&config_path).await;
+                    self.inner.lock().unwrap().config_path = None;
                     return;
                 }
                 Some(Err(message)) => {
                     self.set_status("error", &message);
                     remove_config(&config_path).await;
+                    self.inner.lock().unwrap().config_path = None;
                     return;
                 }
-                Some(Ok(())) => {}
+                Some(Ok(())) => {
+                    // sing-box reads the config at startup; once any inlet
+                    // probes live the file is removed below. Until then the
+                    // path stays tracked so shutdown can clean it up.
+                }
             }
         }
         // Detect a dead child and respawn on the next tick.
@@ -303,6 +324,7 @@ impl TunnelSupervisor {
         if dead {
             self.stop_child().await;
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+            self.inner.lock().unwrap().config_path = None;
             proxies.set_ready(HashSet::new());
             self.set_status("error", "sing-box exited; will respawn");
             return;
@@ -319,6 +341,7 @@ impl TunnelSupervisor {
         // and is removed so credentials never persist on disk beside the DB.
         if !ready.is_empty() {
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+            self.inner.lock().unwrap().config_path = None;
         }
         proxies.set_ready(ready.clone());
         {
@@ -331,15 +354,42 @@ impl TunnelSupervisor {
     /// Stop the sidecar and clear its runtime bookkeeping. Public so the
     /// self-update restart path can kill the child BEFORE exec/exit — neither
     /// runs destructors, and a surviving sing-box would hold the inlet ports
-    /// the restarted gateway's supervisor needs. Aborts the sweep first so
-    /// no in-flight reconcile can respawn the child after this returns.
+    /// the restarted gateway's supervisor needs. The sweep is stopped
+    /// COOPERATIVELY (never aborted — an abort could cancel write_config or
+    /// download mid-await and strand plaintext credentials or a partial
+    /// binary): set the terminal latch, signal the sweep, wait for it to
+    /// confirm it has left reconcile, then clean up any tracked config.
     pub async fn shutdown(&self) {
         // Mark terminal FIRST so a concurrent reconcile cannot install a new
         // child while we are stopping the sweep/old process.
-        self.inner.lock().unwrap().shutting_down = true;
-        let sweep = self.inner.lock().unwrap().sweep.take();
-        if let Some(sweep) = sweep {
-            sweep.abort();
+        let stop = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.shutting_down = true;
+            inner.sweep_stop.clone()
+        };
+        if let Some(stop) = stop {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The sweep checks the flag between reconciles and after each
+            // sleep tick; an in-flight reconcile runs to its next checkpoint
+            // (bounded: probes ≤300 ms/inlet, stop waits ≤2 s). The terminal
+            // latch makes any racing reconcile inert before a child install.
+            let stopped = self.inner.lock().unwrap().sweep_stopped.clone();
+            if let Some(stopped) = stopped {
+                for _ in 0..200 {
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+        // The sweep is gone (or never existed): remove any plaintext config
+        // it wrote but never consumed — the cooperative stop can land between
+        // write_config and spawn, and shutdown must honor the same
+        // credentials-never-persist contract as every stop/error path.
+        let config_path = self.inner.lock().unwrap().config_path.take();
+        if let Some(config_path) = config_path {
+            remove_config(&config_path).await;
         }
         self.stop_child().await;
         // A child still stopping keeps kill_on_drop; give it bounded retries
@@ -480,6 +530,9 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     let temporary = path.with_extension("json.tmp");
+    // From here on the tmp may carry decrypted credentials: any early return
+    // or cancellation must remove it (the guard's Drop is synchronous).
+    let mut cleanup = RemoveOnDrop(temporary.clone());
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -496,7 +549,11 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     drop(file);
     tokio::fs::rename(&temporary, path)
         .await
-        .map_err(|e| format!("sing-box config: {e}"))
+        .map_err(|e| format!("sing-box config: {e}"))?;
+    // The rename consumed the tmp; the final config is tracked by the
+    // supervisor and removed once sing-box has parsed it (or on shutdown).
+    cleanup.defuse();
+    Ok(())
 }
 
 /// Best-effort removal of the plaintext config (and any interrupted temp
@@ -509,6 +566,26 @@ async fn remove_config(path: &Path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => eprintln!("sing-box config cleanup: {error}"),
+        }
+    }
+}
+
+/// Cancellation-safe cleanup of a partially written file. Dropping the guard
+/// (normal error return OR task cancellation mid-await) removes the file with
+/// a synchronous best-effort unlink — no async cleanup can itself be
+/// cancelled. `defuse()` keeps the file after a successful rename.
+struct RemoveOnDrop(PathBuf);
+
+impl RemoveOnDrop {
+    fn defuse(&mut self) {
+        self.0 = PathBuf::new();
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
         }
     }
 }
@@ -762,8 +839,8 @@ fn extract_binary(
 }
 
 /// Periodic sweep: reconcile the sidecar every few seconds. Spawned once at
-/// startup; the abort handle is registered on the supervisor so self-update
-/// shutdown can stop it before killing the child (no post-shutdown respawn).
+/// startup; shutdown stops it COOPERATIVELY via the registered flags (never
+/// aborts — cancellation mid-write_config would strand plaintext credentials).
 pub fn spawn_sweep(
     supervisor: TunnelSupervisor,
     store: Store,
@@ -771,16 +848,35 @@ pub fn spawn_sweep(
     proxies: crate::proxy::ProxyRuntime,
     data_directory: PathBuf,
 ) {
-    let handle = supervisor.clone();
-    let task = tokio::spawn(async move {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut inner = supervisor.inner.lock().unwrap();
+        inner.sweep_stop = Some(stop.clone());
+        inner.sweep_stopped = Some(stopped.clone());
+    }
+    tokio::spawn(async move {
         loop {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             supervisor
                 .reconcile(&store, &keys, &proxies, &data_directory)
                 .await;
-            tokio::time::sleep(std::time::Duration::from_secs(RECONCILE_SECONDS)).await;
+            // Sleep in short ticks so shutdown does not wait a full interval;
+            // check the stop flag after every tick AND after reconcile returns.
+            for _ in 0..(RECONCILE_SECONDS * 10) {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
         }
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
     });
-    handle.inner.lock().unwrap().sweep = Some(task.abort_handle());
 }
 
 #[cfg(test)]
@@ -1517,5 +1613,116 @@ mod tests {
             "no config may be written over a still-stopping child"
         );
         supervisor.shutdown().await;
+    }
+
+    /// The cooperative stop can land between write_config and spawn: shutdown
+    /// must remove the tracked plaintext config (and any interrupted tmp),
+    /// not leave decrypted credentials beside the database through the handoff.
+    #[tokio::test]
+    async fn shutdown_removes_an_unconsumed_written_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let supervisor = shared();
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        let config = build_config(&[(
+            7i64,
+            json!({"type": "trojan", "server": "a.test", "server_port": 443, "password": "secret"}),
+            19001i64,
+        )]);
+        write_config(&config_path, &config).await.unwrap();
+        // Simulate an interrupted tmp from a previous cancelled write.
+        tokio::fs::write(config_path.with_extension("json.tmp"), b"partial")
+            .await
+            .unwrap();
+        supervisor.inner.lock().unwrap().config_path = Some(config_path.clone());
+        supervisor.shutdown().await;
+        assert!(
+            !config_path.exists(),
+            "shutdown must remove the unconsumed plaintext config"
+        );
+        assert!(
+            !config_path.with_extension("json.tmp").exists(),
+            "shutdown must remove an interrupted temp write"
+        );
+        assert!(supervisor.inner.lock().unwrap().config_path.is_none());
+    }
+
+    /// Cancellation mid-write_config must not strand the credential-bearing
+    /// tmp: the RemoveOnDrop guard unlinks it synchronously when the future is
+    /// dropped, which no async cleanup could guarantee (it would itself be
+    /// cancelled). Driven deterministically with a manually polled future:
+    /// poll until the tmp exists (the write is in flight inside the blocking
+    /// pool), then DROP the future — exactly what task cancellation does.
+    #[tokio::test]
+    async fn cancelled_write_config_leaves_no_temp_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let temporary = config_path.with_extension("json.tmp");
+        // ~8 MiB payload: write_all spans many blocking-pool round-trips, so
+        // the future is still Pending (mid-write) when the tmp first appears.
+        let big =
+            json!({"outbounds": [{"type": "trojan", "password": "x".repeat(8 * 1024 * 1024)}]});
+        let mut future = Box::pin(write_config(&config_path, &big));
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut started = false;
+        for _ in 0..2000 {
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(result) => {
+                    panic!("write finished before cancellation could land: {result:?}");
+                }
+                std::task::Poll::Pending => {}
+            }
+            if temporary.exists() {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(started, "write never started");
+        // Cancel: dropping the pinned future runs the guard's synchronous Drop.
+        drop(future);
+        assert!(
+            !temporary.exists(),
+            "cancellation must unlink the credential-bearing tmp"
+        );
+        assert!(
+            !config_path.exists(),
+            "a cancelled write must not leave a final config either"
+        );
+    }
+
+    /// spawn_sweep registers cooperative stop flags; shutdown waits for the
+    /// sweep to confirm exit (never aborts it) and the terminal latch holds.
+    #[tokio::test]
+    async fn shutdown_stops_the_sweep_cooperatively() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel-sweep.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        spawn_sweep(
+            supervisor.clone(),
+            store.clone(),
+            keys.clone(),
+            proxies.clone(),
+            directory.path().to_path_buf(),
+        );
+        // Let the sweep run at least one reconcile (idle: no pools).
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        supervisor.shutdown().await;
+        let stopped = supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .sweep_stopped
+            .clone()
+            .unwrap();
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "shutdown must wait for the sweep to confirm exit"
+        );
+        assert!(supervisor.inner.lock().unwrap().shutting_down);
     }
 }
