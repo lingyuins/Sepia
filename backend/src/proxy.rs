@@ -23,12 +23,19 @@ use std::sync::{Arc, Mutex};
 
 pub const SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 
-/// One atomic statement: assign the next free inlet port (≥19000) only while
-/// the entry still has none. SQLite serializes writers, so concurrent imports
-/// can never compute the same MAX+1.
+/// Allocate the LOWEST free inlet port (≥19000, ≤65535) only while the entry
+/// still has none. Lowest-free (not MAX+1) reuses ports released by removed
+/// nodes, so subscription churn can never exhaust the range. SQLite
+/// serializes writers, so concurrent imports can never pick the same port.
 const ALLOCATE_TUNNEL_PORT_SQL: &str = "UPDATE proxy_entries SET local_port = \
-     (SELECT CASE WHEN COALESCE(MAX(local_port), 0) >= 19000 \
-             THEN MAX(local_port) + 1 ELSE 19000 END FROM proxy_entries) \
+     (SELECT MIN(candidate.port) FROM ( \
+         SELECT 19000 AS port WHERE NOT EXISTS \
+             (SELECT 1 FROM proxy_entries WHERE local_port = 19000) \
+         UNION ALL \
+         SELECT p.local_port + 1 FROM proxy_entries p WHERE p.local_port >= 19000 \
+             AND p.local_port < 65535 AND NOT EXISTS \
+             (SELECT 1 FROM proxy_entries q WHERE q.local_port = p.local_port + 1) \
+     ) candidate) \
      WHERE id = ? AND local_port IS NULL";
 
 /// Transactional variant of the same allocation, used inside subscription merges.
@@ -41,6 +48,15 @@ async fn assign_tunnel_port(
         .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
+    let assigned: Option<i64> =
+        sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
+            .bind(entry_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    if assigned.is_none() {
+        return Err("no free tunnel inlet port available (19000-65535)".into());
+    }
     Ok(())
 }
 
@@ -238,8 +254,16 @@ impl ProxyEntry {
     }
 }
 
+/// Percent-encode credentials for URL userinfo. NOT form_urlencoded: that
+/// maps a space to '+', which a URL parser decodes back as a literal '+' —
+/// the proxy would receive the wrong password and 407 a healthy node.
 fn percent_encode(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    const USERINFO: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(value, USERINFO).to_string()
 }
 
 impl Store {
@@ -413,6 +437,14 @@ impl Store {
         keys: &crate::KeyStore,
     ) -> Result<ProxyEntry, String> {
         self.ensure_pool(pool_id).await?;
+        // Tunnel schemes need an encrypted sing-box spec this API cannot
+        // carry; a plain row with a tunnel scheme would be a dead entry.
+        if is_tunnel_scheme(scheme) {
+            return Err(
+                "tunnel nodes are imported via subscriptions or paste-import, not the entry API"
+                    .into(),
+            );
+        }
         validate_scheme(scheme)?;
         validate_host(host)?;
         validate_port(port)?;
@@ -491,6 +523,19 @@ impl Store {
         validate_scheme(scheme)?;
         validate_host(host)?;
         validate_port(port)?;
+        // The scheme class (plain vs tunnel) is immutable here: a plain row
+        // turned tunnel would have no spec, and a tunnel turned plain would
+        // leave its encrypted spec feeding a ghost inlet.
+        if existing.is_tunnel != is_tunnel_scheme(scheme) {
+            return Err("a proxy entry cannot change between plain and tunnel schemes".into());
+        }
+        // A tunnel node's address lives inside its encrypted subscription
+        // spec; editing host/port here would silently diverge from it.
+        if existing.is_tunnel
+            && (existing.scheme != scheme || existing.host != host.trim() || existing.port != port)
+        {
+            return Err("tunnel node address is owned by its subscription spec".into());
+        }
         let (nonce, ciphertext) = match secret {
             None => (existing.secret_nonce, existing.secret_ciphertext),
             Some("") => (None, None),
@@ -531,9 +576,10 @@ impl Store {
         Ok(())
     }
 
-    /// Assign a stable loopback inlet port to a tunnel entry (never reuses a
-    /// port already assigned anywhere; plain entries keep NULL). The allocation
-    /// is ONE atomic UPDATE so concurrent imports can never pick the same port.
+    /// Assign a stable loopback inlet port to a tunnel entry (lowest free
+    /// port ≥19000, reusing released ports; plain entries keep NULL). The
+    /// allocation is ONE atomic UPDATE so concurrent imports can never pick
+    /// the same port.
     pub async fn ensure_tunnel_port(&self, entry_id: i64) -> Result<i64, String> {
         sqlx::query(ALLOCATE_TUNNEL_PORT_SQL)
             .bind(entry_id)
@@ -547,7 +593,16 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?
                 .flatten();
-        port.ok_or_else(|| "proxy entry not found".into())
+        port.ok_or_else(|| "no free tunnel inlet port available (19000-65535)".into())
+    }
+
+    /// Every entry id still stored, for pruning the runtime client cache.
+    pub async fn proxy_entry_ids(&self) -> Result<std::collections::HashSet<i64>, String> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM proxy_entries")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ids.into_iter().collect())
     }
 
     /// Every tunnel entry across all pools, for the sing-box supervisor.
@@ -992,7 +1047,8 @@ impl Store {
     /// Fetch one subscription and merge its nodes into the pool. Entries are
     /// matched by (scheme, host, port, username) identity so a refresh keeps
     /// entry ids and health state; vanished nodes are removed, new nodes are
-    /// appended. A failed fetch records `last_error` and leaves entries alone.
+    /// appended. A failed fetch records `last_error`, leaves entries alone,
+    /// and returns Err so callers report failure instead of a false success.
     pub async fn refresh_proxy_subscription(
         &self,
         subscription_id: i64,
@@ -1051,7 +1107,17 @@ impl Store {
             crate::proxy_feed::parse_feed(&subscription.format, &body)
         }
         .await;
-        match outcome {
+        let feed = match outcome {
+            Ok(feed) if feed.nodes.is_empty() => {
+                // A parsed-but-empty feed (airport outage, unsupported types)
+                // must not wipe every existing node through the vanished-node
+                // delete: treat it as a failed refresh.
+                Err("subscription returned no usable nodes".to_string())
+            }
+            Ok(feed) => Ok(feed),
+            Err(message) => Err(message),
+        };
+        match feed {
             Ok(feed) => {
                 // The subscription may have been deleted while the feed was
                 // downloading: never resurrect its entries as orphans.
@@ -1068,6 +1134,9 @@ impl Store {
                     feed.skipped as i64,
                 )
                 .await?;
+                self.subscription_by_id(subscription_id)
+                    .await?
+                    .ok_or_else(|| "proxy subscription not found".into())
             }
             Err(message) => {
                 eprintln!(
@@ -1077,11 +1146,9 @@ impl Store {
                 );
                 self.finish_subscription_refresh(subscription_id, &message, 0, 0)
                     .await?;
+                Err(message)
             }
         }
-        self.subscription_by_id(subscription_id)
-            .await?
-            .ok_or_else(|| "proxy subscription not found".into())
     }
 
     async fn subscription_by_id(&self, id: i64) -> Result<Option<ProxySubscription>, String> {
@@ -1362,11 +1429,13 @@ impl ProxyRuntime {
             .build()
             .map_err(|e| e.to_string())?;
         let mut inner = self.inner.lock().unwrap();
-        // Bound the cache: drop entries for this proxy id with a stale
-        // fingerprint/budget so credential edits never accumulate clients.
+        // Bound the cache: drop only the stale-fingerprint variants of this
+        // entry (credential edits), keeping its other redirect/budget variants
+        // so inference and self-update never rebuild each other's clients.
+        let stale = format!("{}:", fingerprint(&candidate.url));
         inner
             .clients
-            .retain(|(id, _, _), _| *id != candidate.entry_id);
+            .retain(|(id, variant, _), _| *id != candidate.entry_id || variant.starts_with(&stale));
         inner.clients.insert(key, client.clone());
         Ok(client)
     }
@@ -1375,7 +1444,8 @@ impl ProxyRuntime {
     /// (self-update, generic plugin hooks): the first enabled pool with a
     /// healthy entry, falling back to the direct client. `follow_redirects`
     /// matches the caller's contract — self-update follows release-asset
-    /// redirects, plugin host HTTP never follows redirects.
+    /// redirects, plugin host HTTP never follows redirects. Returns a
+    /// Selection so callers can record health against the entry that served.
     pub async fn select_default(
         &self,
         store: &Store,
@@ -1384,13 +1454,13 @@ impl ProxyRuntime {
         connect_seconds: u64,
         follow_redirects: bool,
         direct: reqwest::Client,
-    ) -> reqwest::Client {
+    ) -> Selection {
         if !enabled {
-            return direct;
+            return Selection::direct(direct);
         }
         let pools = match store.proxy_pools().await {
             Ok(pools) => pools,
-            Err(_) => return direct,
+            Err(_) => return Selection::direct(direct),
         };
         for pool in pools.into_iter().filter(|pool| pool.enabled) {
             let ready = self.tunnel_ready();
@@ -1405,13 +1475,27 @@ impl ProxyRuntime {
                 *cursor = cursor.wrapping_add(1);
                 index
             };
-            if let Ok(client) =
-                self.client_for(&candidates[index], connect_seconds, follow_redirects)
-            {
-                return client;
+            let candidate = &candidates[index];
+            if let Ok(client) = self.client_for(candidate, connect_seconds, follow_redirects) {
+                return Selection {
+                    client,
+                    entry_id: Some(candidate.entry_id),
+                    fail_threshold: candidate.fail_threshold,
+                    cooldown_seconds: candidate.cooldown_seconds,
+                };
             }
         }
-        direct
+        Selection::direct(direct)
+    }
+
+    /// Drop cached clients for entries that no longer exist (deleted nodes,
+    /// vanished subscription entries) so their connection pools are released.
+    pub fn prune_clients(&self, live_entry_ids: &std::collections::HashSet<i64>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .clients
+            .retain(|(id, _, _), _| live_entry_ids.contains(id));
     }
 
     /// Record an attempt outcome and, on failure, report whether the entry was

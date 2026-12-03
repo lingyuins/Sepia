@@ -77,8 +77,9 @@ test('tunnel entries map their local inlet and address, never the tunnel credent
   const entry = mapProxyEntry({ id: 11, pool_id: 1, scheme: 'vmess', host: 'airport.example', port: 443, username: '', has_secret: true, enabled: true, source: 'subscription', subscription_id: 4, position: 0, is_tunnel: true, local_port: 19001 })
   assert.equal(entry.isTunnel, true)
   assert.equal(entry.localPort, 19001)
-  // Traffic actually flows through the local sing-box SOCKS inlet.
-  assert.equal(proxyAddress(entry), 'socks5://127.0.0.1:19001')
+  // Traffic flows through the local sing-box SOCKS inlet; socks5h hands the
+  // target hostname to the tunnel exit (same URL the production client uses).
+  assert.equal(proxyAddress(entry), 'socks5h://127.0.0.1:19001')
   // A tunnel with no inlet yet falls back to the remote endpoint display.
   assert.equal(proxyAddress({ ...entry, localPort: null }), 'vmess://airport.example:443')
   // Plain entries default to non-tunnel even when the wire omits the fields.

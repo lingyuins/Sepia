@@ -29,12 +29,8 @@ async fn discovery_uses_protocol_credentials_and_returns_ids() {
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    assert_eq!(
-        discover_models(&reqwest::Client::new(), &provider, "secret")
-            .await
-            .unwrap(),
-        vec!["example-model"]
-    );
+    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    assert_eq!(result.unwrap(), vec!["example-model"]);
 }
 
 // The raw host and the versioned base must hit the same catalog path.
@@ -75,12 +71,8 @@ async fn discovery_accepts_raw_and_versioned_endpoints() {
             proxy_pool_id: None,
             rewrite: Default::default(),
         };
-        assert_eq!(
-            discover_models(&reqwest::Client::new(), &provider, "secret")
-                .await
-                .unwrap(),
-            vec!["example-model"]
-        );
+        let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+        assert_eq!(result.unwrap(), vec!["example-model"]);
     }
     let seen = paths.lock().unwrap();
     assert_eq!(seen.len(), 3);

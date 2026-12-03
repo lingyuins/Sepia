@@ -39,6 +39,15 @@ pub struct TunnelStatus {
 struct SupervisorState {
     status: TunnelStatus,
     child: Option<Child>,
+    /// A killed child whose exit was NOT confirmed within the bounded wait.
+    /// Kept (kill_on_drop) so a wedged process is never forgotten: reconcile
+    /// retries the wait and refuses to spawn a replacement that would race
+    /// the old process for the inlet ports.
+    stopping: Option<Child>,
+    /// Abort handle of the periodic sweep. Self-update aborts it BEFORE
+    /// stopping the child so an in-flight reconcile cannot respawn sing-box
+    /// after shutdown, orphaning a process that holds the inlet ports.
+    sweep: Option<tokio::task::AbortHandle>,
     /// Spec fingerprint the running child was started with.
     running_fingerprint: String,
     /// Inlets confirmed listening (TCP connect probe).
@@ -84,6 +93,17 @@ impl TunnelSupervisor {
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
     ) {
+        // A previous kill whose exit was not confirmed yet: retry the bounded
+        // wait. Until the old process is really gone nothing may respawn —
+        // it could still hold the inlet ports the replacement needs.
+        if self.inner.lock().unwrap().stopping.is_some() {
+            self.stop_child().await;
+            if self.inner.lock().unwrap().stopping.is_some() {
+                proxies.set_ready(HashSet::new());
+                self.set_status("error", "sing-box is still stopping; will retry");
+                return;
+            }
+        }
         let snapshot = store.settings().await.ok();
         let enabled = snapshot
             .as_ref()
@@ -168,9 +188,13 @@ impl TunnelSupervisor {
         let binary = match self.resolve_binary(&configured_path, data_directory).await {
             Ok(binary) => binary,
             Err(message) => {
-                self.set_status("error", &message);
+                // The old child runs a spec/binary that no longer resolves:
+                // stop it instead of letting it serve (and keep decrypted
+                // credentials in memory) until the next successful resolve.
+                self.stop_child().await;
                 proxies.set_ready(HashSet::new());
                 remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+                self.set_status("error", &message);
                 return;
             }
         };
@@ -265,27 +289,46 @@ impl TunnelSupervisor {
     /// Stop the sidecar and clear its runtime bookkeeping. Public so the
     /// self-update restart path can kill the child BEFORE exec/exit — neither
     /// runs destructors, and a surviving sing-box would hold the inlet ports
-    /// the restarted gateway's supervisor needs.
+    /// the restarted gateway's supervisor needs. Aborts the sweep first so
+    /// no in-flight reconcile can respawn the child after this returns.
     pub async fn shutdown(&self) {
+        let sweep = self.inner.lock().unwrap().sweep.take();
+        if let Some(sweep) = sweep {
+            sweep.abort();
+        }
         self.stop_child().await;
+        // A child still stopping keeps kill_on_drop; give it one more bounded
+        // wait so the handoff does not race it for the inlet ports.
+        for _ in 0..3 {
+            if self.inner.lock().unwrap().stopping.is_none() {
+                break;
+            }
+            self.stop_child().await;
+        }
     }
 
     /// Kill the child AND wait for it to exit: `start_kill` alone only requests
     /// termination, and on Windows the inlet ports are not released until the
-    /// process is really gone. Self-update spawns the replacement gateway right
-    /// after this returns, so it must not race a dying sing-box for the ports.
+    /// process is really gone. A child that has not exited within the bounded
+    /// wait is kept in `stopping` (never dropped/forgotten) so the next call
+    /// retries the wait and reconcile refuses to spawn until it is gone.
     async fn stop_child(&self) {
         let child = {
             let mut inner = self.inner.lock().unwrap();
             inner.running_fingerprint.clear();
             inner.ready.clear();
-            inner.child.take()
+            inner.child.take().or_else(|| inner.stopping.take())
         };
         if let Some(mut child) = child {
             let _ = child.start_kill();
-            // Bounded wait: a wedged child must not block reconcile forever;
-            // the next sweep retries. The lock is NOT held across the await.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            // Bounded wait: a wedged child must not block reconcile forever.
+            // The lock is NOT held across the await.
+            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    self.inner.lock().unwrap().stopping = Some(child);
+                }
+            }
         }
     }
 
@@ -375,7 +418,8 @@ fn default_binary_path(data_directory: &Path) -> PathBuf {
 
 /// Write the sing-box config atomically with owner-only permissions (0600 on
 /// Unix): it carries decrypted node credentials while sing-box reads it at
-/// startup. The file is removed again once the inlets are up (see reconcile).
+/// startup. The temp file is CREATED owner-only — never world-readable even
+/// for the write window. The file is removed again once the inlets are up.
 async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -384,16 +428,20 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     let temporary = path.with_extension("json.tmp");
-    tokio::fs::write(&temporary, text)
-        .await
-        .map_err(|e| format!("sing-box config: {e}"))?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|e| format!("sing-box config permissions: {e}"))?;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(&temporary)
+        .await
+        .map_err(|e| format!("sing-box config: {e}"))?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, text.as_bytes())
+        .await
+        .map_err(|e| format!("sing-box config: {e}"))?;
+    drop(file);
     tokio::fs::rename(&temporary, path)
         .await
         .map_err(|e| format!("sing-box config: {e}"))
@@ -553,20 +601,36 @@ async fn download_binary(data_directory: &Path, destination: &Path) -> Result<()
             ));
         }
         let archive = temporary.clone();
-        let target = destination.to_path_buf();
+        // Extract to a staging file, then rename onto the final path: a
+        // crash/disk-full mid-extract must never leave a truncated binary at
+        // the resolved path, where `is_file` would accept it forever.
+        let staged = directory.join(format!(".staged-{}", uuid::Uuid::new_v4()));
         let prefix = format!("sing-box-{version}-{}", platform_suffix());
-        tokio::task::spawn_blocking(move || extract_binary(&archive, &target, &prefix, zip))
-            .await
-            .map_err(|e| format!("sing-box extraction: {e}"))??;
-        if !destination.is_file() {
-            return Err("sing-box archive has no binary".into());
+        let staged_for_extract = staged.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_binary(&archive, &staged_for_extract, &prefix, zip)
+        })
+        .await
+        .map_err(|e| format!("sing-box extraction: {e}"))?;
+        let result: Result<(), String> = async {
+            extracted?;
+            if !staged.is_file() {
+                return Err("sing-box archive has no binary".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("sing-box permissions: {e}"))?;
+            }
+            tokio::fs::rename(&staged, destination)
+                .await
+                .map_err(|e| format!("sing-box install: {e}"))?;
+            Ok(())
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("sing-box permissions: {e}"))?;
-        }
+        .await;
+        let _ = tokio::fs::remove_file(&staged).await;
+        result?;
         Ok(())
     }
     .await;
@@ -646,7 +710,8 @@ fn extract_binary(
 }
 
 /// Periodic sweep: reconcile the sidecar every few seconds. Spawned once at
-/// startup; it exits only when the process does.
+/// startup; the abort handle is registered on the supervisor so self-update
+/// shutdown can stop it before killing the child (no post-shutdown respawn).
 pub fn spawn_sweep(
     supervisor: TunnelSupervisor,
     store: Store,
@@ -654,7 +719,8 @@ pub fn spawn_sweep(
     proxies: crate::proxy::ProxyRuntime,
     data_directory: PathBuf,
 ) {
-    tokio::spawn(async move {
+    let handle = supervisor.clone();
+    let task = tokio::spawn(async move {
         loop {
             supervisor
                 .reconcile(&store, &keys, &proxies, &data_directory)
@@ -662,6 +728,7 @@ pub fn spawn_sweep(
             tokio::time::sleep(std::time::Duration::from_secs(RECONCILE_SECONDS)).await;
         }
     });
+    handle.inner.lock().unwrap().sweep = Some(task.abort_handle());
 }
 
 #[cfg(test)]
@@ -1163,6 +1230,71 @@ mod tests {
             supervisor.status().binary_path,
             alternate.display().to_string()
         );
+        supervisor.shutdown().await;
+    }
+
+    /// L1: when the configured binary path stops resolving (deleted/renamed),
+    /// reconcile must STOP the running child and clear the ready set — not let
+    /// the old process keep serving decrypted credentials until some later
+    /// successful resolve. No real sing-box needed: a fake binary file satisfies
+    /// resolve_binary's is_file check, and the child is whatever spawn produced.
+    #[tokio::test]
+    async fn binary_resolve_failure_stops_the_child_and_clears_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        // A fake "binary" that exists (is_file passes) but is not executable;
+        // spawn fails, so no child runs — we drive the resolve-failure path by
+        // pointing sing_box_path at a file that we then delete.
+        let fake = directory.path().join("fake-sing-box.exe");
+        std::fs::write(&fake, b"not a real binary").unwrap();
+        store
+            .set_setting("sing_box_path", &json!(fake.display().to_string()))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(
+                json!({"type":"shadowsocks","server":"a.example","server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+            ),
+        };
+        store
+            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .await
+            .unwrap();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        // Seed a ready set as if a child were serving, then make the binary
+        // path unresolvable: the next reconcile must clear ready + stop.
+        let entry_id = store.proxy_entries(pool.id).await.unwrap()[0].id;
+        proxies.set_ready([entry_id].into_iter().collect());
+        std::fs::remove_file(&fake).unwrap();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        assert!(
+            proxies.tunnel_ready().is_empty(),
+            "a binary resolve failure must clear the ready set (direct fallback)"
+        );
+        assert_eq!(supervisor.status().state, "error");
+        assert!(
+            supervisor.status().error.contains("does not exist"),
+            "status: {:?}",
+            supervisor.status()
+        );
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        assert!(!config_path.exists(), "resolve failure must remove config");
         supervisor.shutdown().await;
     }
 }

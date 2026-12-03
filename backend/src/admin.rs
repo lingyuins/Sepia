@@ -701,11 +701,23 @@ async fn preview_provider_models(
             state.http(),
         )
         .await;
-    let result = if provider.plugin_id.is_some() {
-        crate::plugin::provider_models(&state, &provider, secret, &selection.client).await
+    let (result, proxy_health) = if provider.plugin_id.is_some() {
+        crate::plugin::provider_models(&state, &provider, secret, &selection).await
     } else {
         crate::discovery::discover_models(&selection.client, &provider, secret).await
     };
+    if let Some(healthy) = proxy_health {
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                healthy,
+                0,
+                "provider discovery failed",
+            )
+            .await;
+    }
     match result {
         Ok(models) => Json(json!({"models":models})).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
@@ -824,18 +836,25 @@ async fn create_provider(
                     state.http(),
                 )
                 .await;
-            let discovery = if candidate.plugin_id.is_some() {
-                crate::plugin::provider_models(
-                    &state,
-                    &candidate,
-                    candidate_secret,
-                    &selection.client,
-                )
-                .await
+            let (discovery, proxy_health) = if candidate.plugin_id.is_some() {
+                crate::plugin::provider_models(&state, &candidate, candidate_secret, &selection)
+                    .await
             } else {
                 crate::discovery::discover_models(&selection.client, &candidate, candidate_secret)
                     .await
             };
+            if let Some(healthy) = proxy_health {
+                state
+                    .proxies
+                    .record(
+                        &state.store,
+                        &selection,
+                        healthy,
+                        0,
+                        "provider discovery failed",
+                    )
+                    .await;
+            }
             match discovery {
                 Ok(models) => {
                     for model in models {
@@ -1392,11 +1411,23 @@ async fn test_provider(
             state.http(),
         )
         .await;
-    let result = if provider.plugin_id.is_some() {
-        crate::plugin::provider_models(&state, &provider, &secret, &selection.client).await
+    let (result, proxy_health) = if provider.plugin_id.is_some() {
+        crate::plugin::provider_models(&state, &provider, &secret, &selection).await
     } else {
         crate::discovery::discover_models(&selection.client, &provider, &secret).await
     };
+    if let Some(healthy) = proxy_health {
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                healthy,
+                0,
+                "provider discovery failed",
+            )
+            .await;
+    }
     match result {
         Ok(models) => Json(json!({"models":models})).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
@@ -2015,18 +2046,17 @@ async fn install_plugin(
     }
     if replace && record.enabled {
         let runtime = state.plugins.read().await;
-        let http = crate::plugin::host_http_client(&state).await;
-        let _ = runtime
-            .invoke(
-                &state.store,
-                &state.keys,
-                &http,
-                &record,
-                "plugin.migrate",
-                json!({"from_version": previous_version.clone().unwrap_or_default()}),
-                None,
-            )
-            .await;
+        let selection = crate::plugin::host_http_client(&state).await;
+        let _ = crate::plugin::invoke_with_selection(
+            &state,
+            &runtime,
+            &selection,
+            &record,
+            "plugin.migrate",
+            json!({"from_version": previous_version.clone().unwrap_or_default()}),
+            None,
+        )
+        .await;
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -2170,18 +2200,17 @@ async fn plugin_rpc(
         None
     };
     let runtime = state.plugins.read().await;
-    let http = crate::plugin::host_http_client(&state).await;
-    match runtime
-        .invoke(
-            &state.store,
-            &state.keys,
-            &http,
-            &record,
-            "http.rpc",
-            json!({"path": path, "body": input}),
-            admin,
-        )
-        .await
+    let selection = crate::plugin::host_http_client(&state).await;
+    match crate::plugin::invoke_with_selection(
+        &state,
+        &runtime,
+        &selection,
+        &record,
+        "http.rpc",
+        json!({"path": path, "body": input}),
+        admin,
+    )
+    .await
     {
         Ok(value) => Json(value).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
@@ -2628,6 +2657,11 @@ async fn refresh_proxy_subscription(
     State(state): State<AppState>,
     Path((id, subscription_id)): Path<(i64, i64)>,
 ) -> Response {
+    // Ownership first: a subscription id from another pool must never trigger
+    // a fetch or a merge into this pool's entries.
+    if let Err(message) = state.store.proxy_subscription(id, subscription_id).await {
+        return error(StatusCode::NOT_FOUND, message);
+    }
     let client = match crate::proxy_feed::feed_client() {
         Ok(client) => client,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -2637,11 +2671,10 @@ async fn refresh_proxy_subscription(
         .refresh_proxy_subscription(subscription_id, &client, &state.keys)
         .await
     {
-        Ok(subscription) if subscription.pool_id == id => {
+        Ok(subscription) => {
             state.events.publish(&["providers", "routes"]);
             Json(json!(subscription)).into_response()
         }
-        Ok(_) => error(StatusCode::BAD_REQUEST, "proxy subscription not found"),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

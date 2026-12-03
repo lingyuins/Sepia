@@ -1072,3 +1072,79 @@ async fn direct_upstream_407_passes_through_verbatim() {
     // Exactly one upstream call: a direct 407 is terminal, never retried.
     assert_eq!(hits.0.lock().unwrap().len(), 1);
 }
+
+/// M1 (auxiliary): unlimited mode must terminate when a whole round produced
+/// only NON-retryable outcomes (404/405/501 on every candidate/address). The
+/// per-round retryable flag breaks the outer loop instead of sleeping 5 s and
+/// repeating forever against an upstream that can never serve the path.
+#[tokio::test]
+async fn unlimited_auxiliary_terminates_on_an_all_unsupported_round() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counting = calls.clone();
+    let upstream = serve(Router::new().fallback(any(move || {
+        let counting = counting.clone();
+        async move {
+            counting.fetch_add(1, Ordering::SeqCst);
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({"error":{"message":"no such endpoint"}})),
+            )
+                .into_response()
+        }
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("aux-unsupported.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "gone".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["embed-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "embed-model".into())]).await;
+    let plaintext = client_key(&store, vec!["*".into()]).await;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state)).await;
+    let started = Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/embeddings"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"embed-model","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    // One round only: a single candidate/address 404, then the terminal break
+    // — never the 5 s inter-round sleep of unlimited retry.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "an all-unsupported round must terminate immediately, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one attempt, no repeat round"
+    );
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(requests[0].status, "failed");
+}

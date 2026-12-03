@@ -297,6 +297,7 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
     let client = reqwest::Client::new();
     self_update::stage_release(&client, directory.path(), &parsed)
         .await
+        .0
         .unwrap();
     let binary = staged_binary_path(directory.path(), &version);
     assert_eq!(std::fs::read(&binary).unwrap(), b"new binary");
@@ -328,6 +329,7 @@ async fn staging_a_second_release_replaces_the_marker() {
         let parsed = self_update::parse_release(&release.body(&base)).unwrap();
         self_update::stage_release(&client, directory.path(), &parsed)
             .await
+            .0
             .unwrap();
         let marker = read_marker(directory.path()).unwrap();
         assert_eq!(marker.version, version.to_string());
@@ -351,6 +353,7 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
     let client = reqwest::Client::new();
     let error = self_update::stage_release(&client, directory.path(), &parsed)
         .await
+        .0
         .unwrap_err();
     assert!(error.contains("SHA256 mismatch"), "{error}");
     assert!(read_marker(directory.path()).is_none());

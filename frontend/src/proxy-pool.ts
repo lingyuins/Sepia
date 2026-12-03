@@ -186,7 +186,7 @@ export function proxySubscriptionDraftFrom(subscription: ProxySubscription): Pro
 // entries route through their local sing-box SOCKS inlet, so that is the
 // address that actually carries traffic.
 export function proxyAddress(entry: Pick<ProxyEntry, 'scheme' | 'host' | 'port' | 'username' | 'isTunnel' | 'localPort'>): string {
-  if (entry.isTunnel && entry.localPort) return `socks5://127.0.0.1:${entry.localPort}`
+  if (entry.isTunnel && entry.localPort) return `socks5h://127.0.0.1:${entry.localPort}`
   const auth = entry.username ? `${entry.username}@` : ''
   return `${entry.scheme}://${auth}${entry.host}:${entry.port}`
 }

@@ -912,7 +912,7 @@ pub async fn subscribers(store: &Store, event: &str) -> Vec<PluginRecord> {
 /// RPC) have no provider binding: their host HTTP capability uses the
 /// gateway-level default pool. Plugin host HTTP never follows redirects,
 /// matching the direct `state.http()` contract it replaces.
-pub async fn host_http_client(state: &crate::server::AppState) -> reqwest::Client {
+pub async fn host_http_client(state: &crate::server::AppState) -> crate::proxy::Selection {
     let snapshot = state.snapshots.get();
     state
         .proxies
@@ -927,6 +927,52 @@ pub async fn host_http_client(state: &crate::server::AppState) -> reqwest::Clien
         .await
 }
 
+/// One generic-hook invocation with proxy-health attribution. The connect
+/// side channel keeps typed `is_connect()` across the guest string boundary:
+/// a connect fault (or an Err while one was flagged) charges the entry; any
+/// other outcome with a pool entry proves the proxy forwarded, so success
+/// clears the streak. Direct selections record nothing.
+#[allow(clippy::too_many_arguments)] // Same shape as invoke_tracked plus the caller's selection.
+pub async fn invoke_with_selection(
+    state: &crate::server::AppState,
+    runtime: &PluginRuntime,
+    selection: &crate::proxy::Selection,
+    record: &PluginRecord,
+    event: &str,
+    payload: Value,
+    admin: Option<AdminContext>,
+) -> Result<Value, String> {
+    let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let result = runtime
+        .invoke_tracked(
+            &state.store,
+            &state.keys,
+            &selection.client,
+            record,
+            event,
+            payload,
+            admin,
+            Some(connect_fault.clone()),
+        )
+        .await;
+    if selection.entry_id.is_some() {
+        let fault = connect_fault.load(std::sync::atomic::Ordering::SeqCst);
+        let success = result.is_ok() && !fault;
+        state
+            .proxies
+            .record(
+                &state.store,
+                selection,
+                success,
+                started.elapsed().as_millis() as i64,
+                "plugin host http connection failed",
+            )
+            .await;
+    }
+    result
+}
+
 /// Rewrite hooks fail closed: a plugin error aborts the request. The first
 /// plugin returning `{"request": {...}}` / `{"response": {...}}` wins.
 pub async fn rewrite_request(
@@ -939,21 +985,20 @@ pub async fn rewrite_request(
     }
     let mut current = request.clone();
     let runtime = state.plugins.read().await;
-    let http = host_http_client(state).await;
+    let selection = host_http_client(state).await;
     for record in records {
         let payload = request_json(&current);
-        let output = runtime
-            .invoke(
-                &state.store,
-                &state.keys,
-                &http,
-                &record,
-                "relay.request.before_route",
-                json!({"request": payload}),
-                None,
-            )
-            .await
-            .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        let output = invoke_with_selection(
+            state,
+            &runtime,
+            &selection,
+            &record,
+            "relay.request.before_route",
+            json!({"request": payload}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("plugin {}: {error}", record.id))?;
         if let Some(value) = output.get("request") {
             current = apply_request(&current, value)?;
         }
@@ -978,7 +1023,7 @@ pub async fn filter_candidates(
         return Ok(current);
     }
     let runtime = state.plugins.read().await;
-    let http = host_http_client(state).await;
+    let selection = host_http_client(state).await;
     for (event, records) in [
         ("relay.route.filter", filter_subs),
         ("relay.strategy", strategy_subs),
@@ -991,18 +1036,10 @@ pub async fn filter_candidates(
                     .map(|(provider_id, model)| json!({"provider_id": provider_id, "model": model}))
                     .collect::<Vec<_>>(),
             });
-            let output = runtime
-                .invoke(
-                    &state.store,
-                    &state.keys,
-                    &http,
-                    &record,
-                    event,
-                    payload,
-                    None,
-                )
-                .await
-                .map_err(|error| format!("plugin {}: {error}", record.id))?;
+            let output =
+                invoke_with_selection(state, &runtime, &selection, &record, event, payload, None)
+                    .await
+                    .map_err(|error| format!("plugin {}: {error}", record.id))?;
             if let Some(excluded) = output.get("exclude_channel_ids").and_then(Value::as_array) {
                 let excluded: Vec<i64> = excluded.iter().filter_map(Value::as_i64).collect();
                 current.retain(|(provider_id, _)| !excluded.contains(provider_id));
@@ -1048,30 +1085,29 @@ pub async fn rewrite_upstream(
     let mut current_body = body.clone();
     let mut current_headers = headers.to_vec();
     let runtime = state.plugins.read().await;
-    let http = host_http_client(state).await;
+    let selection = host_http_client(state).await;
     for record in records {
         let visible_headers: Vec<Value> = current_headers
             .iter()
             .filter(|(name, _)| !is_sensitive_header(name))
             .map(|(name, value)| json!({"name": name, "value": value}))
             .collect();
-        let output = runtime
-            .invoke(
-                &state.store,
-                &state.keys,
-                &http,
-                &record,
-                "relay.request.before_upstream",
-                json!({
-                    "provider": {"id": provider.id, "name": provider.name, "protocol": provider.protocol.as_str()},
-                    "model": model,
-                    "body": current_body,
-                    "headers": visible_headers,
-                }),
-                None,
-            )
-            .await
-            .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        let output = invoke_with_selection(
+            state,
+            &runtime,
+            &selection,
+            &record,
+            "relay.request.before_upstream",
+            json!({
+                "provider": {"id": provider.id, "name": provider.name, "protocol": provider.protocol.as_str()},
+                "model": model,
+                "body": current_body,
+                "headers": visible_headers,
+            }),
+            None,
+        )
+        .await
+        .map_err(|error| format!("plugin {}: {error}", record.id))?;
         if let Some(value) = output.get("body") {
             current_body = value.clone();
         }
@@ -1115,20 +1151,19 @@ pub async fn rewrite_response(
     }
     let mut current = response.clone();
     let runtime = state.plugins.read().await;
-    let http = host_http_client(state).await;
+    let selection = host_http_client(state).await;
     for record in records {
-        let output = runtime
-            .invoke(
-                &state.store,
-                &state.keys,
-                &http,
-                &record,
-                "relay.response.before_send",
-                json!({"model": model, "response": current}),
-                None,
-            )
-            .await
-            .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        let output = invoke_with_selection(
+            state,
+            &runtime,
+            &selection,
+            &record,
+            "relay.response.before_send",
+            json!({"model": model, "response": current}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("plugin {}: {error}", record.id))?;
         if let Some(value) = output.get("response") {
             current = value.clone();
         }
@@ -1145,19 +1180,18 @@ pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
             return;
         }
         let runtime = state.plugins.read().await;
-        let http = host_http_client(&state).await;
+        let selection = host_http_client(&state).await;
         for record in records {
-            let _ = runtime
-                .invoke(
-                    &state.store,
-                    &state.keys,
-                    &http,
-                    &record,
-                    "relay.completed",
-                    payload.clone(),
-                    None,
-                )
-                .await;
+            let _ = invoke_with_selection(
+                &state,
+                &runtime,
+                &selection,
+                &record,
+                "relay.completed",
+                payload.clone(),
+                None,
+            )
+            .await;
         }
     });
 }
@@ -1254,55 +1288,63 @@ pub async fn provider_models(
     state: &crate::server::AppState,
     provider: &crate::Provider,
     secret: &str,
-    client: &reqwest::Client,
-) -> Result<Vec<String>, String> {
-    let plugin_id = provider
-        .plugin_id
-        .clone()
-        .ok_or("provider is not plugin-backed")?;
-    let record = state
-        .store
-        .plugin(&plugin_id)
-        .await?
-        .ok_or_else(|| format!("plugin {plugin_id} not found"))?;
-    if !record.enabled {
-        return Err(format!("plugin {plugin_id} is disabled"));
+    selection: &crate::proxy::Selection,
+) -> (Result<Vec<String>, String>, Option<bool>) {
+    // The caller selects the provider's proxy ONCE and records the returned
+    // health verdict, so attribution matches the entry that actually served.
+    let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = async {
+        let plugin_id = provider
+            .plugin_id
+            .clone()
+            .ok_or("provider is not plugin-backed")?;
+        let record = state
+            .store
+            .plugin(&plugin_id)
+            .await?
+            .ok_or_else(|| format!("plugin {plugin_id} not found"))?;
+        if !record.enabled {
+            return Err(format!("plugin {plugin_id} is disabled"));
+        }
+        if !record.manifest.has_event("provider.models") {
+            return Err(format!(
+                "plugin {plugin_id} does not handle provider.models"
+            ));
+        }
+        let runtime = state.plugins.read().await;
+        let output = runtime
+            .invoke_tracked(
+                &state.store,
+                &state.keys,
+                &selection.client,
+                &record,
+                "provider.models",
+                json!({
+                    "provider": provider_descriptor(provider),
+                    "secret": secret,
+                }),
+                None,
+                Some(connect_fault.clone()),
+            )
+            .await
+            .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        let models = output
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or("plugin returned no models")?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if models.is_empty() {
+            return Err("plugin returned no models".into());
+        }
+        Ok(models)
     }
-    if !record.manifest.has_event("provider.models") {
-        return Err(format!(
-            "plugin {plugin_id} does not handle provider.models"
-        ));
-    }
-    let runtime = state.plugins.read().await;
-    // The caller selects the provider's proxy ONCE and passes its client, so
-    // health attribution and the actual outbound request use the same entry.
-    let output = runtime
-        .invoke(
-            &state.store,
-            &state.keys,
-            client,
-            &record,
-            "provider.models",
-            json!({
-                "provider": provider_descriptor(provider),
-                "secret": secret,
-            }),
-            None,
-        )
-        .await
-        .map_err(|error| format!("plugin {}: {error}", record.id))?;
-    let models = output
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or("plugin returned no models")?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if models.is_empty() {
-        return Err("plugin returned no models".into());
-    }
-    Ok(models)
+    .await;
+    let fault = connect_fault.load(std::sync::atomic::Ordering::SeqCst);
+    let health = selection.entry_id.map(|_| result.is_ok() && !fault);
+    (result, health)
 }
 
 /// A plugin-backed provider produces the raw upstream-protocol response through

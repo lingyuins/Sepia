@@ -455,7 +455,10 @@ async fn discover_pool_models(state: &AppState, endpoint: &str, secret: &str) ->
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    match crate::discovery::discover_models(&state.http(), &probe, secret).await {
+    match crate::discovery::discover_models(&state.http(), &probe, secret)
+        .await
+        .0
+    {
         Ok(models) => Json(json!({"models":models})).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }

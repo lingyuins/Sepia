@@ -429,3 +429,95 @@ async fn long_streams_survive_beyond_the_first_byte_budget() {
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
 }
+
+/// M1: unlimited mode (max_attempts=0) must terminate when a whole round
+/// produced only NON-retryable outcomes (every candidate/endpoint 404/405/501).
+/// Without the per-round retryable flag the outer loop would sleep 5 s and
+/// repeat forever against an upstream that can never serve the model.
+#[tokio::test]
+async fn unlimited_mode_terminates_on_an_all_unsupported_round() {
+    let not_found = serve(Router::new().fallback(post(|| async {
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(json!({"error":{"message":"model not found"}})),
+        )
+            .into_response()
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("unsupported.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "gone".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{not_found}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider.id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state)).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    // One round only: the two OpenAI legs (Chat + Responses) both 404, then
+    // the terminal break — never the 5 s inter-round sleep of unlimited retry.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "an all-unsupported round must terminate immediately, took {:?}",
+        started.elapsed()
+    );
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 2, "both legs tried once: {attempts:?}");
+    assert!(attempts.iter().all(|a| a.status == "retry"));
+    assert_eq!(requests[0].status, "failed");
+}

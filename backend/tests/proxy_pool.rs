@@ -917,11 +917,15 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
         .create_proxy_subscription(pool.id, "http://127.0.0.1:1/dead", "raw", 3600, true)
         .await
         .unwrap();
-    let failed = store
+    // A failed fetch reports Err (never a false success) and leaves entries
+    // untouched; last_error records the URL-free classification.
+    let failure = store
         .refresh_proxy_subscription(dead.id, &client, &keys)
         .await
-        .unwrap();
-    assert!(!failed.last_error.is_empty());
+        .unwrap_err();
+    assert!(failure.contains("connection failed"), "{failure}");
+    let dead = store.proxy_subscription(pool.id, dead.id).await.unwrap();
+    assert!(!dead.last_error.is_empty());
     assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 3);
     store
         .delete_proxy_subscription(pool.id, dead.id)
@@ -1546,8 +1550,21 @@ async fn subscription_fetch_error_never_leaks_the_url_token() {
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
-    let refreshed = store
+    let failure = store
         .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap_err();
+    assert!(failure.contains("connection failed"), "{failure}");
+    assert!(
+        !failure.contains("SUPERSECRETTOKEN123"),
+        "error leaked the token: {failure}"
+    );
+    assert!(
+        !failure.contains("127.0.0.1"),
+        "error leaked the host: {failure}"
+    );
+    let refreshed = store
+        .proxy_subscription(pool.id, subscription.id)
         .await
         .unwrap();
     assert!(
@@ -1732,4 +1749,250 @@ async fn invalid_route_budget_is_rejected_before_any_write() {
         !routes.iter().any(|route| route.slug == "bad-budget"),
         "a rejected budget must not create the route"
     );
+}
+
+/// M4: the plain entry API cannot carry an encrypted sing-box spec, so a
+/// tunnel scheme is rejected on create; an existing entry can never switch
+/// between the plain and tunnel classes, and a tunnel node's address is
+/// owned by its subscription spec (editing host/port would diverge from it).
+#[tokio::test]
+async fn entry_api_rejects_tunnel_schemes_and_class_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("tunnel-api.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    // Create with a tunnel scheme is refused (no spec can be supplied here).
+    let rejected = store
+        .add_proxy_entry(pool.id, "vmess", "v.example.com", 443, "", None, &keys)
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.contains("imported via subscriptions"),
+        "{rejected}"
+    );
+    assert!(store.proxy_entries(pool.id).await.unwrap().is_empty());
+    // A plain entry exists; turning it into a tunnel scheme is refused.
+    let plain = store
+        .add_proxy_entry(pool.id, "http", "p.example.com", 8080, "", None, &keys)
+        .await
+        .unwrap();
+    let class_change = store
+        .update_proxy_entry(
+            pool.id,
+            plain.id,
+            "trojan",
+            "p.example.com",
+            8080,
+            "",
+            None,
+            true,
+            &keys,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        class_change.contains("between plain and tunnel"),
+        "{class_change}"
+    );
+    // A real tunnel node (imported via the feed path) cannot have its address
+    // edited through the entry API, nor be converted back to a plain scheme.
+    let node = sepia_gateway::proxy_feed::FeedNode {
+        scheme: "ss".into(),
+        host: "s.example.com".into(),
+        port: 8388,
+        username: String::new(),
+        password: String::new(),
+        tunnel: Some(
+            json!({"type":"shadowsocks","server":"s.example.com","server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+        ),
+    };
+    let tunnel = store
+        .add_tunnel_entry(pool.id, None, &node, &keys)
+        .await
+        .unwrap();
+    assert!(tunnel.is_tunnel);
+    let address_edit = store
+        .update_proxy_entry(
+            pool.id,
+            tunnel.id,
+            "ss",
+            "other.example.com",
+            8388,
+            "",
+            None,
+            true,
+            &keys,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        address_edit.contains("owned by its subscription spec"),
+        "{address_edit}"
+    );
+    let to_plain = store
+        .update_proxy_entry(
+            pool.id,
+            tunnel.id,
+            "http",
+            "s.example.com",
+            8388,
+            "",
+            None,
+            true,
+            &keys,
+        )
+        .await
+        .unwrap_err();
+    assert!(to_plain.contains("between plain and tunnel"), "{to_plain}");
+}
+
+/// L6: inlet ports are the LOWEST free ≥19000, so deleting a middle node
+/// releases its port for reuse instead of monotonically climbing toward the
+/// 65535 ceiling (which a long-lived gateway with churn would eventually hit).
+#[tokio::test]
+async fn tunnel_port_allocation_reuses_the_lowest_free_port() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("port-reuse.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let node = sepia_gateway::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: format!("n{index}.example"),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(
+                json!({"type":"shadowsocks","server":format!("n{index}.example"),"server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+            ),
+        };
+        let entry = store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        ids.push(entry.id);
+    }
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    let mut ports: Vec<i64> = entries.iter().map(|e| e.local_port.unwrap()).collect();
+    ports.sort();
+    assert_eq!(ports, vec![19000, 19001, 19002], "lowest-free allocation");
+    // Delete the middle node (19001) and re-import a different node: it must
+    // take the released 19001, not 19003.
+    store.delete_proxy_entry(pool.id, ids[1]).await.unwrap();
+    let node = sepia_gateway::proxy_feed::FeedNode {
+        scheme: "ss".into(),
+        host: "new.example".into(),
+        port: 8388,
+        username: String::new(),
+        password: String::new(),
+        tunnel: Some(
+            json!({"type":"shadowsocks","server":"new.example","server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+        ),
+    };
+    let reused = store
+        .add_tunnel_entry(pool.id, None, &node, &keys)
+        .await
+        .unwrap();
+    assert_eq!(
+        reused.local_port,
+        Some(19001),
+        "released port must be reused"
+    );
+}
+
+/// N1: a parsed-but-empty feed (airport outage / all-unsupported types) must
+/// report Err — never a false success — and must NOT wipe the existing nodes
+/// through the vanished-node delete.
+#[tokio::test]
+async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("empty-feed.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let body = Arc::new(Mutex::new("http://u:p@127.0.0.1:8080\n".to_string()));
+    let feed = feed_server(body.clone()).await;
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let subscription = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}/sub"), "raw", 3600, true)
+        .await
+        .unwrap();
+    let client = sepia_gateway::proxy_feed::feed_client().unwrap();
+    store
+        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap();
+    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
+    // The feed now parses but yields zero usable nodes (unsupported scheme).
+    *body.lock().unwrap() = "not-a-proxy://x\n".to_string();
+    let failure = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .await
+        .unwrap_err();
+    assert!(failure.contains("no usable nodes"), "{failure}");
+    // The previously imported node survives; last_error records the failure.
+    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
+    let refreshed = store
+        .proxy_subscription(pool.id, subscription.id)
+        .await
+        .unwrap();
+    assert!(refreshed.last_error.contains("no usable nodes"));
+}
+
+/// M3: catalog discovery through a pool records proxy health against the
+/// entry that served. A connection-level fault charges the dead entry; the
+/// provider's single key is NOT cooled (the proxy failed, not the key).
+#[tokio::test]
+async fn discovery_connect_fault_charges_the_proxy_entry_not_the_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("discovery-health.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    // Port 1 refuses deterministically (nothing binds a privileged port).
+    let dead = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 1, "", None, &keys)
+        .await
+        .unwrap();
+    let (provider_id, _) = single_key_provider_on_pool(
+        &store,
+        &keys,
+        "http://discovery-target.test/v1",
+        Some(pool.id),
+    )
+    .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    let base = format!("http://{address}");
+    let response = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        502,
+        "discovery through a dead proxy fails"
+    );
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&dead.id].consecutive_failures, 1,
+        "the connect fault must charge the proxy entry"
+    );
+    // The provider key was never cooled: the proxy, not the key, failed.
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
 }

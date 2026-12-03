@@ -96,6 +96,9 @@ async fn main() -> Result<(), String> {
             }
         });
     }
+    // One runtime shared by the sweep and AppState so pruning hits the same
+    // client cache the serving path uses.
+    let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
     // Proxy subscription sweep: enabled feeds refresh on their own
     // `refresh_seconds` cadence (checked every 60 s). A changed entry set
     // publishes the pool domains so consoles reload without polling.
@@ -103,6 +106,7 @@ async fn main() -> Result<(), String> {
         let store = store.clone();
         let keys = keys.clone();
         let events = events.clone();
+        let proxies = proxies.clone();
         tokio::spawn(async move {
             let client = match sepia_gateway::proxy_feed::feed_client() {
                 Ok(client) => client,
@@ -131,6 +135,10 @@ async fn main() -> Result<(), String> {
                     }
                     Err(message) => eprintln!("proxy subscription sweep failed: {message}"),
                 }
+                // Deleted entries must not leave cached clients behind.
+                if let Ok(ids) = store.proxy_entry_ids().await {
+                    proxies.prune_clients(&ids);
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
@@ -157,7 +165,7 @@ async fn main() -> Result<(), String> {
             .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
         plugins,
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
-        proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
+        proxies: proxies.clone(),
         tunnels: sepia_gateway::tunnel::shared(),
         events,
     };

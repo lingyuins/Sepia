@@ -683,6 +683,11 @@ pub async fn relay(
         .unwrap_or(snapshot.max_attempts);
     loop {
         let attempts_before_round = attempts_used;
+        // Only failures that could plausibly recover (transport errors, retryable
+        // statuses, body-decode errors) justify another round. A round of purely
+        // terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
+        // end the request even in unlimited mode instead of looping forever.
+        let mut retryable_failure = false;
         'candidates: for (provider_id, model) in &candidates {
             let Some(provider) = providers
                 .iter()
@@ -919,6 +924,7 @@ pub async fn relay(
                         let response = match upstream {
                             Ok(response) => response,
                             Err(error) => {
+                                retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1006,6 +1012,7 @@ pub async fn relay(
                             )
                             .await;
                             if retry {
+                                retryable_failure = true;
                                 if status == StatusCode::TOO_MANY_REQUESTS {
                                     state.key_health.lock().await.cooldowns.insert(
                                         key_id,
@@ -1096,6 +1103,7 @@ pub async fn relay(
                         let value = match response.json().await {
                             Ok(value) => value,
                             Err(_) => {
+                                retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1145,6 +1153,7 @@ pub async fn relay(
                         let decoded: ChatResponse = match decode_response(*protocol, value) {
                             Ok(response) => response,
                             Err(_) => {
+                                retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1236,6 +1245,9 @@ pub async fn relay(
             break;
         }
         if attempts_used > attempts_before_round {
+            if !retryable_failure {
+                break;
+            }
             // Every candidate failed this round; wait before the next round so
             // an all-down upstream is not hammered. Retry-After and key cooldowns
             // are still honored inside the round.

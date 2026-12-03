@@ -132,37 +132,47 @@ pub async fn capped_body_for_tunnel(
 ) -> Result<Vec<u8>, String> {
     capped_body(response, cap).await
 }
+/// Fetch the latest release through one caller-selected proxy. The second
+/// element is the proxy-health verdict (Some(true) reached response,
+/// Some(false) connect fault or 407, None neutral) — same convention as
+/// probe.rs; body/parse errors never damage a healthy entry.
 pub async fn fetch_release(
     client: &reqwest::Client,
     source: &str,
     token: Option<&str>,
-) -> Result<Release, String> {
+) -> (Result<Release, String>, Option<bool>) {
     let mut request = client
         .get(source)
         .header("Accept", "application/vnd.github+json");
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("update source unreachable: {error}"))?;
-    let status = response.status();
-    let bytes = capped_body(response, MAX_API_BYTES).await?;
-    if !status.is_success() {
-        let detail = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|body| {
-                body.get("message")
-                    .and_then(Value::as_str)
-                    .map(|message| format!(": {message}"))
-            })
-            .unwrap_or_default();
-        return Err(format!("update source HTTP {status}{detail}"));
+    let sent = request.send().await;
+    let proxy_health = match &sent {
+        Ok(response) => Some(response.status().as_u16() != 407),
+        Err(error) => error.is_connect().then_some(false),
+    };
+    let result = async {
+        let response = sent.map_err(|error| format!("update source unreachable: {error}"))?;
+        let status = response.status();
+        let bytes = capped_body(response, MAX_API_BYTES).await?;
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|body| {
+                    body.get("message")
+                        .and_then(Value::as_str)
+                        .map(|message| format!(": {message}"))
+                })
+                .unwrap_or_default();
+            return Err(format!("update source HTTP {status}{detail}"));
+        }
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("update source unreadable: {error}"))?;
+        parse_release(&body)
     }
-    let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("update source unreadable: {error}"))?;
-    parse_release(&body)
+    .await;
+    (result, proxy_health)
 }
 pub fn parse_sha256_sidecar(text: &str) -> Result<String, String> {
     let hash = text
@@ -449,37 +459,50 @@ async fn download_archive(
     client: &reqwest::Client,
     url: &str,
     destination: &Path,
-) -> Result<String, String> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("update download unreachable: {error}"))?;
+) -> (Result<String, String>, Option<bool>) {
+    let sent = client.get(url).send().await;
+    let proxy_health = match &sent {
+        Ok(response) => Some(response.status().as_u16() != 407),
+        Err(error) => error.is_connect().then_some(false),
+    };
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                Err(format!("update download unreachable: {error}")),
+                proxy_health,
+            );
+        }
+    };
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("update download HTTP {status}"));
+        return (Err(format!("update download HTTP {status}")), proxy_health);
     }
-    let mut file = tokio::fs::File::create(destination)
-        .await
-        .map_err(|error| format!("update download: {error}"))?;
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("update download: {error}"))?;
-        total += chunk.len() as u64;
-        if total > MAX_ARCHIVE_BYTES {
-            return Err("update archive exceeds the size limit".into());
-        }
-        hasher.update(&chunk);
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+    let result = async {
+        let mut file = tokio::fs::File::create(destination)
             .await
             .map_err(|error| format!("update download: {error}"))?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| format!("update download: {error}"))?;
+            total += chunk.len() as u64;
+            if total > MAX_ARCHIVE_BYTES {
+                return Err("update archive exceeds the size limit".to_string());
+            }
+            hasher.update(&chunk);
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+                .await
+                .map_err(|error| format!("update download: {error}"))?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .map_err(|error| format!("update download: {error}"))?;
+        Ok(hex::encode(hasher.finalize()))
     }
-    tokio::io::AsyncWriteExt::flush(&mut file)
-        .await
-        .map_err(|error| format!("update download: {error}"))?;
-    Ok(hex::encode(hasher.finalize()))
+    .await;
+    (result, proxy_health)
 }
 
 /// Streamed SHA256-hashing download reused by the sing-box archive fetch.
@@ -488,7 +511,7 @@ pub async fn download_archive_for_tunnel(
     url: &str,
     destination: &Path,
 ) -> Result<String, String> {
-    download_archive(client, url, destination).await
+    download_archive(client, url, destination).await.0
 }
 /// Download, verify and extract the release for this platform into
 /// `<data>/updates/<version>/`, then atomically publish the update marker.
@@ -496,67 +519,76 @@ pub async fn stage_release(
     client: &reqwest::Client,
     data_directory: &Path,
     release: &Release,
-) -> Result<(), String> {
-    let (archive_url, checksum_url, package_prefix) = release_asset_urls(release)?;
-    let version = release.version.to_string();
-    let updates = updates_directory(data_directory);
-    tokio::fs::create_dir_all(&updates)
-        .await
-        .map_err(|error| format!("updates directory: {error}"))?;
-    let checksum_response = client
-        .get(&checksum_url)
-        .send()
-        .await
-        .map_err(|error| format!("checksum download unreachable: {error}"))?;
-    if !checksum_response.status().is_success() {
-        return Err(format!(
-            "checksum download HTTP {}",
-            checksum_response.status()
-        ));
-    }
-    let checksum_bytes = capped_body(checksum_response, MAX_SHA_BYTES).await?;
-    let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
-    let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
-    let result = async {
-        let digest = download_archive(client, &archive_url, &temporary).await?;
-        if digest != expected {
+) -> (Result<(), String>, Option<bool>) {
+    let mut proxy_health: Option<bool> = None;
+    let stage = async {
+        let (archive_url, checksum_url, package_prefix) = release_asset_urls(release)?;
+        let version = release.version.to_string();
+        let updates = updates_directory(data_directory);
+        tokio::fs::create_dir_all(&updates)
+            .await
+            .map_err(|error| format!("updates directory: {error}"))?;
+        let sent = client.get(&checksum_url).send().await;
+        proxy_health = match &sent {
+            Ok(response) => Some(response.status().as_u16() != 407),
+            Err(error) => error.is_connect().then_some(false),
+        };
+        let checksum_response =
+            sent.map_err(|error| format!("checksum download unreachable: {error}"))?;
+        if !checksum_response.status().is_success() {
             return Err(format!(
-                "update archive SHA256 mismatch: expected {expected}, got {digest}"
+                "checksum download HTTP {}",
+                checksum_response.status()
             ));
         }
-        let destination = version_directory(data_directory, &version);
-        if destination.exists() {
-            tokio::fs::remove_dir_all(&destination)
+        let checksum_bytes = capped_body(checksum_response, MAX_SHA_BYTES).await?;
+        let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
+        let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
+        let result = async {
+            let (digest, archive_health) = download_archive(client, &archive_url, &temporary).await;
+            proxy_health = archive_health;
+            let digest = digest?;
+            if digest != expected {
+                return Err(format!(
+                    "update archive SHA256 mismatch: expected {expected}, got {digest}"
+                ));
+            }
+            let destination = version_directory(data_directory, &version);
+            if destination.exists() {
+                tokio::fs::remove_dir_all(&destination)
+                    .await
+                    .map_err(|error| format!("staging directory: {error}"))?;
+            }
+            tokio::fs::create_dir_all(&destination)
                 .await
                 .map_err(|error| format!("staging directory: {error}"))?;
+            let archive_path = temporary.clone();
+            let prefix = package_prefix.clone();
+            let target = destination.clone();
+            tokio::task::spawn_blocking(move || extract_archive(&archive_path, &target, &prefix))
+                .await
+                .map_err(|error| format!("update extraction: {error}"))??;
+            let binary = staged_binary_path(data_directory, &version);
+            if !binary.is_file() {
+                return Err("update archive has no gateway binary".into());
+            }
+            if !destination.join("frontend/dist/index.html").is_file() {
+                return Err("update archive has no frontend bundle".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|error| format!("binary permissions: {error}"))?;
+            }
+            write_marker(data_directory, &version)
         }
-        tokio::fs::create_dir_all(&destination)
-            .await
-            .map_err(|error| format!("staging directory: {error}"))?;
-        let archive_path = temporary.clone();
-        let prefix = package_prefix.clone();
-        let target = destination.clone();
-        tokio::task::spawn_blocking(move || extract_archive(&archive_path, &target, &prefix))
-            .await
-            .map_err(|error| format!("update extraction: {error}"))??;
-        let binary = staged_binary_path(data_directory, &version);
-        if !binary.is_file() {
-            return Err("update archive has no gateway binary".into());
-        }
-        if !destination.join("frontend/dist/index.html").is_file() {
-            return Err("update archive has no frontend bundle".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-                .map_err(|error| format!("binary permissions: {error}"))?;
-        }
-        write_marker(data_directory, &version)
+        .await;
+        let _ = tokio::fs::remove_file(&temporary).await;
+        result
     }
     .await;
-    let _ = tokio::fs::remove_file(&temporary).await;
-    result
+    (stage, proxy_health)
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> axum::response::Response {
@@ -583,7 +615,15 @@ pub async fn check_update(State(state): State<AppState>) -> axum::response::Resp
         )
         .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
-    match fetch_release(&client, &update_source(), token.as_deref()).await {
+    let (checked, proxy_health) =
+        fetch_release(&client.client, &update_source(), token.as_deref()).await;
+    if let Some(healthy) = proxy_health {
+        state
+            .proxies
+            .record(&state.store, &client, healthy, 0, "update check failed")
+            .await;
+    }
+    match checked {
         Ok(release) => Json(json!({
             "current_version": CURRENT_VERSION,
             "latest_version": release.version.to_string(),
@@ -618,7 +658,15 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
         )
         .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
-    let release = match fetch_release(&client, &update_source(), token.as_deref()).await {
+    let (checked, check_health) =
+        fetch_release(&client.client, &update_source(), token.as_deref()).await;
+    if let Some(healthy) = check_health {
+        state
+            .proxies
+            .record(&state.store, &client, healthy, 0, "update check failed")
+            .await;
+    }
+    let release = match checked {
         Ok(release) => release,
         Err(message) => return error(StatusCode::BAD_GATEWAY, message),
     };
@@ -631,7 +679,15 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
             "self-update is not available on this platform",
         );
     }
-    if let Err(message) = stage_release(&client, &state.data_directory, &release).await {
+    let (staged, stage_health) =
+        stage_release(&client.client, &state.data_directory, &release).await;
+    if let Some(healthy) = stage_health {
+        state
+            .proxies
+            .record(&state.store, &client, healthy, 0, "update download failed")
+            .await;
+    }
+    if let Err(message) = staged {
         return error(StatusCode::BAD_GATEWAY, message);
     }
     let version = release.version.to_string();

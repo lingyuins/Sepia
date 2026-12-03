@@ -256,18 +256,18 @@ fn parse_vmess(line: &str) -> Option<FeedNode> {
         if !alpn.is_empty() {
             tls_spec["alpn"] = json!(alpn.split(',').map(str::trim).collect::<Vec<_>>());
         }
-        if text("fp").is_empty() {
-            tls_spec["insecure"] = json!(text("allowInsecure") == "1");
-        }
+        tls_spec["insecure"] = json!(text("allowInsecure") == "1");
         outbound["tls"] = tls_spec;
     }
-    apply_transport(
+    if !apply_transport(
         &mut outbound,
         &net,
         &text("path"),
         &text("host"),
         &text("type"),
-    );
+    ) {
+        return None;
+    }
     Some(FeedNode {
         scheme: "vmess".into(),
         host,
@@ -308,8 +308,12 @@ fn parse_vless_trojan(scheme: &str, line: &str) -> Option<FeedNode> {
     } else {
         outbound["password"] = json!(credential);
     }
+    // Share-link convention: an omitted `security` means plain TCP for vless
+    // (plain vless links routinely drop the parameter) and TLS for trojan
+    // (TLS by definition). Defaulting both to TLS breaks every plain vless.
     let security = match param("security").to_ascii_lowercase().as_str() {
-        "" => "tls".to_string(),
+        "" if scheme == "trojan" => "tls".to_string(),
+        "" => "none".to_string(),
         other => other.to_string(),
     };
     if security == "tls" || security == "reality" {
@@ -356,13 +360,15 @@ fn parse_vless_trojan(scheme: &str, line: &str) -> Option<FeedNode> {
         other => other,
     }
     .to_string();
-    apply_transport(
+    if !apply_transport(
         &mut outbound,
         &net,
         &param("path"),
         &param("host"),
         &param("headertype"),
-    );
+    ) {
+        return None;
+    }
     let service_name = param("servicename");
     if net == "grpc" && !service_name.is_empty() {
         outbound["transport"]["service_name"] = json!(service_name);
@@ -378,7 +384,15 @@ fn parse_vless_trojan(scheme: &str, line: &str) -> Option<FeedNode> {
 }
 
 /// Shared transport mapping for vmess JSON and vless/trojan query params.
-fn apply_transport(outbound: &mut Value, net: &str, path: &str, host: &str, header_type: &str) {
+/// Returns false for transports sing-box cannot serve here (kcp/quic/…):
+/// the caller skips the node so it counts as skipped, never imported dead.
+fn apply_transport(
+    outbound: &mut Value,
+    net: &str,
+    path: &str,
+    host: &str,
+    header_type: &str,
+) -> bool {
     match net {
         "ws" | "websocket" => {
             let mut transport = json!({"type": "ws"});
@@ -416,7 +430,7 @@ fn apply_transport(outbound: &mut Value, net: &str, path: &str, host: &str, head
             }
             outbound["transport"] = transport;
         }
-        _ => {
+        "tcp" => {
             // tcp with an http obfuscation header (vmess type=http).
             if header_type == "http" {
                 let mut transport = json!({"type": "http"});
@@ -429,7 +443,9 @@ fn apply_transport(outbound: &mut Value, net: &str, path: &str, host: &str, head
                 outbound["transport"] = transport;
             }
         }
+        _ => return false,
     }
+    true
 }
 
 /// ss:// links: SIP002 (base64 userinfo) and the legacy whole-payload base64
@@ -438,7 +454,15 @@ fn parse_ss(line: &str) -> Option<FeedNode> {
     let payload = line.strip_prefix("ss://")?;
     let payload = payload.split('#').next().unwrap_or(payload);
     let (method, password, host, port) = if let Some((userinfo, rest)) = payload.rsplit_once('@') {
-        // SIP002: base64(method:password)@host:port[/?plugin…]
+        // SIP002: base64(method:password)@host:port[/?plugin…]. A plugin
+        // (obfs/v2ray-plugin) needs a sidecar the gateway does not run, so
+        // the node is skipped instead of imported as plain ss.
+        if rest
+            .split_once('?')
+            .is_some_and(|(_, query)| query.contains("plugin="))
+        {
+            return None;
+        }
         let decoded = decode_base64(&percent_decode(userinfo)).ok()?;
         let (method, password) = decoded.split_once(':')?;
         let authority = rest.split(['/', '?']).next().unwrap_or(rest);
@@ -495,14 +519,14 @@ struct ClashProxy {
     server: Option<String>,
     port: Option<serde_yaml::Value>,
     #[serde(default)]
-    username: Option<String>,
+    username: Option<serde_yaml::Value>,
     #[serde(default)]
-    password: Option<String>,
+    password: Option<serde_yaml::Value>,
     // Tunnel fields (clash.meta naming).
     #[serde(default)]
-    uuid: Option<String>,
+    uuid: Option<serde_yaml::Value>,
     #[serde(default)]
-    cipher: Option<String>,
+    cipher: Option<serde_yaml::Value>,
     #[serde(default, alias = "alterId")]
     alter_id: Option<serde_yaml::Value>,
     #[serde(default)]
@@ -557,11 +581,23 @@ fn yaml_i64(value: &serde_yaml::Value) -> Option<i64> {
     }
 }
 
+/// YAML credentials are routinely unquoted numbers (`password: 123456`);
+/// accept String and Number alike instead of failing the whole document.
+fn yaml_text(value: &serde_yaml::Value) -> String {
+    match value {
+        serde_yaml::Value::String(text) => text.clone(),
+        serde_yaml::Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
 /// Clash YAML: http/socks5 are plain proxies; ss/vmess/vless/trojan become
 /// sing-box tunnel nodes. Unknown types are skipped and counted.
 fn parse_clash(body: &str) -> Result<Feed, String> {
+    // The serde_yaml error embeds the offending literal (a node password),
+    // and parse errors land in the public `last_error` field — never leak it.
     let document: ClashDocument =
-        serde_yaml::from_str(body).map_err(|e| format!("invalid clash subscription: {e}"))?;
+        serde_yaml::from_str(body).map_err(|_| "invalid clash subscription".to_string())?;
     let proxies = document
         .proxies
         .ok_or_else(|| "clash subscription has no proxies list".to_string())?;
@@ -586,13 +622,13 @@ fn parse_clash(body: &str) -> Result<Feed, String> {
                 scheme: kind.clone(),
                 host,
                 port,
-                username: proxy.username.clone().unwrap_or_default(),
-                password: proxy.password.clone().unwrap_or_default(),
+                username: proxy.username.as_ref().map(yaml_text).unwrap_or_default(),
+                password: proxy.password.as_ref().map(yaml_text).unwrap_or_default(),
                 tunnel: None,
             }),
             "ss" => {
-                let method = proxy.cipher.clone().unwrap_or_default();
-                let password = proxy.password.clone().unwrap_or_default();
+                let method = proxy.cipher.as_ref().map(yaml_text).unwrap_or_default();
+                let password = proxy.password.as_ref().map(yaml_text).unwrap_or_default();
                 if method.is_empty() || password.is_empty() {
                     None
                 } else {
@@ -632,30 +668,37 @@ fn clash_tunnel(kind: &str, host: String, port: i64, proxy: &ClashProxy) -> Opti
     let mut outbound = json!({"type": kind, "server": host, "server_port": port});
     match kind {
         "vmess" => {
-            let uuid = proxy.uuid.as_deref()?.trim();
+            let uuid = proxy.uuid.as_ref().map(yaml_text).unwrap_or_default();
             if uuid.is_empty() {
                 return None;
             }
-            outbound["uuid"] = json!(uuid);
-            outbound["security"] = json!(proxy.cipher.clone().unwrap_or_else(|| "auto".into()));
+            outbound["uuid"] = json!(uuid.trim());
+            outbound["security"] = json!(
+                proxy
+                    .cipher
+                    .as_ref()
+                    .map(yaml_text)
+                    .filter(|cipher| !cipher.is_empty())
+                    .unwrap_or_else(|| "auto".into())
+            );
             outbound["alter_id"] = json!(proxy.alter_id.as_ref().and_then(yaml_i64).unwrap_or(0));
         }
         "vless" => {
-            let uuid = proxy.uuid.as_deref()?.trim();
+            let uuid = proxy.uuid.as_ref().map(yaml_text).unwrap_or_default();
             if uuid.is_empty() {
                 return None;
             }
-            outbound["uuid"] = json!(uuid);
+            outbound["uuid"] = json!(uuid.trim());
             if let Some(flow) = proxy.flow.as_deref().filter(|flow| !flow.is_empty()) {
                 outbound["flow"] = json!(flow);
             }
         }
         "trojan" => {
-            let password = proxy.password.as_deref()?.trim();
+            let password = proxy.password.as_ref().map(yaml_text).unwrap_or_default();
             if password.is_empty() {
                 return None;
             }
-            outbound["password"] = json!(password);
+            outbound["password"] = json!(password.trim());
         }
         _ => return None,
     }
@@ -698,7 +741,13 @@ fn clash_tunnel(kind: &str, host: String, port: i64, proxy: &ClashProxy) -> Opti
         }
         outbound["tls"] = tls_spec;
     }
-    match proxy.network.as_deref().unwrap_or("tcp") {
+    match proxy
+        .network
+        .as_deref()
+        .unwrap_or("tcp")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "ws" => {
             let mut transport = json!({"type": "ws"});
             if let Some(opts) = &proxy.ws_opts {
@@ -722,7 +771,11 @@ fn clash_tunnel(kind: &str, host: String, port: i64, proxy: &ClashProxy) -> Opti
             }
             outbound["transport"] = transport;
         }
-        _ => {}
+        // h2/kcp/quic/… cannot be served by this sidecar mapping: skip the
+        // node (counted) instead of importing it as plain TCP that never
+        // handshakes.
+        "tcp" => {}
+        _ => return None,
     }
     Some(FeedNode {
         scheme: kind.into(),
@@ -1037,5 +1090,133 @@ mod tests {
         );
         assert_eq!(mask_url("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
         assert_eq!(mask_url("not a url"), "(invalid url)");
+    }
+
+    fn vmess_link(json: &str) -> String {
+        format!(
+            "vmess://{}\n",
+            base64::engine::general_purpose::STANDARD.encode(json)
+        )
+    }
+
+    #[test]
+    fn vmess_allow_insecure_is_unconditional() {
+        // M6: allowInsecure must reach the spec regardless of other TLS fields.
+        let feed = parse_feed(
+            "raw",
+            &vmess_link(
+                r#"{"add":"v.example.com","port":443,"id":"uuid-1","net":"ws","path":"/ray","tls":"tls","allowInsecure":"1"}"#,
+            ),
+        )
+        .unwrap();
+        let spec = feed.nodes[0].tunnel.as_ref().unwrap();
+        assert_eq!(spec["tls"]["insecure"], json!(true));
+        // Absent allowInsecure stays false (never trust-by-default).
+        let feed = parse_feed(
+            "raw",
+            &vmess_link(
+                r#"{"add":"v.example.com","port":443,"id":"uuid-1","net":"tcp","tls":"tls"}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            feed.nodes[0].tunnel.as_ref().unwrap()["tls"]["insecure"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn omitted_security_defaults_to_plain_vless_and_tls_trojan() {
+        // M7: plain vless links routinely omit `security`; forcing TLS breaks them.
+        let feed = parse_feed(
+            "raw",
+            "vless://uuid-p@plain.example.com:80?type=ws&path=/v\n",
+        )
+        .unwrap();
+        let spec = feed.nodes[0].tunnel.as_ref().unwrap();
+        assert!(
+            spec.get("tls").is_none(),
+            "plain vless must not carry TLS: {spec}"
+        );
+        // Trojan is TLS by definition even without the parameter.
+        let feed = parse_feed("raw", "trojan://pw@t.example.com:443\n").unwrap();
+        let spec = feed.nodes[0].tunnel.as_ref().unwrap();
+        assert_eq!(spec["tls"]["enabled"], json!(true));
+        assert_eq!(spec["tls"]["server_name"], json!("t.example.com"));
+        // Explicit security=none on trojan disables TLS.
+        let feed = parse_feed("raw", "trojan://pw@t.example.com:80?security=none\n").unwrap();
+        assert!(feed.nodes[0].tunnel.as_ref().unwrap().get("tls").is_none());
+    }
+
+    #[test]
+    fn unsupported_transports_and_plugins_are_skipped_not_imported_dead() {
+        // L3: transports sing-box cannot serve here must count as skipped.
+        let feed = parse_feed(
+            "raw",
+            &vmess_link(r#"{"add":"k.example.com","port":443,"id":"uuid-k","net":"kcp"}"#),
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 0);
+        assert_eq!(feed.skipped, 1);
+        let feed = parse_feed(
+            "raw",
+            "vless://uuid-q@q.example.com:443?type=quic&security=tls\n",
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 0);
+        assert_eq!(feed.skipped, 1);
+        // ss with an obfs/v2ray plugin needs a sidecar the gateway does not run.
+        let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("aes-256-gcm:pw");
+        let feed = parse_feed(
+            "raw",
+            &format!("ss://{userinfo}@s.example.com:8388/?plugin=obfs-local%3Bobfs%3Dhttp\n"),
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 0);
+        assert_eq!(feed.skipped, 1);
+        // Clash: unsupported network on an otherwise valid node.
+        let feed = parse_feed(
+            "clash",
+            "proxies:\n  - name: k\n    type: vmess\n    server: k.example.com\n    port: 443\n    uuid: uuid-k\n    network: kcp\n",
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 0);
+        assert_eq!(feed.skipped, 1);
+    }
+
+    #[test]
+    fn clash_numeric_credentials_are_accepted() {
+        // M5: airports emit unquoted numeric passwords/uuids; the whole
+        // document must not fail on one typed field.
+        let feed = parse_feed(
+            "clash",
+            "proxies:\n  - name: h\n    type: http\n    server: h.example.com\n    port: 8080\n    username: 10001\n    password: 123456\n  - name: s\n    type: ss\n    server: s.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: 654321\n  - name: t\n    type: trojan\n    server: t.example.com\n    port: 443\n    password: 999888\n",
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 3);
+        assert_eq!(feed.skipped, 0);
+        assert_eq!(feed.nodes[0].username, "10001");
+        assert_eq!(feed.nodes[0].password, "123456");
+        assert_eq!(
+            feed.nodes[1].tunnel.as_ref().unwrap()["password"],
+            json!("654321")
+        );
+        assert_eq!(
+            feed.nodes[2].tunnel.as_ref().unwrap()["password"],
+            json!("999888")
+        );
+    }
+
+    #[test]
+    fn clash_parse_error_never_leaks_node_credentials() {
+        // M5: serde_yaml errors embed the offending literal (a password) and
+        // land in the public last_error field — only the sanitized label may escape.
+        let error = parse_feed(
+            "clash",
+            "proxies:\n  - name: bad\n    type: http\n    server: h.example.com\n    port: [8080\n    password: SUPER_SECRET_PW\n",
+        )
+        .unwrap_err();
+        assert_eq!(error, "invalid clash subscription");
+        assert!(!error.contains("SUPER_SECRET_PW"));
     }
 }
