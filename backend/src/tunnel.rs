@@ -58,6 +58,10 @@ struct SupervisorState {
     /// `sing_box_path` setting must restart the child, not just relabel status.
     running_binary: String,
     downloading: bool,
+    /// Terminal flag set by `shutdown()`: once true no reconcile may ever
+    /// spawn again (self-update exec/exit does not run destructors, so a
+    /// post-shutdown respawn would orphan sing-box holding the inlet ports).
+    shutting_down: bool,
 }
 
 /// Process-wide sidecar supervisor. Cheap to clone (Arc).
@@ -93,6 +97,12 @@ impl TunnelSupervisor {
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
     ) {
+        // Terminal state: after shutdown() nothing may respawn. Checked at
+        // entry AND again inside the spawn lock (a shutdown racing an
+        // in-flight reconcile must win before the child is installed).
+        if self.inner.lock().unwrap().shutting_down {
+            return;
+        }
         // A previous kill whose exit was not confirmed yet: retry the bounded
         // wait. Until the old process is really gone nothing may respawn —
         // it could still hold the inlet ports the replacement needs.
@@ -225,25 +235,57 @@ impl TunnelSupervisor {
             // runtime's ready set NOW so every failure path below falls back to
             // direct instead of selecting dead ports until the next probe.
             proxies.set_ready(HashSet::new());
+            // The kill may have timed out: the old process can still hold the
+            // inlet ports. Never write/spawn a replacement over it — retry next
+            // tick once the exit is confirmed.
+            if self.inner.lock().unwrap().stopping.is_some() {
+                self.set_status("error", "sing-box is still stopping; will retry");
+                return;
+            }
             let config_path = sing_box_directory(data_directory).join("config.json");
             if let Err(message) = write_config(&config_path, &config).await {
                 self.set_status("error", &message);
                 remove_config(&config_path).await;
                 return;
             }
-            match spawn(&binary, &config_path) {
-                Ok(child) => {
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.child = Some(child);
-                    inner.running_fingerprint = fingerprint;
-                    inner.running_binary = binary.display().to_string();
-                    inner.ready.clear();
+            // Re-check terminal state immediately before spawning: a
+            // shutdown() racing this reconcile (during write_config/resolve)
+            // must prevent the child install, not merely abort the sweep.
+            if self.inner.lock().unwrap().shutting_down {
+                remove_config(&config_path).await;
+                return;
+            }
+            let spawned = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.shutting_down || inner.stopping.is_some() {
+                    // Lost the race: never install a child after shutdown or
+                    // over a still-stopping process. The guard drops at the end
+                    // of this block, before any await below.
+                    None
+                } else {
+                    match spawn(&binary, &config_path) {
+                        Ok(child) => {
+                            inner.child = Some(child);
+                            inner.running_fingerprint = fingerprint;
+                            inner.running_binary = binary.display().to_string();
+                            inner.ready.clear();
+                            Some(Ok(()))
+                        }
+                        Err(message) => Some(Err(message)),
+                    }
                 }
-                Err(message) => {
+            };
+            match spawned {
+                None => {
+                    remove_config(&config_path).await;
+                    return;
+                }
+                Some(Err(message)) => {
                     self.set_status("error", &message);
                     remove_config(&config_path).await;
                     return;
                 }
+                Some(Ok(())) => {}
             }
         }
         // Detect a dead child and respawn on the next tick.
@@ -292,18 +334,28 @@ impl TunnelSupervisor {
     /// the restarted gateway's supervisor needs. Aborts the sweep first so
     /// no in-flight reconcile can respawn the child after this returns.
     pub async fn shutdown(&self) {
+        // Mark terminal FIRST so a concurrent reconcile cannot install a new
+        // child while we are stopping the sweep/old process.
+        self.inner.lock().unwrap().shutting_down = true;
         let sweep = self.inner.lock().unwrap().sweep.take();
         if let Some(sweep) = sweep {
             sweep.abort();
         }
         self.stop_child().await;
-        // A child still stopping keeps kill_on_drop; give it one more bounded
-        // wait so the handoff does not race it for the inlet ports.
+        // A child still stopping keeps kill_on_drop; give it bounded retries
+        // so the handoff does not race it for the inlet ports. If it still
+        // will not exit, report the wedge instead of silently proceeding.
         for _ in 0..3 {
             if self.inner.lock().unwrap().stopping.is_none() {
                 break;
             }
             self.stop_child().await;
+        }
+        if self.inner.lock().unwrap().stopping.is_some() {
+            self.set_status(
+                "error",
+                "sing-box did not exit; inlet ports may still be held",
+            );
         }
     }
 
@@ -1295,6 +1347,175 @@ mod tests {
         );
         let config_path = sing_box_directory(directory.path()).join("config.json");
         assert!(!config_path.exists(), "resolve failure must remove config");
+        supervisor.shutdown().await;
+    }
+
+    /// A shutdown racing an in-flight reconcile must win BEFORE the child is
+    /// installed: the terminal latch is re-checked inside the spawn lock, so
+    /// no sing-box can be spawned after shutdown() (self-update exec/exit runs
+    /// no destructors — a post-shutdown child would orphan the inlet ports).
+    #[tokio::test]
+    async fn shutdown_latch_prevents_a_racing_reconcile_from_spawning() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel-latch.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        // A fake binary that exists (resolve passes) but is not executable; the
+        // latch must stop the spawn regardless of whether spawn would succeed.
+        let fake = directory.path().join("fake-sing-box.exe");
+        std::fs::write(&fake, b"not a real binary").unwrap();
+        store
+            .set_setting("sing_box_path", &json!(fake.display().to_string()))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(
+                json!({"type":"shadowsocks","server":"a.example","server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+            ),
+        };
+        store
+            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .await
+            .unwrap();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        // Terminal shutdown FIRST, then drive a reconcile that would otherwise
+        // spawn: the entry latch returns immediately, no child, no config.
+        supervisor.shutdown().await;
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        assert!(
+            supervisor.inner.lock().unwrap().child.is_none(),
+            "no child may be installed after shutdown"
+        );
+        assert!(
+            supervisor.inner.lock().unwrap().stopping.is_none(),
+            "shutdown must not leave a stopping child behind"
+        );
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        assert!(
+            !config_path.exists(),
+            "no config may be written after shutdown"
+        );
+        // A second reconcile is equally inert (terminal state is irreversible).
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        assert!(supervisor.inner.lock().unwrap().child.is_none());
+    }
+
+    /// The N2 guard: a child parked in `stopping` (a kill whose exit was not
+    /// confirmed) must never be spawned over. stop_child takes `child` before
+    /// `stopping`, so parking a live child in EACH slot reproduces the
+    /// timed-out-kill state deterministically: the entry guard reaps `child`
+    /// and finds `stopping` still occupied, then refuses to write/spawn.
+    #[tokio::test]
+    async fn reconcile_refuses_to_spawn_over_a_still_stopping_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel-stopping.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        let fake = directory.path().join("fake-sing-box.exe");
+        std::fs::write(&fake, b"not a real binary").unwrap();
+        store
+            .set_setting("sing_box_path", &json!(fake.display().to_string()))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(
+                json!({"type":"shadowsocks","server":"a.example","server_port":8388,"method":"aes-256-gcm","password":"pw"}),
+            ),
+        };
+        store
+            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .await
+            .unwrap();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let entry_id = store.proxy_entries(pool.id).await.unwrap()[0].id;
+        proxies.set_ready([entry_id].into_iter().collect());
+        // Two live children: one parked in `stopping` (as if a previous kill
+        // timed out) and one in `child`. The entry guard's stop_child takes
+        // `child` FIRST (child.take().or_else(stopping.take())), kills and reaps
+        // it quickly, and leaves the `stopping` child parked — exactly the
+        // timed-out-kill state. The guard must then refuse to spawn, report the
+        // wedge, clear the ready set and write no config.
+        let spawn_sleeper = || {
+            let mut command = Command::new("cmd");
+            command
+                .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                command.creation_flags(0x0800_0000);
+            }
+            command.spawn()
+        };
+        let Ok(stopping_child) = spawn_sleeper() else {
+            eprintln!("skipping stopping-guard test: cmd unavailable");
+            return;
+        };
+        let Ok(running_child) = spawn_sleeper() else {
+            eprintln!("skipping stopping-guard test: cmd unavailable");
+            return;
+        };
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            inner.stopping = Some(stopping_child);
+            inner.child = Some(running_child);
+        }
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+        {
+            let inner = supervisor.inner.lock().unwrap();
+            assert!(
+                inner.child.is_none(),
+                "no replacement may be spawned while the old child is still stopping"
+            );
+            assert!(
+                inner.stopping.is_some(),
+                "the wedged child must be retained, not dropped"
+            );
+        }
+        assert_eq!(supervisor.status().state, "error");
+        assert!(
+            supervisor.status().error.contains("still stopping"),
+            "status: {:?}",
+            supervisor.status()
+        );
+        assert!(
+            proxies.tunnel_ready().is_empty(),
+            "the dead inlets must fall back to direct immediately"
+        );
+        let config_path = sing_box_directory(directory.path()).join("config.json");
+        assert!(
+            !config_path.exists(),
+            "no config may be written over a still-stopping child"
+        );
         supervisor.shutdown().await;
     }
 }

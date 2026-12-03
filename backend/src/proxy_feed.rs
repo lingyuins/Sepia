@@ -549,6 +549,8 @@ struct ClashProxy {
     ws_opts: Option<ClashWsOpts>,
     #[serde(default, rename = "grpc-opts")]
     grpc_opts: Option<ClashGrpcOpts>,
+    #[serde(default)]
+    plugin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -629,7 +631,15 @@ fn parse_clash(body: &str) -> Result<Feed, String> {
             "ss" => {
                 let method = proxy.cipher.as_ref().map(yaml_text).unwrap_or_default();
                 let password = proxy.password.as_ref().map(yaml_text).unwrap_or_default();
-                if method.is_empty() || password.is_empty() {
+                if method.is_empty()
+                    || password.is_empty()
+                    || proxy
+                        .plugin
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                {
+                    // A plugin (obfs/v2ray-plugin) needs a sidecar the gateway
+                    // does not run; importing it as plain SS would be dead.
                     None
                 } else {
                     Some(FeedNode {
@@ -1105,7 +1115,7 @@ mod tests {
         let feed = parse_feed(
             "raw",
             &vmess_link(
-                r#"{"add":"v.example.com","port":443,"id":"uuid-1","net":"ws","path":"/ray","tls":"tls","allowInsecure":"1"}"#,
+                r#"{"add":"v.example.com","port":443,"id":"uuid-1","net":"ws","path":"/ray","tls":"tls","fp":"chrome","allowInsecure":"1"}"#,
             ),
         )
         .unwrap();
@@ -1178,6 +1188,15 @@ mod tests {
         let feed = parse_feed(
             "clash",
             "proxies:\n  - name: k\n    type: vmess\n    server: k.example.com\n    port: 443\n    uuid: uuid-k\n    network: kcp\n",
+        )
+        .unwrap();
+        assert_eq!(feed.nodes.len(), 0);
+        assert_eq!(feed.skipped, 1);
+        // Clash SS with a plugin (obfs/v2ray-plugin) must skip too — the
+        // gateway runs no plugin sidecar, so importing it as plain SS is dead.
+        let feed = parse_feed(
+            "clash",
+            "proxies:\n  - name: p\n    type: ss\n    server: p.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n    plugin: obfs\n    plugin-opts:\n      mode: http\n",
         )
         .unwrap();
         assert_eq!(feed.nodes.len(), 0);

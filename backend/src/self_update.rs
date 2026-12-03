@@ -546,7 +546,13 @@ pub async fn stage_release(
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
             let (digest, archive_health) = download_archive(client, &archive_url, &temporary).await;
-            proxy_health = archive_health;
+            // Failure dominates; a reached checksum response is never erased
+            // by a later neutral (timeout/decode) archive verdict.
+            proxy_health = match (proxy_health, archive_health) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                _ => None,
+            };
             let digest = digest?;
             if digest != expected {
                 return Err(format!(

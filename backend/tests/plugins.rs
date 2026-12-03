@@ -1401,3 +1401,258 @@ async fn plugin_probe_success_and_407_record_proxy_health() {
         "probe 407 must charge the entry"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Per-send proxy-health attribution for generic plugin host HTTP (http.rpc).
+// The guest may make several sends in one invocation, or none at all; health
+// must follow the ACTUAL sends, never the plugin's return value.
+// ---------------------------------------------------------------------------
+
+/// Seed a known failure streak + cooldown on an entry so a success verdict is
+/// observable as a CLEAR (not merely "still zero").
+async fn seed_failure(store: &Store, pool_id: i64, entry_id: i64) {
+    store
+        .record_proxy_outcome(entry_id, false, 0, "seed", 100, 60)
+        .await
+        .unwrap();
+    store
+        .record_proxy_outcome(entry_id, false, 0, "seed", 100, 60)
+        .await
+        .unwrap();
+    let health = store.proxy_health(pool_id).await.unwrap();
+    assert_eq!(health[&entry_id].consecutive_failures, 2);
+}
+
+#[tokio::test]
+async fn plugin_rpc_health_follows_each_send_not_the_return_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-persend.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://plugin-persend-target.test";
+    // Install + enable the probe fixture (no provider needed for rpc).
+    let installed = install(&client, &base, &cookie, probe_package(target)).await;
+    assert_eq!(
+        installed.status(),
+        200,
+        "{}",
+        installed.text().await.unwrap()
+    );
+    client
+        .post(format!("{base}/api/v1/plugins/probe/enabled"))
+        .header("cookie", &cookie)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    // A forward proxy that answers step 2's send normally. Before step 3 the
+    // test closes it, so step 3's TWO sends to the SAME entry both hit a refused
+    // TCP connect (ECONNREFUSED → reqwest is_connect() == true). Per-send
+    // attribution must record TWO failures; a single post-invoke boolean would
+    // record only one.
+    let proxy_hits = Hits::default();
+    let proxy_close = Arc::new(tokio::sync::Notify::new());
+    let proxy_closed = Arc::new(tokio::sync::Notify::new());
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::from_std(proxy_listener).unwrap();
+    {
+        let hits = proxy_hits.clone();
+        let close = proxy_close.clone();
+        let closed = proxy_closed.clone();
+        tokio::spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    result = proxy_listener.accept() => match result {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                    _ = close.notified() => {
+                        drop(proxy_listener);
+                        closed.notify_one();
+                        break;
+                    }
+                };
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let mut buffer = vec![0u8; 8192];
+                    let mut received = Vec::new();
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                received.extend_from_slice(&buffer[..n]);
+                                if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    hits.0.lock().unwrap().push((
+                        String::from_utf8_lossy(&received)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                        Value::Null,
+                    ));
+                    let body = b"{\"proxied\":true}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ =
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, body).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                });
+            }
+        });
+    }
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("persend", 100, 60).await.unwrap();
+    let live = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy_addr.port() as i64,
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let rpc = |path: &str, body: Value| {
+        let client = client.clone();
+        let base = base.clone();
+        let cookie = cookie.clone();
+        let path = path.to_string();
+        async move {
+            client
+                .post(format!("{base}/api/v1/plugins/probe/rpc/{path}"))
+                .header("cookie", &cookie)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. A plugin invocation that makes NO host HTTP call must not touch health.
+    seed_failure(&store, pool.id, live.id).await;
+    let echoed: Value = rpc("echo", json!({"hello": "world"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echoed["echo"]["hello"], json!("world"));
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&live.id].consecutive_failures, 2,
+        "a no-HTTP plugin must not clear the entry streak"
+    );
+
+    // 2. A reached response followed by a GUEST trap: the send succeeded, so
+    //    the entry is cleared — the plugin's own failure is not proxy health.
+    let failed = rpc("fail", json!({"url": format!("{target}/ok")})).await;
+    assert_eq!(failed.status(), 502, "guest trap must surface as an error");
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&live.id].consecutive_failures, 0,
+        "a reached response clears the streak even when the guest then traps"
+    );
+
+    // 3. Two sends in ONE invocation, BOTH connection faults through the SAME
+    //    entry: a single post-invoke boolean would record ONE failure, but
+    //    per-send attribution must record TWO (seeded streak 2 → 4).
+    seed_failure(&store, pool.id, live.id).await;
+    proxy_close.notify_one();
+    proxy_closed.notified().await;
+    let many: Value = rpc(
+        "fetch-many",
+        json!({"urls": [format!("{target}/a"), format!("{target}/b")]}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(many["results"][0]["ok"], json!(false));
+    assert_eq!(many["results"][1]["ok"], json!(false));
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&live.id].consecutive_failures, 4,
+        "two connection faults in one invocation must charge the entry twice"
+    );
+}
+
+#[tokio::test]
+async fn plugin_provider_models_without_http_never_fabricates_health() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("plugin-nohttp.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://plugin-nohttp-target.test";
+    let (provider_id, _plaintext) =
+        probe_plugin_gateway(&store, &state, &client, &base, &cookie, target, "").await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("nohttp", 100, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 1, "", None, &keys)
+        .await
+        .unwrap();
+    let provider = store.provider(provider_id).await.unwrap();
+    store
+        .update_provider(sepia_gateway::updates::ProviderUpdate {
+            id: provider.id,
+            name: &provider.name,
+            protocol: provider.protocol,
+            endpoint: &provider.endpoint,
+            models: &provider.models,
+            group: &provider.group_id,
+            enabled: provider.enabled,
+            plugin_id: provider.plugin_id.as_deref(),
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &provider.rewrite,
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    seed_failure(&store, pool.id, entry.id).await;
+    // provider.models returns a static catalog with NO host HTTP call: the
+    // verdict must be None (neutral) — the entry keeps its seeded streak.
+    let selection = state
+        .proxies
+        .select_default(&store, &keys, true, 10, false, reqwest::Client::new())
+        .await;
+    assert_eq!(selection.entry_id, Some(entry.id));
+    let (result, health) =
+        sepia_gateway::plugin::provider_models(&state, &provider, "sk-probe", &selection).await;
+    assert_eq!(result.unwrap(), vec!["plugin-chat".to_string()]);
+    assert_eq!(health, None, "no HTTP call must yield a neutral verdict");
+    let health = store.proxy_health(pool.id).await.unwrap();
+    assert_eq!(
+        health[&entry.id].consecutive_failures, 2,
+        "a no-HTTP discovery must not clear the entry streak"
+    );
+}

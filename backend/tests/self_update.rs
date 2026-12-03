@@ -425,3 +425,57 @@ async fn apply_update_stages_the_release_and_reports_the_restart() {
     // real executable, so spawn/exec fails harmlessly and the test process is
     // never replaced. Real end-to-end restart is exercised separately.
 }
+
+/// A reached checksum response must never be erased by a later NEUTRAL archive
+/// verdict (timeout/decode): failure dominates, success is retained over None.
+/// The old code overwrote `proxy_health` unconditionally with `archive_health`,
+/// so an archive timeout after a successful checksum left the entry's failure
+/// streak uncleared even though the proxy had demonstrably forwarded.
+#[tokio::test]
+async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict() {
+    let version = newer_version();
+    let release = MockRelease::new(&version, b"binary", b"<html>", None);
+    let prefix = package_prefix(&version);
+    // Checksum answers normally (reached response → Some(true)); the archive
+    // sends headers then stalls, so the client read-times-out (neutral None).
+    let handler = get(
+        move |State(release): State<MockRelease>, request: axum::extract::Request| {
+            let release = release.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                if path == format!("/download/{prefix}.tar.gz.sha256") {
+                    format!("{}  {prefix}.tar.gz\n", release.checksum).into_response()
+                } else if path == format!("/download/{prefix}.tar.gz") {
+                    let stream = async_stream::stream! {
+                        yield Ok::<Vec<u8>, std::io::Error>(vec![0x1f, 0x8b]);
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/gzip")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(release.clone())).await;
+    let base = format!("http://{address}");
+    let parsed = self_update::parse_release(&release.body(&base)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    // A short total timeout makes the stalled archive body fail fast (neutral).
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let (result, health) = self_update::stage_release(&client, directory.path(), &parsed).await;
+    assert!(result.is_err(), "the stalled archive must fail staging");
+    assert_eq!(
+        health,
+        Some(true),
+        "a reached checksum response must survive a neutral archive timeout"
+    );
+    assert!(read_marker(directory.path()).is_none());
+}

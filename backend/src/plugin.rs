@@ -360,25 +360,16 @@ impl PluginRuntime {
             }
         })
     }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn invoke(
-        &self,
-        store: &Store,
-        keys: &KeyStore,
-        http: &reqwest::Client,
-        record: &PluginRecord,
-        event: &str,
-        payload: Value,
-        admin: Option<AdminContext>,
-    ) -> Result<Value, String> {
-        self.invoke_tracked(store, keys, http, record, event, payload, admin, None)
-            .await
-    }
 
-    /// Like [`invoke`], but `connect_fault` (when provided) records whether the
-    /// plugin's host HTTP capability hit a CONNECTION-level transport error.
-    /// The guest only ever sees an error string; this side channel keeps the
-    /// typed `is_connect()` attribution for the caller's proxy health.
+    /// Invoke one plugin event. `connect_fault` (when provided) records whether
+    /// the plugin's host HTTP capability hit a CONNECTION-level transport error
+    /// (the guest only ever sees an error string; this side channel keeps the
+    /// typed `is_connect()` attribution for `provider.fetch`'s RelayError).
+    /// `proxy_health` (when provided) is appended PER ACTUAL host HTTP send —
+    /// reached response headers = true, connection fault / 407 = false — so
+    /// generic hooks and discovery attribute health at the outbound boundary,
+    /// never from the plugin's return value (a plugin that makes no HTTP call
+    /// contributes nothing; a guest error after reached headers stays true).
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_tracked(
         &self,
@@ -390,6 +381,7 @@ impl PluginRuntime {
         payload: Value,
         admin: Option<AdminContext>,
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     ) -> Result<Value, String> {
         let module = self
             .modules
@@ -418,6 +410,7 @@ impl PluginRuntime {
             runtime: tokio::runtime::Handle::current(),
             admin,
             connect_fault,
+            proxy_health,
         };
         let engine = self.engine.clone();
         let module = module.clone();
@@ -545,6 +538,8 @@ struct HostState {
     /// Set by `host_http` when the real send fails at connection level; shared
     /// with the caller so the typed attribution survives spawn_blocking.
     connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Per-send proxy-health verdicts appended by `host_http` (see invoke_tracked).
+    proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
 }
 impl HostState {
     fn read_guest_string(
@@ -633,6 +628,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let manifest = state.manifest.clone();
     let handle = state.runtime.clone();
     let connect_fault = state.connect_fault.clone();
+    let proxy_health = state.proxy_health.clone();
     let outcome = if capability == "admin.request" {
         let admin = state.admin.clone();
         handle.block_on(host_admin(admin, &manifest, &http, payload))
@@ -646,6 +642,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
             capability,
             payload,
             connect_fault.as_deref(),
+            proxy_health.as_deref(),
         ))
     };
     let response = match outcome {
@@ -676,6 +673,7 @@ async fn dispatch_capability(
     capability: &str,
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
+    proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
 ) -> Result<Value, String> {
     let required = match capability {
         "kv.get" | "kv.set" | "kv.delete" | "kv.keys" => "kv",
@@ -739,7 +737,7 @@ async fn dispatch_capability(
             eprintln!("[plugin {plugin_id}] {message}");
             Ok(json!({}))
         }
-        "http.request" => host_http(http, manifest, payload, connect_fault).await,
+        "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
         _ => Err(format!("unknown capability {capability}")),
     }
 }
@@ -748,6 +746,7 @@ async fn host_http(
     manifest: &Manifest,
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
+    proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
 ) -> Result<Value, String> {
     let url = payload
         .get("url")
@@ -798,13 +797,26 @@ async fn host_http(
         .map_err(|e| {
             // Keep the typed connection-level attribution for the caller's
             // proxy health: the guest only sees the string below.
-            if e.is_connect()
-                && let Some(flag) = connect_fault
-            {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            if e.is_connect() {
+                if let Some(flag) = connect_fault {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(verdicts) = proxy_health {
+                    verdicts.lock().unwrap().push(false);
+                }
             }
+            // A non-connect error (timeout/decode) means the proxy already
+            // forwarded: neutral — no verdict, never charge a healthy entry.
             format!("http request failed: {e}")
         })?;
+    if let Some(verdicts) = proxy_health {
+        // Headers arrived: the entry served this send. A 407 is the proxy's
+        // own refusal and charges it; any other reached response clears.
+        verdicts
+            .lock()
+            .unwrap()
+            .push(response.status().as_u16() != 407);
+    }
     let status = response.status().as_u16();
     let mut headers = serde_json::Map::new();
     for (name, value) in response.headers() {
@@ -942,7 +954,7 @@ pub async fn invoke_with_selection(
     payload: Value,
     admin: Option<AdminContext>,
 ) -> Result<Value, String> {
-    let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let started = std::time::Instant::now();
     let result = runtime
         .invoke_tracked(
@@ -953,22 +965,27 @@ pub async fn invoke_with_selection(
             event,
             payload,
             admin,
-            Some(connect_fault.clone()),
+            None,
+            Some(verdicts.clone()),
         )
         .await;
     if selection.entry_id.is_some() {
-        let fault = connect_fault.load(std::sync::atomic::Ordering::SeqCst);
-        let success = result.is_ok() && !fault;
-        state
-            .proxies
-            .record(
-                &state.store,
-                selection,
-                success,
-                started.elapsed().as_millis() as i64,
-                "plugin host http connection failed",
-            )
-            .await;
+        // Snapshot the per-send verdicts (no lock held across await): record
+        // every actual send in order; no HTTP call contributes nothing. The
+        // plugin's own return value never supplies attribution.
+        let outcomes = verdicts.lock().unwrap().clone();
+        for healthy in outcomes {
+            state
+                .proxies
+                .record(
+                    &state.store,
+                    selection,
+                    healthy,
+                    started.elapsed().as_millis() as i64,
+                    "plugin host http connection failed",
+                )
+                .await;
+        }
     }
     result
 }
@@ -1293,6 +1310,7 @@ pub async fn provider_models(
     // The caller selects the provider's proxy ONCE and records the returned
     // health verdict, so attribution matches the entry that actually served.
     let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let result = async {
         let plugin_id = provider
             .plugin_id
@@ -1325,6 +1343,7 @@ pub async fn provider_models(
                 }),
                 None,
                 Some(connect_fault.clone()),
+                Some(verdicts.clone()),
             )
             .await
             .map_err(|error| format!("plugin {}: {error}", record.id))?;
@@ -1342,8 +1361,21 @@ pub async fn provider_models(
         Ok(models)
     }
     .await;
-    let fault = connect_fault.load(std::sync::atomic::Ordering::SeqCst);
-    let health = selection.entry_id.map(|_| result.is_ok() && !fault);
+    // Aggregate the per-send verdicts: failure dominates, success beats
+    // neutral, and no HTTP call at all yields None (never fabricate health
+    // from the plugin's return value).
+    let health = if selection.entry_id.is_none() {
+        None
+    } else {
+        let verdicts = verdicts.lock().unwrap();
+        if verdicts.iter().any(|healthy| !healthy) {
+            Some(false)
+        } else if verdicts.iter().any(|healthy| *healthy) {
+            Some(true)
+        } else {
+            None
+        }
+    };
     (result, health)
 }
 
@@ -1402,6 +1434,7 @@ pub async fn provider_fetch(
             provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),
             None,
             Some(connect_fault.clone()),
+            None,
         )
         .await
         .map_err(|error| plugin_error(format!("plugin {}: {error}", record.id)))?;
