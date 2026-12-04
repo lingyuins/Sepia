@@ -96,7 +96,6 @@ function App() {
               navigate={navigate}
               onAdd={() => setAddProvider(true)}
               onNotify={notify}
-              onRequest={setSelectedRequest}
             />
           )}
           {page === 'Providers' && <ProvidersView />}

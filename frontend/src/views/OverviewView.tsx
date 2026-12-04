@@ -1,86 +1,66 @@
-import { useEffect, useState } from 'react'
-import {
-  ArrowUpRight,
-  BarChart3,
-  Gauge,
-  GitBranch,
-  Inbox,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-} from 'lucide-react'
-import { useWorkspace, useTranslation, useLocale, type Provider, type RequestRecord } from '../workspace'
+import { useMemo, useState } from 'react'
+import { ArrowUpRight, ChevronDown, KeyRound, Plus, RefreshCw } from 'lucide-react'
+import { useLocale, useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { CopyButton } from '../components/Provider'
-import {
-  InfoTip,
-  MetricCard,
-  ProviderCell,
-  SectionHeading,
-  StatusDot,
-  StatusText,
-} from '../components/UI'
-import { Dropdown } from '../components/Dropdown'
-import { RouteChain } from '../components/RouteChain'
-import { analyticsPeriodLabelKey, analyticsPeriods, chartTimeLabel, type AnalyticsPeriod } from '../analytics'
-import { latestSuccessfulRouteRequest, selectOverviewRoute } from '../route-display'
-import { RequestsTable } from './RequestsView'
-import { LazyTrafficChart } from '../components/LazyChart'
+import { InfoTip, ProviderCell, SectionHeading, StatusDot, StatusText } from '../components/UI'
+import { OverviewHeatmap } from '../components/OverviewHeatmap'
+import { analyticsPeriodLabelKey, analyticsPeriods, type AnalyticsPeriod } from '../analytics'
+import { heatmapBuckets } from '../overview-heatmap'
 import type { Page } from '../components/AppShell'
+
+const PROVIDER_PREVIEW = 8
+
+function rateTone(value: string) {
+  const rate = Number.parseFloat(value)
+  if (Number.isNaN(rate)) return ''
+  return rate >= 95 ? 'positive' : rate >= 80 ? 'warning-text' : 'danger-text'
+}
 
 export function OverviewView({
   providers,
   navigate,
   onAdd,
   onNotify,
-  onRequest,
 }: {
   providers: Provider[]
   navigate: (page: Page) => void
   onAdd: () => void
   onNotify: (message: string) => void
-  onRequest: (row: RequestRecord) => void
 }) {
-  const { requests, routes, settings, analytics, refresh } = useWorkspace()
+  const { analytics, clientKeys, refresh, settings } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
   const endpoint = gatewayUrl(settings)
   const [period, setPeriod] = useState<AnalyticsPeriod>('30 days')
-  const [selectedRouteId, setSelectedRouteId] = useState<number>()
   const [refreshing, setRefreshing] = useState(false)
-
-  const defaultRoute = selectOverviewRoute(routes, requests)
-  const activeRoutes = routes.filter((route) => route.active)
-  const selectedRoute =
-    routes.find((route) => route.id === selectedRouteId && route.active) || defaultRoute
-
-  useEffect(() => {
-    if (selectedRouteId && !routes.some((route) => route.id === selectedRouteId && route.active)) {
-      setSelectedRouteId(undefined)
-    }
-  }, [routes, selectedRouteId])
-
-  const latestRequest = selectedRoute
-    ? latestSuccessfulRouteRequest(selectedRoute, requests)
-    : undefined
-
-  const data = (analytics.series || []).map((point) => ({
-    ...point,
-    time: chartTimeLabel(point.time, period, locale),
-  }))
+  const [showAllProviders, setShowAllProviders] = useState(false)
 
   const enabledProviders = providers.filter((provider) => provider.enabled).length
-  // Route health reads the server-side window aggregate, so routes whose
-  // traffic aged out of the newest request page still show up.
-  const routeHealth = [...(analytics.by_route ?? [])]
-    .filter((row) => row.requests > 0)
-    .sort((a, b) => b.requests - a.requests)
-    .slice(0, 5)
+  const buckets = useMemo(
+    () => heatmapBuckets(period, analytics.series, new Date()),
+    [period, analytics.series],
+  )
+  // Attempts, not client requests: the gateway's by_provider aggregate counts
+  // upstream attempts (failover retries included) — see the column InfoTip.
+  const providerRows = useMemo(
+    () =>
+      [...providers].sort(
+        (a, b) => Number(b.requests ?? 0) - Number(a.requests ?? 0) || a.name.localeCompare(b.name),
+      ),
+    [providers],
+  )
+  const visibleProviders = showAllProviders ? providerRows : providerRows.slice(0, PROVIDER_PREVIEW)
+  const successRate = analytics.requests > 0
+    ? `${((analytics.successful / analytics.requests) * 100).toFixed(2)}%`
+    : '—'
+  const latency = analytics.latency_ms ? `${Math.round(analytics.latency_ms)} ms` : '—'
+  const cost = `$${(analytics.cost_micros / 1_000_000).toFixed(4)}`
 
-  const refreshData = async () => {
+  async function refreshData() {
     setRefreshing(true)
     try {
-      await refresh(period, ['requests', 'analytics'])
+      await refresh(period, ['providers', 'routes', 'requests', 'analytics'])
       onNotify(t('metricsRefreshed'))
     } finally {
       setRefreshing(false)
@@ -95,250 +75,212 @@ export function OverviewView({
         description={t('overviewSubtitle')}
         action={
           <>
-            <button type="button" className="button secondary" onClick={refreshData}>
+            <button className="button" type="button" onClick={refreshData} disabled={refreshing}>
               <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
               {t('refresh')}
             </button>
-            <button type="button" className="button primary" onClick={onAdd}>
+            <button className="button primary" type="button" onClick={onAdd}>
               <Plus size={15} />
               {t('addProvider')}
             </button>
           </>
         }
       />
-
-      <section className="connection-band" aria-label={t('configuredEndpoint')}>
-        <div className="connection-band-status">
+      <div className="connection-band glass-panel">
+        <div className="connection-status">
           <StatusDot />
-          <strong>{t('gatewayOperational')}</strong>
-          <span className="connection-band-meta tabular">
-            {settings.workspace} · {enabledProviders} {t('providersEnabledShort')}
-          </span>
+          <div>
+            <strong>{t('gatewayOperational')}</strong>
+            <span>
+              {settings.workspace} · {enabledProviders}{' '}
+              {t('providersEnabledShort')}
+            </span>
+          </div>
         </div>
         <div className="connection-endpoint">
           <span>{t('configuredEndpoint')}</span>
           <code className="mono">{endpoint}</code>
           <CopyButton value={endpoint} onCopy={() => onNotify(t('endpointCopied'))} />
         </div>
-      </section>
-
-      <div className="metrics-grid">
-        <MetricCard
-          title={t('requestsInPeriod')}
-          value={analytics.requests.toLocaleString(locale)}
-          foot={t('kpiFootRequests')}
-          icon={Inbox}
-        />
-        <MetricCard
-          title={t('successRate')}
-          value={
-            analytics.requests
-              ? `${((analytics.successful / analytics.requests) * 100).toFixed(2)}%`
-              : '—'
-          }
-          foot={`${analytics.successful.toLocaleString(locale)} ${t('successful')}`}
-          icon={ShieldCheck}
-        />
-        <MetricCard
-          title={t('periodLatency')}
-          value={analytics.latency_ms ? `${Math.round(analytics.latency_ms)} ms` : '—'}
-          foot={analytics.latency_ms ? t('kpiFootLatency') : t('noLatencyData')}
-          icon={Gauge}
-        />
-        <MetricCard
-          title={t('periodCost')}
-          value={`$${(analytics.cost_micros / 1_000_000).toFixed(4)}`}
-          foot={t('kpiFootCost')}
-          icon={BarChart3}
-        />
       </div>
 
-      <div className="dashboard-grid">
-        <section className="chart-panel glass-panel">
+      <div className="overview-top">
+        <section className="heat-card glass-panel">
           <div className="panel-heading">
             <div>
-              <h3>{t('requestActivity')}</h3>
-              <p>{t('trafficSubtitle')}</p>
+              <h3>{t('requestHeatmap')}</h3>
+              <p>{t('heatmapSubtitle')}</p>
             </div>
-            <div className="segmented">
+            <div className="segmented" role="group" aria-label={t('analyticsPeriod')}>
               {analyticsPeriods.map((item) => (
                 <button
+                  key={item}
                   type="button"
                   className={period === item ? 'active' : ''}
-                  onClick={() => {
-                    setPeriod(item)
-                    void refresh(item, ['requests', 'analytics'])
-                  }}
-                  key={item}
+                  onClick={() => setPeriod(item)}
                 >
                   {t(analyticsPeriodLabelKey(item))}
                 </button>
               ))}
             </div>
           </div>
-          <div className="chart-legend tabular">
-            <span>
-              <i className="legend-mint" />
-              {t('allRequests')} <strong>{analytics.requests.toLocaleString(locale)}</strong>
-            </span>
-            <span>
-              <i className="legend-grey" />
-              {t('successful')} <strong>{analytics.successful.toLocaleString(locale)}</strong>
-            </span>
+          <div className="heat-kpis tabular">
+            <div className="heat-kpi">
+              <strong>{analytics.requests.toLocaleString(locale)}</strong>
+              <span>
+                {t('requestsShort')}
+                <InfoTip text={t('kpiFootRequests')} />
+              </span>
+            </div>
+            <div className="heat-kpi">
+              <strong>{analytics.successful.toLocaleString(locale)}</strong>
+              <span>{t('successful')}</span>
+            </div>
+            <div className="heat-kpi">
+              <strong>{successRate}</strong>
+              <span>{t('successRate')}</span>
+            </div>
+            <div className="heat-kpi">
+              <strong>{latency}</strong>
+              <span>
+                {t('avgLatencyShort')}
+                <InfoTip text={t('kpiFootLatency')} />
+              </span>
+            </div>
+            <div className="heat-kpi">
+              <strong>{cost}</strong>
+              <span>
+                {t('estimatedCostShort')}
+                <InfoTip text={t('kpiFootCost')} />
+              </span>
+            </div>
           </div>
-          <div className="traffic-chart">
-            <LazyTrafficChart
-              data={data}
-              showSuccessful
-              gradientId="requestGradient"
-              interval={2}
-              margin={{ top: 14, right: 6, left: -20, bottom: 0 }}
-            />
+          <OverviewHeatmap buckets={buckets} hourly={period === '24 hours'} />
+          <div className="heat-foot">
+            <span>{t('heatmapRange', { period: t(analyticsPeriodLabelKey(period)) })}</span>
+            <span className="heat-legend" aria-hidden="true">
+              {t('heatmapLess')}
+              <i className="heat-cell l0" />
+              <i className="heat-cell l1" />
+              <i className="heat-cell l2" />
+              <i className="heat-cell l3" />
+              <i className="heat-cell l4" />
+              {t('heatmapMore')}
+            </span>
           </div>
         </section>
 
-        <div className="dashboard-side">
-          <section className="health-panel glass-panel">
-            <div className="panel-heading">
-              <div>
-                <h3>{t('providerHealth')}</h3>
-                <p>{t('providerHealthSubtitle')}</p>
-              </div>
-              <button
-                type="button"
-                className="icon-button"
-                onClick={() => navigate('Providers')}
-                aria-label={t('viewProviders')}
-              >
-                <ArrowUpRight size={17} />
-              </button>
+        <section className="key-card glass-panel">
+          <div className="panel-heading">
+            <div>
+              <h3>{t('clientKeys')}</h3>
+              <p>{t('overviewKeysSubtitle')}</p>
             </div>
-            <div className="health-list">
-              {providers.slice(0, 5).map((provider) => (
-                <div className="health-row" key={provider.id}>
-                  <ProviderCell name={provider.name} />
-                  <div className="health-latency tabular">
-                    <strong>{provider.latency ? `${provider.latency} ms` : '—'}</strong>
-                    <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
-                      {provider.enabled ? t('operational') : t('paused')}
-                    </StatusText>
-                  </div>
-                </div>
-              ))}
-              {!providers.length && (
-                <div className="empty-state compact-empty">{t('noProvidersYet')}</div>
-              )}
-            </div>
-            <button type="button" className="add-provider-link" onClick={onAdd}>
-              <Plus size={14} />
-              {t('connectAnother')}
-            </button>
-          </section>
-
-          <section className="health-panel glass-panel">
-            <div className="panel-heading">
-              <div>
-                <h3>{t('routeHealth')}</h3>
-                <p>{t('routeHealthSubtitle')}</p>
-              </div>
-              <button
-                type="button"
-                className="icon-button"
-                onClick={() => navigate('Routing')}
-                aria-label={t('manageRoute')}
-              >
-                <ArrowUpRight size={17} />
-              </button>
-            </div>
-            <div className="health-list">
-              {routeHealth.map((row) => (
-                <div className="health-row" key={row.route}>
-                  <span className="mono">{row.route}</span>
-                  <div className="health-latency tabular">
-                    <strong>
-                      {row.requests.toLocaleString(locale)} {t('requestsShort')}
-                    </strong>
-                    <span className="muted">
-                      {`${((row.successful / row.requests) * 100).toFixed(1)}%`}
-                    </span>
-                  </div>
-                </div>
-              ))}
-              {!routeHealth.length && (
-                <div className="empty-state compact-empty">{t('noRouteTraffic')}</div>
-              )}
-            </div>
-          </section>
-        </div>
-      </div>
-
-      <section className="route-chain-panel glass-panel">
-        <div className="panel-heading">
-          <div>
-            <h2>{t('routeChain')}<InfoTip text={t('routePreviewHint')} /></h2>
-          </div>
-          <div className="route-chain-actions">
-            {selectedRoute && (
-              <Dropdown
-                variant="compact"
-                label={t('selectRoutePreview')}
-                value={String(selectedRoute.id)}
-                options={activeRoutes.map((route) => ({
-                  value: String(route.id),
-                  label: route.name || route.slug || `Route ${route.id}`,
-                }))}
-                onChange={(value) => setSelectedRouteId(Number(value))}
-              />
-            )}
             <button
               type="button"
-              className="button text-button"
-              onClick={() => navigate('Routing')}
+              className="icon-button"
+              aria-label={t('manage')}
+              title={t('manage')}
+              onClick={() => navigate('Settings')}
             >
-              {t('manageRoute')}
-              <ArrowUpRight size={14} />
+              <ArrowUpRight size={15} />
             </button>
           </div>
-        </div>
-        {selectedRoute ? (
+          <div className="key-list">
+            {clientKeys.map((key) => (
+              <div className="key-row" key={key.id}>
+                <span className="key-tile" aria-hidden="true">
+                  <KeyRound size={15} />
+                </span>
+                <span className="key-main">
+                  <strong>{key.name}</strong>
+                  <span className="key-meta tabular">
+                    {t('modelsCount', { count: key.models.length })}
+                    {key.rpm ? ` · RPM ${key.rpm}` : ''}
+                    {key.tpm ? ` · TPM ${key.tpm}` : ''}
+                    {key.expires_at
+                      ? ` · ${t('expiresOn', { date: new Date(key.expires_at).toLocaleDateString(locale) })}`
+                      : ` · ${t('neverExpires')}`}
+                  </span>
+                </span>
+                <StatusText tone={key.enabled ? 'positive' : 'neutral'}>
+                  {key.enabled ? t('enabled') : t('disabled')}
+                </StatusText>
+              </div>
+            ))}
+            {!clientKeys.length && (
+              <div className="empty-state compact-empty">{t('noPreviewKeys')}</div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      <h2 className="overview-section-title">{t('providers')}</h2>
+      <section className="provider-table-card glass-panel">
+        {providerRows.length ? (
           <>
-            <RouteChain route={selectedRoute} latestRequest={latestRequest} compact />
-            {!latestRequest && (
-              <p className="route-empty-note">{t('noSuccessfulRouteRequest')}</p>
+            <div className="table-scroll">
+              <table className="overview-table">
+                <thead>
+                  <tr>
+                    <th>{t('channel')}</th>
+                    <th>{t('credentials')}</th>
+                    <th className="num-col">
+                      {t('attempts')}
+                      <InfoTip text={t('attemptsHint')} />
+                    </th>
+                    <th className="num-col">{t('successRate')}</th>
+                    <th className="num-col">{t('avgLatencyShort')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleProviders.map((provider) => (
+                    <tr key={provider.id}>
+                      <td>
+                        <span className="overview-channel">
+                          <ProviderCell name={provider.name} />
+                          <span className="overview-type-badge">{provider.type}</span>
+                        </span>
+                      </td>
+                      <td className="tabular">
+                        {t('credentialCount', { count: provider.keyCount ?? 0 })}
+                      </td>
+                      <td className="num-col tabular strong">
+                        {Number(provider.requests ?? 0).toLocaleString(locale)}
+                      </td>
+                      <td className={`num-col tabular ${rateTone(provider.success)}`}>
+                        {provider.success}
+                      </td>
+                      <td className="num-col tabular">
+                        {provider.latency ? `${provider.latency} ms` : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {providerRows.length > PROVIDER_PREVIEW && (
+              <button
+                type="button"
+                className="provider-table-foot"
+                onClick={() => setShowAllProviders((value) => !value)}
+              >
+                {showAllProviders
+                  ? t('collapseRoutes')
+                  : t('showAllProviders', { count: providerRows.length })}
+                <ChevronDown size={14} className={showAllProviders ? 'flip' : ''} />
+              </button>
             )}
           </>
         ) : (
-          <div className="route-chain-empty">
-            <GitBranch size={22} />
-            <strong>{t('noEnabledRoutes')}</strong>
-            <p>{t('createRoutePrompt')}</p>
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => navigate('Routing')}
-            >
-              {t('createRoute')}
+          <div className="empty-state compact-empty">
+            <strong>{t('noProvidersYet')}</strong>
+            <button className="button" type="button" onClick={onAdd}>
+              <Plus size={15} />
+              {t('addProvider')}
             </button>
           </div>
         )}
-      </section>
-
-      <section className="recent-panel glass-panel">
-        <div className="panel-heading">
-          <div>
-            <h3>{t('recentRequests')}</h3>
-            <p>{t('recentRequestsSubtitle')}</p>
-          </div>
-          <button
-            type="button"
-            className="button text-button"
-            onClick={() => navigate('Requests')}
-          >
-            {t('viewAllRequests')}
-            <ArrowUpRight size={14} />
-          </button>
-        </div>
-        <RequestsTable compact rows={requests.slice(0, 5)} onSelect={onRequest} />
       </section>
     </>
   )

@@ -1,0 +1,77 @@
+import type { AnalyticsPeriod } from './analytics'
+
+export type HeatmapBucket = { time: string; requests: number }
+export type HeatmapCell = HeatmapBucket & { level: 0 | 1 | 2 | 3 | 4; weekday: number }
+/** Seven rows, Monday first; only the bucket's own weekday row holds a cell. */
+export type HeatmapColumn = (HeatmapCell | null)[]
+
+const HOUR = 3_600_000
+const DAY = 86_400_000
+
+// `analytics_for` buckets `series` with strftime('%Y-%m-%dT%H:00:00Z') for the
+// hourly window and strftime('%Y-%m-%dT00:00:00Z') otherwise, and it groups by
+// that string, so a day without traffic is missing from the response. The
+// heatmap needs contiguous columns, so the keys are rebuilt in exactly the
+// gateway's format (always UTC) and missing buckets are filled with 0.
+export function bucketKey(ms: number) {
+  return `${new Date(ms).toISOString().slice(0, 13)}:00:00Z`
+}
+
+export function heatmapSpan(period: AnalyticsPeriod, now: number, earliest?: string) {
+  const step = period === '24 hours' ? HOUR : DAY
+  const end = Math.floor(now / step) * step
+  if (period === 'all') {
+    const first = earliest ? Date.parse(earliest) : Number.NaN
+    return { start: Number.isNaN(first) ? end : Math.floor(first / step) * step, end, step }
+  }
+  const window = period === '24 hours'
+    ? 24 * HOUR
+    : (period === '7 days' ? 7 : period === '30 days' ? 30 : 90) * DAY
+  return { start: Math.floor((now - window) / step) * step, end, step }
+}
+
+export function heatmapBuckets(
+  period: AnalyticsPeriod,
+  series: { time: string; requests: number }[] | undefined,
+  now: Date,
+): HeatmapBucket[] {
+  const points = series ?? []
+  // An all-time window has no lower bound of its own; without a single bucket
+  // there is nothing to place on the grid.
+  if (period === 'all' && !points.length) return []
+  const { start, end, step } = heatmapSpan(period, now.getTime(), points[0]?.time)
+  const counts = new Map(points.map((point) => [point.time, point.requests]))
+  const buckets: HeatmapBucket[] = []
+  for (let ms = start; ms <= end; ms += step) {
+    const time = bucketKey(ms)
+    buckets.push({ time, requests: counts.get(time) ?? 0 })
+  }
+  return buckets
+}
+
+// Request counts are heavy-tailed (one busy day next to a handful of quiet
+// ones), so a linear scale would leave every quiet bucket uncoloured. The
+// square root keeps the quiet days readable while the peak still stands out.
+export function heatmapLevel(requests: number, peak: number): 0 | 1 | 2 | 3 | 4 {
+  if (requests <= 0 || peak <= 0) return 0
+  return Math.min(4, Math.max(1, Math.ceil(4 * Math.sqrt(requests / peak)))) as 1 | 2 | 3 | 4
+}
+
+export function heatmapColumns(buckets: HeatmapBucket[]): HeatmapColumn[] {
+  const peak = buckets.reduce((max, bucket) => Math.max(max, bucket.requests), 0)
+  return buckets.map((bucket) => {
+    const weekday = (new Date(bucket.time).getUTCDay() + 6) % 7
+    const column: HeatmapColumn = [null, null, null, null, null, null, null]
+    column[weekday] = { ...bucket, level: heatmapLevel(bucket.requests, peak), weekday }
+    return column
+  })
+}
+
+export function heatmapBucketLabel(time: string, hourly: boolean, locale: string) {
+  const date = new Date(time)
+  if (Number.isNaN(date.getTime())) return time
+  return new Intl.DateTimeFormat(locale, hourly
+    ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' }
+    : { month: 'numeric', day: 'numeric', timeZone: 'UTC' },
+  ).format(date)
+}
