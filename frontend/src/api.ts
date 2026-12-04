@@ -111,7 +111,7 @@ export function mapRequest(request: ApiRequest): RequestRecord {
     outputTokens: request.output_tokens,
     latency: `${request.latency_ms} ms`,
     latencyMs: request.latency_ms,
-    status: request.status === 'success' ? '200 OK' : request.status === 'failed' ? 'Failed' : request.status,
+    status: request.status,
     key: request.key || '—',
     cost: `$${(request.cost_micros / 1000000).toFixed(6)}`,
     route: request.route || '—',

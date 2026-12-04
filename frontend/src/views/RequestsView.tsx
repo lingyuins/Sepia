@@ -10,10 +10,11 @@ import {
   X,
 } from 'lucide-react'
 import { downloadFile, useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { InfoTip, ProviderCell, SectionHeading, StatusText } from '../components/UI'
+import { InfoTip, ProviderCell, SectionHeading, StatusBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api } from '../api'
-import { formatRequestTime } from '../analytics'
+import { formatRequestDateTime } from '../analytics'
+import { requestStatuses, statusMeta } from '../status'
 import { themeSkin } from '../theme'
 import { RequestLogCards } from '../components/RequestLogCards'
 
@@ -48,15 +49,9 @@ export function RequestsTable({
         </thead>
         <tbody>
           {rows.map((row) => {
-            const tone =
-              row.status === 'Failed'
-                ? 'danger'
-                : row.status === 'Failover'
-                  ? 'warning'
-                  : 'positive'
             return (
               <tr key={row.id} onClick={() => onSelect(row)} className="clickable-row">
-                <td className="muted mono tabular">{formatRequestTime(row.createdAt, locale)}</td>
+                <td className="muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
                 <td>
                   <span className="model-name mono">
                     <Bot size={13} />
@@ -77,9 +72,7 @@ export function RequestsTable({
                 <td className="muted num-col tabular">{formatTokens(row.tokens)}</td>
                 <td className="muted num-col tabular">{row.latency}</td>
                 <td>
-                  <StatusText tone={tone}>
-                    {row.status === 'Failover' ? t('failover') : row.status}
-                  </StatusText>
+                  <StatusBadge status={row.status} />
                 </td>
                 <td>
                   <button
@@ -144,7 +137,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const exportLogs = (format: 'json' | 'csv') => {
     const exported = filtered.map((row) => ({
       ...row,
-      time: formatRequestTime(row.createdAt, locale),
+      time: formatRequestDateTime(row.createdAt, locale),
       tokens: Number(row.tokens.split(',').join('')).toLocaleString(locale),
     }))
     if (format === 'json') {
@@ -291,8 +284,10 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
             value={status}
             options={[
               { value: 'All statuses', label: t('allStatuses') },
-              { value: '200 OK', label: '200 OK' },
-              { value: 'Failed', label: t('statusFailed') },
+              ...requestStatuses.map((value) => ({
+                value,
+                label: t(statusMeta(value).labelKey),
+              })),
             ]}
             onChange={(value) => {
               setStatus(value)

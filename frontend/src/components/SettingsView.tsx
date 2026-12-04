@@ -555,15 +555,21 @@ export default function SettingsView() {
         title={t('settingsTitle')}
         description={t('settingsSubtitle')}
         action={
-          <button
-            className="button primary"
-            type="submit"
-            form="settings-form"
-            disabled={!dirty}
-          >
-            <Save size={15} />
-            {dirty ? t('saveChanges') : t('allSaved')}
-          </button>
+          dirty ? (
+            <button
+              className="button primary"
+              type="submit"
+              form="settings-form"
+            >
+              <Save size={15} />
+              {t('saveChanges')}
+            </button>
+          ) : (
+            <span className="settings-saved">
+              <Check size={15} />
+              {t('allSaved')}
+            </span>
+          )
         }
       />
 

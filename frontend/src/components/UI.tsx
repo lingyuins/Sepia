@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
-import { AlertCircle, X, type LucideIcon } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Clock, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
 import { ProviderMark } from './Provider'
+import { statusMeta, type StatusIcon } from '../status'
 
 export function SectionHeading({
   eyebrow,
@@ -169,6 +170,38 @@ export function Field({
         placeholder={placeholder}
       />
     </label>
+  )
+}
+
+const STATUS_ICONS: Record<StatusIcon, LucideIcon> = {
+  success: CheckCircle2,
+  failed: XCircle,
+  cancelled: Ban,
+  noRoute: RouteOff,
+  denied: Lock,
+  quota: Flag,
+  invalid: AlertTriangle,
+  pending: Clock,
+  routing: Loader2,
+  unknown: HelpCircle,
+}
+
+// One badge for every request status: tone, icon and label come from
+// statusMeta, so a status the console does not know can never render as a
+// success. The description is the hover title.
+export function StatusBadge({ status }: { status: string }) {
+  const t = useTranslation()
+  const meta = statusMeta(status)
+  const Icon = STATUS_ICONS[meta.icon]
+  return (
+    <span className={`status-text tone-${meta.tone}`} title={t(meta.descriptionKey)}>
+      <Icon
+        size={13}
+        className={meta.icon === 'routing' ? 'spin' : undefined}
+        aria-hidden="true"
+      />
+      {meta.icon === 'unknown' ? status : t(meta.labelKey)}
+    </span>
   )
 }
 

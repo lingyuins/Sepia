@@ -602,14 +602,17 @@ export function PlazaView() {
                     )}
 
                     <div className="plaza-card-foot tabular">
-                      <span>{t('plazaChannelCount', { count: channels.length })}</span>
-                      <span>{t('plazaGroupCount', { count: groups.size })}</span>
+                      <span>
+                        {t('plazaChannelCount', { count: channels.length })} ·{' '}
+                        {t('plazaGroupCount', { count: groups.size })}
+                      </span>
                       <ArrowUpRight size={14} />
                     </div>
                   </button>
                 )
               })}
             </div>
+            {modelPage.pages > 1 && (
             <div className="table-pagination plaza-pagination tabular">
               <span>
                 {t('plazaPageRange', {
@@ -640,6 +643,7 @@ export function PlazaView() {
                 </button>
               </div>
             </div>
+            )}
             </>
           )}
         </>

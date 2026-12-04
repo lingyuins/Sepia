@@ -9,8 +9,8 @@ const routes = [
   { id: 3, name: 'Paused', slug: 'paused', active: false, primary: 'd', primaryModel: 'other', fallback: '', fallbackModel: '', candidates: [{ id: '3-d', provider: 'd', model: 'other', enabled: true, weight: 1 }] },
 ]
 const requests = [
-  { id: 'r1', createdAt: '2026-11-13T10:00:00Z', route: 'paused', model: 'other', status: '200 OK' },
-  { id: 'r2', createdAt: '2026-11-13T12:00:00Z', route: 'recent', model: 'same-model', status: '200 OK' },
+  { id: 'r1', createdAt: '2026-11-13T10:00:00Z', route: 'paused', model: 'other', status: 'success' },
+  { id: 'r2', createdAt: '2026-11-13T12:00:00Z', route: 'recent', model: 'same-model', status: 'success' },
   { id: 'r3', createdAt: '2026-11-13T11:00:00Z', route: 'unused', model: 'same-model', status: 'denied' },
 ]
 

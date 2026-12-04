@@ -15,8 +15,10 @@ import {
   Zap,
 } from 'lucide-react'
 import { useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { formatRequestTime } from '../analytics'
+import { formatRequestDateTime } from '../analytics'
+import { statusMeta } from '../status'
 import { cacheHitRate, formatTps } from './RequestDetails'
+import { StatusBadge } from './UI'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 
 // Octopus-style log card: brand avatar + requested model → endpoint → channel
@@ -53,12 +55,6 @@ function formatCount(value: number, locale: string): string {
   return value.toLocaleString(locale)
 }
 
-function formatLogTime(value: string, locale: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return `${date.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' })} ${formatRequestTime(value, locale)}`
-}
-
 export function RequestLogCards({
   rows,
   onSelect,
@@ -82,7 +78,7 @@ export function RequestLogCards({
         const brand = getModelBrand(row.requestedModel)
         const brandColor = resolveBrandColor(brand.color, isDark)
         const endpoint = endpointMeta[row.protocol] || endpointMeta.openai
-        const failed = row.status === 'Failed'
+        const failed = statusMeta(row.status).tone === 'danger'
         // Anthropic usage counts exclude cached tokens; OpenAI/Gemini include them.
         const realInput =
           row.protocol === 'anthropic'
@@ -91,7 +87,7 @@ export function RequestLogCards({
         // Total = real input + cache reads + output under BOTH protocol conventions.
         const totalTokens = realInput + row.cachedTokens + row.outputTokens
         const metrics: { icon: typeof Clock; color: string; text: string; title: string; strong?: string }[] = [
-          { icon: Clock, color: brandColor, text: formatLogTime(row.createdAt, locale), title: t('time') },
+          { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
           { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
           ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
           ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),
@@ -139,6 +135,7 @@ export function RequestLogCards({
                 {row.model !== row.requestedModel && row.model !== 'unknown' && (
                   <span className="log-card-resolved mono" title={row.model}>{row.model}</span>
                 )}
+                {row.status !== 'success' && <StatusBadge status={row.status} />}
                 <ChevronRight size={15} className="log-card-open" aria-hidden="true" />
               </div>
             </div>

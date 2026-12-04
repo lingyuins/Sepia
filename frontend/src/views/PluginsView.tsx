@@ -282,20 +282,22 @@ export function PluginsView() {
         }
       />
 
-      <div className="plugin-toolbar glass-panel">
-        <label className="search-field">
-          <Search size={15} />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t('findPlugin')}
-            aria-label={t('findPlugin')}
-          />
-        </label>
-        <span className="plugin-count tabular">
-          {t('pluginCount').replace('{count}', String(plugins.length))}
-        </span>
-      </div>
+      {plugins.length > 0 && (
+        <div className="plugin-toolbar glass-panel">
+          <label className="search-field">
+            <Search size={15} />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t('findPlugin')}
+              aria-label={t('findPlugin')}
+            />
+          </label>
+          <span className="plugin-count tabular">
+            {t('pluginCount').replace('{count}', String(plugins.length))}
+          </span>
+        </div>
+      )}
 
       {visible.length === 0 ? (
         <div className="plugin-banner glass-panel">

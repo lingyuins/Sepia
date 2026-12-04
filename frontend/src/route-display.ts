@@ -5,7 +5,7 @@ export function routeDisplayCandidates(route: RouteRule): RouteCandidate[] {
 }
 
 export function latestSuccessfulRouteRequest(route: RouteRule, requests: RequestRecord[]) {
-  return requests.find((request) => request.route === route.slug && request.status === '200 OK')
+  return requests.find((request) => request.route === route.slug && request.status === 'success')
 }
 
 export function selectOverviewRoute(routes: RouteRule[], requests: RequestRecord[]) {

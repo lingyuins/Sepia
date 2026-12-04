@@ -262,12 +262,15 @@ code, .mono { font-family: var(--font-mono); }
 .muted { color: var(--text-muted) !important; }
 .positive { color: var(--success) !important; }
 .danger-text, .danger-icon:hover { color: var(--danger) !important; }
+.warning-text { color: var(--warning) !important; }
 .accent-ink { color: var(--accent); }
 .status-text { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .status-text.tone-positive { color: var(--success); }
 .status-text.tone-warning { color: var(--warning); }
 .status-text.tone-danger { color: var(--danger); }
 .status-text.tone-neutral { color: var(--text-muted); }
+.status-text.tone-connection { color: var(--connection); }
+.settings-saved { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12.5px; }
 .meta-token { color: var(--text-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
 .meta-sep { color: var(--text-muted); opacity: 0.6; user-select: none; }
 .user-self-marker { color: var(--accent); font-size: 12px; font-weight: 500; }
@@ -417,21 +420,19 @@ kbd { font-family: var(--font-mono); }
 .route-chain-segment { display: contents; }
 .route-chain-node { position: relative; min-width: 0; flex: 1; padding: 14px 16px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-recessed); }
 .route-chain-node small { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
-.route-chain-node > strong { display: block; margin-top: 8px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .route-chain-node > span:not(.provider-cell) { display: block; margin-top: 5px; color: var(--text-muted); font-size: 12px; }
 .route-chain-node > code { display: block; margin-top: 8px; color: var(--text); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .route-chain-node .provider-cell { margin-top: 8px; }
 .route-chain-connector { position: relative; flex: 0 0 44px; align-self: center; display: flex; align-items: center; justify-content: center; }
 .route-chain-connector svg { color: var(--accent); }
-.route-chain-connector span { position: absolute; top: 22px; left: 50%; transform: translateX(-50%); width: 112px; text-align: center; color: var(--text-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .route-chain-result .route-chain-node { border-color: var(--accent-border); background: var(--accent-soft); }
-.route-chain-result .route-chain-node strong { color: var(--accent); }
+.route-chain-entry > code, .route-chain-result .route-chain-node > code { font-size: 15px; font-weight: 600; }
+.route-chain-result .route-chain-node > code { color: var(--accent); }
 /* Dense chains (many candidates) stack vertically at any viewport width. */
 .route-chain.dense { display: block; }
 .route-chain.dense .route-chain-segment { display: block; }
 .route-chain.dense .route-chain-connector { height: 28px; margin-left: 17px; justify-content: flex-start; }
 .route-chain.dense .route-chain-connector svg { transform: rotate(90deg); }
-.route-chain.dense .route-chain-connector span { display: none; }
 .route-chain.dense .route-chain-node { margin-bottom: 0; }
 .route-chain-more { align-self: center; flex: 0 0 auto; margin: 4px 0; padding: 7px 14px; border: 1px dashed var(--border); border-radius: 999px; background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .route-chain-more:hover { border-color: var(--accent); color: var(--accent); }
@@ -513,6 +514,9 @@ kbd { font-family: var(--font-mono); }
 .route-workspace { display: grid; grid-template-columns: 304px minmax(0, 1fr); gap: 20px; align-items: start; }
 .route-list { overflow: hidden; }
 .route-list-items { max-height: calc(100vh - 300px); overflow-y: auto; overscroll-behavior: contain; }
+.route-list-items.fade-top { mask-image: linear-gradient(to bottom, transparent 0, #000 22px); }
+.route-list-items.fade-bottom { mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent 100%); }
+.route-list-items.fade-top.fade-bottom { mask-image: linear-gradient(to bottom, transparent 0, #000 22px, #000 calc(100% - 26px), transparent 100%); }
 .route-list-heading { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--border); }
 .route-list-heading h2 { font-size: 14.5px; font-weight: 600; }
 .route-list-heading span { color: var(--text-muted); font-size: 12px; }
@@ -539,7 +543,7 @@ kbd { font-family: var(--font-mono); }
 .route-candidates-preview { display: flex; flex-direction: column; gap: 8px; margin: 18px 0; }
 
 /* Analytics */
-.analytics-highlight { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 24px; margin-bottom: 18px; }
+.analytics-highlight { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding: 24px; margin-bottom: 18px; }
 .analytics-highlight h2 { font-size: 36px; font-weight: 500; letter-spacing: -.025em; margin: 10px 0; }
 .analytics-big-number { text-align: right; }
 .analytics-big-number span, .analytics-big-number small { display: block; color: var(--text-muted); font-size: 12px; }
@@ -555,9 +559,9 @@ kbd { font-family: var(--font-mono); }
 .provider-pie-legend span { flex: 1; }
 .provider-pie-legend strong { color: var(--text); font-weight: 500; }
 .model-performance, .group-performance { padding: 20px 22px; margin-top: 18px; }
-.performance-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-.performance-pair .group-performance { margin-top: 18px; }
-.performance-pair .group-performance-layout { grid-template-columns: 1fr; gap: 16px; align-items: start; }
+.performance-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
+.performance-pair .group-performance { margin-top: 18px; display: flex; flex-direction: column; }
+.performance-pair .group-performance-layout { grid-template-columns: 1fr; gap: 16px; align-items: start; flex: 1; }
 .performance-pair .group-performance-row { grid-template-columns: minmax(0, 1fr) auto; }
 .performance-pair .group-performance-health { grid-column: 1 / -1; flex-direction: row; gap: 14px; padding-left: 34px; }
 .model-bars { height: 220px; margin-top: 18px; }
@@ -580,7 +584,7 @@ kbd { font-family: var(--font-mono); }
 .group-performance-usage strong { display: block; color: var(--text); font-size: 15px; font-weight: 600; }
 .group-performance-health { display: flex; flex-direction: column; gap: 6px; color: var(--text-secondary); font-size: 12px; }
 .route-performance-toggle { justify-content: flex-start; width: 100%; margin: 2px 0; padding: 10px 0; font-size: 12.5px; }
-.route-performance-empty { grid-column: 1 / -1; }
+.route-performance-empty { grid-column: 1 / -1; align-self: center; }
 .usage-breakdown { margin-top: 22px; }
 .usage-breakdown > div { margin-bottom: 18px; }
 .usage-breakdown > div > div:first-child { display: flex; align-items: center; justify-content: space-between; }
@@ -1198,7 +1202,6 @@ kbd { font-family: var(--font-mono); }
   .route-workspace { grid-template-columns: 250px minmax(0, 1fr); }
   .route-chain-connector { flex-basis: 30px; }
   .route-chain-node { padding: 12px; }
-  .route-chain-node > strong { font-size: 14px; }
   .settings-layout { grid-template-columns: 165px minmax(0, 1fr); gap: 18px; }
 }
 @media (max-width: 1000px) {
@@ -1208,12 +1211,10 @@ kbd { font-family: var(--font-mono); }
   .route-chain:not(.compact) .route-chain-segment { display: block; }
   .route-chain:not(.compact) .route-chain-connector { height: 28px; margin-left: 17px; justify-content: flex-start; }
   .route-chain:not(.compact) .route-chain-connector svg { transform: rotate(90deg); }
-  .route-chain:not(.compact) .route-chain-connector span { display: none; }
   .route-chain:not(.compact) .route-chain-node { margin-bottom: 0; }
   .route-chain:not(.compact) .route-chain-node:before, .route-chain:not(.compact) .route-chain-node:after { display: none; }
   .route-chain.compact .route-chain-node { padding: 11px; }
   .route-chain.compact .route-chain-connector { flex-basis: 26px; }
-  .route-chain.compact .route-chain-connector span { display: none; }
   .provider-performance-grid { grid-template-columns: repeat(2, 1fr); }
   .group-performance-layout { grid-template-columns: 1fr; }
   .performance-pair { grid-template-columns: 1fr; }

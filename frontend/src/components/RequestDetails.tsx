@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Copy, ShieldCheck } from 'lucide-react'
 import { useTranslation, useWorkspace, useLocale, type RequestRecord } from '../workspace'
-import { formatRequestTime } from '../analytics'
+import { formatRequestDateTime } from '../analytics'
 import { api } from '../api'
-import { ProviderCell, StatusText } from './UI'
+import { ProviderCell, StatusBadge } from './UI'
 
 type Bodies = { request_body: string; response_body: string | null }
 
@@ -112,13 +112,6 @@ function BodyViewer({ request }: { request: RequestRecord }) {
 export function RequestDetails({ request }: { request: RequestRecord }) {
   const t = useTranslation()
   const locale = useLocale()
-  const statusTone =
-    request.status === 'Failed'
-      ? 'danger'
-      : request.status === 'Failover'
-        ? 'warning'
-        : 'positive'
-
   return (
     <>
       <dl className="request-details">
@@ -128,7 +121,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         </div>
         <div>
           <dt>{t('time')}</dt>
-          <dd className="mono tabular">{formatRequestTime(request.createdAt, locale)}</dd>
+          <dd className="mono tabular">{formatRequestDateTime(request.createdAt, locale)}</dd>
         </div>
         <div>
           <dt>{t('model')}</dt>
@@ -213,7 +206,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         <div>
           <dt>{t('status')}</dt>
           <dd>
-            <StatusText tone={statusTone}>{request.status}</StatusText>
+            <StatusBadge status={request.status} />
           </dd>
         </div>
       </dl>

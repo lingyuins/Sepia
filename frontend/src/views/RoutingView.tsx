@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -602,6 +602,26 @@ export function RoutingView() {
   )
 
   const selectedRoute = filtered.find((route) => route.id === selectedId) || filtered[0]
+  const routeListRef = useRef<HTMLDivElement>(null)
+  const [listFade, setListFade] = useState({ top: false, bottom: false })
+  const updateListFade = () => {
+    const el = routeListRef.current
+    if (!el) return
+    setListFade({
+      top: el.scrollTop > 4,
+      bottom: el.scrollTop + el.clientHeight < el.scrollHeight - 4,
+    })
+  }
+  // The list scrolls inside a fixed-height box; the edge fades show that more
+  // rows exist above/below instead of cutting a row in half at the boundary.
+  useEffect(() => {
+    updateListFade()
+  }, [filtered.length])
+  useEffect(() => {
+    routeListRef.current
+      ?.querySelector('.route-list-item.selected')
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [selectedId])
 
   useEffect(() => {
     if (selectedId && !filtered.some((route) => route.id === selectedId)) {
@@ -753,7 +773,11 @@ export function RoutingView() {
               </div>
             </div>
 
-            <div className="route-list-items">
+            <div
+              className={`route-list-items ${listFade.top ? 'fade-top' : ''} ${listFade.bottom ? 'fade-bottom' : ''}`}
+              ref={routeListRef}
+              onScroll={updateListFade}
+            >
               {filtered.map((route) => (
                 <button
                   type="button"

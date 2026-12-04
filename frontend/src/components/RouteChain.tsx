@@ -8,10 +8,10 @@ import {
   type RequestRecord,
   type RouteRule,
 } from '../workspace'
-import { formatRequestTime } from '../analytics'
+import { formatRequestDateTime } from '../analytics'
 import { routeDisplayCandidates } from '../route-display'
 import { api, mapAttempt, type ApiAttempt } from '../api'
-import { ProviderCell, StatusText } from './UI'
+import { ProviderCell, StatusBadge, StatusText } from './UI'
 import { strategyLabelKey } from '../route-strategy'
 
 export function RouteChain({
@@ -98,7 +98,9 @@ export function RouteChain({
           <KeyRound size={13} />
           {t('routeEntry')}
         </small>
-        <strong className="mono">{route.slug || route.name}</strong>
+        <code className="mono" title={route.slug || route.name}>
+          {route.slug || route.name}
+        </code>
         <span>{t('clientRouteId')}</span>
       </div>
 
@@ -109,7 +111,6 @@ export function RouteChain({
           <div className="route-chain-segment" key={candidate.id}>
             <div className="route-chain-connector">
               <ArrowRight size={15} />
-              <span>{index === 0 ? t(strategyLabelKey(route.strategy)) : t('nextCandidate')}</span>
             </div>
             <div
               className={`route-chain-node ${provider?.enabled === false ? 'is-unavailable' : ''}`}
@@ -123,17 +124,23 @@ export function RouteChain({
               <code className="mono" title={candidate.model}>
                 {candidate.model}
               </code>
-              {hop && (
-                <span
-                  className={`route-hop tabular ${
-                    hop.succeeded ? 'positive' : hop.retried ? '' : 'danger-text'
-                  }`}
-                  title={t('hopAttempts', { count: hop.count })}
-                >
-                  {hop.succeeded ? t('hopSuccess') : hop.retried ? t('hopRetry') : t('hopFailed')} ·{' '}
-                  {hop.latencyMs} ms
-                </span>
-              )}
+              <span className="tabular">
+                {index === 0 ? t(strategyLabelKey(route.strategy)) : t('nextCandidate')}
+                {hop && (
+                  <>
+                    {' · '}
+                    <span
+                      className={`route-hop ${
+                        hop.succeeded ? 'positive' : hop.retried ? 'warning-text' : 'danger-text'
+                      }`}
+                      title={t('hopAttempts', { count: hop.count })}
+                    >
+                      {hop.succeeded ? t('hopSuccess') : hop.retried ? t('hopRetry') : t('hopFailed')}{' '}
+                      · {hop.latencyMs} ms
+                    </span>
+                  </>
+                )}
+              </span>
               {provider?.enabled === false && (
                 <span className="route-candidate-unavailable">{t('providerUnavailable')}</span>
               )}
@@ -157,15 +164,17 @@ export function RouteChain({
         <div className="route-chain-segment route-chain-result">
           <div className="route-chain-connector">
             <ArrowRight size={15} />
-            <span>{t('latestSuccess')}</span>
           </div>
           <div className="route-chain-node">
             <small>
               <StatusText tone="positive">{t('actualModel')}</StatusText>
             </small>
-            <strong className="mono">{latestRequest.model}</strong>
+            <code className="mono" title={latestRequest.model}>
+              {latestRequest.model}
+            </code>
             <span className="tabular">
-              {latestRequest.status} · {formatRequestTime(latestRequest.createdAt, locale)}
+              <StatusBadge status={latestRequest.status} /> ·{' '}
+              {formatRequestDateTime(latestRequest.createdAt, locale)}
             </span>
           </div>
         </div>

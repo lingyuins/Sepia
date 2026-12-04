@@ -14,15 +14,19 @@ export function analyticsPeriodLabelKey(period: string): TranslationKey {
   return periodLabelKeys[period as AnalyticsPeriod] ?? '30d'
 }
 
-export function formatRequestTime(value: string, locale: string) {
+// Request records span days (retention allows up to 3650 days), so every
+// request surface renders the date with the time: a bare clock time cannot
+// identify a record.
+export function formatRequestDateTime(value: string, locale: string) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleTimeString(locale, {
+  const time = date.toLocaleTimeString(locale, {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
     hour12: false,
   })
+  return `${date.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' })} ${time}`
 }
 
 export function chartTimeLabel(value: string, period: string, language: string, timeZone?: string) {

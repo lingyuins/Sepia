@@ -69,7 +69,6 @@ export function OverviewView({
     time: chartTimeLabel(point.time, period, locale),
   }))
 
-  const periodLabel = t(analyticsPeriodLabelKey(period))
   const enabledProviders = providers.filter((provider) => provider.enabled).length
 
   const refreshData = async () => {
@@ -120,7 +119,7 @@ export function OverviewView({
         <MetricCard
           title={t('requestsInPeriod')}
           value={analytics.requests.toLocaleString(locale)}
-          foot={periodLabel}
+          foot={t('kpiFootRequests')}
           icon={Inbox}
         />
         <MetricCard
@@ -136,13 +135,13 @@ export function OverviewView({
         <MetricCard
           title={t('periodLatency')}
           value={analytics.latency_ms ? `${Math.round(analytics.latency_ms)} ms` : '—'}
-          foot={analytics.latency_ms ? periodLabel : t('noLatencyData')}
+          foot={analytics.latency_ms ? t('kpiFootLatency') : t('noLatencyData')}
           icon={Gauge}
         />
         <MetricCard
           title={t('periodCost')}
           value={`$${(analytics.cost_micros / 1_000_000).toFixed(4)}`}
-          foot={periodLabel}
+          foot={t('kpiFootCost')}
           icon={BarChart3}
         />
       </div>
