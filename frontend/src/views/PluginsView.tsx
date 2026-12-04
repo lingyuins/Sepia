@@ -267,8 +267,8 @@ export function PluginsView() {
   return (
     <>
       <SectionHeading
-        eyebrow={t('pluginEyebrow')}
-        title={t('pluginsTitle')}
+        eyebrow={t('plugins')}
+        title={t('plugins')}
         description={t('pluginsSubtitle')}
         action={
           <button

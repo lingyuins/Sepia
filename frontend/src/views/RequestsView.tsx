@@ -187,8 +187,8 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   return (
     <>
       <SectionHeading
-        eyebrow={t('observability')}
-        title={t('requestsTitle')}
+        eyebrow={t('requests')}
+        title={t('requests')}
         description={t('requestsSubtitle')}
         action={
           <div className="heading-actions">

@@ -134,8 +134,8 @@ export function AnalyticsView() {
   return (
     <>
       <SectionHeading
-        eyebrow={t('analyticsEyebrow')}
-        title={t('analyticsTitle')}
+        eyebrow={t('analytics')}
+        title={t('analytics')}
         description={t('analyticsSubtitle')}
         action={
           <div className="segmented">

@@ -70,6 +70,12 @@ export function OverviewView({
   }))
 
   const enabledProviders = providers.filter((provider) => provider.enabled).length
+  // Route health reads the server-side window aggregate, so routes whose
+  // traffic aged out of the newest request page still show up.
+  const routeHealth = [...(analytics.by_route ?? [])]
+    .filter((row) => row.requests > 0)
+    .sort((a, b) => b.requests - a.requests)
+    .slice(0, 5)
 
   const refreshData = async () => {
     setRefreshing(true)
@@ -84,6 +90,7 @@ export function OverviewView({
   return (
     <>
       <SectionHeading
+        eyebrow={t('overview')}
         title={t('overview')}
         description={t('overviewSubtitle')}
         action={
@@ -190,42 +197,79 @@ export function OverviewView({
           </div>
         </section>
 
-        <section className="health-panel glass-panel">
-          <div className="panel-heading">
-            <div>
-              <h3>{t('providerHealth')}</h3>
-              <p>{t('providerHealthSubtitle')}</p>
-            </div>
-            <button
-              type="button"
-              className="icon-button"
-              onClick={() => navigate('Providers')}
-              aria-label={t('viewProviders')}
-            >
-              <ArrowUpRight size={17} />
-            </button>
-          </div>
-          <div className="health-list">
-            {providers.slice(0, 5).map((provider) => (
-              <div className="health-row" key={provider.id}>
-                <ProviderCell name={provider.name} />
-                <div className="health-latency tabular">
-                  <strong>{provider.latency ? `${provider.latency} ms` : '—'}</strong>
-                  <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
-                    {provider.enabled ? t('operational') : t('paused')}
-                  </StatusText>
-                </div>
+        <div className="dashboard-side">
+          <section className="health-panel glass-panel">
+            <div className="panel-heading">
+              <div>
+                <h3>{t('providerHealth')}</h3>
+                <p>{t('providerHealthSubtitle')}</p>
               </div>
-            ))}
-            {!providers.length && (
-              <div className="empty-state compact-empty">{t('noProvidersYet')}</div>
-            )}
-          </div>
-          <button type="button" className="add-provider-link" onClick={onAdd}>
-            <Plus size={14} />
-            {t('connectAnother')}
-          </button>
-        </section>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => navigate('Providers')}
+                aria-label={t('viewProviders')}
+              >
+                <ArrowUpRight size={17} />
+              </button>
+            </div>
+            <div className="health-list">
+              {providers.slice(0, 5).map((provider) => (
+                <div className="health-row" key={provider.id}>
+                  <ProviderCell name={provider.name} />
+                  <div className="health-latency tabular">
+                    <strong>{provider.latency ? `${provider.latency} ms` : '—'}</strong>
+                    <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
+                      {provider.enabled ? t('operational') : t('paused')}
+                    </StatusText>
+                  </div>
+                </div>
+              ))}
+              {!providers.length && (
+                <div className="empty-state compact-empty">{t('noProvidersYet')}</div>
+              )}
+            </div>
+            <button type="button" className="add-provider-link" onClick={onAdd}>
+              <Plus size={14} />
+              {t('connectAnother')}
+            </button>
+          </section>
+
+          <section className="health-panel glass-panel">
+            <div className="panel-heading">
+              <div>
+                <h3>{t('routeHealth')}</h3>
+                <p>{t('routeHealthSubtitle')}</p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => navigate('Routing')}
+                aria-label={t('manageRoute')}
+              >
+                <ArrowUpRight size={17} />
+              </button>
+            </div>
+            <div className="health-list">
+              {routeHealth.map((row) => (
+                <div className="health-row" key={row.route}>
+                  <span className="mono">{row.route}</span>
+                  <div className="health-latency tabular">
+                    <strong>
+                      {row.requests.toLocaleString(locale)} {t('requestsShort')}
+                    </strong>
+                    <span className="muted">
+                      {`${((row.successful / row.requests) * 100).toFixed(1)}%`}
+                    </span>
+                  </div>
+                </div>
+              ))}
+              {!routeHealth.length && (
+                <div className="empty-state compact-empty">{t('noRouteTraffic')}</div>
+              )}
+            </div>
+          </section>
+        </div>
       </div>
 
       <section className="route-chain-panel glass-panel">

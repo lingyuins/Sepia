@@ -121,8 +121,8 @@ export function ProvidersView() {
   return (
     <>
       <SectionHeading
-        eyebrow={t('infrastructure')}
-        title={t('providersTitle')}
+        eyebrow={t('providers')}
+        title={t('providers')}
         description={t('providersSubtitle')}
         action={
           <button

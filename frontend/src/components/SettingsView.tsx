@@ -551,8 +551,8 @@ export default function SettingsView() {
   return (
     <div className="settings-view">
       <SectionHeading
-        eyebrow={t('homeEyebrow')}
-        title={t('settingsTitle')}
+        eyebrow={t('settings')}
+        title={t('settings')}
         description={t('settingsSubtitle')}
         action={
           dirty ? (

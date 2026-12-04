@@ -692,7 +692,8 @@ export function RoutingView() {
   return (
     <>
       <SectionHeading
-        title={t('routingTitle')}
+        eyebrow={t('routing')}
+        title={t('routing')}
         description={t('routingSubtitle')}
         action={
           <>

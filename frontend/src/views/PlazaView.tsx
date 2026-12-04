@@ -322,7 +322,11 @@ export function PlazaView() {
 
   return (
     <>
-      <SectionHeading title={t('plaza')} description={t('plazaSubtitle')} />
+      <SectionHeading
+        eyebrow={t('plaza')}
+        title={t('plaza')}
+        description={t('plazaSubtitle')}
+      />
 
       <div className="filter-tabs plaza-tabs">
         {(['models', 'providers'] as const).map((item) => (
