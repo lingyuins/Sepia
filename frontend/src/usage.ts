@@ -2,9 +2,9 @@
 // which the MCP `get_usage` tool already used). The label field name follows
 // `group_by`, and identity columns are present only for the key/provider
 // dimensions because `client_keys.name` has no unique constraint.
-export type UsageDimension = 'key' | 'model' | 'provider' | 'route'
+export type UsageDimension = 'key' | 'model' | 'provider' | 'route' | 'client'
 
-export const usageDimensions: UsageDimension[] = ['key', 'model', 'provider', 'route']
+export const usageDimensions: UsageDimension[] = ['key', 'model', 'provider', 'route', 'client']
 
 export type UsageMeasures = {
   requests: number
@@ -14,6 +14,9 @@ export type UsageMeasures = {
   cached_tokens: number
   reasoning_tokens: number
   cost_micros: number
+  // Averages over successful requests only; null when the window has none.
+  avg_first_byte_ms?: number | null
+  last_active?: string | null
 }
 
 export type UsageGroup = UsageMeasures & {
@@ -21,6 +24,7 @@ export type UsageGroup = UsageMeasures & {
   route?: string
   provider?: string
   model?: string
+  client?: string
   client_key_id?: number | null
   provider_id?: number | null
 }
@@ -32,12 +36,71 @@ export type UsageResponse = {
   groups: UsageGroup[]
 }
 
+// `GET /api/v1/usage/series`: one row per bucket and dimension label. Buckets
+// without traffic are omitted (the console zero-fills them) and rows carry no
+// success or latency measures — do not reuse `UsageMeasures` here.
+export type UsageSeriesRow = {
+  time: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cached_tokens: number
+  reasoning_tokens: number
+  cost_micros: number
+  key?: string
+  route?: string
+  provider?: string
+  model?: string
+  client?: string
+  client_key_id?: number | null
+  provider_id?: number | null
+}
+
+export type UsageSeriesResponse = {
+  period: string
+  group_by: string
+  series: UsageSeriesRow[]
+}
+
+// `GET /api/v1/usage/live?window=<1..3600>`: the last N seconds grouped by
+// client key and model. `tps` is output tokens over the whole window.
+export type LiveUsageGroup = {
+  key_id: number | null
+  model: string
+  requests: number
+  tokens: number
+  tps: number
+  cache_rate: number
+}
+
+export type LiveUsageResponse = {
+  window_seconds: number
+  groups: LiveUsageGroup[]
+}
+
+// `GET /api/v1/keys/usage?period=`: every stored key is present with zeros for an
+// idle window. The three quota counters are window independent (all-time token
+// usage, today's amount, the current UTC minute).
+export type KeyUsageRow = {
+  key_id: number
+  requests: number
+  successful: number
+  tokens: number
+  cost_micros: number
+  token_limit_used: number
+  amount_used_today_micros: number
+  rpm_used: number
+  tpm_used: number
+}
+
+export type KeyUsageResponse = { keys: KeyUsageRow[] }
+
 export function usageLabel(group: UsageGroup, dimension: UsageDimension): string {
   return group[dimension] ?? ''
 }
 
-// `key` and `provider` rows carry a stable id; `model` and `route` rows are
-// identified by their label alone.
+// `key` and `provider` rows carry a stable id; `model`, `route` and `client`
+// rows are identified by their label alone.
 export function usageIdentity(group: UsageGroup, dimension: UsageDimension): number | null {
   if (dimension === 'key') return group.client_key_id ?? null
   if (dimension === 'provider') return group.provider_id ?? null
@@ -93,4 +156,57 @@ export function usageMetricValue(group: UsageGroup, metric: UsageMetric): number
 
 export function rankUsageGroups(groups: UsageGroup[], metric: UsageMetric): UsageGroup[] {
   return [...groups].sort((a, b) => usageMetricValue(b, metric) - usageMetricValue(a, metric))
+}
+
+// Series rows carry no `successful`/latency measures, so the metric value is
+// computed from the fields they do have.
+export function usageSeriesValue(row: UsageSeriesRow, metric: UsageMetric): number {
+  if (metric === 'cost') return row.cost_micros
+  if (metric === 'tokens') return row.input_tokens + row.output_tokens
+  if (metric === 'output') return row.output_tokens
+  return row.requests
+}
+
+export function formatFirstByteMs(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return '—'
+  return `${Math.round(value)} ms`
+}
+
+export function formatLastActive(value: string | null | undefined, locale: string): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString(locale, {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+// `group_by=client` aggregates the RAW stored User-Agent (capped at 256 bytes
+// by the gateway), so the console maps a family name for display and keeps the
+// raw value for the tooltip. An unknown agent falls back to the raw string.
+const clientFamilies: [RegExp, string][] = [
+  [/opencode/i, 'OpenCode'],
+  [/claude[-_ ]?code/i, 'Claude Code'],
+  [/codex/i, 'Codex'],
+  [/python-httpx|httpx/i, 'Python HTTPX'],
+  [/python-requests/i, 'Python Requests'],
+  [/openai[/-]python|openai-python/i, 'OpenAI SDK'],
+  [/anthropic/i, 'Anthropic SDK'],
+  [/node-fetch|undici/i, 'Node'],
+  [/go-http-client/i, 'Go'],
+  [/curl/i, 'curl'],
+  [/mozilla\//i, 'Browser'],
+]
+
+export function clientFamily(userAgent: string | null | undefined): string {
+  const raw = (userAgent ?? '').trim()
+  if (!raw) return ''
+  for (const [pattern, family] of clientFamilies) {
+    if (pattern.test(raw)) return family
+  }
+  return raw
 }

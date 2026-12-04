@@ -6,6 +6,9 @@ import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
 import type { TranslationKey } from '../i18n'
 import {
   cacheReadRate,
+  clientFamily,
+  formatFirstByteMs,
+  formatLastActive,
   formatCostMicros,
   formatCount,
   formatShare,
@@ -28,6 +31,7 @@ const dimensionKeys: Record<UsageDimension, TranslationKey> = {
   model: 'usageModel',
   provider: 'usageProvider',
   route: 'usageRoute',
+  client: 'usageClient',
 }
 
 const metricKeys: Record<UsageMetric, TranslationKey> = {
@@ -148,13 +152,21 @@ export function InsightsView() {
                   <th>{t('cost')}</th>
                   <th>{t('share')}</th>
                   <th>{t('avgCost')}</th>
+                  <th>{t('avgFirstByte')}</th>
+                  <th>{t('lastActive')}</th>
                 </tr>
               </thead>
               <tbody>
                 {groups.map((group: UsageGroup, index: number) => (
                   <tr key={`${usageLabel(group, dimension)}-${index}`}>
                     <td>
-                      <code className="mono">{usageLabel(group, dimension) || '—'}</code>
+                      {dimension === 'client' ? (
+                        <code className="mono" title={usageLabel(group, dimension) || undefined}>
+                          {clientFamily(usageLabel(group, dimension)) || t('usageClientUnknown')}
+                        </code>
+                      ) : (
+                        <code className="mono">{usageLabel(group, dimension) || '—'}</code>
+                      )}
                     </td>
                     <td className="tabular strong">{formatCount(group.requests, locale)}</td>
                     <td className="tabular">{formatShare(successRate(group))}</td>
@@ -173,6 +185,8 @@ export function InsightsView() {
                         ? formatCostMicros(group.cost_micros / group.requests)
                         : '—'}
                     </td>
+                    <td className="tabular">{formatFirstByteMs(group.avg_first_byte_ms)}</td>
+                    <td className="tabular">{formatLastActive(group.last_active, locale)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -195,6 +209,8 @@ export function InsightsView() {
                         ? formatCostMicros(totals.cost_micros / totals.requests)
                         : '—'}
                     </th>
+                    <th className="tabular">{formatFirstByteMs(totals.avg_first_byte_ms)}</th>
+                    <th className="tabular">{formatLastActive(totals.last_active, locale)}</th>
                   </tr>
                 </tfoot>
               )}

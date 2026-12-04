@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { analyticsPeriodLabelKey, chartTimeLabel, modelPerformanceRows, rankRoutePerformance, routeAggregate } from './analytics.ts'
+import {
+  analyticsPeriodLabelKey,
+  chartTimeLabel,
+  modelPerformanceRows,
+  periodDelta,
+  providerSeriesBuckets,
+  rankRoutePerformance,
+  routeAggregate,
+  sparklinePoints,
+} from './analytics.ts'
 
 test('formats hourly analytics buckets as local clock time', () => {
   assert.equal(chartTimeLabel('2026-11-13T01:00:00Z', '24 hours', 'en-US', 'UTC'), '01:00')
@@ -84,4 +93,46 @@ test('route performance is empty when every route is idle', () => {
   assert.deepEqual(ranked.ranked, [])
   assert.deepEqual(ranked.top, [])
   assert.equal(ranked.hasMore, false)
+})
+
+test('period delta reports the change against the previous window', () => {
+  assert.equal(periodDelta(120, 100), '+20.0%')
+  assert.equal(periodDelta(80, 100), '−20.0%')
+  assert.equal(periodDelta(100, 100), '0%')
+  assert.equal(periodDelta(0, 0), '—')
+  // An all-time window has no previous window at all.
+  assert.equal(periodDelta(10, null), '—')
+  assert.equal(periodDelta(10, undefined), '—')
+  // A previous window without traffic has no ratio; never invent +100%.
+  assert.equal(periodDelta(5, 0), '—')
+  assert.equal(periodDelta(Number.NaN, 10), '—')
+})
+
+test('provider series is zero-filled on the heatmap bucket grid', () => {
+  const now = new Date('2026-12-04T12:30:00Z')
+  const rows = [
+    { time: '2026-12-03T00:00:00Z', provider_id: 1, attempts: 4 },
+    { time: '2026-12-04T00:00:00Z', provider_id: 2, attempts: 9 },
+  ]
+  const first = providerSeriesBuckets('7 days', rows, 1, now)
+  assert.equal(first.length, 8)
+  assert.deepEqual(
+    first.filter((point) => point.attempts > 0),
+    [{ time: '2026-12-03T00:00:00Z', attempts: 4 }],
+  )
+  // Another provider's rows never leak into this provider's series.
+  const second = providerSeriesBuckets('7 days', rows, 2, now)
+  assert.deepEqual(
+    second.filter((point) => point.attempts > 0),
+    [{ time: '2026-12-04T00:00:00Z', attempts: 9 }],
+  )
+  // An all-time window without rows has no grid to draw.
+  assert.deepEqual(providerSeriesBuckets('all', [], 1, now), [])
+})
+
+test('sparkline points span the width and flatten an all-zero series', () => {
+  assert.equal(sparklinePoints([], 100, 20), '')
+  assert.equal(sparklinePoints([0, 0, 0], 100, 20), '0.0,10.0 50.0,10.0 100.0,10.0')
+  assert.equal(sparklinePoints([1, 2], 100, 20), '0.0,10.0 100.0,0.0')
+  assert.equal(sparklinePoints([5], 100, 20), '50.0,0.0')
 })

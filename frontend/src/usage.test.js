@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   cacheReadRate,
+  clientFamily,
   formatCostMicros,
+  formatFirstByteMs,
+  formatLastActive,
   formatShare,
   rankUsageGroups,
   reasoningShare,
@@ -12,6 +15,7 @@ import {
   usageIdentity,
   usageLabel,
   usageMetricValue,
+  usageSeriesValue,
 } from './usage.ts'
 
 const group = {
@@ -31,10 +35,12 @@ test('the label field follows the dimension and identity exists only for key and
   assert.equal(usageLabel({ ...group, model: 'gpt-5' }, 'model'), 'gpt-5')
   assert.equal(usageLabel({ ...group, route: 'alpha' }, 'route'), 'alpha')
   assert.equal(usageLabel({ ...group, provider: 'Cache Mock', provider_id: 2 }, 'provider'), 'Cache Mock')
+  assert.equal(usageLabel({ ...group, client: 'opencode/1.2.3' }, 'client'), 'opencode/1.2.3')
   assert.equal(usageIdentity(group, 'key'), 7)
   assert.equal(usageIdentity({ ...group, provider_id: 2 }, 'provider'), 2)
   assert.equal(usageIdentity({ ...group, model: 'gpt-5' }, 'model'), null)
   assert.equal(usageIdentity({ ...group, route: 'alpha' }, 'route'), null)
+  assert.equal(usageIdentity({ ...group, client: 'curl/8' }, 'client'), null)
 })
 
 test('derived rates return null instead of dividing by zero', () => {
@@ -77,4 +83,42 @@ test('ranking sorts by the selected metric without mutating the input', () => {
   assert.deepEqual(rankUsageGroups(groups, 'cost').map((item) => item.key), ['b', 'c', 'a'])
   assert.deepEqual(rankUsageGroups(groups, 'requests').map((item) => item.key), ['a', 'c', 'b'])
   assert.deepEqual(groups.map((item) => item.key), ['a', 'b', 'c'])
+})
+
+test('client rows keep the raw user agent and map a family for display', () => {
+  assert.equal(clientFamily('opencode/1.2.3'), 'OpenCode')
+  assert.equal(clientFamily('claude-code/0.9'), 'Claude Code')
+  assert.equal(clientFamily('python-httpx/0.27'), 'Python HTTPX')
+  assert.equal(clientFamily('curl/8.4.0'), 'curl')
+  assert.equal(clientFamily(''), '')
+  assert.equal(clientFamily(null), '')
+  // An unknown agent falls back to the raw string instead of a fabricated family.
+  assert.equal(clientFamily('acme-agent/2'), 'acme-agent/2')
+})
+
+test('first byte and last active render an em dash instead of a zero', () => {
+  assert.equal(formatFirstByteMs(412.4), '412 ms')
+  assert.equal(formatFirstByteMs(0), '—')
+  assert.equal(formatFirstByteMs(null), '—')
+  assert.equal(formatFirstByteMs(undefined), '—')
+  assert.equal(formatLastActive(null, 'en-US'), '—')
+  assert.equal(formatLastActive('not-a-date', 'en-US'), 'not-a-date')
+  assert.match(formatLastActive('2026-12-04T08:30:00Z', 'en-US'), /12/)
+})
+
+test('series rows expose only the measures they carry', () => {
+  const row = {
+    time: '2026-12-04T00:00:00Z',
+    requests: 5,
+    input_tokens: 100,
+    output_tokens: 20,
+    cached_tokens: 10,
+    reasoning_tokens: 2,
+    cost_micros: 300,
+    model: 'gpt-x',
+  }
+  assert.equal(usageSeriesValue(row, 'requests'), 5)
+  assert.equal(usageSeriesValue(row, 'tokens'), 120)
+  assert.equal(usageSeriesValue(row, 'output'), 20)
+  assert.equal(usageSeriesValue(row, 'cost'), 300)
 })

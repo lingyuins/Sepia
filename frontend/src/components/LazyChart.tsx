@@ -1,9 +1,11 @@
 import { Component, lazy, Suspense } from 'react'
 import { useTranslation } from '../workspace'
 import type TrafficChart from './TrafficChart'
+import type DimensionChart from './DimensionChart'
 import type { CategoryBars, ProviderPie } from './CategoryChart'
 
 const Traffic = lazy(() => import('./TrafficChart'))
+const Dimension = lazy(() => import('./DimensionChart'))
 const Pie = lazy(() => import('./CategoryChart').then((module) => ({ default: module.ProviderPie })))
 const Bars = lazy(() => import('./CategoryChart').then((module) => ({ default: module.CategoryBars })))
 
@@ -31,6 +33,10 @@ class ChartBoundary extends Component<{ children: React.ReactNode }, { failed: b
 
 export function LazyTrafficChart(props: React.ComponentProps<typeof TrafficChart>) {
   return <ChartBoundary><Suspense fallback={<ChartFallback />}><Traffic {...props} /></Suspense></ChartBoundary>
+}
+
+export function LazyDimensionChart(props: React.ComponentProps<typeof DimensionChart>) {
+  return <ChartBoundary><Suspense fallback={<ChartFallback />}><Dimension {...props} /></Suspense></ChartBoundary>
 }
 
 export function LazyProviderPie(props: React.ComponentProps<typeof ProviderPie>) {

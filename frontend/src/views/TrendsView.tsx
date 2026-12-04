@@ -1,11 +1,32 @@
 import { useEffect, useState } from 'react'
 import { ArrowDownRight, Coins, Gauge, Layers3, Route } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
-import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate } from '../analytics'
+import { api } from '../api'
+import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
+import { heatmapBuckets } from '../overview-heatmap'
+import type { TranslationKey } from '../i18n'
+import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
 import { ProviderCell, SectionHeading } from '../components/UI'
 import { strategyLabelKey } from '../route-strategy'
-import { LazyCategoryBars, LazyProviderPie, LazyTrafficChart } from '../components/LazyChart'
+import { LazyCategoryBars, LazyDimensionChart, LazyProviderPie, LazyTrafficChart } from '../components/LazyChart'
+import type { DimensionPoint, DimensionSeries } from '../components/DimensionChart'
+
+type TrendMetric = 'requests' | 'tokens' | 'cost'
+
+const dimensionLabelKeys: Record<UsageDimension, TranslationKey> = {
+  key: 'usageKey',
+  model: 'usageModel',
+  provider: 'usageProvider',
+  route: 'usageRoute',
+  client: 'usageClient',
+}
+
+const trendMetricLabelKeys: Record<TrendMetric, TranslationKey> = {
+  requests: 'requestCount',
+  tokens: 'tokens',
+  cost: 'cost',
+}
 
 const requestCount = (value: string) => {
   const normalized = value.toLowerCase().replace(/,/g, '')
@@ -22,6 +43,11 @@ export function TrendsView() {
   const [period, setPeriod] = useState('30 days')
   const [metric, setMetric] = useState('Requests')
   const [showAllRoutes, setShowAllRoutes] = useState(false)
+  const [dimension, setDimension] = useState<UsageDimension>('provider')
+  const [trendMetric, setTrendMetric] = useState<TrendMetric>('requests')
+  const [seriesState, setSeriesState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [seriesRows, setSeriesRows] = useState<UsageSeriesResponse['series']>([])
+  const [seriesAttempt, setSeriesAttempt] = useState(0)
   const periodLabel = t(analyticsPeriodLabelKey(period))
 
   // Aggregate cards read only the analytics domain; never refetch the shared
@@ -32,6 +58,30 @@ export function TrendsView() {
       notify(cause instanceof Error ? cause.message : String(cause)),
     )
   }, [])
+
+  // The per-dimension trend reads its own series endpoint because the analytics
+  // window has no per-label buckets. `analytics.requests` is a dependency so a
+  // shared refresh (period switch or SSE tick) reloads the stack too.
+  useEffect(() => {
+    let cancelled = false
+    setSeriesState('loading')
+    api<UsageSeriesResponse>(
+      `/api/v1/usage/series?period=${encodeURIComponent(period)}&group_by=${dimension}`,
+    )
+      .then((response) => {
+        if (cancelled) return
+        setSeriesRows(response.series ?? [])
+        setSeriesState('ready')
+      })
+      .catch(() => {
+        if (cancelled) return
+        setSeriesRows([])
+        setSeriesState('error')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [period, dimension, seriesAttempt, analytics.requests])
 
   const data = (analytics.series || []).map((point) => ({
     ...point,
@@ -130,6 +180,54 @@ export function TrendsView() {
   const visibleRouteData = showAllRoutes ? routeData : routePerformance.top
 
   const modelData = modelPerformanceRows(analytics.by_model)
+
+  // Stacked per-dimension trend: the series endpoint emits one row per bucket
+  // and label, so the grid is rebuilt contiguous here and absent labels count
+  // as 0. Only the six heaviest labels stay separate; the tail shares `other`.
+  const trendBuckets = heatmapBuckets(
+    period as AnalyticsPeriod,
+    seriesRows.map((row) => ({ time: row.time, requests: row.requests })),
+    new Date(),
+  )
+  const trendTotals = new Map<string, number>()
+  for (const row of seriesRows) {
+    const label = row[dimension] ?? ''
+    trendTotals.set(label, (trendTotals.get(label) ?? 0) + usageSeriesValue(row, trendMetric))
+  }
+  const trendTop = [...trendTotals.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+  const trendKeys = new Map(trendTop.map(([label], index) => [label, `s${index}`]))
+  const hasOther = trendTotals.size > trendTop.length
+  const trendSeries: DimensionSeries[] = trendTop.map(([label], index) => ({
+    key: `s${index}`,
+    name: label || (dimension === 'client' ? t('usageClientUnknown') : '—'),
+    color: colors[index % colors.length],
+  }))
+  if (hasOther) {
+    trendSeries.push({
+      key: 'other',
+      name: t('seriesOther'),
+      color: colors[trendTop.length % colors.length],
+    })
+  }
+  const trendRowsByTime = new Map<string, UsageSeriesResponse['series']>()
+  for (const row of seriesRows) {
+    const list = trendRowsByTime.get(row.time)
+    if (list) list.push(row)
+    else trendRowsByTime.set(row.time, [row])
+  }
+  const trendPoints: DimensionPoint[] = trendBuckets.map((bucket) => {
+    const point: DimensionPoint = { time: chartTimeLabel(bucket.time, period, locale) }
+    for (const item of trendSeries) point[item.key] = 0
+    for (const row of trendRowsByTime.get(bucket.time) ?? []) {
+      const key = trendKeys.get(row[dimension] ?? '') ?? (hasOther ? 'other' : null)
+      if (!key) continue
+      point[key] = (point[key] as number) + usageSeriesValue(row, trendMetric)
+    }
+    return point
+  })
+  const trendInterval = Math.max(0, Math.ceil(trendBuckets.length / 8) - 1)
 
   return (
     <>
@@ -248,6 +346,69 @@ export function TrendsView() {
           </div>
         </section>
       </div>
+
+      <section className="chart-panel glass-panel">
+        <div className="panel-heading">
+          <div>
+            <h3>{t('trendByDimension')}</h3>
+            <p>{t('trendByDimensionSubtitle')}</p>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <label className="field-select">
+              <span>{t('dimension')}</span>
+              <select
+                value={dimension}
+                onChange={(event) => setDimension(event.target.value as UsageDimension)}
+              >
+                {(Object.keys(dimensionLabelKeys) as UsageDimension[]).map((item) => (
+                  <option key={item} value={item}>
+                    {t(dimensionLabelKeys[item])}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field-select">
+              <span>{t('sortBy')}</span>
+              <select
+                value={trendMetric}
+                onChange={(event) => setTrendMetric(event.target.value as TrendMetric)}
+              >
+                {(Object.keys(trendMetricLabelKeys) as TrendMetric[]).map((item) => (
+                  <option key={item} value={item}>
+                    {t(trendMetricLabelKeys[item])}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+        {seriesState === 'error' ? (
+          <div className="empty-state">
+            <p>{t('usageLoadFailed')}</p>
+            <button
+              type="button"
+              className="button"
+              onClick={() => setSeriesAttempt(seriesAttempt + 1)}
+            >
+              {t('retry')}
+            </button>
+          </div>
+        ) : seriesState === 'loading' ? (
+          <div className="empty-state">{t('loading')}</div>
+        ) : !seriesRows.length ? (
+          <div className="empty-state">{t('usageEmpty')}</div>
+        ) : (
+          <div className="traffic-chart tall">
+            <LazyDimensionChart
+              data={trendPoints}
+              series={trendSeries}
+              interval={trendInterval}
+              margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
+              allowDecimals={trendMetric === 'cost'}
+            />
+          </div>
+        )}
+      </section>
 
       <div className="performance-pair">
         <section className="group-performance glass-panel">

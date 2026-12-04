@@ -170,7 +170,10 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <dt>{t('totalTokens')}</dt>
           <dd className="tabular">
             {(request.protocol === 'anthropic'
-              ? request.inputTokens + request.cachedTokens + request.outputTokens
+              ? request.inputTokens +
+                request.cachedTokens +
+                request.cacheWriteTokens +
+                request.outputTokens
               : request.inputTokens + request.outputTokens
             ).toLocaleString(locale)}
           </dd>
@@ -181,6 +184,12 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
             {request.cachedTokens.toLocaleString(locale)} · {cacheHitRate(request)}
           </dd>
         </div>
+        {request.cacheWriteTokens > 0 && (
+          <div>
+            <dt>{t('cacheWriteTokens')}</dt>
+            <dd className="tabular">{request.cacheWriteTokens.toLocaleString(locale)}</dd>
+          </div>
+        )}
         <div>
           <dt>{t('reasoningTokens')}</dt>
           <dd className="tabular">{request.reasoningTokens.toLocaleString(locale)}</dd>

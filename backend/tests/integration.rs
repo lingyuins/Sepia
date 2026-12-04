@@ -145,7 +145,6 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
     assert_eq!(analytics["by_provider"][0]["attempts"], 1);
     assert_eq!(analytics["by_provider"][0]["successful_requests"], 1);
     assert_eq!(analytics["by_provider"][0]["successful_attempts"], 1);
-    assert_eq!(analytics["by_provider"][0]["successful"], 1);
     store
         .set_setting("max_attempts", &serde_json::json!(1))
         .await
@@ -579,7 +578,6 @@ async fn analytics_exclude_cancelled_and_failed_requests_from_the_model_chart() 
     assert_eq!(providers[0]["requests"], 2);
     assert_eq!(providers[0]["successful_requests"], 1);
     assert_eq!(providers[0]["successful_attempts"], 1);
-    assert_eq!(providers[0]["successful"], 1);
 }
 
 #[tokio::test]
@@ -677,8 +675,6 @@ async fn by_provider_reports_attempts_and_requests_separately() {
     assert_eq!(row["successful_requests"], 1);
     // Both attempts of the recovered request belong to a successful request.
     assert_eq!(row["successful_attempts"], 2);
-    // Legacy key keeps its old attempt-level meaning for one version.
-    assert_eq!(row["successful"], 2);
     // Trend rows share the series bucket keys and count attempts.
     let series = analytics["by_provider_series"].as_array().unwrap();
     assert!(!series.is_empty());

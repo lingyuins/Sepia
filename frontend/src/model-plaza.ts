@@ -12,6 +12,7 @@ export type PlazaChannel = {
   inputPriceMicros: number | null
   outputPriceMicros: number | null
   cacheReadPriceMicros: number | null
+  cacheWritePriceMicros: number | null
   routes: { slug: string; name: string; strategy: string }[]
 }
 
@@ -69,6 +70,7 @@ export type ApiCatalogModel = {
     input_price_micros: number | null
     output_price_micros: number | null
     cache_read_price_micros: number | null
+    cache_write_price_micros: number | null
     routes: { slug: string; name: string; strategy: string }[]
   }[]
 }
@@ -107,6 +109,7 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
       inputPriceMicros: channel.input_price_micros,
       outputPriceMicros: channel.output_price_micros,
       cacheReadPriceMicros: channel.cache_read_price_micros,
+      cacheWritePriceMicros: channel.cache_write_price_micros,
       routes: channel.routes.map((route) => ({ slug: route.slug, name: route.name, strategy: normalizeRouteStrategy(route.strategy) })),
     })),
   }))

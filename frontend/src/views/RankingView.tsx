@@ -5,6 +5,7 @@ import { api } from '../api'
 import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
 import type { TranslationKey } from '../i18n'
 import {
+  clientFamily,
   formatCostMicros,
   formatCount,
   formatShare,
@@ -27,6 +28,7 @@ const dimensionKeys: Record<UsageDimension, TranslationKey> = {
   model: 'usageModel',
   provider: 'usageProvider',
   route: 'usageRoute',
+  client: 'usageClient',
 }
 
 const metricKeys: Record<UsageMetric, TranslationKey> = {
@@ -146,7 +148,16 @@ export function RankingView() {
                   <span className="ranking-rank tabular">{index + 1}</span>
                   <div className="ranking-main">
                     <div className="ranking-head">
-                      <code className="mono">{usageLabel(group, dimension) || '—'}</code>
+                      {dimension === 'client' ? (
+                        <code
+                          className="mono"
+                          title={usageLabel(group, dimension) || undefined}
+                        >
+                          {clientFamily(usageLabel(group, dimension)) || t('usageClientUnknown')}
+                        </code>
+                      ) : (
+                        <code className="mono">{usageLabel(group, dimension) || '—'}</code>
+                      )}
                       <span className="tabular">{metricText(group, metric, locale)}</span>
                     </div>
                     <div className="ranking-bar">

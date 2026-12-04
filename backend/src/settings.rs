@@ -194,8 +194,8 @@ impl Store {
         // Provider health keeps failed attempts (they are the failure signal behind
         // the success-rate column) but skips cancelled requests entirely.
         // `attempts` counts attempt rows; `requests`/`successful_requests` count
-        // distinct client requests. The legacy `successful` key keeps its old
-        // meaning (attempts whose request finally succeeded) for one version.
+        // distinct client requests. The attempt-level `successful` compat key was
+        // dropped once the console read the split columns.
         let by_provider_sql = format!(
             "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, COALESCE(SUM(r.status = 'success'), 0) successful_attempts, COALESCE(AVG(a.latency_ms), 0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id WHERE a.provider_id IS NOT NULL AND r.status != 'cancelled'{} GROUP BY a.provider_id",
             time_filter("r.created_at", "AND")
@@ -263,7 +263,7 @@ impl Store {
         };
         let series = series.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         let by_model = by_model.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
-        let by_provider = by_provider.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"successful":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let by_provider = by_provider.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         let by_provider_series = by_provider_series.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts")})).collect::<Vec<_>>();
         let by_route = by_route.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         let mut response = totals;

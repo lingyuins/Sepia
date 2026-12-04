@@ -4,7 +4,13 @@ import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api, keyEditDraft, keyInput, policyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
-import { formatCount, formatCostMicros, type UsageResponse } from '../usage'
+import {
+  formatCount,
+  formatCostMicros,
+  type KeyUsageResponse,
+  type KeyUsageRow,
+  type UsageResponse,
+} from '../usage'
 import { DialogActions, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
 import KeyPolicyDialog, { type PreviewKey } from '../components/KeyPolicyDialog'
 
@@ -26,6 +32,8 @@ export function KeysView() {
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
   const [usage, setUsage] = useState<Record<number, KeyUsage>>({})
   const [usageFailed, setUsageFailed] = useState(false)
+  const [quota, setQuota] = useState<Record<number, KeyUsageRow>>({})
+  const [quotaFailed, setQuotaFailed] = useState(false)
 
   const loadUsage = useCallback(async () => {
     try {
@@ -47,9 +55,31 @@ export function KeysView() {
     }
   }, [])
 
+  // The quota counters are window independent (all-time tokens, today's amount,
+  // the current UTC minute), so this load is separate from the 24h traffic one;
+  // a failure only blanks the quota columns.
+  const loadQuota = useCallback(async () => {
+    try {
+      const response = await api<KeyUsageResponse>('/api/v1/keys/usage?period=30%20days')
+      const next: Record<number, KeyUsageRow> = {}
+      for (const row of response.keys) next[row.key_id] = row
+      setQuota(next)
+      setQuotaFailed(false)
+    } catch {
+      // Counters are supplementary too: drop them so the columns fall back to
+      // the configured limits / em dashes instead of showing stale numbers.
+      setQuota({})
+      setQuotaFailed(true)
+    }
+  }, [])
+
   useEffect(() => {
     void loadUsage()
   }, [loadUsage, clientKeys.length])
+
+  useEffect(() => {
+    void loadQuota()
+  }, [loadQuota, clientKeys.length])
 
   const createKey = async (policy: KeyPolicy) => {
     const created = await run(() =>
@@ -171,6 +201,8 @@ export function KeysView() {
                 <th>{t('status')}</th>
                 <th>{t('keyModelsHeader')}</th>
                 <th>{t('rateLimits')}</th>
+                <th>{t('keyQuotaTokens')}</th>
+                <th>{t('keyQuotaAmount')}</th>
                 <th>{t('requests24h')}</th>
                 <th>{t('tokens24h')}</th>
                 <th>{t('cost24h')}</th>
@@ -182,6 +214,7 @@ export function KeysView() {
               {clientKeys.map((key) => {
                 const value = createdKey?.id === key.id ? createdKey.value : ''
                 const traffic = usage[key.id]
+                const limits = quota[key.id]
                 return (
                   <tr key={key.id} className={key.enabled ? '' : 'is-disabled'}>
                     <td>
@@ -192,7 +225,7 @@ export function KeysView() {
                         <div>
                           <strong>{key.name}</strong>
                           <code className="mono">
-                            {value && revealed === key.id ? value : 'sk-sepia-••••••••'}
+                            {value && revealed === key.id ? value : key.token_hint ?? 'sk-sepia-••••••••'}
                           </code>
                         </div>
                         {value && (
@@ -229,7 +262,23 @@ export function KeysView() {
                     </td>
                     <td className="tabular">{key.models.length}</td>
                     <td className="tabular">
-                      {key.rpm} RPM · {key.tpm} TPM
+                      {limits
+                        ? `${formatCount(limits.rpm_used, locale)}/${key.rpm} RPM · ${formatCount(limits.tpm_used, locale)}/${key.tpm} TPM`
+                        : `${key.rpm} RPM · ${key.tpm} TPM`}
+                    </td>
+                    <td className="tabular">
+                      {limits
+                        ? key.token_limit > 0
+                          ? `${formatCount(limits.token_limit_used, locale)} / ${formatCount(key.token_limit, locale)}`
+                          : formatCount(limits.token_limit_used, locale)
+                        : '—'}
+                    </td>
+                    <td className="tabular">
+                      {limits
+                        ? key.max_amount_micros > 0
+                          ? `${formatCostMicros(limits.amount_used_today_micros)} / ${formatCostMicros(key.max_amount_micros)}`
+                          : formatCostMicros(limits.amount_used_today_micros)
+                        : '—'}
                     </td>
                     <td className="tabular strong">
                       {traffic ? formatCount(traffic.requests, locale) : '—'}
@@ -274,7 +323,7 @@ export function KeysView() {
         </div>
 
         {clientKeys.length === 0 && <div className="empty-state">{t('noPreviewKeys')}</div>}
-        {usageFailed && <p className="setting-note">{t('usageUnavailable')}</p>}
+        {(usageFailed || quotaFailed) && <p className="setting-note">{t('usageUnavailable')}</p>}
         <div className="settings-inline-note">
           <ShieldCheck size={14} />
           {t('keyOneTime')}

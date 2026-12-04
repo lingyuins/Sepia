@@ -80,11 +80,15 @@ function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provid
   const stats = analytics.by_provider || []
   return providers.map((provider) => {
     const stat = stats.find((item) => item.provider_id === provider.id)
+    // `requests` counts distinct client requests, `attempts` counts upstream
+    // attempts (failover retries included); success is request level.
+    const requests = stat?.requests || 0
     return {
       ...provider,
       latency: Math.round(stat?.latency_ms || 0),
-      requests: String(stat?.requests || 0),
-      success: stat?.requests ? `${(stat.successful / stat.requests * 100).toFixed(2)}%` : '—',
+      requests: String(requests),
+      attempts: String(stat?.attempts || 0),
+      success: requests ? `${((stat?.successful_requests || 0) / requests * 100).toFixed(2)}%` : '—',
     }
   })
 }

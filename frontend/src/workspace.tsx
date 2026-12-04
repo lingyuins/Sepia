@@ -28,6 +28,7 @@ export type Provider = {
   latency: number
   success: string
   requests: string
+  attempts: string
   color: string
   enabled: boolean
   endpoint: string
@@ -117,6 +118,7 @@ export type RequestRecord = {
   clientIp: string | null
   firstByteMs: number | null
   cachedTokens: number
+  cacheWriteTokens: number
   reasoningTokens: number
   protocol: string
   hasBody: boolean

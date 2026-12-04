@@ -13,7 +13,7 @@ import { SectionHeading, StatusText } from '../components/UI'
 
 type PriceRow = { model: string; channel: PlazaChannel }
 
-type Draft = { input: string; output: string; cache: string }
+type Draft = { input: string; output: string; cache: string; cacheWrite: string }
 
 // Model pricing is its own destination (the reference console lists it under
 // Analytics): one row per model × channel with the configured prices, the
@@ -25,7 +25,7 @@ export function PricingView() {
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
-  const [draft, setDraft] = useState<Draft>({ input: '', output: '', cache: '' })
+  const [draft, setDraft] = useState<Draft>({ input: '', output: '', cache: '', cacheWrite: '' })
 
   const load = useCallback(async () => {
     setState('loading')
@@ -62,6 +62,9 @@ export function PricingView() {
       input: row.channel.inputPriceMicros ? String(row.channel.inputPriceMicros / 1_000_000) : '',
       output: row.channel.outputPriceMicros ? String(row.channel.outputPriceMicros / 1_000_000) : '',
       cache: row.channel.cacheReadPriceMicros ? String(row.channel.cacheReadPriceMicros / 1_000_000) : '',
+      cacheWrite: row.channel.cacheWritePriceMicros
+        ? String(row.channel.cacheWritePriceMicros / 1_000_000)
+        : '',
     })
   }
 
@@ -69,7 +72,17 @@ export function PricingView() {
     const input = Number(draft.input)
     const output = Number(draft.output)
     const cache = draft.cache.trim() === '' ? 0 : Number(draft.cache)
-    if (!Number.isFinite(input) || input <= 0 || !Number.isFinite(output) || output <= 0 || !Number.isFinite(cache) || cache < 0) {
+    const cacheWrite = draft.cacheWrite.trim() === '' ? 0 : Number(draft.cacheWrite)
+    if (
+      !Number.isFinite(input) ||
+      input <= 0 ||
+      !Number.isFinite(output) ||
+      output <= 0 ||
+      !Number.isFinite(cache) ||
+      cache < 0 ||
+      !Number.isFinite(cacheWrite) ||
+      cacheWrite < 0
+    ) {
       notify(t('plazaPriceInvalid'))
       return
     }
@@ -84,6 +97,7 @@ export function PricingView() {
               input_price_micros: Math.round(input * 1_000_000),
               output_price_micros: Math.round(output * 1_000_000),
               cache_read_price_micros: Math.round(cache * 1_000_000),
+              cache_write_price_micros: Math.round(cacheWrite * 1_000_000),
             }),
           }),
         ['providers', 'routes'],
@@ -145,6 +159,7 @@ export function PricingView() {
                   <th>{t('inputPrice')}</th>
                   <th>{t('outputPrice')}</th>
                   <th>{t('plazaCacheReadPrice')}</th>
+                  <th>{t('plazaCacheWritePrice')}</th>
                   <th>{t('pricingReference')}</th>
                   <th aria-label={t('actions')} />
                 </tr>
@@ -195,6 +210,18 @@ export function PricingView() {
                               placeholder={t('pricingUnset')}
                             />
                           </td>
+                          <td>
+                            <input
+                              className="price-input tabular"
+                              inputMode="decimal"
+                              value={draft.cacheWrite}
+                              onChange={(event) =>
+                                setDraft({ ...draft, cacheWrite: event.target.value })
+                              }
+                              aria-label={t('plazaCacheWritePrice')}
+                              placeholder={t('pricingUnset')}
+                            />
+                          </td>
                           <td className="muted">—</td>
                           <td>
                             <div className="row-actions">
@@ -212,6 +239,7 @@ export function PricingView() {
                           <td className="tabular">{formatPrice(row.channel.inputPriceMicros)}</td>
                           <td className="tabular">{formatPrice(row.channel.outputPriceMicros)}</td>
                           <td className="tabular">{formatPrice(row.channel.cacheReadPriceMicros)}</td>
+                          <td className="tabular">{formatPrice(row.channel.cacheWritePriceMicros)}</td>
                           <td className="tabular muted">
                             {formatReferencePrice(row.channel.inputPriceMicros)}
                           </td>

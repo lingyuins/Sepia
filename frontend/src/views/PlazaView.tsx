@@ -112,12 +112,16 @@ function PriceEditor({
   const [cacheRead, setCacheRead] = useState(
     channel.cacheReadPriceMicros === null ? '' : String(channel.cacheReadPriceMicros / 1_000_000),
   )
+  const [cacheWrite, setCacheWrite] = useState(
+    channel.cacheWritePriceMicros === null ? '' : String(channel.cacheWritePriceMicros / 1_000_000),
+  )
   const [saving, setSaving] = useState(false)
 
   const save = async () => {
     const inputValue = Number(input)
     const outputValue = Number(output)
     const cacheValue = cacheRead.trim() ? Number(cacheRead) : 0
+    const cacheWriteValue = cacheWrite.trim() ? Number(cacheWrite) : 0
     if (
       !input.trim() ||
       !output.trim() ||
@@ -126,7 +130,9 @@ function PriceEditor({
       inputValue <= 0 ||
       outputValue <= 0 ||
       !Number.isFinite(cacheValue) ||
-      cacheValue < 0
+      cacheValue < 0 ||
+      !Number.isFinite(cacheWriteValue) ||
+      cacheWriteValue < 0
     ) {
       notify(t('plazaPriceInvalid'))
       return
@@ -142,6 +148,7 @@ function PriceEditor({
             input_price_micros: Math.round(inputValue * 1_000_000),
             output_price_micros: Math.round(outputValue * 1_000_000),
             cache_read_price_micros: Math.round(cacheValue * 1_000_000),
+            cache_write_price_micros: Math.round(cacheWriteValue * 1_000_000),
           }),
         }), ['providers', 'routes'],
       )
@@ -183,6 +190,14 @@ function PriceEditor({
         type="number"
         placeholder="0.10"
         hint={t('plazaCacheReadPriceHint')}
+      />
+      <Field
+        label={`${t('plazaCacheWritePrice')} (USD ${t('plazaPriceUnit')})`}
+        value={cacheWrite}
+        onChange={setCacheWrite}
+        type="number"
+        placeholder="0.20"
+        hint={t('plazaCacheWritePriceHint')}
       />
       <DialogActions onClose={onClose} label={t('saveChanges')} disabled={saving} />
     </form>
@@ -866,6 +881,12 @@ export function PlazaView() {
                               <span>
                                 {t('plazaCacheReadPrice')}{' '}
                                 <strong>{formatPrice(channel.cacheReadPriceMicros)}</strong>
+                              </span>
+                            )}
+                            {channel.cacheWritePriceMicros !== null && (
+                              <span>
+                                {t('plazaCacheWritePrice')}{' '}
+                                <strong>{formatPrice(channel.cacheWritePriceMicros)}</strong>
                               </span>
                             )}
                             <button

@@ -35,7 +35,7 @@ const analytics = {
   input_tokens: 100,
   output_tokens: 50,
   cost_micros: 42,
-  by_provider: [{ provider_id: 7, requests: 10, successful: 9, latency_ms: 25 }],
+  by_provider: [{ provider_id: 7, attempts: 12, requests: 10, successful_requests: 9, successful_attempts: 11, latency_ms: 25 }],
 }
 
 function fixtureFetch(calls, overrides = {}) {
@@ -86,10 +86,12 @@ test('analytics refresh updates provider stats without refetching configuration'
   const calls = []
   const seeded = await loadWorkspaceSnapshot(fixtureFetch(calls), current, ['providers', 'routes', 'analytics'], '30 days', false)
   calls.length = 0
-  const next = await loadWorkspaceSnapshot(fixtureFetch(calls, { analytics: { ...analytics, by_provider: [{ provider_id: 7, requests: 20, successful: 19, latency_ms: 40 }] } }), seeded, ['analytics'], '24 hours', false)
+  const next = await loadWorkspaceSnapshot(fixtureFetch(calls, { analytics: { ...analytics, by_provider: [{ provider_id: 7, attempts: 24, requests: 20, successful_requests: 19, successful_attempts: 22, latency_ms: 40 }] } }), seeded, ['analytics'], '24 hours', false)
   assert.deepEqual(calls, ['/api/v1/analytics?period=24%20hours'])
   assert.equal(next.providers[0].latency, 40)
   assert.equal(next.providers[0].success, '95.00%')
+  assert.equal(next.providers[0].requests, '20')
+  assert.equal(next.providers[0].attempts, '24')
   assert.equal(next.routes, seeded.routes)
 })
 

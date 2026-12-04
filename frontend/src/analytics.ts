@@ -1,4 +1,5 @@
 import type { TranslationKey } from './i18n'
+import { heatmapBuckets } from './overview-heatmap.ts'
 
 export const analyticsPeriods = ['24 hours', '7 days', '30 days', '90 days', 'all'] as const
 export type AnalyticsPeriod = (typeof analyticsPeriods)[number]
@@ -76,4 +77,51 @@ export function modelPerformanceRows(
 export function rankRoutePerformance<T extends { requests: number }>(rows: T[], limit = 5) {
   const ranked = rows.filter((row) => row.requests > 0).sort((a, b) => b.requests - a.requests)
   return { ranked, top: ranked.slice(0, limit), hasMore: ranked.length > limit }
+}
+
+// `analytics_for` reports the immediately preceding window of equal length in
+// `previous_totals`; an all-time window has none and reports null. A previous
+// window without traffic has no ratio at all, so it reports an em dash instead
+// of an invented percentage.
+export function periodDelta(current: number, previous: number | null | undefined): string {
+  if (previous === null || previous === undefined) return '—'
+  if (!Number.isFinite(current) || !Number.isFinite(previous) || previous === 0) return '—'
+  const rounded = Math.round(((current - previous) / previous) * 1000) / 10
+  if (!Number.isFinite(rounded) || rounded === 0) return '0%'
+  return `${rounded > 0 ? '+' : '−'}${Math.abs(rounded).toFixed(1)}%`
+}
+
+export type ProviderSeriesRow = { time: string; provider_id: number; attempts: number }
+
+// `by_provider_series` shares the `series` bucket keys and omits empty buckets,
+// so a per-provider trend is rebuilt on the same contiguous grid the heatmap
+// uses (an all-time window with no rows yields an empty grid).
+export function providerSeriesBuckets(
+  period: AnalyticsPeriod,
+  rows: ProviderSeriesRow[] | undefined,
+  providerId: number,
+  now: Date,
+): { time: string; attempts: number }[] {
+  const points = (rows ?? [])
+    .filter((row) => row.provider_id === providerId)
+    .map((row) => ({ time: row.time, requests: row.attempts }))
+  return heatmapBuckets(period, points, now).map((bucket) => ({
+    time: bucket.time,
+    attempts: bucket.requests,
+  }))
+}
+
+// SVG polyline points for an inline sparkline; an all-zero series sits on the
+// midline instead of collapsing onto the bottom edge.
+export function sparklinePoints(values: number[], width: number, height: number): string {
+  if (!values.length) return ''
+  const peak = Math.max(...values, 0)
+  const step = values.length > 1 ? width / (values.length - 1) : 0
+  return values
+    .map((value, index) => {
+      const x = values.length > 1 ? index * step : width / 2
+      const y = peak > 0 ? height - (value / peak) * height : height / 2
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
 }

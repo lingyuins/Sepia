@@ -209,6 +209,7 @@ export function ProvidersView() {
                   <th>{t('endpointColumn')}</th>
                   <th>{t('modelsColumn')}</th>
                   <th>{t('keysColumn')}</th>
+                  <th>{t('requestCount')}</th>
                   <th>{t('attempts')}</th>
                   <th>{t('successRate')}</th>
                   <th>{t('avgLatency')}</th>
@@ -237,6 +238,7 @@ export function ProvidersView() {
                     <td className="tabular">{provider.models}</td>
                     <td className="tabular">{provider.keyCount ?? 0}</td>
                     <td className="tabular">{provider.requests}</td>
+                    <td className="tabular">{provider.attempts}</td>
                     <td className="tabular">{provider.success}</td>
                     <td className="tabular">
                       {provider.latency ? `${provider.latency} ms` : '—'}
