@@ -5,17 +5,10 @@ import {
   Cloud,
   Copy,
   Download,
-  Eye,
-  EyeOff,
-  Github,
   HardDrive,
-  Info,
-  KeyRound,
   Monitor,
   Moon,
   Network,
-  Pencil,
-  Plus,
   RotateCcw,
   Save,
   Settings2,
@@ -24,20 +17,12 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react'
-import { downloadFile, useWorkspace, useTranslation, useLocale, type Settings } from '../workspace'
-import { api, keyInput, keyEditDraft, policyInput } from '../api'
-import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
+import { downloadFile, useWorkspace, useTranslation, type Settings } from '../workspace'
+import { api } from '../api'
 import { gatewayUrl } from '../gateway'
-import {
-  formatVersion,
-  updateActionEnabled,
-  updateButtonLabel,
-  waitForRestart,
-  type UpdateCheckResult,
-} from '../self-update'
-import { DialogActions, Field, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
+import { formatVersion } from '../self-update'
+import { DialogActions, Field, Modal, Toggle, SectionHeading } from '../components/UI'
 import { Dropdown } from './Dropdown'
-import KeyPolicyDialog, { type PreviewKey } from './KeyPolicyDialog'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
 import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
@@ -56,7 +41,6 @@ type SettingsTab =
   | 'Appearance'
   | 'Security'
   | 'Navigation'
-  | 'About'
 
 const tabs = [
   { name: 'General', icon: Settings2, key: 'general', description: 'generalDescription' },
@@ -72,7 +56,6 @@ const tabs = [
   { name: 'Appearance', icon: Sun, key: 'appearance', description: 'appearanceDescription' },
   { name: 'Security', icon: ShieldCheck, key: 'security', description: 'securityDescription' },
   { name: 'Navigation', icon: PanelLeft, key: 'navCustomize', description: 'navCustomizeDescription' },
-  { name: 'About', icon: Info, key: 'about', description: 'aboutDescription' },
 ] as const
 
 const serverSettingsKeys: (keyof Settings)[] = [
@@ -182,32 +165,19 @@ export default function SettingsView() {
     providers,
     routes,
     plugins,
-    clientKeys,
     run,
     version,
     session,
   } = useWorkspace()
   const t = useTranslation()
-  const locale = useLocale()
   const [tab, setTab] = useState<SettingsTab>('General')
   const isAdmin = session?.role === 'admin'
   const [draft, setDraft] = useState(settings)
-  const [revealed, setRevealed] = useState<number | null>(null)
-  const [copied, setCopied] = useState<number | null>(null)
-  const [createdKey, setCreatedKey] = useState<PreviewKey | null>(null)
-  const [newKeyOpen, setNewKeyOpen] = useState(false)
-  const [editingKeyId, setEditingKeyId] = useState<number | null>(null)
   const [endpointCopied, setEndpointCopied] = useState(false)
-  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null)
-  const [updatePhase, setUpdatePhase] = useState<'idle' | 'checking' | 'applying' | 'restarting'>(
-    'idle',
-  )
-  const [updateError, setUpdateError] = useState('')
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
   const [mcpBusy, setMcpBusy] = useState(false)
   const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
-  const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
   const [navPrefs, setNavPrefs] = useState<NavPrefs>(() => readNavPrefs())
   const persistNav = (next: NavPrefs) => {
     setNavPrefs(next)
@@ -397,16 +367,6 @@ export default function SettingsView() {
     }
   }
 
-  const copy = async (id: number, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopied(id)
-      setTimeout(() => setCopied(null), 1500)
-    } catch {
-      notify(t('clipboardUnavailable'))
-    }
-  }
-
   const copyEndpoint = async () => {
     try {
       await navigator.clipboard.writeText(gatewayUrl(draft))
@@ -446,119 +406,6 @@ export default function SettingsView() {
       ),
     )
     notify(t('workspaceExported'))
-  }
-
-  const createKey = async (policy: KeyPolicy) => {
-    const created = await run(() =>
-      api<{ id: number; plaintext: string }>('/api/v1/keys', {
-        method: 'POST',
-        body: JSON.stringify(keyInput(policy)),
-      }), ['keys'],
-    )
-    try {
-      await run(() =>
-        api(`/api/v1/keys/${created.id}/policy`, {
-          method: 'POST',
-          body: JSON.stringify(policyInput(policy, providers)),
-        }), ['keys'],
-      )
-    } catch (cause) {
-      await run(() => api(`/api/v1/keys/${created.id}/revoke`, { method: 'POST' }), ['keys']).catch(
-        () => undefined,
-      )
-      throw cause
-    }
-    if (!policy.enabled) {
-      await run(() =>
-        api(`/api/v1/keys/${created.id}/enabled`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled: false }),
-        }), ['keys'],
-      )
-    }
-    setCreatedKey({ ...policy, id: created.id, value: created.plaintext, created: t('justNow') })
-    setRevealed(created.id)
-    setNewKeyOpen(false)
-    notify(t('keyGenerated'))
-  }
-
-  const updateKey = async (id: number, policy: KeyPolicy) => {
-    await run(() =>
-      api(`/api/v1/keys/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(keyInput(policy)),
-      }), ['keys'],
-    )
-    await run(() =>
-      api(`/api/v1/keys/${id}/policy`, {
-        method: 'POST',
-        body: JSON.stringify(policyInput(policy, providers)),
-      }), ['keys'],
-    )
-    await run(() =>
-      api(`/api/v1/keys/${id}/enabled`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled: policy.enabled }),
-      }), ['keys'],
-    )
-    setEditingKeyId(null)
-    notify(t('keyUpdated'))
-  }
-
-  const editingKey = editingKeyId === null ? null : clientKeys.find((key) => key.id === editingKeyId) ?? null
-  const editingDraft: KeyPolicyDraft | undefined = editingKey
-    ? keyEditDraft(editingKey, routes.filter((route) => route.active).map((route) => route.slug || String(route.id)), new Map(providers.map((provider) => [provider.id, provider.name])))
-    : undefined
-
-  const toggleKey = async (id: number, enabled: boolean) => {
-    try {
-      await run(() =>
-        api(`/api/v1/keys/${id}/enabled`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled }),
-        }), ['keys'],
-      )
-      if (!enabled && createdKey?.id === id) setCreatedKey(null)
-      notify(t(enabled ? 'keyEnabledNotice' : 'keyDisabledNotice'))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    }
-  }
-
-  const checkUpdate = async () => {
-    setUpdatePhase('checking')
-    setUpdateError('')
-    try {
-      setUpdateCheck(await api<UpdateCheckResult>('/api/v1/update/check'))
-    } catch (cause) {
-      setUpdateError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setUpdatePhase('idle')
-    }
-  }
-
-  const applyUpdate = async () => {
-    if (!updateCheck?.update_available || !updateCheck.platform_supported) return
-    const previousVersion = version
-    setUpdatePhase('applying')
-    setUpdateError('')
-    try {
-      await api<{ version: string; restarting: boolean }>('/api/v1/update', { method: 'POST' })
-      setUpdatePhase('restarting')
-      const restarted = await waitForRestart(
-        previousVersion,
-        async () => (await api<{ version: string }>('/api/v1/version')).version,
-      )
-      if (restarted) {
-        window.location.reload()
-        return
-      }
-      setUpdatePhase('idle')
-      setUpdateError(t('updateRestartTimeout'))
-    } catch (cause) {
-      setUpdatePhase('idle')
-      setUpdateError(cause instanceof Error ? cause.message : String(cause))
-    }
   }
 
   const activeTabMeta = tabs.find((item) => item.name === tab)!
@@ -1150,100 +997,6 @@ export default function SettingsView() {
                 {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
               </section>
               <section className="settings-card glass-panel">
-                <div className="settings-card-title">
-                  <div>
-                    <h3>{t('previewKeys')}</h3>
-                    <p>{t('previewKeysDescription')}</p>
-                  </div>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => setNewKeyOpen(true)}
-                    >
-                      <Plus size={14} />
-                      {t('createKey')}
-                    </button>
-                  )}
-                </div>
-
-                {clientKeys.map((key) => {
-                  const value = createdKey?.id === key.id ? createdKey.value : ''
-                  return (
-                    <div className={`api-key-row ${key.enabled ? '' : 'is-disabled'}`} key={key.id}>
-                      <span className="key-icon">
-                        <KeyRound size={17} />
-                      </span>
-                      <div>
-                        <strong>{key.name}</strong>
-                        <span className="tabular">
-                          {key.models.length} {t('models')} · {key.rpm} RPM
-                          {!key.enabled && <> · <StatusText tone="warning">{t('disabled')}</StatusText></>}
-                          {key.mcp_enabled && <> · <StatusText tone="positive">{key.mcp_write ? t('mcpBadgeWrite') : t('mcpBadgeRead')}</StatusText></>}
-                        </span>
-                      </div>
-                      <code className="mono">
-                        {value && revealed === key.id ? value : 'sk-sepia-••••••••'}
-                      </code>
-                      {value && (
-                        <button
-                          type="button"
-                          className="icon-button"
-                          onClick={() => setRevealed(revealed === key.id ? null : key.id)}
-                          aria-label={revealed === key.id ? t('hideApiKey') : t('showApiKey')}
-                        >
-                          {revealed === key.id ? <EyeOff size={15} /> : <Eye size={15} />}
-                        </button>
-                      )}
-                      {value && (
-                        <button
-                          type="button"
-                          className="icon-button"
-                          onClick={() => copy(key.id, value)}
-                          aria-label={t('copyApiKey')}
-                        >
-                          {copied === key.id ? <Check size={15} /> : <Copy size={15} />}
-                        </button>
-                      )}
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          className="icon-button"
-                          onClick={() => setEditingKeyId(key.id)}
-                          aria-label={t('editNamed', { name: key.name })}
-                        >
-                          <Pencil size={15} />
-                        </button>
-                      )}
-                      {isAdmin && (
-                        <Toggle
-                          label={t('toggleNamed', { name: key.name })}
-                          checked={key.enabled}
-                          onChange={() => toggleKey(key.id, !key.enabled)}
-                        />
-                      )}
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          className="icon-button danger-icon"
-                          onClick={() => setDeletingKeyId(key.id)}
-                          aria-label={t('deleteNamed', { name: key.name })}
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
-
-                {clientKeys.length === 0 && <div className="empty-state">{t('noPreviewKeys')}</div>}
-                <div className="settings-inline-note">
-                  <ShieldCheck size={14} />
-                  {t('keyOneTime')}
-                </div>
-              </section>
-
-              <section className="settings-card glass-panel">
                 <h3>{t('privacy')}</h3>
                 <SettingRow
                   title={t('redaction')}
@@ -1290,106 +1043,6 @@ export default function SettingsView() {
             </>
           )}
 
-          {tab === 'About' && (
-            <>
-              <section className="settings-card glass-panel">
-                <div className="settings-card-title">
-                  <div>
-                    <h3>{t('updates')}</h3>
-                    <p>{t('updatesDescription')}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={!isAdmin || !updateActionEnabled(updatePhase, updateCheck)}
-                    onClick={() => {
-                      if (updateCheck?.update_available) void applyUpdate()
-                      else void checkUpdate()
-                    }}
-                  >
-                    {updateButtonLabel(updatePhase, updateCheck, {
-                      check: t('updates'),
-                      checking: t('updateChecking'),
-                      apply: t('updateNow'),
-                      applying: t('updateApplying'),
-                      restarting: t('updateRestarting'),
-                    })}
-                  </button>
-                </div>
-                {!isAdmin && <p className="setting-note">{t('updateAdminOnly')}</p>}
-                <SettingRow
-                  title={t('projectRepository')}
-                  description={t('projectRepositoryDescription')}
-                >
-                  <a
-                    className="button text-button"
-                    href="https://github.com/lingyuins/Sepia"
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Github size={15} />
-                    {t('viewOnGithub')}
-                  </a>
-                </SettingRow>
-                <SettingRow
-                  title={t('currentVersion')}
-                  description={t('currentVersionDescription')}
-                >
-                  <code className="mono">{formatVersion(version)}</code>
-                </SettingRow>
-                {updateCheck && (
-                  <SettingRow
-                    title={t('latestVersion')}
-                    description={
-                      updateCheck.published_at
-                        ? t('updatePublishedAt', {
-                            date: new Date(updateCheck.published_at).toLocaleString(locale),
-                          })
-                        : t('latestVersionDescription')
-                    }
-                  >
-                    <code className="mono">{formatVersion(updateCheck.latest_version)}</code>
-                  </SettingRow>
-                )}
-                {updateCheck && !updateCheck.update_available && (
-                  <p className="setting-note">{t('updateUpToDate')}</p>
-                )}
-                {updateCheck?.update_available && !updateCheck.platform_supported && (
-                  <p className="setting-note">{t('updatePlatformUnsupported')}</p>
-                )}
-                {updatePhase === 'restarting' && (
-                  <p className="setting-note">{t('updateRestartingHint')}</p>
-                )}
-                {updateError && (
-                  <p className="setting-note update-error" role="alert">
-                    {updateError}
-                  </p>
-                )}
-              </section>
-
-              {updateCheck?.update_available && (
-                <section className="settings-card glass-panel">
-                  <h3>{t('releaseNotes')}</h3>
-                  {updateCheck.release_notes.trim() ? (
-                    <pre className="release-notes mono">{updateCheck.release_notes}</pre>
-                  ) : (
-                    <p className="setting-note">{t('noReleaseNotes')}</p>
-                  )}
-                  {updateCheck.release_url && (
-                    <a
-                      className="button text-button"
-                      href={updateCheck.release_url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {t('viewRelease')}
-                    </a>
-                  )}
-                </section>
-              )}
-            </>
-          )}
-
           <div className="settings-bottom">
             <span>{dirty ? t('unsavedChanges') : t('savedInBrowser')}</span>
             <button
@@ -1407,20 +1060,6 @@ export default function SettingsView() {
           </div>
         </form>
       </div>
-
-      <KeyPolicyDialog
-        open={newKeyOpen}
-        onClose={() => setNewKeyOpen(false)}
-        onCreate={createKey}
-      />
-
-      <KeyPolicyDialog
-        key={editingKeyId ?? 'edit'}
-        open={editingKey !== null}
-        onClose={() => setEditingKeyId(null)}
-        onCreate={(policy) => updateKey(editingKeyId!, policy)}
-        initial={editingDraft}
-      />
 
       <Modal
         open={deleteAllRoutesOpen}
@@ -1445,32 +1084,6 @@ export default function SettingsView() {
         </form>
       </Modal>
 
-      <Modal
-        open={deletingKeyId !== null}
-        onClose={() => setDeletingKeyId(null)}
-        title={t('deleteKeyTitle')}
-        description={t('deleteKeyDescription', { name: clientKeys.find((key) => key.id === deletingKeyId)?.name ?? '' })}
-      >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            const id = deletingKeyId!
-            setDeletingKeyId(null)
-            run(() => api(`/api/v1/keys/${id}`, { method: 'DELETE' }), ['keys'])
-              .then(() => {
-                if (createdKey?.id === id) setCreatedKey(null)
-                notify(t('keyDeletedNotice'))
-              })
-              .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
-          }}
-        >
-          <DialogActions
-            onClose={() => setDeletingKeyId(null)}
-            label={t('deleteKeyConfirm')}
-            danger
-          />
-        </form>
-      </Modal>
     </div>
   )
 }
