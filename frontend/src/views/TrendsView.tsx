@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowDownRight, Coins, Gauge, Layers3, Route } from 'lucide-react'
+import { ArrowDownRight, ArrowUpDown, Coins, Gauge, Layers, Layers3, Route } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import { api } from '../api'
 import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
@@ -8,6 +8,7 @@ import type { TranslationKey } from '../i18n'
 import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
 import { ProviderCell, SectionHeading } from '../components/UI'
+import { Dropdown } from '../components/Dropdown'
 import { strategyLabelKey } from '../route-strategy'
 import { LazyCategoryBars, LazyDimensionChart, LazyProviderPie, LazyTrafficChart } from '../components/LazyChart'
 import type { DimensionPoint, DimensionSeries } from '../components/DimensionChart'
@@ -361,32 +362,30 @@ export function TrendsView() {
             <p>{t('trendByDimensionSubtitle')}</p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <label className="field-select">
-              <span>{t('dimension')}</span>
-              <select
-                value={dimension}
-                onChange={(event) => setDimension(event.target.value as UsageDimension)}
-              >
-                {(Object.keys(dimensionLabelKeys) as UsageDimension[]).map((item) => (
-                  <option key={item} value={item}>
-                    {t(dimensionLabelKeys[item])}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="field-select">
-              <span>{t('sortBy')}</span>
-              <select
-                value={trendMetric}
-                onChange={(event) => setTrendMetric(event.target.value as TrendMetric)}
-              >
-                {(Object.keys(trendMetricLabelKeys) as TrendMetric[]).map((item) => (
-                  <option key={item} value={item}>
-                    {t(trendMetricLabelKeys[item])}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Dropdown
+              className="filter-select"
+              variant="compact"
+              icon={<Layers size={13} />}
+              label={t('dimension')}
+              value={dimension}
+              options={(Object.keys(dimensionLabelKeys) as UsageDimension[]).map((item) => ({
+                value: item,
+                label: t(dimensionLabelKeys[item]),
+              }))}
+              onChange={(value) => setDimension(value as UsageDimension)}
+            />
+            <Dropdown
+              className="filter-select"
+              variant="compact"
+              icon={<ArrowUpDown size={13} />}
+              label={t('sortBy')}
+              value={trendMetric}
+              options={(Object.keys(trendMetricLabelKeys) as TrendMetric[]).map((item) => ({
+                value: item,
+                label: t(trendMetricLabelKeys[item]),
+              }))}
+              onChange={(value) => setTrendMetric(value as TrendMetric)}
+            />
           </div>
         </div>
         {seriesState === 'error' ? (

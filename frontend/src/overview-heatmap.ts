@@ -2,7 +2,7 @@ import type { AnalyticsPeriod } from './analytics'
 
 export type HeatmapBucket = { time: string; requests: number }
 export type HeatmapCell = HeatmapBucket & { level: 0 | 1 | 2 | 3 | 4; weekday: number }
-/** Seven rows, Monday first; only the bucket's own weekday row holds a cell. */
+/** Seven rows, Monday first; a column is one ISO week and holds one cell per day. */
 export type HeatmapColumn = (HeatmapCell | null)[]
 
 const HOUR = 3_600_000
@@ -56,6 +56,30 @@ export function heatmapBuckets(
   return buckets
 }
 
+// The Overview heatmap is a fixed calendar, not a period-bound chart: a 30-day
+// KPI window is far too short to read a weekly rhythm from, so the grid always
+// covers the last `HEATMAP_WEEKS` ISO weeks of UTC days and reads its own
+// all-time day series. A day the gateway never reported counts as 0, exactly
+// like a gap inside a period window.
+export const HEATMAP_WEEKS = 26
+
+export function heatmapCalendarBuckets(
+  series: { time: string; requests: number }[] | undefined,
+  now: Date,
+  weeks: number = HEATMAP_WEEKS,
+): HeatmapBucket[] {
+  const end = Math.floor(now.getTime() / DAY) * DAY
+  const endWeekday = (new Date(end).getUTCDay() + 6) % 7
+  const start = end - endWeekday * DAY - (weeks - 1) * 7 * DAY
+  const counts = new Map((series ?? []).map((point) => [point.time, point.requests]))
+  const buckets: HeatmapBucket[] = []
+  for (let ms = start; ms <= end; ms += DAY) {
+    const time = bucketKey(ms)
+    buckets.push({ time, requests: counts.get(time) ?? 0 })
+  }
+  return buckets
+}
+
 // Request counts are heavy-tailed (one busy day next to a handful of quiet
 // ones), so a linear scale would leave every quiet bucket uncoloured. The
 // square root keeps the quiet days readable while the peak still stands out.
@@ -64,21 +88,31 @@ export function heatmapLevel(requests: number, peak: number): 0 | 1 | 2 | 3 | 4 
   return Math.min(4, Math.max(1, Math.ceil(4 * Math.sqrt(requests / peak)))) as 1 | 2 | 3 | 4
 }
 
+// Buckets must be contiguous UTC days starting on a Monday
+// (`heatmapCalendarBuckets` guarantees it): every Monday opens the next column,
+// so the days still ahead in the current week stay placeholders instead of
+// spilling into a column of their own.
 export function heatmapColumns(buckets: HeatmapBucket[]): HeatmapColumn[] {
   const peak = buckets.reduce((max, bucket) => Math.max(max, bucket.requests), 0)
-  return buckets.map((bucket) => {
+  const columns: HeatmapColumn[] = []
+  for (const bucket of buckets) {
     const weekday = (new Date(bucket.time).getUTCDay() + 6) % 7
-    const column: HeatmapColumn = [null, null, null, null, null, null, null]
-    column[weekday] = { ...bucket, level: heatmapLevel(bucket.requests, peak), weekday }
-    return column
-  })
+    if (!columns.length || weekday === 0) columns.push([null, null, null, null, null, null, null])
+    columns[columns.length - 1][weekday] = {
+      ...bucket,
+      level: heatmapLevel(bucket.requests, peak),
+      weekday,
+    }
+  }
+  return columns
 }
 
-export function heatmapBucketLabel(time: string, hourly: boolean, locale: string) {
+export function heatmapBucketLabel(time: string, locale: string) {
   const date = new Date(time)
   if (Number.isNaN(date.getTime())) return time
-  return new Intl.DateTimeFormat(locale, hourly
-    ? { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' }
-    : { month: 'numeric', day: 'numeric', timeZone: 'UTC' },
-  ).format(date)
+  return new Intl.DateTimeFormat(locale, {
+    month: 'numeric',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(date)
 }

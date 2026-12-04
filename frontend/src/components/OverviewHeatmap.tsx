@@ -15,19 +15,10 @@ const WEEKDAY_KEYS = [
   'weekdaySun',
 ] as const
 
-export function OverviewHeatmap({
-  buckets,
-  hourly,
-}: {
-  buckets: HeatmapBucket[]
-  hourly: boolean
-}) {
+export function OverviewHeatmap({ buckets }: { buckets: HeatmapBucket[] }) {
   const t = useTranslation()
   const locale = useLocale()
   const columns = heatmapColumns(buckets)
-  if (!columns.length) {
-    return <div className="empty-state compact-empty">{t('noTrafficInPeriod')}</div>
-  }
   return (
     <div className="heat-body">
       <div className="heat-labels" aria-hidden="true">
@@ -38,7 +29,7 @@ export function OverviewHeatmap({
       <div
         className="heat-grid"
         role="group"
-        aria-label={t('heatmapAria', { count: columns.length })}
+        aria-label={t('heatmapAria', { count: buckets.length })}
       >
         {columns.map((column, index) =>
           column.map((cell, row) =>
@@ -47,8 +38,8 @@ export function OverviewHeatmap({
                 key={cell.time}
                 className={`heat-cell l${cell.level}`}
                 role="img"
-                aria-label={`${heatmapBucketLabel(cell.time, hourly, locale)} · ${cell.requests} ${t('requestsShort')}`}
-                title={`${heatmapBucketLabel(cell.time, hourly, locale)} · ${cell.requests} ${t('requestsShort')}`}
+                aria-label={`${heatmapBucketLabel(cell.time, locale)} · ${cell.requests} ${t('requestsShort')}`}
+                title={`${heatmapBucketLabel(cell.time, locale)} · ${cell.requests} ${t('requestsShort')}`}
               />
             ) : (
               <i key={`${index}-${row}`} className="heat-cell pad" aria-hidden="true" />

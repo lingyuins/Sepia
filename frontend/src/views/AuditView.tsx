@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { RefreshCw, Search } from 'lucide-react'
+import { Filter, RefreshCw, Search } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import { SectionHeading, StatusText, Toggle, InfoTip } from '../components/UI'
+import { Dropdown } from '../components/Dropdown'
 
 // Wire shape of `GET /api/v1/audit` (`Store::mcp_audit`, newest first).
 type AuditRecord = {
@@ -90,17 +91,18 @@ export function AuditView() {
             aria-label={t('auditSearchPlaceholder')}
           />
         </label>
-        <label className="field-select">
-          <span className="sr-only">{t('auditTool')}</span>
-          <select value={tool} onChange={(event) => setTool(event.target.value)}>
-            <option value="all">{t('auditAllTools')}</option>
-            {tools.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
+        <Dropdown
+          className="filter-select audit-tool-select"
+          variant="compact"
+          icon={<Filter size={13} />}
+          label={t('auditTool')}
+          value={tool}
+          options={[
+            { value: 'all', label: t('auditAllTools') },
+            ...tools.map((name) => ({ value: name, label: name })),
+          ]}
+          onChange={setTool}
+        />
         <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => setOnlyFailed((value) => !value)} />
         <span className="toolbar-count tabular">
           {t('auditCount', { count: visible.length })}

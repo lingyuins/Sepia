@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { bucketKey, heatmapBuckets, heatmapColumns, heatmapLevel } from './overview-heatmap.ts'
+import {
+  HEATMAP_WEEKS,
+  bucketKey,
+  heatmapBuckets,
+  heatmapCalendarBuckets,
+  heatmapColumns,
+  heatmapLevel,
+} from './overview-heatmap.ts'
 
 const now = new Date('2026-12-04T15:30:00Z')
 
@@ -54,15 +61,41 @@ test('levels compress a heavy-tailed request count with a square root', () => {
   assert.equal(heatmapLevel(5, 0), 0)
 })
 
-test('each column places its bucket in the Monday-first weekday row', () => {
-  const columns = heatmapColumns([
-    { time: '2026-11-26T00:00:00Z', requests: 24 },
-    { time: '2026-11-29T00:00:00Z', requests: 1 },
+test('the calendar window covers the last 26 ISO weeks and ends today', () => {
+  assert.equal(HEATMAP_WEEKS, 26)
+  const buckets = heatmapCalendarBuckets([{ time: '2026-12-04T00:00:00Z', requests: 7 }], now)
+  // 26 weeks minus the Saturday and Sunday still ahead of the current Friday.
+  assert.equal(buckets.length, 26 * 7 - 2)
+  assert.equal(buckets[0].time, '2026-06-08T00:00:00Z')
+  assert.equal(buckets.at(-1).time, '2026-12-04T00:00:00Z')
+  assert.deepEqual(buckets.filter((bucket) => bucket.requests > 0), [
+    { time: '2026-12-04T00:00:00Z', requests: 7 },
   ])
-  assert.equal(columns.length, 2)
-  assert.equal(columns[0][3]?.weekday, 3)
-  assert.equal(columns[1][6]?.weekday, 6)
-  assert.equal(columns[0][3]?.level, 4)
-  assert.equal(columns[1][6]?.level, 1)
-  for (const column of columns) assert.equal(column.filter(Boolean).length, 1)
+  // A day the series never reported is a zero bucket, not a hole in the grid.
+  assert.equal(heatmapCalendarBuckets(undefined, now).length, buckets.length)
+})
+
+test('calendar columns are ISO weeks with the days still ahead left empty', () => {
+  const buckets = heatmapCalendarBuckets(
+    [
+      { time: '2026-06-08T00:00:00Z', requests: 24 },
+      { time: '2026-12-04T00:00:00Z', requests: 1 },
+    ],
+    now,
+  )
+  const columns = heatmapColumns(buckets)
+  assert.equal(columns.length, HEATMAP_WEEKS)
+  assert.equal(columns[0].filter(Boolean).length, 7)
+  assert.equal(columns.at(-1).filter(Boolean).length, 5)
+  assert.equal(columns.at(-1)[4]?.time, '2026-12-04T00:00:00Z')
+  assert.equal(columns.at(-1)[5], null)
+  assert.equal(columns.at(-1)[6], null)
+  for (const column of columns) {
+    column.forEach((cell, row) => {
+      if (cell) assert.equal(cell.weekday, row)
+    })
+  }
+  // The peak day carries the top level and the quiet one the lowest non-zero.
+  assert.equal(columns[0][0]?.level, 4)
+  assert.equal(columns.at(-1)[4]?.level, 1)
 })

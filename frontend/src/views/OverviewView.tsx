@@ -14,8 +14,8 @@ import {
   sparklinePoints,
   type AnalyticsPeriod,
 } from '../analytics'
-import { heatmapBuckets } from '../overview-heatmap'
-import { api } from '../api'
+import { HEATMAP_WEEKS, heatmapCalendarBuckets } from '../overview-heatmap'
+import { api, type ApiAnalytics } from '../api'
 import {
   cacheReadRate,
   formatCostMicros,
@@ -79,6 +79,24 @@ export function OverviewView({
   const [live, setLive] = useState<LiveUsageResponse | null>(null)
   const [liveWindow, setLiveWindow] = useState<number>(LIVE_WINDOWS[0])
   const [liveFailed, setLiveFailed] = useState(false)
+  // The heatmap is a fixed 26-week calendar rather than a period-bound chart, so
+  // it reads its own all-time day series (the same `series` semantics as the KPI
+  // window, just wider) and refetches with the analytics domain.
+  const [heatSeries, setHeatSeries] = useState<{ time: string; requests: number }[]>([])
+  useEffect(() => {
+    let cancelled = false
+    api<ApiAnalytics>('/api/v1/analytics?period=all')
+      .then((response) => {
+        if (!cancelled) setHeatSeries(response.series ?? [])
+      })
+      .catch(() => {
+        // Supplementary readout: a transient failure must not blank the grid, so
+        // the previous calendar stays on screen.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [analytics.requests])
 
   useEffect(() => {
     let cancelled = false
@@ -140,10 +158,7 @@ export function OverviewView({
   }, [liveWindow])
 
   const enabledProviders = providers.filter((provider) => provider.enabled).length
-  const buckets = useMemo(
-    () => heatmapBuckets(period, analytics.series, new Date()),
-    [period, analytics.series],
-  )
+  const buckets = useMemo(() => heatmapCalendarBuckets(heatSeries, new Date()), [heatSeries])
   // `requests` counts distinct client requests and `attempts` counts upstream
   // attempts (failover retries included) — see the column InfoTips.
   const providerRows = useMemo(
@@ -213,6 +228,28 @@ export function OverviewView({
         description={t('overviewSubtitle')}
         action={
           <>
+            <div className="segmented" role="group" aria-label={t('analyticsPeriod')}>
+              {analyticsPeriods.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  className={period === item ? 'active' : ''}
+                  onClick={() => {
+                    setPeriod(item)
+                    // The analytics window is server-side: switching the picker
+                    // without refetching leaves every card on the old period.
+                    // Only the analytics domain is refreshed — refetching
+                    // `requests` here would narrow the period-independent
+                    // request history.
+                    refresh(item, ['analytics']).catch((cause) =>
+                      onNotify(cause instanceof Error ? cause.message : String(cause)),
+                    )
+                  }}
+                >
+                  {t(analyticsPeriodLabelKey(item))}
+                </button>
+              ))}
+            </div>
             <button className="button" type="button" onClick={refreshData} disabled={refreshing}>
               <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
               {t('refresh')}
@@ -290,34 +327,12 @@ export function OverviewView({
           <div className="panel-heading">
             <div>
               <h3>{t('requestHeatmap')}</h3>
-              <p>{t('heatmapSubtitle')}</p>
-            </div>
-            <div className="segmented" role="group" aria-label={t('analyticsPeriod')}>
-              {analyticsPeriods.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  className={period === item ? 'active' : ''}
-                  onClick={() => {
-                    setPeriod(item)
-                    // The analytics window is server-side: switching the picker
-                    // without refetching leaves every card on the old period.
-                    // Only the analytics domain is refreshed — refetching
-                    // `requests` here would narrow the period-independent
-                    // request history.
-                    refresh(item, ['analytics']).catch((cause) =>
-                      onNotify(cause instanceof Error ? cause.message : String(cause)),
-                    )
-                  }}
-                >
-                  {t(analyticsPeriodLabelKey(item))}
-                </button>
-              ))}
+              <p>{t('heatmapSubtitle', { weeks: HEATMAP_WEEKS })}</p>
             </div>
           </div>
-          <OverviewHeatmap buckets={buckets} hourly={period === '24 hours'} />
+          <OverviewHeatmap buckets={buckets} />
           <div className="heat-foot">
-            <span>{t('heatmapRange', { period: t(analyticsPeriodLabelKey(period)) })}</span>
+            <span>{t('heatmapRange', { weeks: HEATMAP_WEEKS })}</span>
             <span className="heat-legend" aria-hidden="true">
               {t('heatmapLess')}
               <i className="heat-cell l0" />

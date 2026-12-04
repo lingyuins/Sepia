@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { ArrowUpDown, Calendar, Layers, RefreshCw } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
 import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
@@ -20,6 +20,7 @@ import {
   type UsageResponse,
 } from '../usage'
 import { SectionHeading } from '../components/UI'
+import { Dropdown } from '../components/Dropdown'
 
 const TOP = 10
 
@@ -95,39 +96,42 @@ export function RankingView() {
       />
 
       <div className="toolbar-row glass-panel">
-        <label className="field-select">
-          <span>{t('usagePeriod')}</span>
-          <select value={period} onChange={(event) => setPeriod(event.target.value)}>
-            {analyticsPeriods.map((item) => (
-              <option key={item} value={item}>
-                {t(analyticsPeriodLabelKey(item))}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="field-select">
-          <span>{t('dimension')}</span>
-          <select
-            value={dimension}
-            onChange={(event) => setDimension(event.target.value as UsageDimension)}
-          >
-            {usageDimensions.map((item) => (
-              <option key={item} value={item}>
-                {t(dimensionKeys[item])}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="field-select">
-          <span>{t('rankingMetric')}</span>
-          <select value={metric} onChange={(event) => setMetric(event.target.value as UsageMetric)}>
-            {(Object.keys(metricKeys) as UsageMetric[]).map((item) => (
-              <option key={item} value={item}>
-                {t(metricKeys[item])}
-              </option>
-            ))}
-          </select>
-        </label>
+        <Dropdown
+          className="filter-select"
+          variant="compact"
+          icon={<Calendar size={13} />}
+          label={t('usagePeriod')}
+          value={period}
+          options={analyticsPeriods.map((item) => ({
+            value: item,
+            label: t(analyticsPeriodLabelKey(item)),
+          }))}
+          onChange={setPeriod}
+        />
+        <Dropdown
+          className="filter-select"
+          variant="compact"
+          icon={<Layers size={13} />}
+          label={t('dimension')}
+          value={dimension}
+          options={usageDimensions.map((item) => ({
+            value: item,
+            label: t(dimensionKeys[item]),
+          }))}
+          onChange={(value) => setDimension(value as UsageDimension)}
+        />
+        <Dropdown
+          className="filter-select"
+          variant="compact"
+          icon={<ArrowUpDown size={13} />}
+          label={t('rankingMetric')}
+          value={metric}
+          options={(Object.keys(metricKeys) as UsageMetric[]).map((item) => ({
+            value: item,
+            label: t(metricKeys[item]),
+          }))}
+          onChange={(value) => setMetric(value as UsageMetric)}
+        />
       </div>
 
       <section className="settings-card glass-panel">
