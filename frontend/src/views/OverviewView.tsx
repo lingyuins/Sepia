@@ -1,55 +1,106 @@
-import { useEffect, useMemo, useState } from 'react'
-import { ArrowUpRight, CheckCircle2, ChevronDown, DollarSign, Gauge, Inbox, KeyRound, Plus, RefreshCw, Sigma } from 'lucide-react'
-import { useLocale, useTranslation, useWorkspace, type Provider } from '../workspace'
+// The Overview page: Sepia's port of the Oh-My-CPA dashboard
+// (apps/web/src/features/dashboard/DashboardPage.tsx) — its six KPI tiles,
+// the model cards, the live routing map, the token activity grid, key quotas
+// and the provider list, on one arrangeable board.
+// MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeftRight, Clock, History, KeyRound, LayoutGrid, Plus, Receipt, RefreshCw, Trophy } from 'lucide-react'
+import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
-import { CopyButton } from '../components/Provider'
-import { InfoTip, MetricCard, ProviderCell, SectionHeading, StatusDot, StatusText } from '../components/UI'
-import { OverviewHeatmap } from '../components/OverviewHeatmap'
-import type { TranslationKey } from '../i18n'
-import {
-  analyticsPeriodLabelKey,
-  analyticsPeriods,
-  periodDelta,
-  providerSeriesBuckets,
-  sparklinePoints,
-  type AnalyticsPeriod,
-} from '../analytics'
-import { HEATMAP_WEEKS, heatmapCalendarBuckets } from '../overview-heatmap'
 import { api, type ApiAnalytics } from '../api'
+import { CopyButton } from '../components/Provider'
+import { SectionHeading, StatusDot } from '../components/UI'
+import { Dropdown, type DropdownOption } from '../components/Dropdown'
+import { OverviewBoard } from '../components/OverviewBoard'
+import { OverviewTile, type TileData, type TileId } from '../components/OverviewTiles'
+import { OverviewModelTrend, OverviewModelUsage, OverviewModelsProvider, type ModelLens } from '../components/OverviewModels'
+import { OverviewKeyQuotas } from '../components/OverviewKeyQuotas'
+import { OverviewProvidersList } from '../components/OverviewProvidersList'
+import { OverviewRouting } from '../components/OverviewRouting'
+import { OverviewTokenHeatmap, type TokenHeatDay } from '../components/OverviewTokenHeatmap'
+import type { ReceiptInput, ReceiptItem } from '../components/OverviewReceipt'
+import { analyticsPeriodLabelKey, analyticsPeriods, type AnalyticsPeriod } from '../analytics'
+import { heatmapCalendarBuckets } from '../overview-heatmap'
+import {
+  bucketMinutes,
+  changeOf,
+  costCaption,
+  DEFAULT_OVERVIEW_LAYOUT,
+  previousWindow,
+  quotaBoard,
+  rankGroups,
+  rankReceiptLines,
+  RECEIPT_KEY_LIMIT,
+  RECEIPT_MODEL_LIMIT,
+  readOverviewPrefs,
+  tokenDetail,
+  trendPoints,
+  windowMinutes,
+  writeOverviewPrefs,
+  type OverviewLayout,
+  type OverviewPrefs,
+  type OverviewWidgetId,
+} from '../overview-dashboard'
 import {
   cacheReadRate,
-  formatCostMicros,
-  formatCount,
-  formatShare,
-  reasoningShare,
-  totalTokens,
-  type KeyUsageResponse,
   type KeyUsageRow,
-  type LiveUsageResponse,
+  type KeyUsageResponse,
+  type UsageGroup,
+  type UsageMeasures,
   type UsageResponse,
+  type UsageSeriesResponse,
+  type UsageSeriesRow,
 } from '../usage'
 import type { Page } from '../nav'
 
-const PROVIDER_PREVIEW = 8
-const SPARK_WIDTH = 88
-const SPARK_HEIGHT = 22
-const LIVE_WINDOWS = [60, 300, 900] as const
-const liveWindowKeys: Record<(typeof LIVE_WINDOWS)[number], TranslationKey> = {
-  60: 'liveWindow60',
-  300: 'liveWindow300',
-  900: 'liveWindow900',
-}
-// `/api/v1/usage/live` is the one readout with no SSE domain behind it (the
-// gateway pushes requests/analytics/providers changes, not a live window), so
-// this card polls. It is a deliberate exception to the event-driven refresh
-// everywhere else; `load` already skips a hidden tab.
-const LIVE_POLL_MS = 15_000
+// The receipt reads nothing until it is opened; its chunk is paid for then.
+const OverviewReceipt = lazy(() =>
+  import('../components/OverviewReceipt').then((module) => ({ default: module.OverviewReceipt })),
+)
 
-function rateTone(value: string) {
-  const rate = Number.parseFloat(value)
-  if (Number.isNaN(rate)) return ''
-  return rate >= 95 ? 'positive' : rate >= 80 ? 'warning-text' : 'danger-text'
+/**
+ * The receipt is a lazy chunk. When it cannot be loaded — a deploy replaced the
+ * files under the open page — say so instead of leaving a click that shows
+ * nothing; React keeps the failed import, so the page needs a reload.
+ */
+class ReceiptBoundary extends Component<
+  { message: string; onClose: () => void; onNotify: (message: string) => void; children?: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  componentDidCatch() {
+    this.props.onNotify(this.props.message)
+    this.props.onClose()
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children
+  }
 }
+
+/** The token activity grid is a year of days, one column per Monday-first week. */
+const ACTIVITY_WEEKS = 53
+/** The year-long day series changes at most once per request, so it is re-read at most this often. */
+const ACTIVITY_TTL_MS = 5 * 60_000
+/** Event bursts and period changes collapse into one read of the window. */
+const RELOAD_DEBOUNCE_MS = 400
+
+const NO_TRAFFIC: UsageMeasures = {
+  requests: 0,
+  successful: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  cached_tokens: 0,
+  reasoning_tokens: 0,
+  cost_micros: 0,
+}
+
+const sum = (lines: ReceiptItem[], pick: (line: ReceiptItem) => number) => lines.reduce((total, line) => total + pick(line), 0)
 
 export function OverviewView({
   providers,
@@ -62,60 +113,106 @@ export function OverviewView({
   onAdd: () => void
   onNotify: (message: string) => void
 }) {
-  const { analytics, clientKeys, refresh, settings } = useWorkspace()
+  const { analytics, clientKeys, requests, refresh, settings } = useWorkspace()
   const t = useTranslation()
-  const locale = useLocale()
   const endpoint = gatewayUrl(settings)
-  const [period, setPeriod] = useState<AnalyticsPeriod>('30 days')
+
+  // ── the board's own preferences ──
+  const [prefs, setPrefs] = useState<OverviewPrefs>(() => readOverviewPrefs())
+  useEffect(() => {
+    writeOverviewPrefs(prefs)
+  }, [prefs])
+  const updatePrefs = useCallback((patch: Partial<OverviewPrefs>) => setPrefs((current) => ({ ...current, ...patch })), [])
+  const { period, compare } = prefs
+  // While arranging, the board shows the draft; nothing is kept until Done.
+  const [draftLayout, setDraftLayout] = useState<OverviewLayout | null>(null)
+  const arranging = draftLayout !== null
+  const layout = draftLayout ?? prefs.layout
+  const [keyFilter, setKeyFilter] = useState<number | null>(null)
+  // The lens is not stored: the page opens on models, the cards' primary reading.
+  const [lens, setLens] = useState<ModelLens>('models')
+  const [receiptOpen, setReceiptOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [showAllProviders, setShowAllProviders] = useState(false)
-  // Token detail (cached / reasoning) only exists in the usage aggregate, not in
-  // the analytics window, so the token KPI reads its own endpoint.
-  const [usage, setUsage] = useState<UsageResponse['totals'] | null>(null)
-  const [usageFailed, setUsageFailed] = useState(false)
-  // Quota counters are window independent (all-time tokens, today's amount,
-  // current minute), so one read is enough for the key card.
-  const [keyUsage, setKeyUsage] = useState<Record<number, KeyUsageRow>>({})
-  const [live, setLive] = useState<LiveUsageResponse | null>(null)
-  const [liveWindow, setLiveWindow] = useState<number>(LIVE_WINDOWS[0])
-  const [liveFailed, setLiveFailed] = useState(false)
-  // The heatmap is a fixed 26-week calendar rather than a period-bound chart, so
-  // it reads its own all-time day series (the same `series` semantics as the KPI
-  // window, just wider) and refetches with the analytics domain.
-  const [heatSeries, setHeatSeries] = useState<{ time: string; requests: number }[]>([])
-  useEffect(() => {
-    let cancelled = false
-    api<ApiAnalytics>('/api/v1/analytics?period=all')
-      .then((response) => {
-        if (!cancelled) setHeatSeries(response.series ?? [])
-      })
-      .catch(() => {
-        // Supplementary readout: a transient failure must not blank the grid, so
-        // the previous calendar stays on screen.
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [analytics.requests])
+
+  // ── the window's reads ──
+  // The page reads its own window: every figure on the board belongs to one
+  // period, so none of them may come from a workspace snapshot loaded for
+  // another page's period.
+  const [stats, setStats] = useState<ApiAnalytics | null>(null)
+  const [usage, setUsage] = useState<UsageResponse | null>(null)
+  const [keySeries, setKeySeries] = useState<UsageSeriesRow[]>([])
+  const [rankings, setRankings] = useState<Partial<Record<ModelLens, UsageGroup[]>>>({})
+  const [rankSeries, setRankSeries] = useState<Partial<Record<ModelLens, UsageSeriesRow[]>>>({})
+  const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, lens: null as ModelLens | null })
+  const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[]>([])
+  const activityAt = useRef(0)
+  const [keyUsage, setKeyUsage] = useState<Record<number, KeyUsageRow> | null>(null)
+  const [keyUsageFailed, setKeyUsageFailed] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
+  const sequence = useRef(0)
+  const readPeriod = useRef<AnalyticsPeriod | null>(null)
+  const reload = useCallback(() => setReloadTick((tick) => tick + 1), [])
 
   useEffect(() => {
-    let cancelled = false
-    api<UsageResponse>(`/api/v1/usage?period=${encodeURIComponent(period)}&group_by=key`)
-      .then((response) => {
-        if (cancelled) return
-        setUsage(response.totals)
-        setUsageFailed(false)
-      })
-      .catch(() => {
-        if (cancelled) return
-        setUsage(null)
-        setUsageFailed(true)
-      })
-    return () => {
-      cancelled = true
+    const current = ++sequence.current
+    // A new window starts with an empty board: figures read for the period before must not
+    // linger under the new period's label while the new read is in flight or after it fails.
+    if (readPeriod.current !== period) {
+      readPeriod.current = period
+      setStats(null)
+      setUsage(null)
+      setKeySeries([])
+      setRankings({})
+      setRankSeries({})
     }
-  }, [period, analytics.requests])
+    const timer = window.setTimeout(() => {
+      const query = `period=${encodeURIComponent(period)}`
+      const readActivity = Date.now() - activityAt.current > ACTIVITY_TTL_MS
+      void Promise.allSettled([
+        api<ApiAnalytics>(`/api/v1/analytics?${query}`),
+        api<UsageResponse>(`/api/v1/usage?${query}&group_by=key`),
+        api<UsageSeriesResponse>(`/api/v1/usage/series?${query}&group_by=key`),
+        api<UsageResponse>(`/api/v1/usage?${query}&group_by=model`),
+        api<UsageSeriesResponse>(`/api/v1/usage/series?${query}&group_by=${lens === 'clients' ? 'client' : 'model'}`),
+        // The client ranking is only read under the client lens.
+        lens === 'clients' ? api<UsageResponse>(`/api/v1/usage?${query}&group_by=client`) : Promise.resolve(null),
+        readActivity ? api<ApiAnalytics>('/api/v1/analytics?period=all') : Promise.resolve(null),
+      ] as const).then((results) => {
+        if (current !== sequence.current) return
+        const value = <Value,>(result: PromiseSettledResult<Value>): Value | null =>
+          result.status === 'fulfilled' ? result.value : null
+        const statsRead = value(results[0])
+        const usageRead = value(results[1])
+        const keySeriesRead = value(results[2])
+        const modelRanking = value(results[3])
+        const lensTrend = value(results[4])
+        const clientRanking = value(results[5])
+        const activityRead = value(results[6])
+        // A failed refresh keeps the last good figures on screen; only a first read that fails has nothing to show.
+        if (statsRead) setStats(statsRead)
+        if (usageRead) setUsage(usageRead)
+        if (keySeriesRead) setKeySeries(keySeriesRead.series)
+        if (modelRanking) setRankings((held) => ({ ...held, models: modelRanking.groups }))
+        if (clientRanking) setRankings((held) => ({ ...held, clients: clientRanking.groups }))
+        if (lensTrend) setRankSeries((held) => ({ ...held, [lens]: lensTrend.series }))
+        if (activityRead) {
+          setActivity((activityRead.series ?? []).map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
+          activityAt.current = Date.now()
+        }
+        setFailures({
+          stats: !statsRead,
+          usage: !usageRead || !keySeriesRead,
+          ranking: lens === 'clients' ? !clientRanking || !lensTrend : !modelRanking || !lensTrend,
+          lens,
+        })
+      })
+    }, RELOAD_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+    // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
+  }, [period, lens, analytics.requests, analytics.successful, analytics.cost_micros, reloadTick])
 
+  // Quota counters are window independent; they follow the key list, a manual
+  // reload and the tab coming back, not every request.
   useEffect(() => {
     let cancelled = false
     api<KeyUsageResponse>('/api/v1/keys/usage?period=30%20days')
@@ -124,101 +221,309 @@ export function OverviewView({
         const next: Record<number, KeyUsageRow> = {}
         for (const row of response.keys) next[row.key_id] = row
         setKeyUsage(next)
+        setKeyUsageFailed(false)
       })
       .catch(() => {
-        // Supplementary readout: a failure must not hide the key card.
-        if (!cancelled) setKeyUsage({})
+        if (!cancelled) setKeyUsageFailed(true)
       })
     return () => {
       cancelled = true
     }
-  }, [clientKeys.length])
+  }, [clientKeys.length, reloadTick])
 
+  // A tab that comes back reads the window again: events may have been missed while it was hidden.
   useEffect(() => {
-    let cancelled = false
-    const load = () => {
-      // A hidden tab would only burn requests; the next visible tick catches up.
-      if (document.visibilityState !== 'visible') return
-      api<LiveUsageResponse>(`/api/v1/usage/live?window=${liveWindow}`)
-        .then((response) => {
-          if (cancelled) return
-          setLive(response)
-          setLiveFailed(false)
-        })
-        .catch(() => {
-          if (!cancelled) setLiveFailed(true)
-        })
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') reload()
     }
-    load()
-    const timer = window.setInterval(load, LIVE_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [liveWindow])
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [reload])
 
-  const enabledProviders = providers.filter((provider) => provider.enabled).length
-  const buckets = useMemo(() => heatmapCalendarBuckets(heatSeries, new Date()), [heatSeries])
-  // `requests` counts distinct client requests and `attempts` counts upstream
-  // attempts (failover retries included) — see the column InfoTips.
-  const providerRows = useMemo(
-    () =>
-      [...providers].sort(
-        (a, b) => Number(b.requests ?? 0) - Number(a.requests ?? 0) || a.name.localeCompare(b.name),
-      ),
-    [providers],
+  // A remembered key filter holds only while that key still exists.
+  useEffect(() => {
+    if (keyFilter !== null && !clientKeys.some((key) => key.id === keyFilter)) setKeyFilter(null)
+  }, [keyFilter, clientKeys])
+
+  // ── the readings ──
+  // Unfiltered, the request count and cost are the analytics totals (cancelled
+  // requests included); with a key selected every figure is that key's own.
+  const measures = useMemo<UsageMeasures | null>(() => {
+    if (!usage) return null
+    if (keyFilter === null) return usage.totals
+    return usage.groups.find((group) => group.client_key_id === keyFilter) ?? NO_TRAFFIC
+  }, [usage, keyFilter])
+
+  const totals = useMemo(() => {
+    if (!stats) return null
+    const own = keyFilter === null ? stats : measures ?? NO_TRAFFIC
+    return {
+      requests: own.requests,
+      successful: own.successful,
+      costMicros: own.cost_micros,
+      tokens: measures ? tokenDetail(measures) : null,
+      cacheRate: measures ? cacheReadRate(measures) : null,
+    }
+  }, [stats, measures, keyFilter])
+
+  const minutes = windowMinutes(period)
+  const now = useMemo(() => new Date(), [stats])
+  const points = useMemo(
+    () => trendPoints({ period, now, analyticsSeries: stats?.series, usageSeries: keySeries, keyId: keyFilter }),
+    [period, now, stats, keySeries, keyFilter],
   )
-  const visibleProviders = showAllProviders ? providerRows : providerRows.slice(0, PROVIDER_PREVIEW)
-  const sparklines = useMemo(() => {
-    const map = new Map<number, string>()
-    const series = providers.map((provider) =>
-      providerSeriesBuckets(period, analytics.by_provider_series, provider.id, new Date()),
-    )
-    // One shared peak keeps the sparklines comparable: a quiet provider must
-    // read as quiet next to a busy one instead of filling its own box.
-    const peak = series.reduce(
-      (max, points) => points.reduce((inner, point) => Math.max(inner, point.attempts), max),
-      0,
-    )
-    providers.forEach((provider, index) => {
-      const points = series[index]
-      if (points.length) {
-        map.set(
-          provider.id,
-          sparklinePoints(
-            points.map((point) => point.attempts),
-            SPARK_WIDTH,
-            SPARK_HEIGHT,
-            peak,
-          ),
-        )
-      }
-    })
-    return map
-  }, [providers, analytics.by_provider_series, period])
-  const previous = analytics.previous_totals ?? null
-  const deltaFoot = (current: number, before: number | null | undefined) =>
-    previous && before !== null && before !== undefined
-      ? ` · ${periodDelta(current, before)} ${t('previousPeriod')}`
-      : ''
-  const successRate = analytics.requests > 0
-    ? `${((analytics.successful / analytics.requests) * 100).toFixed(2)}%`
-    : '—'
-  const latency = analytics.latency_ms ? `${Math.round(analytics.latency_ms)} ms` : '—'
-  const latencyTip = analytics.successful_latency_ms
-    ? `${t('kpiFootLatency')} · ${t('successfulLatency')} ${Math.round(analytics.successful_latency_ms)} ms`
-    : t('kpiFootLatency')
-  const cost = formatCostMicros(analytics.cost_micros)
 
+  const tileData = useMemo<TileData>(() => {
+    const tokens = totals?.tokens ?? null
+    const previous = keyFilter === null && stats?.previous_totals
+      ? {
+          requests: stats.previous_totals.requests,
+          tokens: stats.previous_totals.input_tokens + stats.previous_totals.output_tokens,
+          costMicros: stats.previous_totals.cost_micros,
+        }
+      : null
+    const bounds = previousWindow(period, now.getTime())
+    return {
+      loading: totals === null,
+      period,
+      requests: totals?.requests ?? 0,
+      successful: totals?.successful ?? 0,
+      tokens,
+      costMicros: totals?.costMicros ?? 0,
+      // A rate needs a window length; all time has none, and no rate reads off an empty window.
+      rpm: minutes !== null && totals && totals.requests > 0 ? totals.requests / minutes : null,
+      tpm: minutes !== null && tokens && tokens.total > 0 ? tokens.total / minutes : null,
+      cacheRate: totals?.cacheRate ?? null,
+      points,
+      bucketMinutes: bucketMinutes(period),
+      deltas: compare && previous && stats
+        ? {
+            requests: changeOf(stats.requests, previous.requests),
+            tokens: changeOf(stats.input_tokens + stats.output_tokens, previous.tokens),
+            cost: changeOf(stats.cost_micros, previous.costMicros),
+          }
+        : null,
+      previous: previous && bounds ? { ...previous, from: bounds.from, to: bounds.to } : null,
+    }
+  }, [totals, stats, period, now, points, minutes, compare, keyFilter])
+
+  const isClients = lens === 'clients'
+  const ranking = rankings[lens]
+  const groups = ranking
+    ? rankGroups(ranking, isClients ? 'client' : 'model', {
+        folded: t(isClients ? 'dashClientsFolded' : 'dashFolded'),
+        unnamed: t(isClients ? 'usageClientUnknown' : 'dashUnnamedModel'),
+      })
+    : []
+  // A ranking failure belongs to the lens it was read for; a lens just switched to is loading, not failed.
+  const rankingFailed = failures.ranking && failures.lens === lens
+  const panelState = ranking === undefined ? (rankingFailed ? 'error' : 'loading') : 'ready'
+  const panelStale = rankingFailed && ranking !== undefined
+
+  const heatDays = useMemo<TokenHeatDay[]>(() => {
+    const tokens = new Map(activity.map((day) => [day.time, day.tokens]))
+    return heatmapCalendarBuckets(activity, new Date(), ACTIVITY_WEEKS).map((bucket) => ({
+      time: bucket.time,
+      requests: bucket.requests,
+      tokens: tokens.get(bucket.time) ?? 0,
+    }))
+  }, [activity])
+
+  // Re-evaluated on every render: a key's expiry is a moment in time, not a stored fact.
+  const quota = keyUsage ? quotaBoard(clientKeys, keyUsage, Date.now()) : null
+
+  const selectedKey = keyFilter === null ? null : clientKeys.find((key) => key.id === keyFilter) ?? null
+  const receipt = useMemo<ReceiptInput | null>(() => {
+    if (!totals || !stats) return null
+    const keyName = new Map(clientKeys.map((key) => [key.id, key]))
+    const keyLines: ReceiptItem[] = (usage?.groups ?? [])
+      .filter((group) => (keyFilter === null ? group.client_key_id !== null : group.client_key_id === keyFilter))
+      .map((group) => ({
+        label: group.key || '—',
+        detail: group.client_key_id === null || group.client_key_id === undefined
+          ? undefined
+          : keyName.get(group.client_key_id)?.token_hint ?? undefined,
+        requests: group.requests,
+        tokens: group.input_tokens + group.output_tokens,
+        costMicros: group.cost_micros,
+      }))
+    const modelLines: ReceiptItem[] = (rankings.models ?? []).map((group) => ({
+      label: group.model || t('dashUnnamedModel'),
+      model: group.model,
+      requests: group.requests,
+      tokens: group.input_tokens + group.output_tokens,
+      costMicros: group.cost_micros,
+    }))
+    // Spend first, then volume; the tail of either list folds into one muted line.
+    const fold = (rest: ReceiptItem[], label: string): ReceiptItem[] => (rest.length
+      ? [{ label, requests: sum(rest, (line) => line.requests), tokens: sum(rest, (line) => line.tokens), costMicros: sum(rest, (line) => line.costMicros), isMuted: true }]
+      : [])
+    const keys = rankReceiptLines(keyLines, RECEIPT_KEY_LIMIT)
+    const models = rankReceiptLines(modelLines, RECEIPT_MODEL_LIMIT)
+    const cost = costCaption(totals.costMicros, totals.requests)
+    const costDelta = tileData.deltas?.cost
+    return {
+      periodLabel: t(analyticsPeriodLabelKey(period)),
+      // Every Sepia window runs to the present; all time starts at the first recorded day.
+      from: minutes !== null ? now.getTime() - minutes * 60_000 : activity.length ? Date.parse(activity[0].time) : now.getTime(),
+      to: null,
+      keyLabel: selectedKey ? `${selectedKey.name}${selectedKey.token_hint ? ` (${selectedKey.token_hint})` : ''}` : undefined,
+      requests: totals.requests,
+      successful: totals.successful,
+      failed: Math.max(0, totals.requests - totals.successful),
+      costMicros: totals.costMicros,
+      costPerRequestMicros: cost.kind === 'per_request' ? cost.perRequestMicros : null,
+      latencyMs: keyFilter === null && stats.latency_ms ? stats.latency_ms : null,
+      firstByteMs: measures?.avg_first_byte_ms ? measures.avg_first_byte_ms : null,
+      costChange: costDelta && costDelta.kind === 'change' ? costDelta.change : null,
+      tokens: totals.tokens ?? { total: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0 },
+      cacheRate: totals.cacheRate,
+      keys: [...keys.top, ...fold(keys.rest, t('dashReceiptOtherKeys', { n: keys.rest.length }))],
+      models: [...models.top, ...fold(models.rest, t('dashReceiptOtherModels', { n: models.rest.length }))],
+      isItemsUnavailable: !rankings.models,
+    }
+  }, [totals, stats, usage, rankings.models, clientKeys, keyFilter, selectedKey, period, now, activity, measures, tileData.deltas, t])
+
+  const hasEverTraffic = activity.some((day) => day.requests > 0)
+  const quiet = stats !== null && stats.requests === 0 && hasEverTraffic && keyFilter === null
+  const emptyEver = stats !== null && stats.requests === 0 && !hasEverTraffic && keyFilter === null
+
+  // ── actions ──
   async function refreshData() {
     setRefreshing(true)
     try {
       await refresh(period, ['providers', 'routes', 'requests', 'analytics'])
+      activityAt.current = 0
+      reload()
       onNotify(t('metricsRefreshed'))
+    } catch (cause) {
+      onNotify(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setRefreshing(false)
     }
   }
+
+  function finishArranging() {
+    const next = draftLayout ?? prefs.layout
+    setDraftLayout(null)
+    if (next === prefs.layout) return
+    updatePrefs({ layout: next })
+    onNotify(t('dashArrangeSaved'))
+  }
+
+  const keyOptions: DropdownOption[] = [
+    { value: 'all', label: t('dashAllKeys') },
+    ...clientKeys.map((key) => ({ value: String(key.id), label: key.token_hint ? `${key.name} (${key.token_hint})` : key.name })),
+  ]
+  const costHidden = layout.some((item) => item.id === 'cost' && item.hidden)
+  const toolbar = (
+    <div className="ov-toolbar">
+      <Dropdown
+        label={t('analyticsPeriod')}
+        variant="compact"
+        className="filter-select ov-toolbar-range"
+        icon={<Clock size={15} />}
+        value={period}
+        options={analyticsPeriods.map((item) => ({ value: item, label: t(analyticsPeriodLabelKey(item)) }))}
+        onChange={(value) => updatePrefs({ period: value as AnalyticsPeriod })}
+      />
+      {clientKeys.length > 0 && (
+        <Dropdown
+          label={t('dashFilterByKeys')}
+          variant="compact"
+          className="filter-select ov-toolbar-keys"
+          icon={<KeyRound size={15} />}
+          value={keyFilter === null ? 'all' : String(keyFilter)}
+          options={keyOptions}
+          onChange={(value) => setKeyFilter(value === 'all' ? null : Number(value))}
+        />
+      )}
+      {/* All time has no window before it to compare against. */}
+      <button
+        type="button"
+        className={`icon-button ov-tool${compare ? ' is-active' : ''}`}
+        aria-pressed={compare}
+        aria-label={t(compare ? 'dashCompareOff' : 'dashCompareOn')}
+        title={t(compare ? 'dashCompareOff' : 'dashCompareOn')}
+        disabled={period === 'all'}
+        onClick={() => updatePrefs({ compare: !compare })}
+      >
+        <ArrowLeftRight size={16} />
+      </button>
+      {/* With the cost tile hidden, its receipt link moves to the toolbar. */}
+      {costHidden && (
+        <button type="button" className="icon-button ov-tool" aria-label={t('dashReceiptOpen')} title={t('dashReceiptOpen')} disabled={!stats} onClick={() => setReceiptOpen(true)}>
+          <Receipt size={16} />
+        </button>
+      )}
+      <button type="button" className="icon-button ov-tool" aria-label={t('requests')} title={t('requests')} onClick={() => navigate('Requests')}>
+        <History size={16} />
+      </button>
+      <button type="button" className="icon-button ov-tool" aria-label={t('ranking')} title={t('ranking')} onClick={() => navigate('Ranking')}>
+        <Trophy size={16} />
+      </button>
+      <button type="button" className="icon-button ov-tool" aria-label={t('dashArrange')} title={t('dashArrange')} onClick={() => setDraftLayout(layout)}>
+        <LayoutGrid size={16} />
+      </button>
+      <button type="button" className="icon-button ov-tool" aria-label={t('refresh')} title={t('refresh')} disabled={refreshing} onClick={refreshData}>
+        <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
+      </button>
+      <button type="button" className="button primary" onClick={onAdd}>
+        <Plus size={15} />
+        {t('addProvider')}
+      </button>
+    </div>
+  )
+  const arrangeActions = (
+    <div className="ov-toolbar">
+      <button type="button" className="button secondary" onClick={() => setDraftLayout(DEFAULT_OVERVIEW_LAYOUT)}>
+        {t('dashArrangeReset')}
+      </button>
+      <button type="button" className="button secondary" onClick={() => setDraftLayout(null)}>
+        {t('cancel')}
+      </button>
+      <button type="button" className="button primary" onClick={finishArranging}>
+        {t('done')}
+      </button>
+    </div>
+  )
+
+  const hidden = (id: OverviewWidgetId) => layout.some((item) => item.id === id && item.hidden)
+  const renderWidget = (id: OverviewWidgetId): ReactNode => {
+    switch (id) {
+      case 'requests':
+      case 'tokens':
+      case 'rpm':
+      case 'tpm':
+      case 'cache_rate':
+      case 'cost':
+        return <OverviewTile id={id as TileId} data={tileData} onOpenRequests={() => navigate('Requests')} onOpenReceipt={() => setReceiptOpen(true)} />
+      case 'model_trend':
+        return <OverviewModelTrend hasLensTabs={hidden('model_usage')} />
+      case 'model_usage':
+        return <OverviewModelUsage hasViewToggle={hidden('model_trend')} onOpenPricing={() => navigate('Pricing')} />
+      case 'routing':
+        return <OverviewRouting requests={requests} onNavigate={navigate} />
+      case 'token_activity':
+        return <OverviewTokenHeatmap days={heatDays} />
+      case 'credential_quota':
+        return (
+          <OverviewKeyQuotas
+            board={quota}
+            hasKeys={clientKeys.length > 0}
+            failed={keyUsageFailed}
+            onReload={reload}
+            onManage={() => navigate('Keys')}
+          />
+        )
+      case 'providers':
+        return <OverviewProvidersList providers={providers} stats={stats} period={period} onOpen={() => navigate('Providers')} onAdd={onAdd} />
+    }
+  }
+
+  const enabledProviders = providers.filter((provider) => provider.enabled).length
+  const latency = stats?.latency_ms ? `${Math.round(stats.latency_ms)} ms` : '—'
+  const firstByte = measures?.avg_first_byte_ms ? `${Math.round(measures.avg_first_byte_ms)} ms` : '—'
 
   return (
     <>
@@ -226,330 +531,78 @@ export function OverviewView({
         eyebrow={t('overview')}
         title={t('overview')}
         description={t('overviewSubtitle')}
-        action={
-          <>
-            <div className="segmented" role="group" aria-label={t('analyticsPeriod')}>
-              {analyticsPeriods.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  className={period === item ? 'active' : ''}
-                  onClick={() => {
-                    setPeriod(item)
-                    // The analytics window is server-side: switching the picker
-                    // without refetching leaves every card on the old period.
-                    // Only the analytics domain is refreshed — refetching
-                    // `requests` here would narrow the period-independent
-                    // request history.
-                    refresh(item, ['analytics']).catch((cause) =>
-                      onNotify(cause instanceof Error ? cause.message : String(cause)),
-                    )
-                  }}
-                >
-                  {t(analyticsPeriodLabelKey(item))}
-                </button>
-              ))}
-            </div>
-            <button className="button" type="button" onClick={refreshData} disabled={refreshing}>
-              <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
-              {t('refresh')}
-            </button>
-            <button className="button primary" type="button" onClick={onAdd}>
-              <Plus size={15} />
-              {t('addProvider')}
-            </button>
-          </>
-        }
+        action={arranging ? arrangeActions : toolbar}
       />
-      <div className="connection-band glass-panel">
-        <div className="connection-band-status">
-          <StatusDot />
-          <div>
-            <strong>{t('gatewayOperational')}</strong>
-            <span>
-              {settings.workspace} · {enabledProviders}{' '}
-              {t('providersEnabledShort')}
-            </span>
-          </div>
+      {arranging && <p className="ov-arrange-hint">{t('dashArrangeHint')}</p>}
+      {quiet && (
+        <div className="ov-notice" role="status">
+          <span>{t('dashQuiet')}</span>
+          {period !== '24 hours' && (
+            <button type="button" className="button secondary" onClick={() => updatePrefs({ period: '24 hours' })}>
+              {t('24h')}
+            </button>
+          )}
         </div>
-        <div className="connection-endpoint">
-          <span>{t('configuredEndpoint')}</span>
+      )}
+      {stats !== null && (failures.stats || failures.usage) && (
+        <div className="ov-notice" role="status">
+          <span>{t('dashStale')}</span>
+          <button type="button" className="button secondary" onClick={reload}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
+      {stats === null && failures.stats ? (
+        <div className="ov-tile ov-panel-state is-page" role="alert">
+          <p>{t('dashErrorTitle')}</p>
+          <button type="button" className="button secondary" onClick={reload}>
+            {t('retry')}
+          </button>
+        </div>
+      ) : (
+        <OverviewModelsProvider
+          lens={lens}
+          onLensChange={setLens}
+          groups={groups}
+          rows={rankSeries[lens]}
+          points={points}
+          state={panelState}
+          stale={panelStale}
+          reload={reload}
+        >
+          <OverviewBoard layout={layout} arranging={arranging} renderWidget={renderWidget} onPatch={setDraftLayout} />
+        </OverviewModelsProvider>
+      )}
+      {emptyEver && (
+        <div className="ov-tile ov-panel-empty is-page">
+          <p>{t('dashEmptyTitle')}</p>
+          <span>{t('dashEmptyDesc')}</span>
+        </div>
+      )}
+      <footer className="ov-footnote">
+        <span className="ov-footnote-status">
+          <StatusDot />
+          {t('gatewayOperational')}
+          <span aria-hidden="true">·</span>
+          {enabledProviders} {t('providersEnabledShort')}
+          <span aria-hidden="true">·</span>
           <code className="mono">{endpoint}</code>
           <CopyButton value={endpoint} onCopy={() => onNotify(t('endpointCopied'))} />
-        </div>
-      </div>
-
-      <div className="metrics-grid">
-        <MetricCard
-          title={t('totalRequests')}
-          value={analytics.requests.toLocaleString(locale)}
-          foot={`${t(analyticsPeriodLabelKey(period))}${deltaFoot(analytics.requests, previous?.requests)}`}
-          icon={Inbox}
-          tip={t('kpiFootRequests')}
-        />
-        <MetricCard
-          title={t('successRate')}
-          value={successRate}
-          foot={`${analytics.successful.toLocaleString(locale)} ${t('successful')} / ${analytics.requests.toLocaleString(locale)} ${t('requestsShort')}`}
-          icon={CheckCircle2}
-        />
-        <MetricCard
-          title={t('avgLatencyShort')}
-          value={latency}
-          foot={`${t(analyticsPeriodLabelKey(period))}${deltaFoot(analytics.latency_ms ?? 0, previous?.latency_ms)}`}
-          icon={Gauge}
-          tip={latencyTip}
-        />
-        <MetricCard
-          title={t('estimatedCostShort')}
-          value={cost}
-          foot={`${t(analyticsPeriodLabelKey(period))}${deltaFoot(analytics.cost_micros, previous?.cost_micros)}`}
-          icon={DollarSign}
-          tip={t('kpiFootCost')}
-        />
-        <MetricCard
-          title={t('totalTokens')}
-          value={usage ? formatCount(totalTokens(usage), locale) : '—'}
-          foot={
-            usage
-              ? `${t('cacheReadRate')} ${formatShare(cacheReadRate(usage))} · ${t('reasoningShare')} ${formatShare(reasoningShare(usage))}`
-              : usageFailed
-                ? t('usageLoadFailed')
-                : t('loading')
-          }
-          icon={Sigma}
-          tip={t('insightsCacheNote')}
-        />
-      </div>
-
-      <div className="overview-top">
-        <section className="heat-card glass-panel">
-          <div className="panel-heading">
-            <div>
-              <h3>{t('requestHeatmap')}</h3>
-              <p>{t('heatmapSubtitle', { weeks: HEATMAP_WEEKS })}</p>
-            </div>
-          </div>
-          <OverviewHeatmap buckets={buckets} />
-          <div className="heat-foot">
-            <span>{t('heatmapRange', { weeks: HEATMAP_WEEKS })}</span>
-            <span className="heat-legend" aria-hidden="true">
-              {t('heatmapLess')}
-              <i className="heat-cell l0" />
-              <i className="heat-cell l1" />
-              <i className="heat-cell l2" />
-              <i className="heat-cell l3" />
-              <i className="heat-cell l4" />
-              {t('heatmapMore')}
-            </span>
-          </div>
-        </section>
-
-        <section className="key-card glass-panel">
-          <div className="panel-heading">
-            <div>
-              <h3>{t('clientKeys')}</h3>
-              <p>{t('overviewKeysSubtitle')}</p>
-            </div>
-            <button
-              type="button"
-              className="icon-button"
-              aria-label={t('manage')}
-              title={t('manage')}
-              onClick={() => navigate('Keys')}
-            >
-              <ArrowUpRight size={15} />
-            </button>
-          </div>
-          <div className="key-list">
-            {clientKeys.map((key) => {
-              const quota = keyUsage[key.id]
-              return (
-                <div className="key-row" key={key.id}>
-                  <span className="key-tile" aria-hidden="true">
-                    <KeyRound size={15} />
-                  </span>
-                  <span className="key-main">
-                    <strong>{key.name}</strong>
-                    {key.token_hint && <code className="mono key-hint">{key.token_hint}</code>}
-                    <span className="key-meta tabular">
-                      {t('modelsCount', { count: key.models.length })}
-                      {key.rpm ? ` · RPM ${key.rpm}` : ''}
-                      {key.tpm ? ` · TPM ${key.tpm}` : ''}
-                      {key.expires_at
-                        ? ` · ${t('expiresOn', { date: new Date(key.expires_at).toLocaleDateString(locale) })}`
-                        : ` · ${t('neverExpires')}`}
-                    </span>
-                    {quota && key.token_limit > 0 && (
-                      <span className="key-meta tabular">
-                        {t('quotaUsed')} {formatCount(quota.token_limit_used, locale)} /{' '}
-                        {formatCount(key.token_limit, locale)}
-                      </span>
-                    )}
-                  </span>
-                  <StatusText tone={key.enabled ? 'positive' : 'neutral'}>
-                    {key.enabled ? t('enabled') : t('disabled')}
-                  </StatusText>
-                </div>
-              )
-            })}
-            {!clientKeys.length && (
-              <div className="empty-state compact-empty">{t('noPreviewKeys')}</div>
-            )}
-          </div>
-        </section>
-      </div>
-
-      <section className="live-card glass-panel">
-        <div className="panel-heading">
-          <div>
-            <h3>{t('liveRouting')}</h3>
-            <p>{t('liveRoutingSubtitle', { window: liveWindow })}</p>
-          </div>
-          <div className="segmented" role="group" aria-label={t('liveWindow')}>
-            {LIVE_WINDOWS.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className={liveWindow === item ? 'active' : ''}
-                onClick={() => setLiveWindow(item)}
-              >
-                {t(liveWindowKeys[item])}
-              </button>
-            ))}
-          </div>
-        </div>
-        {liveFailed ? (
-          <div className="empty-state compact-empty">{t('usageLoadFailed')}</div>
-        ) : live && live.groups.length ? (
-          <div className="table-scroll">
-            <table className="overview-table">
-              <thead>
-                <tr>
-                  <th>{t('keyName')}</th>
-                  <th>{t('model')}</th>
-                  <th className="num-col">{t('requestCount')}</th>
-                  <th className="num-col">{t('tokens')}</th>
-                  <th className="num-col">{t('tps')}</th>
-                  <th className="num-col">{t('cacheReadRate')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {live.groups.map((group, index) => (
-                  <tr key={`${group.key_id ?? 'none'}-${group.model}-${index}`}>
-                    <td>
-                      {group.key_id === null
-                        ? '—'
-                        : clientKeys.find((key) => key.id === group.key_id)?.name ?? '—'}
-                    </td>
-                    <td className="mono">{group.model || '—'}</td>
-                    <td className="num-col tabular">{formatCount(group.requests, locale)}</td>
-                    <td className="num-col tabular">{formatCount(group.tokens, locale)}</td>
-                    <td className="num-col tabular">{group.tps.toFixed(1)}</td>
-                    <td className="num-col tabular">{formatShare(group.cache_rate)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="empty-state compact-empty">{t('liveEmpty')}</div>
-        )}
-      </section>
-
-      <h2 className="overview-section-title">{t('providers')}</h2>
-      <section className="provider-table-card glass-panel">
-        {providerRows.length ? (
-          <>
-            <div className="table-scroll">
-              <table className="overview-table">
-                <thead>
-                  <tr>
-                    <th>{t('channel')}</th>
-                    <th>{t('credentials')}</th>
-                    <th className="num-col">
-                      {t('requestCount')}
-                      <InfoTip text={t('requestsHint')} />
-                    </th>
-                    <th className="num-col">
-                      {t('attempts')}
-                      <InfoTip text={t('attemptsHint')} />
-                    </th>
-                    <th className="num-col">{t('successRate')}</th>
-                    <th className="num-col">{t('avgLatencyShort')}</th>
-                    <th>{t('sparkline')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleProviders.map((provider) => {
-                    const sparkline = sparklines.get(provider.id)
-                    return (
-                      <tr key={provider.id}>
-                        <td>
-                          <span className="overview-channel">
-                            <ProviderCell name={provider.name} />
-                            <span className="overview-type-badge">{provider.type}</span>
-                          </span>
-                        </td>
-                        <td className="tabular">
-                          {t('credentialCount', { count: provider.keyCount ?? 0 })}
-                        </td>
-                        <td className="num-col tabular strong">
-                          {Number(provider.requests ?? 0).toLocaleString(locale)}
-                        </td>
-                        <td className="num-col tabular">
-                          {Number(provider.attempts ?? 0).toLocaleString(locale)}
-                        </td>
-                        <td className={`num-col tabular ${rateTone(provider.success)}`}>
-                          {provider.success}
-                        </td>
-                        <td className="num-col tabular">
-                          {provider.latency ? `${provider.latency} ms` : '—'}
-                        </td>
-                        <td className="spark-cell">
-                          {sparkline ? (
-                            <svg
-                              className="sparkline"
-                              viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`}
-                              preserveAspectRatio="none"
-                              role="img"
-                              aria-label={t('sparkline')}
-                            >
-                              <polyline points={sparkline} />
-                            </svg>
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-            {providerRows.length > PROVIDER_PREVIEW && (
-              <button
-                type="button"
-                className="provider-table-foot"
-                onClick={() => setShowAllProviders((value) => !value)}
-              >
-                {showAllProviders
-                  ? t('collapseRoutes')
-                  : t('showAllProviders', { count: providerRows.length })}
-                <ChevronDown size={14} className={showAllProviders ? 'flip' : ''} />
-              </button>
-            )}
-          </>
-        ) : (
-          <div className="empty-state compact-empty">
-            <strong>{t('noProvidersYet')}</strong>
-            <button className="button" type="button" onClick={onAdd}>
-              <Plus size={15} />
-              {t('addProvider')}
-            </button>
-          </div>
-        )}
-      </section>
+        </span>
+        <span className="ov-footnote-figures">
+          <span>{t('dashWindowMinutes', { n: bucketMinutes(period) })}</span>
+          <span>{t('avgLatencyShort')} {latency}</span>
+          <span>{t('avgFirstByte')} {firstByte}</span>
+        </span>
+        {keyFilter !== null && <span className="ov-footnote-note">{t('dashKeyFilteredNote')}</span>}
+      </footer>
+      {receiptOpen && receipt && (
+        <ReceiptBoundary message={t('dashReceiptLoadFailed')} onNotify={onNotify} onClose={() => setReceiptOpen(false)}>
+          <Suspense fallback={null}>
+            <OverviewReceipt input={receipt} onClose={() => setReceiptOpen(false)} onNotify={onNotify} />
+          </Suspense>
+        </ReceiptBoundary>
+      )}
     </>
   )
 }

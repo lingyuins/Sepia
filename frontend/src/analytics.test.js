@@ -5,11 +5,9 @@ import {
   analyticsPeriodLabelKey,
   chartTimeLabel,
   modelPerformanceRows,
-  periodDelta,
   providerSeriesBuckets,
   rankRoutePerformance,
   routeAggregate,
-  sparklinePoints,
 } from './analytics.ts'
 
 test('formats hourly analytics buckets as local clock time', () => {
@@ -95,19 +93,6 @@ test('route performance is empty when every route is idle', () => {
   assert.equal(ranked.hasMore, false)
 })
 
-test('period delta reports the change against the previous window', () => {
-  assert.equal(periodDelta(120, 100), '+20.0%')
-  assert.equal(periodDelta(80, 100), '−20.0%')
-  assert.equal(periodDelta(100, 100), '0%')
-  assert.equal(periodDelta(0, 0), '—')
-  // An all-time window has no previous window at all.
-  assert.equal(periodDelta(10, null), '—')
-  assert.equal(periodDelta(10, undefined), '—')
-  // A previous window without traffic has no ratio; never invent +100%.
-  assert.equal(periodDelta(5, 0), '—')
-  assert.equal(periodDelta(Number.NaN, 10), '—')
-})
-
 test('provider series is zero-filled on the heatmap bucket grid', () => {
   const now = new Date('2026-12-04T12:30:00Z')
   const rows = [
@@ -148,15 +133,4 @@ test('the all-time provider grid starts at the oldest bucket of any provider', (
   const third = providerSeriesBuckets('all', rows, 3, now)
   assert.equal(third.length, first.length)
   assert.deepEqual(third.filter((point) => point.attempts > 0), [])
-})
-
-test('sparkline points span the width and flatten an all-zero series', () => {
-  assert.equal(sparklinePoints([], 100, 20), '')
-  assert.equal(sparklinePoints([0, 0, 0], 100, 20), '0.0,10.0 50.0,10.0 100.0,10.0')
-  assert.equal(sparklinePoints([1, 2], 100, 20), '0.0,10.0 100.0,0.0')
-  assert.equal(sparklinePoints([5], 100, 20), '50.0,0.0')
-  // A shared peak keeps a quiet series low instead of filling its own box.
-  assert.equal(sparklinePoints([1, 2], 100, 20, 8), '0.0,17.5 100.0,15.0')
-  // A zero peak still sits on the midline.
-  assert.equal(sparklinePoints([0, 0], 100, 20, 0), '0.0,10.0 100.0,10.0')
 })

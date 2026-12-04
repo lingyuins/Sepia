@@ -31,6 +31,7 @@ class ChartBoundary extends Component<{ children: React.ReactNode }, { failed: b
   }
 }
 
+
 export function LazyTrafficChart(props: React.ComponentProps<typeof TrafficChart>) {
   return <ChartBoundary><Suspense fallback={<ChartFallback />}><Traffic {...props} /></Suspense></ChartBoundary>
 }

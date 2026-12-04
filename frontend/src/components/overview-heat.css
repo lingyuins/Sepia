@@ -1,0 +1,535 @@
+/*
+ * Ported from Oh-My-CPA's features/dashboard/components/dashboard.css (the token-heatmap
+ * block, roughly lines 432-901) through Sepia's --ov-* alias layer.
+ *
+ * Every class is prefixed ov-heat so nothing here collides with the global stylesheet.
+ *
+// MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
+ */
+
+.ov-heat-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 18px 20px;
+  border: 1px solid var(--ov-line);
+  border-radius: var(--ov-radius-xl);
+  background: var(--bg);
+  color: var(--ov-ink);
+}
+.ov-heat-inner {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+.ov-heat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+.ov-heat-title {
+  color: var(--ov-ink);
+  font-size: var(--ov-text-title);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* The shared stage holds the 2D grid and the 3D canvas in one locked rectangle, so switching
+   views causes no width or height shift and the two layers can cross-morph in place. */
+.ov-heat-stage {
+  --ov-heat-axis: 16px;
+  --ov-heat-cell-target: 18px;
+  --ov-heat-cell-max: 22px;
+  --ov-heat-min-cell: 7px;
+  --ov-heat-gap: 4px;
+  --ov-heat-label: 20px;
+  --ov-heat-label-gap: 8px;
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: calc(
+    var(--ov-heat-field-min, calc(var(--ov-heat-axis) + var(--ov-heat-cell-target) * 7 + var(--ov-heat-gap) * 6))
+    + 4px
+  );
+  margin-top: 12px;
+}
+
+/* The 3D isometric layer fills the stage's exact box. */
+.ov-heat-3d-stage {
+  position: absolute;
+  inset: 0;
+}
+.ov-heat-3d-stage.ov-heat-3d-exiting {
+  pointer-events: none;
+}
+.ov-heat-3d-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--ov-radius-md);
+  touch-action: pan-y;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.ov-heat-3d-stage.ov-heat-3d-turning .ov-heat-3d-canvas {
+  cursor: grabbing;
+}
+.ov-heat-3d-canvas:focus-visible {
+  outline: none;
+  box-shadow: var(--ov-shadow-focus);
+}
+
+/* The zoom tools float in the open upper-right corner the isometric strip leaves empty.
+   The group is anchored right, so Reset arriving on its left never moves the zoom buttons. */
+.ov-heat-3d-tools {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+}
+.icon-button.ov-heat-tool {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 3px;
+  border-radius: var(--ov-radius-sm);
+  background: var(--ov-raised);
+  color: var(--ov-ink-2);
+}
+.icon-button.ov-heat-tool:hover {
+  background: var(--ov-hover);
+  color: var(--ov-ink);
+}
+.icon-button.ov-heat-tool:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.ov-heat-panel:not([data-reduced-motion='true']) .ov-heat-3d-tools {
+  animation: ov-heat-tools-in var(--ov-motion-base) var(--ov-ease-out) 240ms both;
+}
+@keyframes ov-heat-tools-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The field scrolls sideways whenever a year of weeks is wider than the panel. The scrollbar
+   itself is hidden: a bar inside a dashboard card is visual noise and touch has none anyway. */
+.ov-heat-scroll {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-padding-left: calc(var(--ov-heat-label) + var(--ov-heat-label-gap));
+  scrollbar-width: none !important;
+  /* Room for a hovered cell's lift and a focused cell's ring, so neither is cut at the panel's
+     right or bottom edge; the negative margin keeps the field itself flush with the panel. */
+  padding: 0 4px 4px 0;
+  margin-right: -4px;
+  margin-bottom: -4px;
+}
+.ov-heat-scroll::-webkit-scrollbar {
+  display: none !important;
+}
+
+/* During a switch the canvas draws the squares and the month axis: its first frame (entering 3D)
+   and last frame (leaving it) are the grid's own squares at the same place, size, corner and
+   colour, so the grid hands them over by hiding at once rather than cross-fading two copies.
+   Only the weekday gutter, which the canvas does not draw, fades. */
+.ov-heat-scroll-exiting,
+.ov-heat-scroll-entering {
+  pointer-events: none;
+}
+.ov-heat-scroll-exiting .ov-heat-grid,
+.ov-heat-scroll-exiting .ov-heat-month,
+.ov-heat-scroll-entering .ov-heat-grid,
+.ov-heat-scroll-entering .ov-heat-month {
+  visibility: hidden;
+}
+.ov-heat-panel:not([data-reduced-motion='true']) .ov-heat-scroll-exiting .ov-heat-weekdays {
+  animation: ov-heat-labels-out 120ms var(--ov-ease-out) forwards;
+}
+.ov-heat-panel:not([data-reduced-motion='true']) .ov-heat-scroll-entering .ov-heat-weekdays {
+  animation: ov-heat-labels-in 140ms var(--ov-ease-out) 300ms both;
+}
+@keyframes ov-heat-labels-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes ov-heat-labels-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The axis and the body are the same two boxes - a pinned gutter, then the week tracks - so both
+   divide the same remaining width into the same columns. */
+.ov-heat-months,
+.ov-heat-body {
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+}
+.ov-heat-months {
+  height: calc(var(--ov-heat-axis) - 6px);
+  margin-bottom: 6px;
+}
+.ov-heat-corner,
+.ov-heat-weekdays {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: 0 0 calc(var(--ov-heat-label) + var(--ov-heat-label-gap));
+  box-sizing: border-box;
+  padding-right: var(--ov-heat-label-gap);
+  background: var(--bg);
+}
+.ov-heat-month-track,
+.ov-heat-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--ov-heat-columns), var(--ov-heat-cell, minmax(var(--ov-heat-min-cell), 1fr)));
+  row-gap: var(--ov-heat-gap);
+  column-gap: var(--ov-heat-column-gap, var(--ov-heat-gap));
+  flex: 1 0 auto;
+  min-width: 0;
+}
+.ov-heat-month-track {
+  align-items: start;
+}
+.ov-heat-grid {
+  contain: layout style;
+}
+.ov-heat-month {
+  grid-column: var(--ov-heat-column);
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+  line-height: 1;
+  white-space: nowrap;
+}
+.ov-heat-month-last {
+  justify-self: end;
+}
+
+/* The gutter's rows mirror the grid's: it stretches to the grid's height and divides it into
+   seven equal rows, so each label lines up with its weekday without either side knowing the
+   cell size. */
+.ov-heat-weekdays {
+  display: grid;
+  grid-template-rows: repeat(7, minmax(0, 1fr));
+  gap: var(--ov-heat-gap);
+}
+.ov-heat-weekday {
+  grid-row: var(--ov-heat-row);
+  display: flex;
+  align-items: center;
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+  line-height: 1;
+}
+/* Older weeks behind the gutter are announced by a short fade over the first column in view;
+   with the scrollbar hidden nothing else says the field continues. */
+.ov-heat-weekdays::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  width: 14px;
+  background: linear-gradient(to right, var(--bg), transparent);
+  pointer-events: none;
+  opacity: 0;
+}
+.ov-heat-scroll[data-has-older] .ov-heat-weekdays::after {
+  opacity: 1;
+}
+
+/* The ARIA rows exist for assistive technology only; display: contents keeps them out of the box
+   tree so each cell is placed by its own gridRow/gridColumn. */
+.ov-heat-row {
+  display: contents;
+  grid-row: var(--ov-heat-row);
+}
+.ov-heat-cell,
+.ov-heat-gap {
+  grid-row: inherit;
+}
+.ov-heat-gap {
+  grid-column: span var(--ov-heat-gap-span);
+}
+.ov-heat-cell {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  border: 0;
+  border-radius: var(--ov-radius-xs);
+  padding: 0;
+  background: var(--ov-heat-zero-recorded);
+  cursor: pointer;
+}
+.ov-heat-cell-empty {
+  background: var(--ov-heat-zero-recorded);
+  box-shadow: none;
+}
+/* A measured cell's fill, mixed by the browser between the two ramp stops. The component sets
+   one of twenty-one steps from a square root of the day's volume; --ov-heat-quiet-share is the
+   weight of the quiet stop: 100% is no traffic, 0% is the busiest day in the window. */
+.ov-heat-cell-measured,
+.ov-heat-legend-swatch {
+  background: color-mix(
+    in oklch,
+    var(--ov-heat-quiet) var(--ov-heat-quiet-share, 0%),
+    var(--ov-heat-busy)
+  );
+}
+.ov-heat-q0 { --ov-heat-quiet-share: 0%; }
+.ov-heat-q1 { --ov-heat-quiet-share: 5%; }
+.ov-heat-q2 { --ov-heat-quiet-share: 10%; }
+.ov-heat-q3 { --ov-heat-quiet-share: 15%; }
+.ov-heat-q4 { --ov-heat-quiet-share: 20%; }
+.ov-heat-q5 { --ov-heat-quiet-share: 25%; }
+.ov-heat-q6 { --ov-heat-quiet-share: 30%; }
+.ov-heat-q7 { --ov-heat-quiet-share: 35%; }
+.ov-heat-q8 { --ov-heat-quiet-share: 40%; }
+.ov-heat-q9 { --ov-heat-quiet-share: 45%; }
+.ov-heat-q10 { --ov-heat-quiet-share: 50%; }
+.ov-heat-q11 { --ov-heat-quiet-share: 55%; }
+.ov-heat-q12 { --ov-heat-quiet-share: 60%; }
+.ov-heat-q13 { --ov-heat-quiet-share: 65%; }
+.ov-heat-q14 { --ov-heat-quiet-share: 70%; }
+.ov-heat-q15 { --ov-heat-quiet-share: 75%; }
+.ov-heat-q16 { --ov-heat-quiet-share: 80%; }
+.ov-heat-q17 { --ov-heat-quiet-share: 85%; }
+.ov-heat-q18 { --ov-heat-quiet-share: 90%; }
+.ov-heat-q19 { --ov-heat-quiet-share: 95%; }
+.ov-heat-q20 { --ov-heat-quiet-share: 100%; }
+
+/* Hover lifts a copy of the square drawn by a pseudo-element, not the cell: the cell is the
+   tooltip's anchor, and a transformed anchor would place the popup against a rect that shrinks
+   back as the pointer moves onto it. */
+.ov-heat-cell:hover {
+  z-index: 1;
+}
+.ov-heat-cell:hover::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  box-shadow: inset 0 0 0 1px var(--ov-ink-2);
+  scale: 1.18;
+  pointer-events: none;
+}
+.ov-heat-panel:not([data-reduced-motion='true']) .ov-heat-cell:hover::before {
+  animation: ov-heat-lift var(--ov-motion-fast) var(--ov-ease-standard);
+}
+@keyframes ov-heat-lift {
+  from {
+    scale: 1;
+  }
+}
+.ov-heat-panel[data-reduced-motion='true'] .ov-heat-cell:hover::before {
+  scale: none;
+}
+.ov-heat-cell:focus-visible {
+  outline: 2px solid var(--ov-accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.ov-heat-cell[data-popup-open] {
+  box-shadow: inset 0 0 0 1px var(--ov-ink-2);
+}
+
+/* The footer stays a single 12px row in both views so the hint never wraps and changes height. */
+.ov-heat-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+  min-height: 12px;
+  margin-top: 10px;
+}
+.ov-heat-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ov-meta);
+  font-size: var(--ov-text-caption);
+  line-height: 1;
+  transition: color var(--ov-motion-base) var(--ov-ease-out);
+}
+.ov-heat-hint[data-cued] {
+  color: var(--ov-ink-2);
+}
+.ov-heat-hint-touch {
+  display: none;
+}
+@media (hover: none) {
+  .ov-heat-hint-pointer {
+    display: none;
+  }
+  .ov-heat-hint-touch {
+    display: inline;
+  }
+}
+.ov-heat-legend {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+  line-height: 1;
+}
+.ov-heat-legend-scale {
+  position: relative;
+  display: inline-flex;
+  gap: 3px;
+}
+/* The 3D legend: a canvas laid over the swatch row, out of flow, with headroom above the footer
+   for the steps to rise into, so the 3D legend never changes the footer's or the card's size. */
+.ov-heat-legend-3d {
+  position: absolute;
+  left: -6px;
+  bottom: -3px;
+  width: calc(100% + 12px);
+  height: 34px;
+  pointer-events: none;
+}
+.ov-heat-legend-scale.ov-heat-legend-3d-on .ov-heat-legend-swatch {
+  visibility: hidden;
+}
+.ov-heat-legend-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--ov-radius-xs);
+}
+
+.ov-heat-alert {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  color: var(--ov-warning);
+  font-size: var(--ov-text-caption);
+  line-height: 1.4;
+}
+.button.ov-heat-alert-retry {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: var(--ov-text-caption);
+}
+
+/* A 2px indeterminate bar for the lazy 3D chunk: one composited layer, no layout, no shimmer. */
+.ov-heat-progress {
+  display: block;
+  height: 2px;
+  margin-top: 10px;
+  background: var(--ov-line-soft);
+  overflow: hidden;
+}
+.ov-heat-progress::after {
+  content: '';
+  display: block;
+  width: 30%;
+  height: 100%;
+  background: var(--ov-accent);
+  animation: ov-heat-progress 1.2s linear infinite;
+}
+@keyframes ov-heat-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+.ov-heat-panel[data-reduced-motion='true'] .ov-heat-progress::after {
+  width: 100%;
+  opacity: 0.6;
+  animation: none;
+}
+
+.ov-heat-empty {
+  padding: 28px 0 20px;
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+  text-align: center;
+}
+
+/* The anchored readout. Sepia has no shared tooltip primitive, so this is the small local
+   equivalent of OMCP's TooltipReadout: a heading, then label/value rows. */
+.ov-heat-tip-pop {
+  position: fixed;
+  left: var(--ov-heat-tip-left, -9999px);
+  top: var(--ov-heat-tip-top, -9999px);
+  z-index: 80;
+  min-width: 180px;
+  max-width: 260px;
+  padding: 8px 12px;
+  border: 1px solid var(--ov-line);
+  border-radius: var(--ov-radius-lg);
+  background: var(--ov-raised);
+  box-shadow: var(--ov-shadow-float);
+  color: var(--ov-ink);
+  font-size: var(--ov-text-caption);
+  pointer-events: none;
+}
+.ov-heat-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ov-heat-tip-heading {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ov-float-rule);
+  color: var(--ov-ink-2);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.ov-heat-tip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+.ov-heat-tip-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ov-heat-tip-row dt {
+  color: var(--ov-muted);
+}
+.ov-heat-tip-row dd {
+  margin: 0;
+  color: var(--ov-ink);
+  font-family: var(--ov-font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  /* A phone shows fewer weeks either way; the smaller target keeps a quarter in view. */
+  .ov-heat-stage {
+    --ov-heat-cell-target: 14px;
+    --ov-heat-gap: 3px;
+  }
+}

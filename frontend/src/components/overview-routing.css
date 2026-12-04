@@ -1,0 +1,381 @@
+/* The Overview "Live routing" tile: a port of Oh-My-CPA's
+   apps/web/src/features/dashboard/components/routing/RoutingPanel.module.css and
+   RoutingWire.module.css. Three columns stand on one plane: the clients that
+   called, the models they named and the providers that answered. The plane keeps
+   one height whatever the traffic, so the board under it never moves. */
+/* MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md. */
+
+.ov-route {
+  /* The map's light: the accent as it is. Dark pages take it directly; light
+     pages lift it one vivid step so a thin travelling stroke reads on paper. */
+  --ov-route-map-light: var(--ov-accent);
+  --ov-route-track-rest: 0.16;
+  --ov-route-card-w: 248px;
+  --ov-route-card-h: 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+:root[data-theme='light'] .ov-route {
+  --ov-route-map-light: color-mix(in oklab, var(--ov-accent) 82%, var(--ov-success));
+  --ov-route-track-rest: 0.2;
+}
+
+.ov-route-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.ov-route-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.ov-route-label {
+  color: var(--ov-muted);
+  font-size: var(--ov-text-body);
+  font-weight: 500;
+}
+
+.ov-route-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+}
+
+.ov-route-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ov-success);
+}
+
+/* The minute's figures, set as quietly as the title they share a line with: each
+   a caption label and its figure on one baseline. The map stays the subject. */
+.ov-route-pulse {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  margin: 0;
+  font-size: var(--ov-text-caption);
+  line-height: 16px;
+}
+
+.ov-route-pulse-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.ov-route-pulse-label {
+  color: var(--ov-muted);
+}
+
+.ov-route-figure {
+  margin: 0;
+  color: var(--ov-ink);
+  font-family: var(--ov-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-route-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--ov-warning);
+  font-size: var(--ov-text-caption);
+}
+
+.ov-route-alert-icon {
+  flex: none;
+}
+
+.ov-route-retry {
+  min-height: 28px;
+  padding: 2px 10px;
+  font-size: var(--ov-text-caption);
+}
+
+/* ---- Map ---- */
+
+.ov-route-plane {
+  position: relative;
+  min-width: 0;
+  isolation: isolate;
+}
+
+/* A faint dot grid gives the lanes a plane to travel on; it fades out toward
+   the edges so the panel's edge stays the only hard line. */
+.ov-route-plane::before {
+  position: absolute;
+  z-index: -1;
+  content: '';
+  pointer-events: none;
+  inset: 0;
+  background-image: radial-gradient(color-mix(in srgb, var(--ov-ink) 13%, transparent) 1px, transparent 1.2px);
+  background-size: 22px 22px;
+  background-position: center;
+  mask-image: radial-gradient(ellipse 62% 70% at 50% 50%, black 25%, transparent 100%);
+}
+
+.ov-route-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.ov-route-lanes {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+/* A lane is a hairline of the page's own ink. It never takes a hue: a green or
+   red line would read as the state of the connection, which is not what a lane
+   means. A lane that carried a failure is the exception the contract asks for. */
+.ov-route-lane {
+  fill: none;
+  stroke: var(--ov-ink);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  opacity: var(--ov-route-track-rest);
+}
+
+.ov-route-lane[data-failed] {
+  stroke: var(--ov-danger);
+  opacity: 0.5;
+}
+
+/* Cards are placed by a transform to their corner, and lanes are redrawn from
+   the same numbers in the same frame, so a reflow glides the whole map. */
+.ov-route-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--ov-route-card-w);
+  height: var(--ov-route-card-h);
+  will-change: transform;
+}
+
+.ov-route-card {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--ov-route-tile) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  padding: 4px 12px 4px 4px;
+  border: 0;
+  border-radius: var(--ov-radius-lg);
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  box-shadow: var(--ov-shadow-edge);
+  transition: background var(--ov-motion-fast) var(--ov-ease-out);
+}
+
+.ov-route-card:hover {
+  background: var(--ov-raised);
+}
+
+.ov-route-card:active {
+  background: var(--ov-selected);
+}
+
+.ov-route-card:focus-visible {
+  outline: 2px solid var(--ov-accent);
+  outline-offset: 2px;
+}
+
+/* The mark sits on a quiet well 4px inside the card, its corner concentric with
+   the card's. */
+.ov-route-tile {
+  display: grid;
+  place-items: center;
+  width: var(--ov-route-tile);
+  height: var(--ov-route-tile);
+  border-radius: var(--ov-radius-md);
+  background: var(--ov-heat-quiet);
+  color: var(--ov-ink);
+  overflow: hidden;
+}
+
+.ov-route-tile > .provider-mark {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: inherit;
+}
+
+.ov-route-card-danger .ov-route-tile {
+  background: color-mix(in srgb, var(--ov-danger) 12%, transparent);
+  color: var(--ov-danger);
+}
+
+.ov-route-letter {
+  color: var(--ov-ink-2);
+  font-size: calc(var(--ov-route-tile) * 0.42);
+  font-weight: 600;
+}
+
+.ov-route-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-route-name {
+  overflow: hidden;
+  color: var(--ov-ink);
+  font-size: var(--ov-text-body);
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-route-card-danger .ov-route-name {
+  color: var(--ov-danger);
+}
+
+.ov-route-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 16px;
+  overflow: hidden;
+  color: var(--ov-muted);
+  font-size: var(--ov-text-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The rate gives way first, so a route slug and a failure count read whole. */
+.ov-route-meta > .ov-route-meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-route-meta > .ov-route-tag,
+.ov-route-meta > .ov-route-failures {
+  flex: none;
+}
+
+.ov-route-tag {
+  color: var(--ov-meta);
+}
+
+.ov-route-failures {
+  color: var(--ov-danger);
+}
+
+/* The light a request leaves on a card as it docks, and the verdict it comes
+   back with, held inside the card: its edge catches the light and its face takes
+   a flat wash of the tone. The packet player drives the opacity. */
+.ov-route-halo {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--ov-route-map-light) 60%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--ov-route-map-light) 12%, transparent);
+}
+
+.ov-route-wash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  background: linear-gradient(to right, var(--ov-route-wash-color, transparent), transparent 70%);
+}
+
+.ov-route-wash[data-tone='request'] {
+  --ov-route-wash-color: color-mix(in oklab, var(--ov-route-map-light) 14%, transparent);
+}
+
+.ov-route-wash[data-tone='success'] {
+  --ov-route-wash-color: color-mix(in oklab, var(--ov-success) 18%, transparent);
+}
+
+.ov-route-wash[data-tone='failure'] {
+  --ov-route-wash-color: color-mix(in oklab, var(--ov-danger) 18%, transparent);
+}
+
+/* A request is two dashes on a copy of its lane: a bright head and a fainter
+   tail behind it, in the colour the packet player gives the hop. */
+.ov-route-packet {
+  filter: drop-shadow(0 0 3px var(--ov-route-packet-color));
+}
+
+.ov-route-packet path {
+  fill: none;
+  stroke: var(--ov-route-packet-color);
+  stroke-linecap: round;
+}
+
+.ov-route-packet-head {
+  stroke-width: 2;
+}
+
+.ov-route-packet-tail {
+  stroke-width: 1.5;
+  opacity: 0.35;
+}
+
+/* ---- Arrival and departure ---- */
+
+/* A card that arrives fades in rising a few pixels into its place; a lane that
+   arrives fades in once its cards are mostly in. Leaving is the same in reverse,
+   quicker. The panel drives both with the Web Animations API (so an entrance is
+   never cut short by the next read), and `translate` composes with the transform
+   that places the card. */
+
+.ov-route-slot[data-phase='exiting'] {
+  pointer-events: none;
+}
+
+/* ---- A phone: each card is its mark alone ---- */
+
+.ov-route-plane[data-compact] .ov-route-card {
+  grid-template-columns: var(--ov-route-tile);
+  padding: 4px;
+}
+
+.ov-route-plane[data-compact] .ov-route-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:root.reduce-motion .ov-route-card {
+  transition: none;
+}

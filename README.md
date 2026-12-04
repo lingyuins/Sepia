@@ -420,6 +420,8 @@ cargo test --manifest-path backend/Cargo.toml
 
 Sepia 依据 [GNU General Public License v3.0](./LICENSE) 发布。完整许可证文本保留在 `LICENSE` 文件中。
 
+概览仪表盘移植自 [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA)（MIT 许可），其版权与许可声明保留在 [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md)。
+
 ---
 
 <a id="sepia-english"></a>
@@ -824,3 +826,5 @@ For bug reports, include the version, deployment method, reproduction steps, and
 ## 📜 License
 
 Sepia is released under the [GNU General Public License v3.0](./LICENSE). The complete license text is preserved in `LICENSE`.
+
+The Overview dashboard is ported from [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA) (MIT licensed); its copyright and permission notice is kept in [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md).

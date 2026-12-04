@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
 import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Clock, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
@@ -24,36 +24,6 @@ export function SectionHeading({
         <p>{description}</p>
       </div>
       {action && <div className="page-heading-actions">{action}</div>}
-    </div>
-  )
-}
-
-export function MetricCard({
-  title,
-  value,
-  foot,
-  icon: Icon,
-  tip,
-}: {
-  title: string
-  value: string
-  foot: string
-  icon: LucideIcon
-  tip?: string
-}) {
-  return (
-    <div className="metric-card">
-      <div className="metric-top">
-        <span>
-          {title}
-          {tip && <InfoTip text={tip} />}
-        </span>
-        <span className="metric-icon" aria-hidden="true">
-          <Icon size={15} />
-        </span>
-      </div>
-      <div className="metric-value tabular">{value}</div>
-      <div className="metric-foot">{foot}</div>
     </div>
   )
 }
@@ -262,4 +232,21 @@ export function Toggle({
       <span />
     </button>
   )
+}
+
+// Whether the page is currently painted dark. `applyTheme` writes the resolved
+// mode on <html data-theme> — including what "System" resolves to — so a
+// component that must choose a light or dark artwork (brand marks) reads it
+// from there and follows theme switches while mounted.
+export function useIsDarkSurface() {
+  const [isDark, setIsDark] = useState(() => typeof document === 'undefined' || document.documentElement.dataset.theme !== 'light')
+  useEffect(() => {
+    const root = document.documentElement
+    const sync = () => setIsDark(root.dataset.theme !== 'light')
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => observer.disconnect()
+  }, [])
+  return isDark
 }

@@ -1,0 +1,223 @@
+/* Ported from Oh-My-CPA apps/web/src/features/dashboard/components/receipt/ReceiptShowcase.css.
+   A stage over the dashboard: the page stays in view but softened, and the receipt is the one
+   lit object on it. It arrives the way a till slip does - fed out of a printer's mouth in a few
+   soft ticks of the roller - then, after a beat, the slip is let go: it settles, the printer lifts
+   away, and the actions come up under the paper. Every colour comes from the Overview alias layer
+   or Sepia's own surface tokens; the paper itself is fixed-coloured by RECEIPT_CSS. */
+/* MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md. */
+.ov-receipt-stage {
+  --motion-receipt-feed: 1200ms;
+  /* When the slip is let go: the feed, and the beat of a hand tearing it off. */
+  --motion-receipt-release: calc(var(--motion-receipt-feed) + 160ms);
+  /* Seven ticks of the roller, each slow-fast-slow, the last easing out to rest. */
+  --ease-receipt-feed: linear(0, 0.009, 0.026, 0.047, 0.071, 0.096, 0.117, 0.134, 0.143, 0.152, 0.169, 0.19, 0.214, 0.238, 0.26, 0.277, 0.286, 0.295, 0.311, 0.333, 0.357, 0.381, 0.403, 0.42, 0.429, 0.438, 0.454, 0.476, 0.5, 0.524, 0.546, 0.562, 0.571, 0.58, 0.597, 0.619, 0.643, 0.667, 0.689, 0.705, 0.714, 0.723, 0.74, 0.762, 0.786, 0.81, 0.831, 0.848, 0.857, 0.897, 0.928, 0.952, 0.969, 0.981, 0.989, 0.995, 1);
+  position: fixed;
+  inset: 0;
+  /* Sepia stacks its toast at 150; the stage sits just under it, above dialogs (100/140), so a
+     copy notice still shows over the softened page. */
+  z-index: 145;
+  outline: none;
+}
+.ov-receipt-stage-backdrop {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--bg) 58%, transparent);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  animation: ov-receipt-fade var(--ov-motion-base) var(--ov-ease-standard) both;
+}
+.ov-receipt-stage-scroll {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable both-edges;
+  padding: 48px 16px;
+}
+.ov-receipt-stage-scroll.is-printing { overflow-y: hidden; }
+.ov-receipt-stage-inner {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  width: 400px;
+  max-width: 100%;
+}
+
+/* The printer the slip feeds from, at the paper's head while it prints: a shallow housing with a
+   highlight along its top edge, a recessed mouth the paper leaves through, and a status lamp that
+   breathes while the figures are read and flickers while the roller turns. */
+.ov-receipt-stage-printer {
+  position: absolute;
+  top: -22px;
+  left: -24px;
+  right: -24px;
+  z-index: 1;
+  height: 32px;
+  border: 0;
+  border-radius: var(--ov-radius-lg);
+  background:
+    linear-gradient(to bottom, color-mix(in srgb, var(--ov-ink) 7%, transparent), transparent 55%),
+    var(--ov-raised);
+  box-shadow: inset 0 1px 0 var(--ov-float-rule), var(--ov-shadow-raised), var(--ov-shadow-float);
+  animation: ov-receipt-printer-in var(--ov-motion-slow) var(--ov-ease-out) both;
+}
+/* A paper's width and a little more, its centre on the line the paper is clipped at. */
+.ov-receipt-stage-printer-mouth {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 8px;
+  height: 3px;
+  border-radius: var(--ov-radius-xs);
+  background: linear-gradient(to bottom, rgb(0 0 0 / 0.88), rgb(0 0 0 / 0.6));
+  box-shadow: inset 0 1px 1px rgb(0 0 0 / 0.5), 0 1px 0 var(--ov-float-rule);
+}
+:root[data-theme='light'] .ov-receipt-stage-printer-mouth {
+  background: linear-gradient(to bottom, rgb(0 0 0 / 0.55), rgb(0 0 0 / 0.32));
+  box-shadow: inset 0 1px 1px rgb(0 0 0 / 0.3), 0 1px 0 var(--ov-raised);
+}
+.ov-receipt-stage-printer-led {
+  position: absolute;
+  top: 8px;
+  right: 22px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--ov-success);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ov-success) 70%, transparent);
+  animation: ov-receipt-led-breathe 1.2s var(--ov-ease-standard) infinite alternate;
+}
+.ov-receipt-stage-printer.is-printing {
+  pointer-events: none;
+  animation: ov-receipt-printer-out var(--ov-motion-slow) var(--ov-ease-standard) var(--motion-receipt-release) forwards;
+}
+.ov-receipt-stage-printer.is-printing .ov-receipt-stage-printer-led {
+  animation: ov-receipt-led-flicker 150ms steps(2, jump-none) 8 both;
+}
+
+/* The paper is clipped at the mouth only, so its shadow still falls to the sides and below. */
+.ov-receipt-stage-feed {
+  position: relative;
+  width: 100%;
+  clip-path: inset(0 -80px -120px -80px);
+}
+/* The housing's shade on the paper just below the mouth. */
+.ov-receipt-stage-feed::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: 16px;
+  background: linear-gradient(to bottom, rgb(0 0 0 / 0.14), transparent);
+  pointer-events: none;
+}
+.ov-receipt-stage-printer.is-printing ~ .ov-receipt-stage-feed::before {
+  animation: ov-receipt-fade var(--ov-motion-slow) var(--ov-ease-standard) var(--motion-receipt-release) reverse forwards;
+}
+.ov-receipt-stage-paper {
+  max-width: 100%;
+  filter: drop-shadow(0 22px 36px rgb(20 16 10 / 0.22)) drop-shadow(0 2px 4px rgb(20 16 10 / 0.08));
+  animation: ov-receipt-feed var(--motion-receipt-feed) var(--ease-receipt-feed) both;
+}
+/* The release moves the slip inside the fed paper rather than the paper itself: two transform
+   animations on one element cannot run on the compositor, so both would fall back to the main
+   thread, and on a first open - the paper laid out, its marks and glyphs loaded - the busy thread
+   would swallow the whole feed and the slip would appear already out. */
+.ov-receipt-stage-slip {
+  animation: ov-receipt-release var(--ov-motion-slow) var(--ov-ease-out) var(--motion-receipt-release) forwards;
+}
+
+/* The actions sit under the paper and, while the paper runs past the fold, hold to the view's
+   foot over it: the elevated slab the console's other floating action bars use. */
+.ov-receipt-stage-actions {
+  position: sticky;
+  bottom: 16px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 280px;
+  max-width: 100%;
+  padding: 6px;
+  border: 0;
+  border-radius: var(--ov-radius-xl);
+  background: var(--ov-raised);
+  box-shadow: var(--ov-shadow-float);
+  animation: ov-receipt-rise var(--ov-motion-slow) var(--ov-ease-out) calc(var(--motion-receipt-release) + 60ms) both;
+}
+.ov-receipt-stage-actions .button { width: 100%; }
+.ov-receipt-spin { animation: ov-receipt-spin 900ms linear infinite; }
+
+/* Scoped under the stage so it outranks the icon button's own surface, injected after that sheet. */
+.ov-receipt-stage .ov-receipt-stage-close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  /* Above the printer, which stacks at 1 inside the scroller. */
+  z-index: 2;
+  border: 0;
+  background: var(--ov-raised);
+  box-shadow: var(--ov-shadow-float);
+  animation: ov-receipt-fade var(--ov-motion-base) var(--ov-ease-standard) both;
+}
+
+.ov-receipt-stage.is-leaving .ov-receipt-stage-backdrop,
+.ov-receipt-stage.is-leaving .ov-receipt-stage-close { animation: ov-receipt-fade var(--ov-motion-fast) var(--ov-ease-standard) reverse both; }
+.ov-receipt-stage.is-leaving .ov-receipt-stage-inner { animation: ov-receipt-sink var(--ov-motion-fast) var(--ov-ease-standard) both; }
+
+@keyframes ov-receipt-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ov-receipt-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes ov-receipt-feed { from { transform: translateY(-100%); } to { transform: none; } }
+@keyframes ov-receipt-release { 0% { transform: none; } 40% { transform: translateY(3px); } 100% { transform: none; } }
+@keyframes ov-receipt-printer-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
+@keyframes ov-receipt-printer-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(-10px) scale(0.985); } }
+@keyframes ov-receipt-led-breathe { from { opacity: 0.3; } to { opacity: 1; } }
+@keyframes ov-receipt-led-flicker { from { opacity: 0.35; } to { opacity: 1; } }
+@keyframes ov-receipt-sink { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(12px) scale(0.985); } }
+@keyframes ov-receipt-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 640px) {
+  /* Room for the close button above the printer, which hangs 22px over the paper's head. */
+  .ov-receipt-stage-scroll { padding: 76px 12px calc(16px + env(safe-area-inset-bottom)); }
+  .ov-receipt-stage-inner { width: 100%; }
+  .ov-receipt-stage-printer { left: -6px; right: -6px; }
+  .ov-receipt-stage-printer-mouth { left: 4px; right: 4px; }
+  .ov-receipt-stage-printer-led { right: 8px; }
+  .ov-receipt-stage-paper,
+  .ov-receipt-stage-slip,
+  .ov-receipt-stage-paper .ov-receipt-paper { width: 100%; }
+  .ov-receipt-stage-actions { bottom: calc(12px + env(safe-area-inset-bottom)); width: 100%; }
+  .ov-receipt-stage .ov-receipt-stage-close { top: 12px; right: 12px; }
+}
+
+/* The console's motion policy, which an operator's choice can set either way of the system's. */
+:root.reduce-motion .ov-receipt-stage-backdrop,
+:root.reduce-motion .ov-receipt-stage .ov-receipt-stage-close,
+:root.reduce-motion .ov-receipt-stage-inner,
+:root.reduce-motion .ov-receipt-stage-printer,
+:root.reduce-motion .ov-receipt-stage-printer-led,
+:root.reduce-motion .ov-receipt-stage-paper,
+:root.reduce-motion .ov-receipt-stage-slip,
+:root.reduce-motion .ov-receipt-stage-actions,
+:root.reduce-motion .ov-receipt-stage-actions .button,
+:root.reduce-motion .ov-receipt-stage-feed::before,
+:root.reduce-motion .ov-receipt-spin,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-backdrop,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-close,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-inner,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-printer,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-printer-led,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-paper,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-slip,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-actions,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-feed::before,
+.ov-receipt-stage.is-reduced .ov-receipt-spin { animation: none !important; }
+:root.reduce-motion .ov-receipt-stage-printer.is-printing,
+:root.reduce-motion .ov-receipt-stage-printer.is-printing ~ .ov-receipt-stage-feed::before,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-printer.is-printing,
+.ov-receipt-stage.is-reduced .ov-receipt-stage-printer.is-printing ~ .ov-receipt-stage-feed::before { opacity: 0; }
