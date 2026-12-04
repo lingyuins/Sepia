@@ -22,6 +22,7 @@ pub struct RequestRecord {
     pub client_ip: Option<String>,
     pub first_byte_ms: Option<i64>,
     pub cached_tokens: i64,
+    pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
     pub has_body: bool,
     /// Every distinct attempt error of a non-successful request, in attempt
@@ -187,12 +188,39 @@ impl Store {
         request_id: &str,
         first_byte_ms: i64,
         cached_tokens: u64,
+        cache_write_tokens: u64,
         reasoning_tokens: u64,
     ) -> Result<(), String> {
-        sqlx::query("UPDATE requests SET first_byte_ms = ?, cached_tokens = ?, reasoning_tokens = ? WHERE id = ?")
+        sqlx::query("UPDATE requests SET first_byte_ms = ?, cached_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ? WHERE id = ?")
             .bind(first_byte_ms)
             .bind(cached_tokens as i64)
+            .bind(cache_write_tokens as i64)
             .bind(reasoning_tokens as i64)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Persists the client's User-Agent header for the usage `client`
+    /// dimension. Only this one header is stored, capped at 256 bytes on a
+    /// UTF-8 boundary; no cookie/authorization material ever reaches it.
+    pub async fn set_request_user_agent(
+        &self,
+        request_id: &str,
+        user_agent: &str,
+    ) -> Result<(), String> {
+        let capped = if user_agent.len() > 256 {
+            let mut end = 256;
+            while !user_agent.is_char_boundary(end) {
+                end -= 1;
+            }
+            &user_agent[..end]
+        } else {
+            user_agent
+        };
+        sqlx::query("UPDATE requests SET user_agent = ? WHERE id = ?")
+            .bind(capped)
             .bind(request_id)
             .execute(&self.pool)
             .await
@@ -334,7 +362,7 @@ impl Store {
         Ok(row.map(|row| (row.get("request_body"), row.get("response_body"))))
     }
     pub async fn requests(&self) -> Result<Vec<RequestRecord>, String> {
-        let rows = sqlx::query("SELECT r.id, r.protocol, COALESCE((SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) model, r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, r.latency_ms, r.created_at, r.client_ip, r.first_byte_ms, r.cached_tokens, r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, (SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) provider, k.name key FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id ORDER BY r.created_at DESC LIMIT 200").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT r.id, r.protocol, COALESCE((SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) model, r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, r.latency_ms, r.created_at, r.client_ip, r.first_byte_ms, r.cached_tokens, r.cache_write_tokens, r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, (SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) provider, k.name key FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id ORDER BY r.created_at DESC LIMIT 200").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         let mut records: Vec<RequestRecord> = rows
             .into_iter()
             .map(|row| RequestRecord {
@@ -354,6 +382,7 @@ impl Store {
                 client_ip: row.get("client_ip"),
                 first_byte_ms: row.get("first_byte_ms"),
                 cached_tokens: row.get("cached_tokens"),
+                cache_write_tokens: row.get("cache_write_tokens"),
                 reasoning_tokens: row.get("reasoning_tokens"),
                 has_body: row.get::<i64, _>("has_body") != 0,
                 errors: Vec::new(),

@@ -45,6 +45,10 @@ pub use store::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientKey {
     pub id: i64,
+    /// Masked display hint (first 10 + … + last 4 characters), written once
+    /// at creation; NULL for keys created before the hint existed. Never the
+    /// full plaintext and not reversible.
+    pub token_hint: Option<String>,
     pub name: String,
     pub models: Vec<String>,
     pub token_limit: i64,

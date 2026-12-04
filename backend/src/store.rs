@@ -1068,8 +1068,8 @@ impl Store {
             })
             .collect()
     }
-    pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64)>, String> {
-        let rows = sqlx::query("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros FROM provider_models WHERE input_price_micros > 0 AND output_price_micros > 0")
+    pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
+        let rows = sqlx::query("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE input_price_micros > 0 AND output_price_micros > 0")
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -1082,6 +1082,7 @@ impl Store {
                     row.get("input_price_micros"),
                     row.get("output_price_micros"),
                     row.get("cache_read_price_micros"),
+                    row.get("cache_write_price_micros"),
                 )
             })
             .collect())
@@ -1325,7 +1326,7 @@ impl Store {
             .secret
             .filter(|secret| !secret.trim().is_empty())
             .unwrap_or_else(|| random_token("sk-sepia-"));
-        let id = sqlx::query("INSERT INTO client_keys (token_hash, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(token_hash(&plaintext)).bind(input.name).bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?).bind(input.token_limit).bind(input.max_amount_micros).bind(input.rpm).bind(input.tpm).bind(expires_at).execute(&self.pool).await.map_err(|e| e.to_string())?.last_insert_rowid();
+        let id = sqlx::query("INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(token_hash(&plaintext)).bind(mask_token(&plaintext)).bind(input.name).bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?).bind(input.token_limit).bind(input.max_amount_micros).bind(input.rpm).bind(input.tpm).bind(expires_at).execute(&self.pool).await.map_err(|e| e.to_string())?.last_insert_rowid();
         Ok(CreatedClientKey { id, plaintext })
     }
     /// Creates a key with explicit MCP grants. `None` keeps the column default
@@ -1479,6 +1480,7 @@ impl Store {
         }
         Ok(Some(ClientKey {
             id,
+            token_hint: None,
             name: row.get("name"),
             models,
             token_limit: row.get("token_limit"),
@@ -1527,11 +1529,12 @@ impl Store {
         Ok(removed > 0)
     }
     pub async fn client_keys(&self) -> Result<Vec<ClientKey>, String> {
-        let rows = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT id, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
                 Ok(ClientKey {
                     id: row.get("id"),
+                    token_hint: row.get("token_hint"),
                     name: row.get("name"),
                     models: serde_json::from_str(row.get("models")).map_err(|e| e.to_string())?,
                     token_limit: row.get("token_limit"),
@@ -1753,6 +1756,20 @@ fn resolved_mcp_grants(
         return Ok((false, false));
     }
     Ok((true, mcp_write.unwrap_or(stored_write)))
+}
+
+/// Masked display hint for a freshly created client key: the first 10 and
+/// last 4 characters around an ellipsis. Character-based so a non-ASCII
+/// secret never panics; secrets of 15 characters or fewer collapse to
+/// themselves. The full plaintext is never stored.
+fn mask_token(plaintext: &str) -> String {
+    let chars: Vec<char> = plaintext.chars().collect();
+    if chars.len() <= 15 {
+        return plaintext.to_string();
+    }
+    let head: String = chars[..10].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 fn validated_expiration(value: Option<&str>) -> Result<Option<String>, String> {

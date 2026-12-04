@@ -325,7 +325,11 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         output_tokens,
     );
     if let Some(usage) = root.get("usage") {
-        (response.cached_tokens, response.reasoning_tokens) = usage_details(usage);
+        (
+            response.cached_tokens,
+            response.cache_write_tokens,
+            response.reasoning_tokens,
+        ) = usage_details(usage);
     }
     Ok(response)
 }
@@ -445,7 +449,7 @@ pub fn decode_sse(
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                state.cached_tokens = usage_details(usage).0;
+                (state.cached_tokens, state.cache_write_tokens, _) = usage_details(usage);
             }
             output.push(StreamEvent::Start {
                 id: message
@@ -517,14 +521,18 @@ pub fn decode_sse(
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(state.output_tokens);
-                let cached = usage_details(usage).0;
+                let (cached, cache_write, _) = usage_details(usage);
                 if cached > 0 {
                     state.cached_tokens = cached;
+                }
+                if cache_write > 0 {
+                    state.cache_write_tokens = cache_write;
                 }
                 output.push(StreamEvent::Usage {
                     input_tokens: state.input_tokens,
                     output_tokens: state.output_tokens,
                     cached_tokens: state.cached_tokens,
+                    cache_write_tokens: state.cache_write_tokens,
                     reasoning_tokens: 0,
                 });
             }

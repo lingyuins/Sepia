@@ -540,6 +540,15 @@ pub async fn relay(
         .store
         .set_request_client_ip(&request_id, &peer.to_string())
         .await;
+    if let Some(user_agent) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+    {
+        let _ = state
+            .store
+            .set_request_user_agent(&request_id, user_agent)
+            .await;
+    }
     let inbound_protocol = match inbound {
         InboundProtocol::Provider(protocol) => protocol,
         InboundProtocol::Gemini { .. } => Protocol::Gemini,
@@ -1185,6 +1194,7 @@ pub async fn relay(
                                 &request_id,
                                 first_byte_ms,
                                 decoded.cached_tokens,
+                                decoded.cache_write_tokens,
                                 decoded.reasoning_tokens,
                             )
                             .await;
@@ -1210,6 +1220,7 @@ pub async fn relay(
                                 decoded.input_tokens,
                                 decoded.output_tokens,
                                 decoded.cached_tokens,
+                                decoded.cache_write_tokens,
                                 *protocol != Protocol::Anthropic,
                             )
                             .await

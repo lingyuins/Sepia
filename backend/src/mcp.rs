@@ -858,14 +858,15 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "set_model_price",
             true,
-            "Set a channel's configured prices in USD micros per million tokens. Input and output must be positive; cache_read_price_micros 0 means unset (billed at the input price).",
+            "Set a channel's configured prices in USD micros per million tokens. Input and output must be positive; cache_read_price_micros / cache_write_price_micros 0 means unset (billed at the input price).",
             schema(
                 json!({
                     "provider_id": integer("Provider id"),
                     "model": string("Model id served by that provider"),
                     "input_price_micros": integer("USD micros per million input tokens"),
                     "output_price_micros": integer("USD micros per million output tokens"),
-                    "cache_read_price_micros": integer("USD micros per million cached input tokens; 0 = unset")
+                    "cache_read_price_micros": integer("USD micros per million cached input tokens; 0 = unset"),
+                    "cache_write_price_micros": integer("USD micros per million cache-creation input tokens; 0 = unset")
                 }),
                 &[
                     "provider_id",
@@ -885,6 +886,7 @@ fn definitions() -> Vec<McpTool> {
                     ));
                 }
                 let cache = args.optional_i64("cache_read_price_micros")?.unwrap_or(0);
+                let cache_write = args.optional_i64("cache_write_price_micros")?.unwrap_or(0);
                 state
                     .store
                     .set_model_price(
@@ -893,11 +895,12 @@ fn definitions() -> Vec<McpTool> {
                         args.i64("input_price_micros")?,
                         args.i64("output_price_micros")?,
                         cache,
+                        cache_write,
                     )
                     .await?;
                 publish(&state, &["providers", "routes"]).await;
                 Ok(
-                    json!({"provider_id": provider_id, "model": model, "cache_read_price_micros": cache}),
+                    json!({"provider_id": provider_id, "model": model, "cache_read_price_micros": cache, "cache_write_price_micros": cache_write}),
                 )
             }),
         ),

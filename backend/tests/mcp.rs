@@ -455,7 +455,10 @@ async fn usage_groups_attribute_tokens_once_per_request() {
             .await
             .unwrap();
     }
-    store.set_request_details(&retried, 5, 40, 7).await.unwrap();
+    store
+        .set_request_details(&retried, 5, 40, 0, 7)
+        .await
+        .unwrap();
     store
         .finish_request_with_cost(&retried, "success", 100, 50, 900, 20)
         .await

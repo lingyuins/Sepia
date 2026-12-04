@@ -183,21 +183,25 @@ impl Store {
     }
     /// Cost in micros for one request. `cached_tokens` bills at the
     /// cache-read price when configured (>0), else at the normal input
-    /// price. `cached_included` says whether `input_tokens` already counts
-    /// the cached tokens (OpenAI/Gemini/Responses: yes; Anthropic reports
-    /// `input_tokens` excluding cache reads: no).
+    /// price; `cache_write_tokens` (Anthropic cache creation, reported
+    /// separately from input) bills at the cache-write price when
+    /// configured, else at the input price. `cached_included` says whether
+    /// `input_tokens` already counts the cached tokens (OpenAI/Gemini/
+    /// Responses: yes; Anthropic reports `input_tokens` excluding cache
+    /// reads and writes: no).
     pub async fn model_cost(
         &self,
         model: &str,
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
+        cache_write_tokens: u64,
         cached_included: bool,
     ) -> Result<i64, String> {
         // Same "configured price" gate as `model_prices` (both columns > 0):
-        // a channel holding only a sync-filled cache-read price must never
+        // a channel holding only a sync-filled cache price must never
         // bill uncached/output tokens at zero while the catalog shows unset.
-        let row = sqlx::query("SELECT input_price_micros, output_price_micros, cache_read_price_micros FROM provider_models WHERE model = ? AND input_price_micros > 0 AND output_price_micros > 0 ORDER BY (input_price_micros + output_price_micros) DESC LIMIT 1").bind(model).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE model = ? AND input_price_micros > 0 AND output_price_micros > 0 ORDER BY (input_price_micros + output_price_micros) DESC LIMIT 1").bind(model).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(row
             .map(|row| {
                 let input_price = row.get::<i64, _>("input_price_micros") as i128;
@@ -208,14 +212,22 @@ impl Store {
                 } else {
                     input_price
                 };
+                let write_price = row.get::<i64, _>("cache_write_price_micros") as i128;
+                let write_price = if write_price > 0 {
+                    write_price
+                } else {
+                    input_price
+                };
                 let cached = cached_tokens as i128;
+                let cache_write = cache_write_tokens as i128;
                 let uncached = if cached_included {
-                    (input_tokens as i128 - cached).max(0)
+                    (input_tokens as i128 - cached - cache_write).max(0)
                 } else {
                     input_tokens as i128
                 };
                 ((uncached * input_price
                     + cached * cache_price
+                    + cache_write * write_price
                     + output_tokens as i128 * output_price)
                     / 1_000_000) as i64
             })
@@ -228,6 +240,7 @@ impl Store {
         input_price_micros: i64,
         output_price_micros: i64,
         cache_read_price_micros: i64,
+        cache_write_price_micros: i64,
     ) -> Result<(), String> {
         if input_price_micros <= 0 || output_price_micros <= 0 {
             return Err("model pricing required".into());
@@ -235,7 +248,10 @@ impl Store {
         if cache_read_price_micros < 0 {
             return Err("cache read price cannot be negative".into());
         }
-        sqlx::query("UPDATE provider_models SET input_price_micros = ?, output_price_micros = ?, cache_read_price_micros = ? WHERE provider_id = ? AND model = ?").bind(input_price_micros).bind(output_price_micros).bind(cache_read_price_micros).bind(provider_id).bind(model).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        if cache_write_price_micros < 0 {
+            return Err("cache write price cannot be negative".into());
+        }
+        sqlx::query("UPDATE provider_models SET input_price_micros = ?, output_price_micros = ?, cache_read_price_micros = ?, cache_write_price_micros = ? WHERE provider_id = ? AND model = ?").bind(input_price_micros).bind(output_price_micros).bind(cache_read_price_micros).bind(cache_write_price_micros).bind(provider_id).bind(model).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn amount_used(&self, key_id: i64) -> Result<i64, String> {

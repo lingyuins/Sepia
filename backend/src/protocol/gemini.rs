@@ -387,10 +387,10 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             FinishReason::Stop
         });
     let (input_tokens, output_tokens) = usage(root, "promptTokenCount", "candidatesTokenCount");
-    let (cached_tokens, reasoning_tokens) = root
+    let (cached_tokens, cache_write_tokens, reasoning_tokens) = root
         .get("usageMetadata")
         .map(usage_details)
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
     let tool_use = content
         .iter()
         .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
@@ -407,6 +407,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         output_tokens,
     );
     response.cached_tokens = cached_tokens;
+    response.cache_write_tokens = cache_write_tokens;
     response.reasoning_tokens = reasoning_tokens;
     Ok(response)
 }
@@ -500,6 +501,7 @@ pub fn decode_sse(
             input_tokens: response.input_tokens,
             output_tokens: response.output_tokens,
             cached_tokens: response.cached_tokens,
+            cache_write_tokens: response.cache_write_tokens,
             reasoning_tokens: response.reasoning_tokens,
         });
     }

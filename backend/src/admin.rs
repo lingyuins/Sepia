@@ -191,6 +191,8 @@ pub struct PriceInput {
     output_price_micros: i64,
     #[serde(default)]
     cache_read_price_micros: i64,
+    #[serde(default)]
+    cache_write_price_micros: i64,
 }
 #[derive(Deserialize)]
 pub struct KeyInput {
@@ -625,7 +627,7 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
         for model in &provider.models {
-            let price = prices.iter().find(|(provider_id, priced, _, _, _)| {
+            let price = prices.iter().find(|(provider_id, priced, _, _, _, _)| {
                 *provider_id == provider.id && priced == model
             });
             let entry = json!({
@@ -635,9 +637,10 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
                 "protocol": provider.protocol,
                 "enabled": provider.enabled,
                 "key_count": keys.iter().filter(|key| key.models.as_ref().is_none_or(|models| models.iter().any(|item| item == model))).count(),
-                "input_price_micros": price.map(|(_, _, input, _, _)| *input),
-                "output_price_micros": price.map(|(_, _, _, output, _)| *output),
-                "cache_read_price_micros": price.and_then(|(_, _, _, _, cache)| (*cache > 0).then_some(*cache)),
+                "input_price_micros": price.map(|(_, _, input, _, _, _)| *input),
+                "output_price_micros": price.map(|(_, _, _, output, _, _)| *output),
+                "cache_read_price_micros": price.and_then(|(_, _, _, _, cache, _)| (*cache > 0).then_some(*cache)),
+                "cache_write_price_micros": price.and_then(|(_, _, _, _, _, write)| (*write > 0).then_some(*write)),
                 "routes": routes.iter().filter(|route| route.enabled && route.candidates.iter().any(|(_, candidate)| candidate == model)).map(|route| json!({"slug":route.slug,"name":route.name,"strategy":route.strategy})).collect::<Vec<_>>(),
             });
             match models.iter_mut().find(|(name, _)| name == model) {
@@ -1269,7 +1272,7 @@ async fn keys(State(state): State<AppState>) -> Response {
             Ok(policy) => policy,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        records.push(json!({"id":key.id,"name":key.name,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
+        records.push(json!({"id":key.id,"name":key.name,"token_hint":key.token_hint,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
     }
     Json(records).into_response()
 }
@@ -1294,6 +1297,52 @@ async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) 
     {
         Ok(key) => Json(json!({"id":key.id,"plaintext":key.plaintext})).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Per-key period usage plus the live quota counters the limits are checked
+/// against. GET for every authenticated role; publishes no SSE domain.
+async fn key_usage(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let period = query.get("period").map(String::as_str).unwrap_or("30 days");
+    match state.store.client_key_usage(period).await {
+        Ok(keys) => Json(json!({"keys": keys})).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Dimension time series with the same bucket keys as `analytics.series`.
+async fn usage_series(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let period = query.get("period").map(String::as_str).unwrap_or("30 days");
+    let group_by = query.get("group_by").map(String::as_str).unwrap_or("key");
+    match state.store.usage_series(period, group_by).await {
+        Ok(series) => Json(series).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Live routing lane: per key/model aggregates over the last `window` seconds.
+async fn usage_live(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let window = match query.get("window") {
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(window) if (1..=3600).contains(&window) => window,
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "window must be an integer between 1 and 3600 seconds",
+                );
+            }
+        },
+        None => 60,
+    };
+    match state.store.usage_live(window).await {
+        Ok(live) => Json(live).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn update_key(
@@ -1703,6 +1752,7 @@ async fn set_price(State(state): State<AppState>, Json(input): Json<PriceInput>)
             input.input_price_micros,
             input.output_price_micros,
             input.cache_read_price_micros,
+            input.cache_write_price_micros,
         )
         .await
     {
@@ -2373,6 +2423,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/keys/{id}",
             axum::routing::put(update_key).delete(delete_key),
         )
+        .route("/keys/usage", get(key_usage))
         .route("/keys/{id}/revoke", post(revoke_key))
         .route("/keys/{id}/policy", post(set_policy))
         .route("/keys/{id}/enabled", post(client_key_enabled))
@@ -2385,6 +2436,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/settings", get(settings).post(update_settings))
         .route("/analytics", get(analytics))
         .route("/usage", get(usage))
+        .route("/usage/series", get(usage_series))
+        .route("/usage/live", get(usage_live))
         .route("/audit", get(audit))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/{id}/attempts", get(attempts))

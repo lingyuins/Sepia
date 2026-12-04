@@ -21,6 +21,7 @@ pub struct ModelMeta {
     pub input_price_nanos: Option<i64>,
     pub output_price_nanos: Option<i64>,
     pub cache_read_price_nanos: Option<i64>,
+    pub cache_write_price_nanos: Option<i64>,
 }
 
 /// Lowercase, drop a leading `~` alias marker and any `vendor/` prefix.
@@ -198,6 +199,7 @@ pub fn parse_models_dev_entry(provider_id: &str, entry: &Value) -> Option<(Strin
             input_price_nanos: price_nanos_number(entry.pointer("/cost/input"), true),
             output_price_nanos: price_nanos_number(entry.pointer("/cost/output"), true),
             cache_read_price_nanos: price_nanos_number(entry.pointer("/cost/cache_read"), true),
+            cache_write_price_nanos: price_nanos_number(entry.pointer("/cost/cache_write"), true),
         },
     ))
 }
@@ -308,6 +310,10 @@ pub fn parse_litellm_entry(key: &str, entry: &Value) -> Option<(String, ModelMet
                 entry.get("cache_read_input_token_cost"),
                 false,
             ),
+            cache_write_price_nanos: price_nanos_number(
+                entry.get("cache_creation_input_token_cost"),
+                false,
+            ),
         },
     ))
 }
@@ -391,6 +397,9 @@ fn fill_gaps(meta: &mut ModelMeta, over: &ModelMeta) {
     if over.cache_read_price_nanos.is_some() {
         meta.cache_read_price_nanos = over.cache_read_price_nanos;
     }
+    if over.cache_write_price_nanos.is_some() {
+        meta.cache_write_price_nanos = over.cache_write_price_nanos;
+    }
     if over.context_length > 0 {
         meta.context_length = over.context_length;
     }
@@ -421,6 +430,9 @@ pub fn calibrate_prices(entries: &mut [(String, ModelMeta)], litellm: &[(String,
         }
         if meta.cache_read_price_nanos.is_none() {
             meta.cache_read_price_nanos = reference.cache_read_price_nanos;
+        }
+        if meta.cache_write_price_nanos.is_none() {
+            meta.cache_write_price_nanos = reference.cache_write_price_nanos;
         }
     }
 }
@@ -500,6 +512,11 @@ pub fn parse_entry(entry: &Value) -> Option<(String, ModelMeta)> {
                     .pointer("/pricing/input_cache_read")
                     .and_then(Value::as_str),
             ),
+            cache_write_price_nanos: price_nanos(
+                entry
+                    .pointer("/pricing/input_cache_write")
+                    .and_then(Value::as_str),
+            ),
         },
     ))
 }
@@ -548,7 +565,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         for (model, meta) in entries {
             sqlx::query(
-                "INSERT INTO model_metadata (model, source, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                "INSERT INTO model_metadata (model, source, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
             )
             .bind(model)
             .bind(source)
@@ -563,6 +580,7 @@ impl Store {
             .bind(meta.input_price_nanos)
             .bind(meta.output_price_nanos)
             .bind(meta.cache_read_price_nanos)
+            .bind(meta.cache_write_price_nanos)
             .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
@@ -622,12 +640,28 @@ impl Store {
                     .map_err(|e| e.to_string())?;
                 }
             }
+            // Cache-write reference price fills only unset channels (0),
+            // independent of the input/output gate above.
+            if let Some(write_nanos) = meta.cache_write_price_nanos {
+                let write_micros = write_nanos * 1000;
+                if write_micros > 0 {
+                    sqlx::query(
+                        "UPDATE provider_models SET cache_write_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_write_price_micros = 0",
+                    )
+                    .bind(write_micros)
+                    .bind(provider_id)
+                    .bind(&model)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(filled)
     }
     pub async fn model_metadata(&self) -> Result<Vec<(String, ModelMeta)>, String> {
-        let rows = sqlx::query("SELECT model, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos FROM model_metadata ORDER BY model")
+        let rows = sqlx::query("SELECT model, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos FROM model_metadata ORDER BY model")
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -650,6 +684,7 @@ impl Store {
                         input_price_nanos: row.get("input_price_nanos"),
                         output_price_nanos: row.get("output_price_nanos"),
                         cache_read_price_nanos: row.get("cache_read_price_nanos"),
+                        cache_write_price_nanos: row.get("cache_write_price_nanos"),
                     },
                 ))
             })

@@ -1619,3 +1619,289 @@ async fn single_address_save_updates_the_inference_endpoint_and_key_removal_pers
         .unwrap();
     assert_eq!(missing.status(), 404);
 }
+
+#[tokio::test]
+async fn client_key_creation_stores_a_masked_token_hint() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("key-hint.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let created: Value = client
+        .post(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"hinted","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plaintext = created["plaintext"].as_str().unwrap().to_string();
+    let id = created["id"].as_i64().unwrap();
+    let list: Value = client
+        .get(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["id"] == id)
+        .unwrap();
+    let hint = row["token_hint"].as_str().unwrap();
+    assert_ne!(hint, plaintext);
+    assert!(hint.starts_with("sk-sepia-"));
+    let tail: String = plaintext
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert!(hint.ends_with(&tail));
+    assert!(hint.chars().count() <= 15);
+    assert!(hint.contains('…'));
+    // The full plaintext never reaches the list surface.
+    assert!(row.get("plaintext").is_none());
+    assert!(row.get("token_hash").is_none());
+    // Metadata edits never touch the hint.
+    let updated = client
+        .put(url(&format!("/api/v1/keys/{id}")))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"renamed","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200);
+    let list: Value = client
+        .get(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["id"] == id)
+        .unwrap();
+    assert_eq!(row["token_hint"], hint);
+    // The hint is not reversible: the stored row carries no plaintext.
+    let stored = store.client_keys().await.unwrap();
+    let stored = stored.iter().find(|key| key.id == id).unwrap();
+    assert_eq!(stored.token_hint.as_deref(), Some(hint));
+}
+
+#[tokio::test]
+async fn key_usage_reports_period_totals_and_quota_counters() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("key-usage.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let key_input = |name: &str| sepia_gateway::UpsertClientKey {
+        name: name.into(),
+        models: vec!["*".into()],
+        token_limit: 0,
+        max_amount_micros: 0,
+        rpm: 0,
+        tpm: 0,
+        expires_at: None,
+        secret: None,
+    };
+    let busy = store.create_client_key(key_input("busy")).await.unwrap();
+    let idle = store.create_client_key(key_input("idle")).await.unwrap();
+    // Two in-window requests for the busy key: one success, one failure.
+    let ok = store
+        .begin_request(busy.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&ok, "success", 100, 50, 900, 20)
+        .await
+        .unwrap();
+    let bad = store
+        .begin_request(busy.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&bad, "failed", 10, 5, 100, 5)
+        .await
+        .unwrap();
+    // One request outside the 30-day window: never counted in period usage.
+    let old = store
+        .begin_request(busy.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&old, "success", 7, 7, 7, 7)
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = datetime('now', '-40 days') WHERE id = ?")
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Quota counters: an all-time minute bucket, today's day bucket and the
+    // current minute bucket, each with distinct values.
+    for (period, requests, tokens, amount) in [
+        ("202001010000", 9i64, 500i64, 0i64),
+        (&chrono::Utc::now().format("%Y%m%d").to_string(), 0, 0, 77),
+        (
+            &chrono::Utc::now().format("%Y%m%d%H%M").to_string(),
+            3,
+            1200,
+            0,
+        ),
+    ] {
+        sqlx::query("INSERT INTO quota_usage (client_key_id, period, requests, tokens, amount_micros) VALUES (?, ?, ?, ?, ?)")
+            .bind(busy.id)
+            .bind(period)
+            .bind(requests)
+            .bind(tokens)
+            .bind(amount)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    let response = client
+        .get(url("/api/v1/keys/usage?period=30 days"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let keys = body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let busy_row = keys.iter().find(|key| key["key_id"] == busy.id).unwrap();
+    assert_eq!(busy_row["requests"], 2);
+    assert_eq!(busy_row["successful"], 1);
+    assert_eq!(busy_row["tokens"], 165);
+    assert_eq!(busy_row["cost_micros"], 1000);
+    assert_eq!(busy_row["token_limit_used"], 1700);
+    assert_eq!(busy_row["amount_used_today_micros"], 77);
+    assert_eq!(busy_row["rpm_used"], 3);
+    assert_eq!(busy_row["tpm_used"], 1200);
+    // The idle key reports zeros for every counter, never omitted keys.
+    let idle_row = keys.iter().find(|key| key["key_id"] == idle.id).unwrap();
+    for field in [
+        "requests",
+        "successful",
+        "tokens",
+        "cost_micros",
+        "token_limit_used",
+        "amount_used_today_micros",
+        "rpm_used",
+        "tpm_used",
+    ] {
+        assert_eq!(idle_row[field], 0, "idle.{field}");
+    }
+    // `all` includes the out-of-window request.
+    let all: Value = client
+        .get(url("/api/v1/keys/usage?period=all"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let busy_all = all["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["key_id"] == busy.id)
+        .unwrap();
+    assert_eq!(busy_all["requests"], 3);
+    assert_eq!(busy_all["tokens"], 179);
+    // Invalid periods are rejected like the analytics endpoint.
+    let bad_period = client
+        .get(url("/api/v1/keys/usage?period=bogus"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_period.status(), 400);
+}

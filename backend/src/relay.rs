@@ -340,7 +340,7 @@ pub fn stream_response(
         let mut bytes = response.bytes_stream();
         let mut stopped = false;
         let mut terminal = None;
-        let mut usage = (0, 0, 0, 0);
+        let mut usage = (0, 0, 0, 0, 0);
         let mut failed = false;
         let mut failure_reason: Option<String> = None;
         let mut decoder = SseDecoder::new(outbound);
@@ -366,7 +366,7 @@ pub fn stream_response(
                         let (stops, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| matches!(event, StreamEvent::Stop(_)));
                         if let Some(stop) = stops.into_iter().next() { terminal = Some(stop); }
                         stopped |= terminal.is_some();
-                        for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *reasoning_tokens); } }
+                        for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); } }
                         for event in &events {
                             match event {
                                 StreamEvent::Delta(text) => recorded_content.push(crate::protocol::ContentBlock::Text(text.clone())),
@@ -407,7 +407,8 @@ pub fn stream_response(
         routing_stats.record(route_id, provider_id, &model, stopped && !failed, first_byte_ms);
         let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), recorded_content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);
         response.cached_tokens = usage.2;
-        response.reasoning_tokens = usage.3;
+        response.cache_write_tokens = usage.3;
+        response.reasoning_tokens = usage.4;
         let mut logged_value = None;
         if let (Some((client_key, id)), Some(response_context)) = (&context.response_state, &context.response_context) {
             let id = id.strip_prefix("resp_").unwrap_or(id);
@@ -421,7 +422,7 @@ pub fn stream_response(
             if let Some(conversation) = &response_context.conversation { let mut items = response_context.input_items.clone(); items.extend(output); let _ = context.store.append_conversation_items(*client_key, conversation, &items).await; }
             logged_value = Some(value);
         }
-        let _ = context.store.set_request_details(&context.request_id, context.first_byte_ms, usage.2, usage.3).await;
+        let _ = context.store.set_request_details(&context.request_id, context.first_byte_ms, usage.2, usage.3, usage.4).await;
         if context.log_bodies {
             let value = logged_value.unwrap_or_else(|| match context.inbound_protocol {
                 Protocol::OpenAIResponses => crate::responses::encode_response(&response),
@@ -430,7 +431,7 @@ pub fn stream_response(
             let _ = context.store.save_response_body(&context.request_id, &capped_body(&value.to_string())).await;
         }
         let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: context.started.elapsed().as_millis() as i64 }).await;
-        let cost = context.store.model_cost(&context.model, usage.0, usage.1, usage.2, outbound != Protocol::Anthropic).await.unwrap_or(0);
+        let cost = context.store.model_cost(&context.model, usage.0, usage.1, usage.2, usage.3, outbound != Protocol::Anthropic).await.unwrap_or(0);
         let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
     };
     Response::builder()

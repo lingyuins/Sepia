@@ -168,7 +168,10 @@ async fn usage_endpoint_passes_the_store_shape_through() {
         })
         .await
         .unwrap();
-    store.set_request_details(&request, 5, 40, 7).await.unwrap();
+    store
+        .set_request_details(&request, 5, 40, 0, 7)
+        .await
+        .unwrap();
     store
         .finish_request_with_cost(&request, "success", 100, 50, 900, 20)
         .await
@@ -258,7 +261,7 @@ async fn usage_endpoint_passes_the_store_shape_through() {
     let body: Value = bad_group.json().await.unwrap();
     assert_eq!(
         body["error"]["message"],
-        "group_by must be key, route, provider or model"
+        "group_by must be key, route, provider, model or client"
     );
 }
 
@@ -354,4 +357,297 @@ async fn viewer_role_reads_both_endpoints() {
             .unwrap();
         assert_eq!(response.status(), 200, "viewer denied {path}");
     }
+}
+
+#[tokio::test]
+async fn usage_for_reports_ttft_and_last_active() {
+    let (base, client, store, _directory, _server) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("ttft")).await.unwrap();
+    let ok = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_details(&ok, 40, 0, 0, 0).await.unwrap();
+    store
+        .finish_request_with_cost(&ok, "success", 10, 5, 1, 100)
+        .await
+        .unwrap();
+    let ok2 = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_details(&ok2, 60, 0, 0, 0).await.unwrap();
+    store
+        .finish_request_with_cost(&ok2, "success", 10, 5, 1, 200)
+        .await
+        .unwrap();
+    // A failed request carries a first-byte value too; it must not drag the
+    // success-only TTFT average down.
+    let bad = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_details(&bad, 5, 0, 0, 0).await.unwrap();
+    store
+        .finish_request_with_cost(&bad, "failed", 0, 0, 0, 900)
+        .await
+        .unwrap();
+    let body: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let group = &body["groups"][0];
+    assert_eq!(group["avg_first_byte_ms"], 50.0);
+    let last_active = group["last_active"].as_str().unwrap();
+    assert!(!last_active.is_empty());
+    assert_eq!(body["totals"]["avg_first_byte_ms"], 50.0);
+    assert_eq!(body["totals"]["last_active"], last_active);
+    // A window with no rows reports null, never a fabricated zero.
+    let empty = store.usage_for("24 hours", "route").await.unwrap();
+    assert!(empty["totals"]["avg_first_byte_ms"].is_null());
+    assert!(empty["totals"]["last_active"].is_null());
+}
+
+#[tokio::test]
+async fn usage_series_buckets_match_analytics_series_keys() {
+    let (base, client, store, _directory, _server) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("series")).await.unwrap();
+    for _ in 0..2 {
+        let request = store
+            .begin_request(created.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        store
+            .finish_request_with_cost(&request, "success", 10, 5, 42, 25)
+            .await
+            .unwrap();
+    }
+    for (period, suffix) in [("24 hours", ":00:00Z"), ("7 days", "T00:00:00Z")] {
+        let analytics: Value = get_as(
+            &client,
+            format!("{base}/api/v1/analytics?period={period}"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let buckets: std::collections::HashSet<String> = analytics["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["time"].as_str().unwrap().to_string())
+            .collect();
+        let series: Value = get_as(
+            &client,
+            format!("{base}/api/v1/usage/series?period={period}&group_by=key"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(series["period"], period);
+        assert_eq!(series["group_by"], "key");
+        let rows = series["series"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        let mut requests = 0;
+        for row in rows {
+            let time = row["time"].as_str().unwrap();
+            assert!(time.ends_with(suffix), "bucket {time}");
+            assert!(
+                buckets.contains(time),
+                "bucket {time} not in analytics series"
+            );
+            assert_eq!(row["client_key_id"], created.id);
+            assert_eq!(row["key"], "series");
+            requests += row["requests"].as_i64().unwrap();
+        }
+        assert_eq!(requests, 2);
+    }
+    // Identity grouping: provider/model dimensions reuse the serving attempt.
+    let by_model: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(by_model["series"][0]["model"], "m");
+    let bad = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?group_by=bogus"),
+        &admin,
+    )
+    .await;
+    assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn live_usage_window_is_bounded_to_the_requested_seconds() {
+    let (base, client, store, directory, _server) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("live")).await.unwrap();
+    let fresh = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "live-model")
+        .await
+        .unwrap();
+    store
+        .set_request_details(&fresh, 5, 50, 0, 0)
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&fresh, "success", 100, 60, 1, 20)
+        .await
+        .unwrap();
+    let stale = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "live-model")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&stale, "success", 100, 60, 1, 20)
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("usage-audit.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = datetime('now', '-120 seconds') WHERE id = ?")
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let body: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/live?window=60"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(body["window_seconds"], 60);
+    let groups = body["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert_eq!(group["key_id"], created.id);
+    assert_eq!(group["model"], "live-model");
+    assert_eq!(group["requests"], 1);
+    assert_eq!(group["tokens"], 160);
+    assert_eq!(group["tps"], 1.0);
+    assert_eq!(group["cache_rate"], 0.5);
+    // A wider window admits the older request.
+    let wide: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/live?window=300"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(wide["groups"][0]["requests"], 2);
+    for bad in ["0", "-5", "3601", "abc"] {
+        let response = get_as(
+            &client,
+            format!("{base}/api/v1/usage/live?window={bad}"),
+            &admin,
+        )
+        .await;
+        assert_eq!(response.status(), 400, "window={bad}");
+    }
+}
+
+#[tokio::test]
+async fn user_agent_is_recorded_and_grouped_without_leaking_raw_headers() {
+    let (base, client, store, _directory, _server) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("ua")).await.unwrap();
+    // Drive a real inference request with a User-Agent plus sensitive headers
+    // through the gateway; no route exists, so it terminates as no_route but
+    // the request row (and its UA) is still recorded.
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&created.plaintext)
+        .header("user-agent", "opencode/1.2.3")
+        .header("cookie", "session=super-secret")
+        .header("authorization", "Bearer super-secret")
+        .json(&json!({"model":"missing","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let records = store.requests().await.unwrap();
+    assert_eq!(records.len(), 1);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            _directory.path().join("usage-audit.db").display()
+        ))
+        .await
+        .unwrap();
+    let stored: Option<String> = sqlx::query_scalar("SELECT user_agent FROM requests WHERE id = ?")
+        .bind(&records[0].id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(stored.as_deref(), Some("opencode/1.2.3"));
+    assert!(!stored.unwrap().contains("super-secret"));
+    // The client dimension groups by the recorded User-Agent.
+    let body: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=client"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(body["group_by"], "client");
+    let group = &body["groups"][0];
+    assert_eq!(group["client"], "opencode/1.2.3");
+    assert_eq!(group["requests"], 1);
+    // Long User-Agents are capped at 256 bytes on a UTF-8 boundary.
+    let long = "é".repeat(300);
+    let capped = store
+        .begin_request(created.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_user_agent(&capped, &long).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            _directory.path().join("usage-audit.db").display()
+        ))
+        .await
+        .unwrap();
+    let stored: String = sqlx::query_scalar("SELECT user_agent FROM requests WHERE id = ?")
+        .bind(&capped)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert!(stored.len() <= 256);
+    assert!(long.starts_with(&stored));
 }

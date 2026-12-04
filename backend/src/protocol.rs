@@ -14,6 +14,7 @@ pub struct AnthropicState {
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
     finished: bool,
 }
 

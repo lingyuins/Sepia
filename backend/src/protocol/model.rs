@@ -149,6 +149,10 @@ pub struct ChatResponse {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    /// Cache-creation tokens, reported separately from `input_tokens`
+    /// (Anthropic `cache_creation_input_tokens`); billed at the cache-write
+    /// price. Other protocols report zero.
+    pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
 }
 
@@ -171,6 +175,7 @@ impl ChatResponse {
             input_tokens,
             output_tokens,
             cached_tokens: 0,
+            cache_write_tokens: 0,
             reasoning_tokens: 0,
         }
     }
@@ -200,6 +205,7 @@ pub enum StreamEvent {
         input_tokens: u64,
         output_tokens: u64,
         cached_tokens: u64,
+        cache_write_tokens: u64,
         reasoning_tokens: u64,
     },
     Stop(FinishReason),
@@ -302,9 +308,10 @@ pub fn usage(value: &Map<String, Value>, input: &str, output: &str) -> (u64, u64
             .unwrap_or(0),
     )
 }
-/// Cached-input / reasoning-output token detail. Vendors nest these under
-/// different keys; missing detail means zero, never an invented value.
-pub fn usage_details(value: &Value) -> (u64, u64) {
+/// Cached-input / cache-creation / reasoning-output token detail. Vendors
+/// nest these under different keys; missing detail means zero, never an
+/// invented value. Returns `(cached, cache_write, reasoning)`.
+pub fn usage_details(value: &Value) -> (u64, u64, u64) {
     let cached = [
         "/prompt_tokens_details/cached_tokens",
         "/input_tokens_details/cached_tokens",
@@ -314,6 +321,10 @@ pub fn usage_details(value: &Value) -> (u64, u64) {
     .iter()
     .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
     .unwrap_or(0);
+    let cache_write = value
+        .pointer("/cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let reasoning = [
         "/completion_tokens_details/reasoning_tokens",
         "/output_tokens_details/reasoning_tokens",
@@ -322,7 +333,7 @@ pub fn usage_details(value: &Value) -> (u64, u64) {
     .iter()
     .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
     .unwrap_or(0);
-    (cached, reasoning)
+    (cached, cache_write, reasoning)
 }
 pub fn finish(reason: Option<&str>) -> FinishReason {
     match reason {

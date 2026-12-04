@@ -511,9 +511,9 @@ fn extract_task_id(value: &Value) -> Option<String> {
         _ => None,
     }
 }
-fn usage_tokens(value: &Value) -> (u64, u64, u64) {
+fn usage_tokens(value: &Value) -> (u64, u64, u64, u64) {
     let Some(usage) = value.get("usage") else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     let token = |keys: &[&str]| -> u64 {
         keys.iter()
@@ -527,10 +527,14 @@ fn usage_tokens(value: &Value) -> (u64, u64, u64) {
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     if input == 0 && output == 0 {
-        (token(&["total_tokens"]), 0, cached)
+        (token(&["total_tokens"]), 0, cached, cache_write)
     } else {
-        (input, output, cached)
+        (input, output, cached, cache_write)
     }
 }
 fn upstream_url(provider: &crate::Provider, prepared: &Prepared) -> String {
@@ -693,6 +697,15 @@ async fn forward(
         .store
         .set_request_client_ip(&request_id, &peer.to_string())
         .await;
+    if let Some(user_agent) = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+    {
+        let _ = state
+            .store
+            .set_request_user_agent(&request_id, user_agent)
+            .await;
+    }
     let snapshot = state.snapshots.get();
     if snapshot.log_bodies && !prepared.log_request.is_empty() {
         let _ = state
@@ -1125,11 +1138,17 @@ async fn forward(
                         );
                     }
                     let value: Option<Value> = serde_json::from_slice(&bytes).ok();
-                    let (input_tokens, output_tokens, cached_tokens) =
-                        value.as_ref().map(usage_tokens).unwrap_or((0, 0, 0));
+                    let (input_tokens, output_tokens, cached_tokens, cache_write_tokens) =
+                        value.as_ref().map(usage_tokens).unwrap_or((0, 0, 0, 0));
                     let _ = state
                         .store
-                        .set_request_details(&request_id, first_byte_ms, cached_tokens, 0)
+                        .set_request_details(
+                            &request_id,
+                            first_byte_ms,
+                            cached_tokens,
+                            cache_write_tokens,
+                            0,
+                        )
                         .await;
                     record_attempt(
                         &state,
@@ -1148,7 +1167,14 @@ async fn forward(
                     .await;
                     let cost = state
                         .store
-                        .model_cost(model, input_tokens, output_tokens, cached_tokens, true)
+                        .model_cost(
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cached_tokens,
+                            cache_write_tokens,
+                            true,
+                        )
                         .await
                         .unwrap_or(0);
                     if guard

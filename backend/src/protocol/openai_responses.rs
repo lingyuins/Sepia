@@ -282,7 +282,11 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         output_tokens,
     );
     if let Some(usage) = root.get("usage") {
-        (response.cached_tokens, response.reasoning_tokens) = usage_details(usage);
+        (
+            response.cached_tokens,
+            response.cache_write_tokens,
+            response.reasoning_tokens,
+        ) = usage_details(usage);
     }
     Ok(response)
 }
@@ -308,7 +312,7 @@ fn terminal(
     }
     state.finished = true;
     if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-        let (cached_tokens, reasoning_tokens) = usage_details(usage);
+        let (cached_tokens, cache_write_tokens, reasoning_tokens) = usage_details(usage);
         output.push(StreamEvent::Usage {
             input_tokens: usage
                 .get("input_tokens")
@@ -319,6 +323,7 @@ fn terminal(
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
             cached_tokens,
+            cache_write_tokens,
             reasoning_tokens,
         });
     }

@@ -293,6 +293,7 @@ pub struct StreamEncoder {
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
     reasoning_tokens: u64,
     sequence: u64,
     started: bool,
@@ -315,6 +316,7 @@ impl StreamEncoder {
             input_tokens: 0,
             output_tokens: 0,
             cached_tokens: 0,
+            cache_write_tokens: 0,
             reasoning_tokens: 0,
             sequence: 0,
             started: false,
@@ -342,6 +344,7 @@ impl StreamEncoder {
             self.output_tokens,
         );
         response.cached_tokens = self.cached_tokens;
+        response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
         response_object(&response, self.context.as_ref(), in_progress)
     }
@@ -414,6 +417,7 @@ impl StreamEncoder {
             self.output_tokens,
         );
         response.cached_tokens = self.cached_tokens;
+        response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
         let response = response_object(&response, self.context.as_ref(), false);
         let event = match reason {
@@ -483,11 +487,13 @@ impl StreamEncoder {
                     input_tokens,
                     output_tokens,
                     cached_tokens,
+                    cache_write_tokens,
                     reasoning_tokens,
                 } => {
                     self.input_tokens = *input_tokens;
                     self.output_tokens = *output_tokens;
                     self.cached_tokens = *cached_tokens;
+                    self.cache_write_tokens = *cache_write_tokens;
                     self.reasoning_tokens = *reasoning_tokens;
                 }
                 StreamEvent::Stop(reason) => self.stop(*reason, &mut output),
