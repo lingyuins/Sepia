@@ -400,6 +400,63 @@ export function OverviewView({
         </section>
       </div>
 
+      <section className="live-card glass-panel">
+        <div className="panel-heading">
+          <div>
+            <h3>{t('liveRouting')}</h3>
+            <p>{t('liveRoutingSubtitle', { window: liveWindow })}</p>
+          </div>
+          <div className="segmented" role="group" aria-label={t('liveWindow')}>
+            {LIVE_WINDOWS.map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={liveWindow === item ? 'active' : ''}
+                onClick={() => setLiveWindow(item)}
+              >
+                {t(liveWindowKeys[item])}
+              </button>
+            ))}
+          </div>
+        </div>
+        {liveFailed ? (
+          <div className="empty-state compact-empty">{t('usageLoadFailed')}</div>
+        ) : live && live.groups.length ? (
+          <div className="table-scroll">
+            <table className="overview-table">
+              <thead>
+                <tr>
+                  <th>{t('keyName')}</th>
+                  <th>{t('model')}</th>
+                  <th className="num-col">{t('requestCount')}</th>
+                  <th className="num-col">{t('tokens')}</th>
+                  <th className="num-col">{t('tps')}</th>
+                  <th className="num-col">{t('cacheReadRate')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {live.groups.map((group, index) => (
+                  <tr key={`${group.key_id ?? 'none'}-${group.model}-${index}`}>
+                    <td>
+                      {group.key_id === null
+                        ? '—'
+                        : clientKeys.find((key) => key.id === group.key_id)?.name ?? '—'}
+                    </td>
+                    <td className="mono">{group.model || '—'}</td>
+                    <td className="num-col tabular">{formatCount(group.requests, locale)}</td>
+                    <td className="num-col tabular">{formatCount(group.tokens, locale)}</td>
+                    <td className="num-col tabular">{group.tps.toFixed(1)}</td>
+                    <td className="num-col tabular">{formatShare(group.cache_rate)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty-state compact-empty">{t('liveEmpty')}</div>
+        )}
+      </section>
+
       <h2 className="overview-section-title">{t('providers')}</h2>
       <section className="provider-table-card glass-panel">
         {providerRows.length ? (
@@ -491,63 +548,6 @@ export function OverviewView({
               {t('addProvider')}
             </button>
           </div>
-        )}
-      </section>
-
-      <section className="live-card glass-panel">
-        <div className="panel-heading">
-          <div>
-            <h3>{t('liveRouting')}</h3>
-            <p>{t('liveRoutingSubtitle', { window: liveWindow })}</p>
-          </div>
-          <div className="segmented" role="group" aria-label={t('liveWindow')}>
-            {LIVE_WINDOWS.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className={liveWindow === item ? 'active' : ''}
-                onClick={() => setLiveWindow(item)}
-              >
-                {t(liveWindowKeys[item])}
-              </button>
-            ))}
-          </div>
-        </div>
-        {liveFailed ? (
-          <div className="empty-state compact-empty">{t('usageLoadFailed')}</div>
-        ) : live && live.groups.length ? (
-          <div className="table-scroll">
-            <table className="overview-table">
-              <thead>
-                <tr>
-                  <th>{t('keyName')}</th>
-                  <th>{t('model')}</th>
-                  <th className="num-col">{t('requestCount')}</th>
-                  <th className="num-col">{t('tokens')}</th>
-                  <th className="num-col">{t('tps')}</th>
-                  <th className="num-col">{t('cacheReadRate')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {live.groups.map((group, index) => (
-                  <tr key={`${group.key_id ?? 'none'}-${group.model}-${index}`}>
-                    <td>
-                      {group.key_id === null
-                        ? '—'
-                        : clientKeys.find((key) => key.id === group.key_id)?.name ?? '—'}
-                    </td>
-                    <td className="mono">{group.model || '—'}</td>
-                    <td className="num-col tabular">{formatCount(group.requests, locale)}</td>
-                    <td className="num-col tabular">{formatCount(group.tokens, locale)}</td>
-                    <td className="num-col tabular">{group.tps.toFixed(1)}</td>
-                    <td className="num-col tabular">{formatShare(group.cache_rate)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="empty-state compact-empty">{t('liveEmpty')}</div>
         )}
       </section>
     </>
