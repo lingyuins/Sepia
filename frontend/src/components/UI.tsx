@@ -33,16 +33,21 @@ export function MetricCard({
   value,
   foot,
   icon: Icon,
+  tip,
 }: {
   title: string
   value: string
   foot: string
   icon: LucideIcon
+  tip?: string
 }) {
   return (
     <div className="metric-card">
       <div className="metric-top">
-        <span>{title}</span>
+        <span>
+          {title}
+          {tip && <InfoTip text={tip} />}
+        </span>
         <span className="metric-icon" aria-hidden="true">
           <Icon size={15} />
         </span>

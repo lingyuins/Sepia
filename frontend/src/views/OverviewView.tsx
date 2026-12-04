@@ -1,13 +1,13 @@
 import { useMemo, useState } from 'react'
-import { ArrowUpRight, ChevronDown, KeyRound, Plus, RefreshCw } from 'lucide-react'
+import { ArrowUpRight, CheckCircle2, ChevronDown, DollarSign, Gauge, Inbox, KeyRound, Plus, RefreshCw } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { CopyButton } from '../components/Provider'
-import { InfoTip, ProviderCell, SectionHeading, StatusDot, StatusText } from '../components/UI'
+import { InfoTip, MetricCard, ProviderCell, SectionHeading, StatusDot, StatusText } from '../components/UI'
 import { OverviewHeatmap } from '../components/OverviewHeatmap'
 import { analyticsPeriodLabelKey, analyticsPeriods, type AnalyticsPeriod } from '../analytics'
 import { heatmapBuckets } from '../overview-heatmap'
-import type { Page } from '../components/AppShell'
+import type { Page } from '../nav'
 
 const PROVIDER_PREVIEW = 8
 
@@ -104,6 +104,36 @@ export function OverviewView({
         </div>
       </div>
 
+      <div className="metrics-grid">
+        <MetricCard
+          title={t('totalRequests')}
+          value={analytics.requests.toLocaleString(locale)}
+          foot={t(analyticsPeriodLabelKey(period))}
+          icon={Inbox}
+          tip={t('kpiFootRequests')}
+        />
+        <MetricCard
+          title={t('successRate')}
+          value={successRate}
+          foot={`${analytics.successful.toLocaleString(locale)} ${t('successful')} / ${analytics.requests.toLocaleString(locale)} ${t('requestsShort')}`}
+          icon={CheckCircle2}
+        />
+        <MetricCard
+          title={t('avgLatencyShort')}
+          value={latency}
+          foot={t(analyticsPeriodLabelKey(period))}
+          icon={Gauge}
+          tip={t('kpiFootLatency')}
+        />
+        <MetricCard
+          title={t('estimatedCostShort')}
+          value={cost}
+          foot={t(analyticsPeriodLabelKey(period))}
+          icon={DollarSign}
+          tip={t('kpiFootCost')}
+        />
+      </div>
+
       <div className="overview-top">
         <section className="heat-card glass-panel">
           <div className="panel-heading">
@@ -122,37 +152,6 @@ export function OverviewView({
                   {t(analyticsPeriodLabelKey(item))}
                 </button>
               ))}
-            </div>
-          </div>
-          <div className="heat-kpis tabular">
-            <div className="heat-kpi">
-              <strong>{analytics.requests.toLocaleString(locale)}</strong>
-              <span>
-                {t('requestsShort')}
-                <InfoTip text={t('kpiFootRequests')} />
-              </span>
-            </div>
-            <div className="heat-kpi">
-              <strong>{analytics.successful.toLocaleString(locale)}</strong>
-              <span>{t('successful')}</span>
-            </div>
-            <div className="heat-kpi">
-              <strong>{successRate}</strong>
-              <span>{t('successRate')}</span>
-            </div>
-            <div className="heat-kpi">
-              <strong>{latency}</strong>
-              <span>
-                {t('avgLatencyShort')}
-                <InfoTip text={t('kpiFootLatency')} />
-              </span>
-            </div>
-            <div className="heat-kpi">
-              <strong>{cost}</strong>
-              <span>
-                {t('estimatedCostShort')}
-                <InfoTip text={t('kpiFootCost')} />
-              </span>
             </div>
           </div>
           <OverviewHeatmap buckets={buckets} hourly={period === '24 hours'} />

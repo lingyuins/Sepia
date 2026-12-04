@@ -14,7 +14,7 @@ const requestCount = (value: string) => {
   return amount * (normalized.includes('m') ? 1_000_000 : normalized.includes('k') ? 1_000 : 1)
 }
 
-export function AnalyticsView() {
+export function TrendsView() {
   const { providers, routes, channelGroups, analytics, refresh, notify } =
     useWorkspace()
   const t = useTranslation()
@@ -134,9 +134,9 @@ export function AnalyticsView() {
   return (
     <>
       <SectionHeading
-        eyebrow={t('analytics')}
-        title={t('analytics')}
-        description={t('analyticsSubtitle')}
+        eyebrow={t('trends')}
+        title={t('trends')}
+        description={t('trendsSubtitle')}
         action={
           <div className="segmented">
             {analyticsPeriods.map((item) => (

@@ -3,15 +3,8 @@ import { useWorkspace, useTranslation, type RequestRecord } from './workspace'
 import { api, providerInput } from './api'
 import { ProviderDialog } from './components/Provider'
 import { Modal } from './components/UI'
-import {
-  CommandPalette,
-  Logo,
-  Sidebar,
-  Topbar,
-  insightItems,
-  navItems,
-  type Page,
-} from './components/AppShell'
+import { CommandPalette, Logo, Sidebar, Topbar } from './components/AppShell'
+import { resolveHashPage as resolvePage, type Page } from './nav'
 import { formatVersion } from './self-update'
 import { OverviewView } from './views/OverviewView'
 import { ProvidersView } from './views/ProvidersView'
@@ -19,21 +12,18 @@ import { PlazaView } from './views/PlazaView'
 import { RoutingView } from './views/RoutingView'
 import { PluginsView } from './views/PluginsView'
 import { RequestsView } from './views/RequestsView'
-import { AnalyticsView } from './views/AnalyticsView'
+import { InsightsView } from './views/InsightsView'
+import { TrendsView } from './views/TrendsView'
+import { RankingView } from './views/RankingView'
+import { PricingView } from './views/PricingView'
+import { KeysView } from './views/KeysView'
+import { AuditView } from './views/AuditView'
+import { SystemView } from './views/SystemView'
 import SettingsView from './components/SettingsView'
 import { HelpDialog, WorkspaceDialog } from './components/ShellDialogs'
 import { RequestDetails } from './components/RequestDetails'
 
-function resolveHashPage(): Page {
-  const hash = window.location.hash.slice(1)
-  if (
-    hash === 'Settings' ||
-    [...navItems, ...insightItems].some((item) => item.label === hash)
-  ) {
-    return hash as Page
-  }
-  return 'Overview'
-}
+const resolveHashPage = (): Page => resolvePage(window.location.hash)
 
 function App() {
   const { settings, providers, notify, run, version } = useWorkspace()
@@ -103,7 +93,13 @@ function App() {
           {page === 'Routing' && <RoutingView />}
           {page === 'Plugins' && <PluginsView />}
           {page === 'Requests' && <RequestsView onSelect={setSelectedRequest} />}
-          {page === 'Analytics' && <AnalyticsView />}
+          {page === 'Insights' && <InsightsView />}
+          {page === 'Trends' && <TrendsView />}
+          {page === 'Ranking' && <RankingView />}
+          {page === 'Pricing' && <PricingView />}
+          {page === 'Keys' && <KeysView />}
+          {page === 'Audit' && <AuditView />}
+          {page === 'System' && <SystemView />}
           {page === 'Settings' && <SettingsView />}
 
           <footer className="page-footer">

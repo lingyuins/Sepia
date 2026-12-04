@@ -1,51 +1,67 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   ArrowUpRight,
-  BarChart3,
+  BadgeDollarSign,
   Blocks,
+  ChevronDown,
   ChevronRight,
   CircleHelp,
   Command,
   ExternalLink,
   GitBranch,
   Inbox,
+  KeyRound,
   Layers3,
   LayoutDashboard,
+  Lightbulb,
   Menu as MenuIcon,
   Moon,
+  ScrollText,
   Search,
+  Server,
   Settings,
   Store,
   Sun,
+  TrendingUp,
+  Trophy,
   X,
+  type LucideIcon,
 } from 'lucide-react'
 import { Dialog } from '@headlessui/react'
 import { useTranslation, useWorkspace } from '../workspace'
 import { StatusDot } from './UI'
 import { gatewayDisplayHost } from '../gateway'
+import {
+  allPages,
+  groupOf,
+  navGroups,
+  navPages,
+  readNavPrefs,
+  toggleGroupFolded,
+  visibleNav,
+  writeNavPrefs,
+  type NavPrefs,
+  type Page,
+} from '../nav'
 
-export type Page =
-  | 'Overview'
-  | 'Providers'
-  | 'Plaza'
-  | 'Routing'
-  | 'Plugins'
-  | 'Requests'
-  | 'Analytics'
-  | 'Settings'
+export type { Page }
 
-export const navItems = [
-  { label: 'Overview', icon: LayoutDashboard },
-  { label: 'Providers', icon: Layers3 },
-  { label: 'Plaza', icon: Store },
-  { label: 'Routing', icon: GitBranch },
-  { label: 'Plugins', icon: Blocks },
-] as const
-
-export const insightItems = [
-  { label: 'Requests', icon: Inbox },
-  { label: 'Analytics', icon: BarChart3 },
-] as const
+const pageIcons: Record<Page, LucideIcon> = {
+  Overview: LayoutDashboard,
+  Routing: GitBranch,
+  Providers: Layers3,
+  Keys: KeyRound,
+  Plaza: Store,
+  Requests: Inbox,
+  Audit: ScrollText,
+  Insights: Lightbulb,
+  Trends: TrendingUp,
+  Ranking: Trophy,
+  Pricing: BadgeDollarSign,
+  Plugins: Blocks,
+  Settings: Settings,
+  System: Server,
+}
 
 export function Logo({ compact = false }: { compact?: boolean }) {
   return (
@@ -77,9 +93,24 @@ export function Sidebar({
   onNavigate: (page: Page) => void
   onOpenHelp: () => void
 }) {
-  const { settings, providers, plugins } = useWorkspace()
+  const { settings, providers, plugins, clientKeys } = useWorkspace()
   const t = useTranslation()
   const enabledCount = providers.filter((provider) => provider.enabled).length
+  const [prefs, setPrefs] = useState<NavPrefs>(() => readNavPrefs())
+  const groups = useMemo(() => visibleNav(prefs), [prefs])
+
+  useEffect(() => {
+    writeNavPrefs(prefs)
+    // The main column offsets itself by the same width, so the variable lives on
+    // the document element instead of being threaded through every layout.
+    document.documentElement.style.setProperty('--sidebar-width', `${prefs.width}px`)
+  }, [prefs])
+
+  const counts: Partial<Record<Page, number>> = {
+    Providers: providers.length,
+    Keys: clientKeys.length,
+    Plugins: plugins.length,
+  }
 
   return (
     <>
@@ -115,39 +146,42 @@ export function Sidebar({
         </div>
 
         <nav className="sidebar-nav" aria-label={t('workspace')}>
-          <span className="nav-label">{t('workspace')}</span>
-          {navItems.map(({ label, icon: Icon }) => (
-            <button
-              type="button"
-              key={label}
-              className={`nav-item ${page === label ? 'active' : ''}`}
-              aria-current={page === label ? 'page' : undefined}
-              onClick={() => onNavigate(label)}
-            >
-              <Icon size={17} />
-              <span>{t(label.toLowerCase() as 'overview')}</span>
-              {label === 'Providers' && providers.length > 0 && (
-                <span className="nav-count tabular">{providers.length}</span>
-              )}
-              {label === 'Plugins' && plugins.length > 0 && (
-                <span className="nav-count tabular">{plugins.length}</span>
-              )}
-            </button>
-          ))}
-
-          <span className="nav-label insights-label">{t('insights')}</span>
-          {insightItems.map(({ label, icon: Icon }) => (
-            <button
-              type="button"
-              key={label}
-              className={`nav-item ${page === label ? 'active' : ''}`}
-              aria-current={page === label ? 'page' : undefined}
-              onClick={() => onNavigate(label)}
-            >
-              <Icon size={17} />
-              <span>{t(label.toLowerCase() as 'overview')}</span>
-            </button>
-          ))}
+          {groups.map((group) => {
+            const folded = prefs.folded.includes(group.id)
+            return (
+              <div className="nav-group" key={group.id}>
+                <button
+                  type="button"
+                  className="nav-label nav-group-toggle"
+                  aria-expanded={!folded}
+                  onClick={() => setPrefs((current) => toggleGroupFolded(current, group.id))}
+                >
+                  <span>{t(group.labelKey)}</span>
+                  <ChevronDown size={13} className={folded ? 'folded' : undefined} />
+                </button>
+                {!folded &&
+                  group.pages.map((item) => {
+                    const Icon = pageIcons[item]
+                    const count = counts[item]
+                    return (
+                      <button
+                        type="button"
+                        key={item}
+                        className={`nav-item ${page === item ? 'active' : ''}`}
+                        aria-current={page === item ? 'page' : undefined}
+                        onClick={() => onNavigate(item)}
+                      >
+                        <Icon size={17} />
+                        <span>{t(navPages[item].labelKey)}</span>
+                        {count !== undefined && count > 0 && (
+                          <span className="nav-count tabular">{count}</span>
+                        )}
+                      </button>
+                    )
+                  })}
+              </div>
+            )
+          })}
         </nav>
 
         <div className="sidebar-bottom">
@@ -155,15 +189,6 @@ export function Sidebar({
             <CircleHelp size={17} />
             <span>{t('helpDocs')}</span>
             <ExternalLink size={12} className="nav-trailing-icon" />
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${page === 'Settings' ? 'active' : ''}`}
-            aria-current={page === 'Settings' ? 'page' : undefined}
-            onClick={() => onNavigate('Settings')}
-          >
-            <Settings size={17} />
-            <span>{t('settings')}</span>
           </button>
 
           <div className="gateway-card">
@@ -226,7 +251,9 @@ export function Topbar({
         <nav className="breadcrumb" aria-label={t('breadcrumb')}>
           <span>{t('workspace')}</span>
           <ChevronRight size={13} aria-hidden="true" />
-          <strong>{t(page.toLowerCase() as 'overview')}</strong>
+          <span>{t(navGroups.find((group) => group.id === groupOf(page))!.labelKey)}</span>
+          <ChevronRight size={13} aria-hidden="true" />
+          <strong>{t(navPages[page].labelKey)}</strong>
         </nav>
       </div>
 
@@ -274,22 +301,16 @@ export function CommandPalette({
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
 
-  const pageItems: { label: string; page: Page; type: string; icon: typeof Settings }[] = useMemo(
-    () => [
-      ...navItems.map((item) => ({
-        label: t(item.label.toLowerCase() as 'overview'),
-        page: item.label as Page,
+  // Every destination stays searchable even when it is hidden from the
+  // sidebar, so the palette is always a way back to a hidden page.
+  const pageItems: { label: string; page: Page; type: string; icon: LucideIcon }[] = useMemo(
+    () =>
+      allPages.map((page) => ({
+        label: t(navPages[page].labelKey),
+        page,
         type: t('page'),
-        icon: item.icon,
+        icon: pageIcons[page],
       })),
-      ...insightItems.map((item) => ({
-        label: t(item.label.toLowerCase() as 'overview'),
-        page: item.label as Page,
-        type: t('page'),
-        icon: item.icon,
-      })),
-      { label: t('settings'), page: 'Settings' as Page, type: t('page'), icon: Settings },
-    ],
     [t],
   )
 

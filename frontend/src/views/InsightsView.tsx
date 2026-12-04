@@ -1,0 +1,210 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { RefreshCw } from 'lucide-react'
+import { useLocale, useTranslation } from '../workspace'
+import { api } from '../api'
+import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
+import type { TranslationKey } from '../i18n'
+import {
+  cacheReadRate,
+  formatCostMicros,
+  formatCount,
+  formatShare,
+  rankUsageGroups,
+  reasoningShare,
+  shareOf,
+  successRate,
+  totalTokens,
+  usageDimensions,
+  usageLabel,
+  type UsageDimension,
+  type UsageGroup,
+  type UsageMetric,
+  type UsageResponse,
+} from '../usage'
+import { InfoTip, SectionHeading } from '../components/UI'
+
+const dimensionKeys: Record<UsageDimension, TranslationKey> = {
+  key: 'usageKey',
+  model: 'usageModel',
+  provider: 'usageProvider',
+  route: 'usageRoute',
+}
+
+const metricKeys: Record<UsageMetric, TranslationKey> = {
+  cost: 'cost',
+  tokens: 'tokens',
+  requests: 'requestCount',
+  output: 'outputTokens',
+}
+
+// Insights is the multi-dimensional usage table (the reference console lists
+// it under Analytics): the same server-side window aggregate the MCP
+// `get_usage` tool exposes, grouped by key, model, provider or route.
+export function InsightsView() {
+  const t = useTranslation()
+  const locale = useLocale()
+  const [dimension, setDimension] = useState<UsageDimension>('key')
+  const [period, setPeriod] = useState('30 days')
+  const [metric, setMetric] = useState<UsageMetric>('cost')
+  const [data, setData] = useState<UsageResponse | null>(null)
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
+
+  const load = useCallback(async () => {
+    setState('loading')
+    try {
+      setData(
+        await api<UsageResponse>(
+          `/api/v1/usage?period=${encodeURIComponent(period)}&group_by=${dimension}`,
+        ),
+      )
+      setState('ready')
+    } catch {
+      setState('error')
+    }
+  }, [dimension, period])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const groups = useMemo(() => (data ? rankUsageGroups(data.groups, metric) : []), [data, metric])
+  const totals = data?.totals
+
+  return (
+    <>
+      <SectionHeading
+        eyebrow={t('insights')}
+        title={t('insights')}
+        description={t('insightsSubtitle')}
+        action={
+          <button type="button" className="button" onClick={() => void load()}>
+            <RefreshCw size={15} />
+            {t('refresh')}
+          </button>
+        }
+      />
+
+      <div className="toolbar-row glass-panel">
+        <label className="field-select">
+          <span>{t('usagePeriod')}</span>
+          <select value={period} onChange={(event) => setPeriod(event.target.value)}>
+            {analyticsPeriods.map((item) => (
+              <option key={item} value={item}>
+                {t(analyticsPeriodLabelKey(item))}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field-select">
+          <span>{t('dimension')}</span>
+          <select
+            value={dimension}
+            onChange={(event) => setDimension(event.target.value as UsageDimension)}
+          >
+            {usageDimensions.map((item) => (
+              <option key={item} value={item}>
+                {t(dimensionKeys[item])}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field-select">
+          <span>{t('sortBy')}</span>
+          <select value={metric} onChange={(event) => setMetric(event.target.value as UsageMetric)}>
+            {(Object.keys(metricKeys) as UsageMetric[]).map((item) => (
+              <option key={item} value={item}>
+                {t(metricKeys[item])}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <section className="settings-card glass-panel">
+        {state === 'error' ? (
+          <div className="empty-state">
+            <p>{t('usageLoadFailed')}</p>
+            <button type="button" className="button" onClick={() => void load()}>
+              {t('retry')}
+            </button>
+          </div>
+        ) : (
+          <div className="table-scroll">
+            <table className="requests-table overview-table usage-table">
+              <thead>
+                <tr>
+                  <th>{t(dimensionKeys[dimension])}</th>
+                  <th>{t('requestCount')}</th>
+                  <th>{t('successRate')}</th>
+                  <th>{t('inputTokens')}</th>
+                  <th>{t('outputTokens')}</th>
+                  <th>{t('cachedTokens')}</th>
+                  <th>
+                    {t('cacheReadRate')}
+                    <InfoTip text={t('insightsCacheNote')} />
+                  </th>
+                  <th>{t('reasoningTokens')}</th>
+                  <th>{t('reasoningShare')}</th>
+                  <th>{t('cost')}</th>
+                  <th>{t('share')}</th>
+                  <th>{t('avgCost')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {groups.map((group: UsageGroup, index: number) => (
+                  <tr key={`${usageLabel(group, dimension)}-${index}`}>
+                    <td>
+                      <code className="mono">{usageLabel(group, dimension) || '—'}</code>
+                    </td>
+                    <td className="tabular strong">{formatCount(group.requests, locale)}</td>
+                    <td className="tabular">{formatShare(successRate(group))}</td>
+                    <td className="tabular">{formatCount(group.input_tokens, locale)}</td>
+                    <td className="tabular">{formatCount(group.output_tokens, locale)}</td>
+                    <td className="tabular">{formatCount(group.cached_tokens, locale)}</td>
+                    <td className="tabular">{formatShare(cacheReadRate(group))}</td>
+                    <td className="tabular">{formatCount(group.reasoning_tokens, locale)}</td>
+                    <td className="tabular">{formatShare(reasoningShare(group))}</td>
+                    <td className="tabular">{formatCostMicros(group.cost_micros)}</td>
+                    <td className="tabular">
+                      {formatShare(shareOf(group.cost_micros, totals?.cost_micros ?? 0))}
+                    </td>
+                    <td className="tabular">
+                      {group.requests > 0
+                        ? formatCostMicros(group.cost_micros / group.requests)
+                        : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              {totals && (
+                <tfoot>
+                  <tr>
+                    <th>{t('usageTotals')}</th>
+                    <th className="tabular">{formatCount(totals.requests, locale)}</th>
+                    <th className="tabular">{formatShare(successRate(totals))}</th>
+                    <th className="tabular">{formatCount(totals.input_tokens, locale)}</th>
+                    <th className="tabular">{formatCount(totals.output_tokens, locale)}</th>
+                    <th className="tabular">{formatCount(totals.cached_tokens, locale)}</th>
+                    <th className="tabular">{formatShare(cacheReadRate(totals))}</th>
+                    <th className="tabular">{formatCount(totals.reasoning_tokens, locale)}</th>
+                    <th className="tabular">{formatShare(reasoningShare(totals))}</th>
+                    <th className="tabular">{formatCostMicros(totals.cost_micros)}</th>
+                    <th className="tabular">{formatCount(totalTokens(totals), locale)}</th>
+                    <th className="tabular">
+                      {totals.requests > 0
+                        ? formatCostMicros(totals.cost_micros / totals.requests)
+                        : '—'}
+                    </th>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        )}
+        {state === 'ready' && groups.length === 0 && <div className="empty-state">{t('usageEmpty')}</div>}
+        {state === 'loading' && <div className="empty-state compact-empty">{t('loading')}</div>}
+        <p className="setting-note">{t('insightsPendingNote')}</p>
+      </section>
+    </>
+  )
+}
