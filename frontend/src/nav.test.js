@@ -124,9 +124,9 @@ test('preferences round-trip through storage and a broken entry is ignored', () 
   assert.deepEqual(readNavPrefs(storage), { ...defaultNavPrefs })
 })
 
-test('a hash resolves to its page and anything unknown lands on the overview', () => {
+test('a hash resolves to its page, the legacy Analytics alias to trends, anything unknown to the overview', () => {
   assert.equal(resolveHashPage('#Insights'), 'Insights')
   assert.equal(resolveHashPage('System'), 'System')
-  assert.equal(resolveHashPage('#Analytics'), 'Overview')
+  assert.equal(resolveHashPage('#Analytics'), 'Trends')
   assert.equal(resolveHashPage(''), 'Overview')
 })

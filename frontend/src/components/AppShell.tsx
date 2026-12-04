@@ -160,12 +160,12 @@ export function Sidebar({
               <div className="nav-group" key={group.id}>
                 <button
                   type="button"
-                  className="nav-label nav-group-toggle"
+                  className={`nav-label nav-group-toggle${folded ? ' folded' : ''}`}
                   aria-expanded={!folded}
                   onClick={() => setPrefs((current) => toggleGroupFolded(current, group.id))}
                 >
                   <span>{t(group.labelKey)}</span>
-                  <ChevronDown size={13} className={folded ? 'folded' : undefined} />
+                  <ChevronDown size={13} />
                 </button>
                 {!folded &&
                   group.pages.map((item) => {

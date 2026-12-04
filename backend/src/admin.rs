@@ -1903,7 +1903,12 @@ async fn audit(
 ) -> Response {
     let limit = match query.get("limit") {
         Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(limit) => limit,
+            // SQLite treats LIMIT -1 as "no limit"; a negative value must
+            // never turn the audit page into a full-table dump.
+            Ok(limit) if (1..=1000).contains(&limit) => limit,
+            Ok(_) => {
+                return error(StatusCode::BAD_REQUEST, "limit must be between 1 and 1000");
+            }
             Err(_) => return error(StatusCode::BAD_REQUEST, "limit must be an integer"),
         },
         None => 100,

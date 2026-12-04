@@ -183,12 +183,13 @@ impl Store {
     }
     /// Cost in micros for one request. `cached_tokens` bills at the
     /// cache-read price when configured (>0), else at the normal input
-    /// price; `cache_write_tokens` (Anthropic cache creation, reported
-    /// separately from input) bills at the cache-write price when
-    /// configured, else at the input price. `cached_included` says whether
-    /// `input_tokens` already counts the cached tokens (OpenAI/Gemini/
-    /// Responses: yes; Anthropic reports `input_tokens` excluding cache
-    /// reads and writes: no).
+    /// price; `cache_write_tokens` (Anthropic cache creation) bills at the
+    /// cache-write price when configured, else at the input price.
+    /// `cached_included` says whether `input_tokens` already counts the
+    /// cached and cache-write tokens. The shared model normalizes EVERY
+    /// protocol to the inclusive convention (the Anthropic decoder adds the
+    /// parts in), so all production call sites pass `true`; `false` remains
+    /// for callers holding a raw exclusive input count.
     pub async fn model_cost(
         &self,
         model: &str,

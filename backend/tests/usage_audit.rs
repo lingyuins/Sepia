@@ -331,6 +331,19 @@ async fn audit_endpoint_lists_newest_first_and_rejects_a_bad_limit() {
     assert_eq!(bad.status(), 400);
     let body: Value = bad.json().await.unwrap();
     assert_eq!(body["error"]["message"], "limit must be an integer");
+    // Out-of-range limits are rejected too: SQLite would read LIMIT -1 as
+    // "no limit" and dump the whole audit table.
+    for bad_limit in ["0", "-1", "1001"] {
+        let response = client
+            .get(format!("{base}/api/v1/audit?limit={bad_limit}"))
+            .header("cookie", &admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "limit={bad_limit}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "limit must be between 1 and 1000");
+    }
 }
 
 #[tokio::test]
@@ -528,7 +541,10 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         ))
         .await
         .unwrap();
-    sqlx::query("UPDATE requests SET created_at = datetime('now', '-120 seconds') WHERE id = ?")
+    // Backdate in the SAME RFC3339 shape `begin_request` writes: a
+    // space-separated datetime() value would be excluded by ANY cutoff and
+    // mask the production format skew this test exists to catch.
+    sqlx::query("UPDATE requests SET created_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-120 seconds') WHERE id = ?")
         .bind(&stale)
         .execute(&pool)
         .await
@@ -573,6 +589,74 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         .await;
         assert_eq!(response.status(), 400, "window={bad}");
     }
+}
+
+#[tokio::test]
+async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
+    let (base, client, store, _directory, _server) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "live-provider".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: vec!["resolved-x".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let created = store.create_client_key(key_input("merge")).await.unwrap();
+    // One row stores the model verbatim; the other left it empty (decode
+    // failed before set_request_model) and resolves through its attempt.
+    // GROUP BY must use the COALESCE expression, not the bare `model` alias
+    // (SQLite resolves that to the source column and splits the group).
+    for stored_model in ["resolved-x", ""] {
+        let request = store
+            .begin_request(created.id, ProviderProtocol::OpenAI, stored_model)
+            .await
+            .unwrap();
+        store
+            .record_attempt(NewAttempt {
+                request_id: &request,
+                provider_id: Some(provider.id),
+                provider_key_id: None,
+                model: "resolved-x",
+                status: "success",
+                error: None,
+                input_tokens: 10,
+                output_tokens: 5,
+                latency_ms: 10,
+            })
+            .await
+            .unwrap();
+        store
+            .finish_request_with_cost(&request, "success", 10, 5, 1, 10)
+            .await
+            .unwrap();
+    }
+    let body: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/live?window=60"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let groups = body["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "split groups: {groups:?}");
+    assert_eq!(groups[0]["model"], "resolved-x");
+    assert_eq!(groups[0]["requests"], 2);
+    assert_eq!(groups[0]["tokens"], 30);
 }
 
 #[tokio::test]

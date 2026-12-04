@@ -107,9 +107,9 @@ export function usageIdentity(group: UsageGroup, dimension: UsageDimension): num
   return null
 }
 
-// OpenAI/Gemini usage counts include cached tokens in `input_tokens` while
-// Anthropic excludes them, so across a mixed-protocol aggregate this ratio is
-// an approximation — the UI discloses that instead of pretending otherwise.
+// The gateway normalizes every upstream protocol so `input_tokens` includes
+// the cached and the cache-write tokens, which makes this ratio exact instead
+// of an approximation across a mixed-protocol aggregate.
 export function cacheReadRate(group: UsageMeasures): number | null {
   return group.input_tokens > 0 ? group.cached_tokens / group.input_tokens : null
 }
@@ -122,8 +122,10 @@ export function successRate(group: UsageMeasures): number | null {
   return group.requests > 0 ? group.successful / group.requests : null
 }
 
-export function shareOf(value: number, total: number): number {
-  return total > 0 ? value / total : 0
+// A zero total has no share at all: null renders as an em dash instead of a
+// fabricated 0%.
+export function shareOf(value: number, total: number): number | null {
+  return total > 0 ? value / total : null
 }
 
 export function totalTokens(group: UsageMeasures): number {
@@ -133,12 +135,15 @@ export function totalTokens(group: UsageMeasures): number {
 export function formatCostMicros(micros: number): string {
   if (!Number.isFinite(micros) || micros <= 0) return '$0'
   const dollars = micros / 1_000_000
+  // Anything below half of the smallest printed digit would round to a
+  // misleading `$0.0000`, so it reports the bound instead.
+  if (dollars < 0.00005) return '$<0.0001'
   return `$${dollars >= 100 ? dollars.toFixed(0) : dollars >= 1 ? dollars.toFixed(2) : dollars.toFixed(4)}`
 }
 
 export function formatShare(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—'
-  return `${(value * 100).toFixed(value >= 0.995 ? 0 : 1)}%`
+  return `${(value * 100).toFixed(value >= 0.9995 ? 0 : 1)}%`
 }
 
 export function formatCount(value: number, locale: string): string {

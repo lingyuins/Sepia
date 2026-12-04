@@ -194,9 +194,12 @@ async fn backdate_request(store_path: &std::path::Path, request_id: &str, age: &
         .connect(&format!("sqlite://{}", store_path.display()))
         .await
         .unwrap();
+    // RFC3339 shape matching `begin_request`/`record_attempt` writes, so the
+    // seeded rows exercise the same lexicographic window comparison as
+    // production data (a space-separated datetime() value sorts differently).
     for statement in [
-        "UPDATE requests SET created_at = datetime('now', ?) WHERE id = ?",
-        "UPDATE attempts SET created_at = datetime('now', ?) WHERE request_id = ?",
+        "UPDATE requests SET created_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?) WHERE id = ?",
+        "UPDATE attempts SET created_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?) WHERE request_id = ?",
     ] {
         sqlx::query(statement)
             .bind(age)

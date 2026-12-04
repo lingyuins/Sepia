@@ -16,7 +16,6 @@ import {
   reasoningShare,
   shareOf,
   successRate,
-  totalTokens,
   usageDimensions,
   usageLabel,
   type UsageDimension,
@@ -203,7 +202,9 @@ export function InsightsView() {
                     <th className="tabular">{formatCount(totals.reasoning_tokens, locale)}</th>
                     <th className="tabular">{formatShare(reasoningShare(totals))}</th>
                     <th className="tabular">{formatCostMicros(totals.cost_micros)}</th>
-                    <th className="tabular">{formatCount(totalTokens(totals), locale)}</th>
+                    <th className="tabular">
+                      {formatShare(totals.cost_micros > 0 ? 1 : null)}
+                    </th>
                     <th className="tabular">
                       {totals.requests > 0
                         ? formatCostMicros(totals.cost_micros / totals.requests)
@@ -218,7 +219,12 @@ export function InsightsView() {
           </div>
         )}
         {state === 'ready' && groups.length === 0 && <div className="empty-state">{t('usageEmpty')}</div>}
-        {state === 'loading' && <div className="empty-state compact-empty">{t('loading')}</div>}
+        {/* A refetch keeps the previous rows on screen, so the loading hint is
+            only shown when there is nothing to keep — never stacked on top of
+            stale rows or of the empty state. */}
+        {state === 'loading' && groups.length === 0 && (
+          <div className="empty-state compact-empty">{t('loading')}</div>
+        )}
         <p className="setting-note">{t('insightsPendingNote')}</p>
       </section>
     </>

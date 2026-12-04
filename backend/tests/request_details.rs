@@ -480,13 +480,14 @@ async fn anthropic_split_usage_bills_cache_reads_separately() {
         let _ = response.text().await.unwrap();
         let record = store.requests().await.unwrap().remove(0);
         assert_eq!(record.status, "success");
-        assert_eq!(record.input_tokens, 20);
+        // Normalized inclusive input: 20 raw + 80 cache reads.
+        assert_eq!(record.input_tokens, 100);
         assert_eq!(record.cached_tokens, 80);
         assert_eq!(record.cost_micros, 68, "stream={stream}");
     }
 }
 
-/// Anthropic cache-creation tokens are reported separately from input and
+/// Anthropic cache-creation tokens are folded into the normalized input and
 /// bill at the configured cache-write price (unset = input price).
 #[tokio::test]
 async fn anthropic_cache_creation_tokens_bill_at_the_cache_write_price() {
@@ -597,7 +598,8 @@ async fn anthropic_cache_creation_tokens_bill_at_the_cache_write_price() {
         let _ = response.text().await.unwrap();
         let record = store.requests().await.unwrap().remove(0);
         assert_eq!(record.status, "success");
-        assert_eq!(record.input_tokens, 20);
+        // Normalized inclusive input: 20 raw + 80 cache reads + 40 cache writes.
+        assert_eq!(record.input_tokens, 140);
         assert_eq!(record.cached_tokens, 80);
         assert_eq!(record.cache_write_tokens, 40, "stream={stream}");
         assert_eq!(record.cost_micros, 118, "stream={stream}");

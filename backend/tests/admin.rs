@@ -1,6 +1,6 @@
 use axum::Json;
 use sepia_gateway::{
-    KeyStore, Store,
+    KeyStore, Store, UpsertClientKey,
     server::{AppState, app},
 };
 use serde_json::{Value, json};
@@ -1736,6 +1736,40 @@ async fn client_key_creation_stores_a_masked_token_hint() {
 }
 
 #[tokio::test]
+async fn short_custom_secret_hint_never_reveals_the_full_plaintext() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("short-hint.db"))
+        .await
+        .unwrap();
+    // User-supplied secrets of any length are accepted; the hint is readable
+    // by EVERY authenticated role (GET /keys), so a short secret must never
+    // collapse to its full plaintext.
+    for secret in ["short-key", "ab", "十五字符以内的密钥"] {
+        let created = store
+            .create_client_key(UpsertClientKey {
+                name: format!("short-{secret}"),
+                models: vec!["*".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: Some(secret.into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.plaintext, secret);
+        let stored = store.client_keys().await.unwrap();
+        let stored = stored.iter().find(|key| key.id == created.id).unwrap();
+        let hint = stored.token_hint.as_deref().unwrap();
+        assert_ne!(hint, secret, "hint leaked the full secret: {secret}");
+        assert!(hint.ends_with('…'));
+        let head: String = secret.chars().take(4).collect();
+        assert_eq!(hint, format!("{head}…"));
+    }
+}
+
+#[tokio::test]
 async fn key_usage_reports_period_totals_and_quota_counters() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("key-usage.db");
@@ -1817,7 +1851,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    sqlx::query("UPDATE requests SET created_at = datetime('now', '-40 days') WHERE id = ?")
+    sqlx::query("UPDATE requests SET created_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-40 days') WHERE id = ?")
         .bind(&old)
         .execute(&pool)
         .await

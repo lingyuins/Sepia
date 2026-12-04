@@ -34,12 +34,19 @@ export function heatmapBuckets(
   period: AnalyticsPeriod,
   series: { time: string; requests: number }[] | undefined,
   now: Date,
+  earliest?: string,
 ): HeatmapBucket[] {
   const points = series ?? []
   // An all-time window has no lower bound of its own; without a single bucket
-  // there is nothing to place on the grid.
-  if (period === 'all' && !points.length) return []
-  const { start, end, step } = heatmapSpan(period, now.getTime(), points[0]?.time)
+  // (and without a caller-supplied start) there is nothing to place on the grid.
+  if (period === 'all' && !points.length && !earliest) return []
+  // The rows are not guaranteed to be sorted, so the start is the oldest bucket
+  // rather than whichever row happens to come first.
+  const oldest = points.reduce<string | undefined>(
+    (min, point) => (!min || point.time < min ? point.time : min),
+    undefined,
+  )
+  const { start, end, step } = heatmapSpan(period, now.getTime(), earliest ?? oldest)
   const counts = new Map(points.map((point) => [point.time, point.requests]))
   const buckets: HeatmapBucket[] = []
   for (let ms = start; ms <= end; ms += step) {

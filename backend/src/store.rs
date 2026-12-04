@@ -1760,12 +1760,14 @@ fn resolved_mcp_grants(
 
 /// Masked display hint for a freshly created client key: the first 10 and
 /// last 4 characters around an ellipsis. Character-based so a non-ASCII
-/// secret never panics; secrets of 15 characters or fewer collapse to
-/// themselves. The full plaintext is never stored.
+/// secret never panics. Short secrets (≤15 characters, user-supplied keys)
+/// keep only their first 4 characters — the hint is readable by every
+/// authenticated role, so it must never collapse to the full plaintext.
 fn mask_token(plaintext: &str) -> String {
     let chars: Vec<char> = plaintext.chars().collect();
     if chars.len() <= 15 {
-        return plaintext.to_string();
+        let head: String = chars[..chars.len().min(4)].iter().collect();
+        return format!("{head}…");
     }
     let head: String = chars[..10].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();

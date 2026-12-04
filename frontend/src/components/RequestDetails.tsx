@@ -3,6 +3,7 @@ import { Copy, ShieldCheck } from 'lucide-react'
 import { useTranslation, useWorkspace, useLocale, type RequestRecord } from '../workspace'
 import { formatRequestDateTime } from '../analytics'
 import { api } from '../api'
+import { requestCacheHitRate, requestTotalTokens, realInputTokens } from '../request-tokens'
 import { ProviderCell, StatusBadge } from './UI'
 
 type Bodies = { request_body: string; response_body: string | null }
@@ -15,11 +16,9 @@ export function formatTps(row: RequestRecord): string {
 }
 
 export function cacheHitRate(row: RequestRecord): string {
-  if (row.cachedTokens <= 0) return '—'
-  const promptTokens =
-    row.protocol === 'anthropic' ? row.inputTokens + row.cachedTokens : row.inputTokens
-  if (promptTokens <= 0) return '—'
-  return `${((row.cachedTokens / promptTokens) * 100).toFixed(1)}%`
+  const rate = requestCacheHitRate(row)
+  if (rate === null || rate <= 0) return '—'
+  return `${(rate * 100).toFixed(1)}%`
 }
 
 function BodyViewer({ request }: { request: RequestRecord }) {
@@ -174,15 +173,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         </div>
         <div>
           <dt>{t('totalTokens')}</dt>
-          <dd className="tabular">
-            {(request.protocol === 'anthropic'
-              ? request.inputTokens +
-                request.cachedTokens +
-                request.cacheWriteTokens +
-                request.outputTokens
-              : request.inputTokens + request.outputTokens
-            ).toLocaleString(locale)}
-          </dd>
+          <dd className="tabular">{requestTotalTokens(request).toLocaleString(locale)}</dd>
         </div>
         <div>
           <dt>{t('cachedTokens')}</dt>
@@ -196,6 +187,10 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
             <dd className="tabular">{request.cacheWriteTokens.toLocaleString(locale)}</dd>
           </div>
         )}
+        <div>
+          <dt>{request.cachedTokens > 0 || request.cacheWriteTokens > 0 ? t('logRealInput') : t('inputTokens')}</dt>
+          <dd className="tabular">{realInputTokens(request).toLocaleString(locale)}</dd>
+        </div>
         <div>
           <dt>{t('reasoningTokens')}</dt>
           <dd className="tabular">{request.reasoningTokens.toLocaleString(locale)}</dd>

@@ -18,6 +18,7 @@ import { useTranslation, useLocale, type RequestRecord } from '../workspace'
 import { formatRequestDateTime } from '../analytics'
 import { statusMeta } from '../status'
 import { cacheHitRate, formatTps } from './RequestDetails'
+import { realInputTokens, requestTotalTokens } from '../request-tokens'
 import { StatusBadge } from './UI'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 
@@ -79,13 +80,10 @@ export function RequestLogCards({
         const brandColor = resolveBrandColor(brand.color, isDark)
         const endpoint = endpointMeta[row.protocol] || endpointMeta.openai
         const failed = statusMeta(row.status).tone === 'danger'
-        // Anthropic usage counts exclude cached tokens; OpenAI/Gemini include them.
-        const realInput =
-          row.protocol === 'anthropic'
-            ? row.inputTokens
-            : Math.max(0, row.inputTokens - row.cachedTokens)
-        // Total = real input + cache reads + output under BOTH protocol conventions.
-        const totalTokens = realInput + row.cachedTokens + row.outputTokens
+        // The gateway normalizes every protocol so `inputTokens` already
+        // includes cache reads and writes — see request-tokens.ts.
+        const realInput = realInputTokens(row)
+        const totalTokens = requestTotalTokens(row)
         const metrics: { icon: typeof Clock; color: string; text: string; title: string; strong?: string }[] = [
           { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
           { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
@@ -94,8 +92,9 @@ export function RequestLogCards({
           { icon: Cpu, color: '#3b82f6', text: `${t('logTotalTime')} ${row.latencyMs < 1000 ? `${row.latencyMs}ms` : `${(row.latencyMs / 1000).toFixed(2)}s`}`, title: t('latency') },
           { icon: Gauge, color: '#84cc16', text: `${t('logTps')} ${formatTps(row)}`, title: t('tps') },
           ...(row.cachedTokens > 0 ? [{ icon: Percent, color: '#14b8a6', text: `${t('cacheHitRate')} ${cacheHitRate(row)}`, title: t('cacheHitRate') }] : []),
-          { icon: ArrowDownToLine, color: '#22c55e', text: `${row.cachedTokens > 0 ? t('logRealInput') : t('logInput')} ${number(realInput)}`, title: row.cachedTokens > 0 ? t('logRealInput') : t('logInput') },
+          { icon: ArrowDownToLine, color: '#22c55e', text: `${row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput')} ${number(realInput)}`, title: row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput') },
           ...(row.cachedTokens > 0 ? [{ icon: ArrowDownToLine, color: '#14b8a6', text: `${t('cachedTokens')} ${number(row.cachedTokens)}`, title: t('cachedTokens') }] : []),
+          ...(row.cacheWriteTokens > 0 ? [{ icon: ArrowDownToLine, color: '#0d9488', text: `${t('cacheWriteTokens')} ${number(row.cacheWriteTokens)}`, title: t('cacheWriteTokens') }] : []),
           { icon: ArrowUpFromLine, color: '#a855f7', text: `${t('logOutput')} ${number(row.outputTokens)}`, title: t('logOutput') },
           { icon: Sigma, color: '#f43f5e', text: `${t('totalTokens')} ${number(totalTokens)}`, title: t('totalTokens'), strong: 'log-metric-rose' },
           { icon: DollarSign, color: '#10b981', text: `${t('logCost')} ${formatCost(row.cost)}`, title: t('estimatedCost'), strong: 'log-metric-emerald' },

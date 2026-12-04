@@ -146,12 +146,15 @@ pub struct ChatResponse {
     pub text: String,
     pub content: Vec<ContentBlock>,
     pub finish_reason: FinishReason,
+    /// Prompt tokens under the normalized inclusive convention: counts
+    /// cached reads AND cache writes for every protocol (the Anthropic
+    /// decoder adds its exclusive parts in).
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    /// Cache-creation tokens, reported separately from `input_tokens`
-    /// (Anthropic `cache_creation_input_tokens`); billed at the cache-write
-    /// price. Other protocols report zero.
+    /// Cache-creation tokens (Anthropic `cache_creation_input_tokens`),
+    /// already included in `input_tokens`; billed at the cache-write price.
+    /// Other protocols report zero.
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
 }

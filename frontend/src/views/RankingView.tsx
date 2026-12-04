@@ -142,7 +142,7 @@ export function RankingView() {
           <ol className="ranking-list">
             {visible.map((group, index) => {
               const value = usageMetricValue(group, metric)
-              const share = shareOf(value, total)
+              const share = shareOf(value, total) ?? 0
               return (
                 <li key={`${usageLabel(group, dimension)}-${index}`} className="ranking-row">
                   <span className="ranking-rank tabular">{index + 1}</span>
@@ -172,10 +172,12 @@ export function RankingView() {
         )}
         {state === 'ready' && ranked.length === 0 && <div className="empty-state">{t('rankingEmpty')}</div>}
         {state === 'loading' && <div className="empty-state compact-empty">{t('loading')}</div>}
-        {ranked.length > TOP && (
+        {/* The toggle belongs to a loaded list: after a failed load the rows
+            above are stale, so offering "show all" would act on nothing. */}
+        {state === 'ready' && ranked.length > TOP && (
           <div className="provider-table-foot">
             <button type="button" className="text-button" onClick={() => setShowAll(!showAll)}>
-              {showAll ? t('collapseRoutes') : t('rankingShowAll').replace('{count}', String(ranked.length))}
+              {showAll ? t('collapseRoutes') : t('rankingShowAll', { count: ranked.length })}
             </button>
           </div>
         )}

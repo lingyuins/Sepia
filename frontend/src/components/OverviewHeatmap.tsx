@@ -46,10 +46,12 @@ export function OverviewHeatmap({
               <i
                 key={cell.time}
                 className={`heat-cell l${cell.level}`}
+                role="img"
+                aria-label={`${heatmapBucketLabel(cell.time, hourly, locale)} · ${cell.requests} ${t('requestsShort')}`}
                 title={`${heatmapBucketLabel(cell.time, hourly, locale)} · ${cell.requests} ${t('requestsShort')}`}
               />
             ) : (
-              <i key={`${index}-${row}`} className="heat-cell pad" />
+              <i key={`${index}-${row}`} className="heat-cell pad" aria-hidden="true" />
             ),
           ),
         )}

@@ -52,7 +52,9 @@ test('derived rates return null instead of dividing by zero', () => {
   assert.equal(cacheReadRate(empty), null)
   assert.equal(reasoningShare(empty), null)
   assert.equal(successRate(empty), null)
-  assert.equal(shareOf(5, 0), 0)
+  // A zero total has no share at all, not a 0%.
+  assert.equal(shareOf(5, 0), null)
+  assert.equal(shareOf(5, 20), 0.25)
 })
 
 test('a missing id or label never renders as the string undefined', () => {
@@ -65,9 +67,16 @@ test('cost, share and metric formatting stay finite', () => {
   assert.equal(formatCostMicros(6_400), '$0.0064')
   assert.equal(formatCostMicros(1_500_000), '$1.50')
   assert.equal(formatCostMicros(250_000_000), '$250')
+  // A positive cost too small for four decimals reports its bound, never $0.0000.
+  assert.equal(formatCostMicros(40), '$<0.0001')
+  assert.equal(formatCostMicros(1), '$<0.0001')
+  assert.equal(formatCostMicros(50), '$0.0001')
   assert.equal(formatShare(null), '—')
   assert.equal(formatShare(0.4483), '44.8%')
   assert.equal(formatShare(1), '100%')
+  // Only a share that rounds to 100% at zero decimals may drop them.
+  assert.equal(formatShare(0.9995), '100%')
+  assert.equal(formatShare(0.997), '99.7%')
   assert.equal(usageMetricValue(group, 'cost'), 12_500)
   assert.equal(usageMetricValue(group, 'tokens'), 1200)
   assert.equal(usageMetricValue(group, 'output'), 200)

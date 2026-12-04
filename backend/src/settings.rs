@@ -11,10 +11,10 @@ const NUMERIC_SETTINGS: &[(&str, u64)] = &[
     ("retry_after_cap_seconds", 60),
 ];
 /// Analytics/usage periods share one window contract. `window` is the SQLite
-/// modifier for `datetime('now', ?)`; `bucket` is the strftime format both
-/// `analytics.series` and `usage/series` group by; `previous` is the modifier
-/// reaching the start of the preceding window of equal length (`all` has no
-/// previous window).
+/// modifier for the RFC3339 cutoff (`CUTOFF_FORMAT`); `bucket` is the strftime
+/// format both `analytics.series` and `usage/series` group by; `previous` is
+/// the modifier reaching the start of the preceding window of equal length
+/// (`all` has no previous window).
 pub(crate) fn period_window(
     period: &str,
 ) -> Result<(Option<&'static str>, &'static str, Option<&'static str>), String> {
@@ -30,6 +30,13 @@ pub(crate) fn period_window(
 /// The serving attempt's provider/model, resolved once per request row.
 pub(crate) const SERVED_PROVIDER: &str = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 pub(crate) const SERVED_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+/// `requests.created_at` is stored as chrono RFC3339 (`…T…+00:00`). Window
+/// cutoffs must use the SAME shape: `datetime('now', ?)` yields a
+/// space-separated string, and `'T' > ' '` makes every same-day row compare
+/// greater than ANY such cutoff — a 60-second window would silently admit the
+/// whole UTC day. With matching formats the lexicographic order IS the time
+/// order.
+pub(crate) const CUTOFF_FORMAT: &str = "%Y-%m-%dT%H:%M:%S+00:00";
 /// Identity expression, row filter and label key for one usage dimension.
 /// Grouping is by identity, never by display name: `client_keys.name` has no
 /// unique constraint, so two keys named alike stay two billing subjects.
@@ -169,7 +176,7 @@ impl Store {
         // shapes stay identical to the windowed periods.
         let (window, bucket, previous) = period_window(period)?;
         let time_filter = |column: &str, connector: &str| match window {
-            Some(_) => format!(" {connector} {column} >= datetime('now', ?)"),
+            Some(_) => format!(" {connector} {column} >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
             None => String::new(),
         };
         // `latency_ms` averages every request (including failed/cancelled);
@@ -249,7 +256,7 @@ impl Store {
         let previous_totals = match (window, previous) {
             (Some(window), Some(previous)) => {
                 let sql = format!(
-                    "SELECT {totals_measures} FROM requests WHERE created_at >= datetime('now', ?) AND created_at < datetime('now', ?)"
+                    "SELECT {totals_measures} FROM requests WHERE created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) AND created_at < strftime('{CUTOFF_FORMAT}', 'now', ?)"
                 );
                 let row = sqlx::query(&sql)
                     .bind(previous)
@@ -299,8 +306,8 @@ impl Store {
             _ => group_expr.clone(),
         };
         let time_filter = match window {
-            Some(_) => " AND r.created_at >= datetime('now', ?)",
-            None => "",
+            Some(_) => format!(" AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
+            None => String::new(),
         };
         // TTFT averages successful requests only (failed/cancelled rows carry
         // no or partial first-byte timing); `last_active` is the newest
@@ -388,8 +395,8 @@ impl Store {
             _ => group_expr.clone(),
         };
         let time_filter = match window {
-            Some(_) => " AND r.created_at >= datetime('now', ?)",
-            None => "",
+            Some(_) => format!(" AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
+            None => String::new(),
         };
         let sql = format!(
             "SELECT strftime(?, r.created_at) time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{time_filter} GROUP BY time, {group_expr} ORDER BY time, requests DESC, label"
@@ -442,7 +449,7 @@ impl Store {
     pub async fn usage_live(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
         let modifier = format!("-{window_seconds} seconds");
         let rows = sqlx::query(&format!(
-            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, COUNT(*) requests, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens FROM requests r WHERE r.status != 'cancelled' AND r.created_at >= datetime('now', ?) GROUP BY r.client_key_id, model ORDER BY requests DESC"
+            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, COUNT(*) requests, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens FROM requests r WHERE r.status != 'cancelled' AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) GROUP BY r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') ORDER BY requests DESC"
         ))
         .bind(&modifier)
         .fetch_all(&self.pool)
@@ -476,8 +483,8 @@ impl Store {
     pub async fn client_key_usage(&self, period: &str) -> Result<Vec<serde_json::Value>, String> {
         let (window, _, _) = period_window(period)?;
         let time_filter = match window {
-            Some(_) => " AND created_at >= datetime('now', ?)",
-            None => "",
+            Some(_) => format!(" AND created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
+            None => String::new(),
         };
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM client_keys ORDER BY id")
             .fetch_all(&self.pool)

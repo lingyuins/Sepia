@@ -5,7 +5,7 @@ import { api } from '../api'
 import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
 import { heatmapBuckets } from '../overview-heatmap'
 import type { TranslationKey } from '../i18n'
-import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse } from '../usage'
+import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
 import { ProviderCell, SectionHeading } from '../components/UI'
 import { strategyLabelKey } from '../route-strategy'
@@ -34,6 +34,13 @@ const requestCount = (value: string) => {
   if (!Number.isFinite(amount)) return 0
   return amount * (normalized.includes('m') ? 1_000_000 : normalized.includes('k') ? 1_000 : 1)
 }
+
+// The stacked trend plots dollars: `usageSeriesValue` reports cost in micros,
+// which would draw the series six orders of magnitude above the axis labels.
+// Both accumulations (the top-label ranking and the per-bucket points) must use
+// this same value or the ranking would disagree with the bars.
+const trendValue = (row: UsageSeriesRow, metric: TrendMetric) =>
+  usageSeriesValue(row, metric) / (metric === 'cost' ? 1_000_000 : 1)
 
 export function TrendsView() {
   const { providers, routes, channelGroups, analytics, refresh, notify } =
@@ -192,7 +199,7 @@ export function TrendsView() {
   const trendTotals = new Map<string, number>()
   for (const row of seriesRows) {
     const label = row[dimension] ?? ''
-    trendTotals.set(label, (trendTotals.get(label) ?? 0) + usageSeriesValue(row, trendMetric))
+    trendTotals.set(label, (trendTotals.get(label) ?? 0) + trendValue(row, trendMetric))
   }
   const trendTop = [...trendTotals.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -223,7 +230,7 @@ export function TrendsView() {
     for (const row of trendRowsByTime.get(bucket.time) ?? []) {
       const key = trendKeys.get(row[dimension] ?? '') ?? (hasOther ? 'other' : null)
       if (!key) continue
-      point[key] = (point[key] as number) + usageSeriesValue(row, trendMetric)
+      point[key] = (point[key] as number) + trendValue(row, trendMetric)
     }
     return point
   })

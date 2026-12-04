@@ -1,5 +1,6 @@
 use sepia_gateway::protocol::{
-    FinishReason, Protocol, StreamEvent, decode_request, decode_response, decode_sse, encode_sse,
+    FinishReason, Protocol, StreamEvent, decode_request, decode_response, decode_sse,
+    encode_response, encode_sse,
 };
 use serde_json::{Value, json};
 
@@ -106,6 +107,63 @@ fn anthropic_stream_uses_message_start_usage_and_cumulative_message_delta_usage(
             StreamEvent::Stop(FinishReason::Stop),
         ]
     );
+}
+
+#[test]
+fn anthropic_cache_usage_normalizes_to_inclusive_input_and_splits_back_on_the_wire() {
+    // Upstream Anthropic reports input EXCLUDING cache reads/writes; the
+    // shared model folds them in so logs/totals/billing use one formula.
+    let json = value(
+        r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":7,"cache_read_input_tokens":80,"cache_creation_input_tokens":40}}"#,
+    );
+    let decoded = decode_response(Protocol::Anthropic, json).unwrap();
+    assert_eq!(decoded.input_tokens, 140);
+    assert_eq!(decoded.cached_tokens, 80);
+    assert_eq!(decoded.cache_write_tokens, 40);
+    // The native encoder returns the exclusive convention to the client.
+    // It does not emit cache detail (existing wire contract), so re-parsing
+    // that wire sees only the raw input.
+    let encoded = encode_response(Protocol::Anthropic, &decoded);
+    assert_eq!(encoded["usage"]["input_tokens"], 20);
+    let reparsed = decode_response(Protocol::Anthropic, encoded).unwrap();
+    assert_eq!(reparsed.input_tokens, 20);
+
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":40}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let events = decode_sse(Protocol::Anthropic, sse).unwrap();
+    let usage = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            StreamEvent::Usage {
+                input_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                ..
+            } => Some((*input_tokens, *cached_tokens, *cache_write_tokens)),
+            _ => None,
+        })
+        .unwrap();
+    // The output-only delta keeps the normalized input total.
+    assert_eq!(usage, (140, 80, 40));
+    let wire = encode_sse(Protocol::Anthropic, &events);
+    let frames = payloads(&wire);
+    let start = frames
+        .iter()
+        .find(|frame| frame["type"] == "message_start")
+        .unwrap();
+    assert_eq!(start["message"]["usage"]["input_tokens"], 20);
+    // Same wire contract for SSE: the encoder emits exclusive input without
+    // cache detail, so a re-decode of OUR wire sees the raw 20.
+    let redecoded = decode_sse(Protocol::Anthropic, &wire).unwrap();
+    let reparsed_usage = redecoded
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            StreamEvent::Usage { input_tokens, .. } => Some(*input_tokens),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(reparsed_usage, 20);
 }
 
 #[test]

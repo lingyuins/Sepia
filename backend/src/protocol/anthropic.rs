@@ -303,6 +303,18 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     map.extend(request.passthrough.clone());
     Ok(value)
 }
+/// Anthropic reports `input_tokens` EXCLUDING cache reads and writes. The
+/// shared model normalizes to the OpenAI/Gemini convention (input INCLUDES
+/// cached + cache-write) so logs, totals and billing use one formula across
+/// protocols; the Anthropic wire encoders split the parts back out.
+fn normalized_input(usage: &Value) -> u64 {
+    let raw = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let (cached, cache_write, _) = usage_details(usage);
+    raw + cached + cache_write
+}
 pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     let root = object(&value)?;
     let content = root
@@ -312,7 +324,8 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         .iter()
         .map(content_block)
         .collect::<Result<Vec<_>, _>>()?;
-    let (input_tokens, output_tokens) = usage(root, "input_tokens", "output_tokens");
+    let (_, output_tokens) = usage(root, "input_tokens", "output_tokens");
+    let input_tokens = root.get("usage").map(normalized_input).unwrap_or(0);
     let mut response = ChatResponse::from_content(
         root.get("id").and_then(Value::as_str).unwrap_or("").into(),
         root.get("model")
@@ -334,17 +347,24 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     Ok(response)
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
-    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens,"output_tokens":response.output_tokens}})
+    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
 }
 pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
+    // Shared-model input INCLUDES cached + cache-write; the Anthropic wire
+    // splits them back out so a native client sees its own convention.
     let usage = events.iter().rev().find_map(|event| {
         if let StreamEvent::Usage {
             input_tokens,
             output_tokens,
+            cached_tokens,
+            cache_write_tokens,
             ..
         } = event
         {
-            Some((*input_tokens, *output_tokens))
+            Some((
+                input_tokens.saturating_sub(cached_tokens + cache_write_tokens),
+                *output_tokens,
+            ))
         } else {
             None
         }
@@ -441,10 +461,7 @@ pub fn decode_sse(
                 .and_then(Value::as_object)
                 .ok_or("missing message")?;
             if let Some(usage) = message.get("usage") {
-                state.input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                state.input_tokens = normalized_input(usage);
                 state.output_tokens = usage
                     .get("output_tokens")
                     .and_then(Value::as_u64)
@@ -513,14 +530,10 @@ pub fn decode_sse(
         }
         Some("message_delta") => {
             if let Some(usage) = root.get("usage") {
-                state.input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(state.input_tokens);
-                state.output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(state.output_tokens);
+                // Cache detail first: the normalized input is rebuilt from the
+                // raw input plus the CURRENT cached/cache-write parts, so a
+                // delta that only carries output_tokens keeps the earlier
+                // input total instead of dropping the cache parts.
                 let (cached, cache_write, _) = usage_details(usage);
                 if cached > 0 {
                     state.cached_tokens = cached;
@@ -528,6 +541,13 @@ pub fn decode_sse(
                 if cache_write > 0 {
                     state.cache_write_tokens = cache_write;
                 }
+                if let Some(raw) = usage.get("input_tokens").and_then(Value::as_u64) {
+                    state.input_tokens = raw + state.cached_tokens + state.cache_write_tokens;
+                }
+                state.output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(state.output_tokens);
                 output.push(StreamEvent::Usage {
                     input_tokens: state.input_tokens,
                     output_tokens: state.output_tokens,

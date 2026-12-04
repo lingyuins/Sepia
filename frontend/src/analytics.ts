@@ -95,32 +95,41 @@ export type ProviderSeriesRow = { time: string; provider_id: number; attempts: n
 
 // `by_provider_series` shares the `series` bucket keys and omits empty buckets,
 // so a per-provider trend is rebuilt on the same contiguous grid the heatmap
-// uses (an all-time window with no rows yields an empty grid).
+// uses (an all-time window with no rows yields an empty grid). The all-time grid
+// starts at the oldest bucket of ANY provider, so every provider row has the
+// same length and the sparklines stay comparable.
 export function providerSeriesBuckets(
   period: AnalyticsPeriod,
   rows: ProviderSeriesRow[] | undefined,
   providerId: number,
   now: Date,
 ): { time: string; attempts: number }[] {
-  const points = (rows ?? [])
+  const all = rows ?? []
+  const points = all
     .filter((row) => row.provider_id === providerId)
     .map((row) => ({ time: row.time, requests: row.attempts }))
-  return heatmapBuckets(period, points, now).map((bucket) => ({
+  const earliest = all.reduce<string | undefined>(
+    (min, row) => (!min || row.time < min ? row.time : min),
+    undefined,
+  )
+  return heatmapBuckets(period, points, now, earliest).map((bucket) => ({
     time: bucket.time,
     attempts: bucket.requests,
   }))
 }
 
 // SVG polyline points for an inline sparkline; an all-zero series sits on the
-// midline instead of collapsing onto the bottom edge.
-export function sparklinePoints(values: number[], width: number, height: number): string {
+// midline instead of collapsing onto the bottom edge. A caller that draws
+// several sparklines side by side passes their shared `peak` so the shapes stay
+// comparable instead of each filling its own box.
+export function sparklinePoints(values: number[], width: number, height: number, peak?: number): string {
   if (!values.length) return ''
-  const peak = Math.max(...values, 0)
+  const scale = peak ?? Math.max(...values, 0)
   const step = values.length > 1 ? width / (values.length - 1) : 0
   return values
     .map((value, index) => {
       const x = values.length > 1 ? index * step : width / 2
-      const y = peak > 0 ? height - (value / peak) * height : height / 2
+      const y = scale > 0 ? height - (value / scale) * height : height / 2
       return `${x.toFixed(1)},${y.toFixed(1)}`
     })
     .join(' ')

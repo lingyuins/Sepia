@@ -5,6 +5,7 @@ import { gatewayUrl } from '../gateway'
 import { CopyButton } from '../components/Provider'
 import { InfoTip, MetricCard, ProviderCell, SectionHeading, StatusDot, StatusText } from '../components/UI'
 import { OverviewHeatmap } from '../components/OverviewHeatmap'
+import type { TranslationKey } from '../i18n'
 import {
   analyticsPeriodLabelKey,
   analyticsPeriods,
@@ -17,6 +18,7 @@ import { heatmapBuckets } from '../overview-heatmap'
 import { api } from '../api'
 import {
   cacheReadRate,
+  formatCostMicros,
   formatCount,
   formatShare,
   reasoningShare,
@@ -32,6 +34,15 @@ const PROVIDER_PREVIEW = 8
 const SPARK_WIDTH = 88
 const SPARK_HEIGHT = 22
 const LIVE_WINDOWS = [60, 300, 900] as const
+const liveWindowKeys: Record<(typeof LIVE_WINDOWS)[number], TranslationKey> = {
+  60: 'liveWindow60',
+  300: 'liveWindow300',
+  900: 'liveWindow900',
+}
+// `/api/v1/usage/live` is the one readout with no SSE domain behind it (the
+// gateway pushes requests/analytics/providers changes, not a live window), so
+// this card polls. It is a deliberate exception to the event-driven refresh
+// everywhere else; `load` already skips a hidden tab.
 const LIVE_POLL_MS = 15_000
 
 function rateTone(value: string) {
@@ -145,12 +156,29 @@ export function OverviewView({
   const visibleProviders = showAllProviders ? providerRows : providerRows.slice(0, PROVIDER_PREVIEW)
   const sparklines = useMemo(() => {
     const map = new Map<number, string>()
-    for (const provider of providers) {
-      const points = providerSeriesBuckets(period, analytics.by_provider_series, provider.id, new Date())
+    const series = providers.map((provider) =>
+      providerSeriesBuckets(period, analytics.by_provider_series, provider.id, new Date()),
+    )
+    // One shared peak keeps the sparklines comparable: a quiet provider must
+    // read as quiet next to a busy one instead of filling its own box.
+    const peak = series.reduce(
+      (max, points) => points.reduce((inner, point) => Math.max(inner, point.attempts), max),
+      0,
+    )
+    providers.forEach((provider, index) => {
+      const points = series[index]
       if (points.length) {
-        map.set(provider.id, sparklinePoints(points.map((point) => point.attempts), SPARK_WIDTH, SPARK_HEIGHT))
+        map.set(
+          provider.id,
+          sparklinePoints(
+            points.map((point) => point.attempts),
+            SPARK_WIDTH,
+            SPARK_HEIGHT,
+            peak,
+          ),
+        )
       }
-    }
+    })
     return map
   }, [providers, analytics.by_provider_series, period])
   const previous = analytics.previous_totals ?? null
@@ -165,7 +193,7 @@ export function OverviewView({
   const latencyTip = analytics.successful_latency_ms
     ? `${t('kpiFootLatency')} · ${t('successfulLatency')} ${Math.round(analytics.successful_latency_ms)} ms`
     : t('kpiFootLatency')
-  const cost = `$${(analytics.cost_micros / 1_000_000).toFixed(4)}`
+  const cost = formatCostMicros(analytics.cost_micros)
 
   async function refreshData() {
     setRefreshing(true)
@@ -197,7 +225,7 @@ export function OverviewView({
         }
       />
       <div className="connection-band glass-panel">
-        <div className="connection-status">
+        <div className="connection-band-status">
           <StatusDot />
           <div>
             <strong>{t('gatewayOperational')}</strong>
@@ -270,7 +298,17 @@ export function OverviewView({
                   key={item}
                   type="button"
                   className={period === item ? 'active' : ''}
-                  onClick={() => setPeriod(item)}
+                  onClick={() => {
+                    setPeriod(item)
+                    // The analytics window is server-side: switching the picker
+                    // without refetching leaves every card on the old period.
+                    // Only the analytics domain is refreshed — refetching
+                    // `requests` here would narrow the period-independent
+                    // request history.
+                    refresh(item, ['analytics']).catch((cause) =>
+                      onNotify(cause instanceof Error ? cause.message : String(cause)),
+                    )
+                  }}
                 >
                   {t(analyticsPeriodLabelKey(item))}
                 </button>
@@ -455,7 +493,7 @@ export function OverviewView({
                 className={liveWindow === item ? 'active' : ''}
                 onClick={() => setLiveWindow(item)}
               >
-                {item}s
+                {t(liveWindowKeys[item])}
               </button>
             ))}
           </div>

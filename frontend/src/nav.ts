@@ -213,7 +213,13 @@ export function setSidebarWidth(prefs: NavPrefs, width: number): NavPrefs {
   return { ...prefs, width: clampSidebarWidth(width) }
 }
 
+// `Analytics` was the single destination before the split into Insights /
+// Trends / Ranking / Pricing, so an old bookmark must keep working: it resolves
+// to the trend view instead of silently landing on the overview.
+const hashAliases: Record<string, Page> = { Analytics: 'Trends' }
+
 export function resolveHashPage(hash: string): Page {
   const value = hash.replace(/^#/, '')
-  return isPage(value) ? value : 'Overview'
+  if (isPage(value)) return value
+  return hashAliases[value] ?? 'Overview'
 }

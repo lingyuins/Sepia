@@ -7,11 +7,12 @@ import {
   formatReferencePrice,
   mapCatalog,
   type ApiCatalogModel,
+  type ModelMeta,
   type PlazaChannel,
 } from '../model-plaza'
 import { SectionHeading, StatusText } from '../components/UI'
 
-type PriceRow = { model: string; channel: PlazaChannel }
+type PriceRow = { model: string; channel: PlazaChannel; metadata: ModelMeta | null }
 
 type Draft = { input: string; output: string; cache: string; cacheWrite: string }
 
@@ -19,7 +20,7 @@ type Draft = { input: string; output: string; cache: string; cacheWrite: string 
 // Analytics): one row per model × channel with the configured prices, the
 // synced reference prices and an inline editor that mirrors the Plaza editor.
 export function PricingView() {
-  const { run, notify } = useWorkspace()
+  const { run, notify, session } = useWorkspace()
   const t = useTranslation()
   const [rows, setRows] = useState<PriceRow[]>([])
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -33,7 +34,9 @@ export function PricingView() {
       const catalog = await api<{ models: ApiCatalogModel[] }>('/api/v1/models/catalog')
       const next: PriceRow[] = []
       for (const model of mapCatalog(catalog.models)) {
-        for (const channel of model.channels) next.push({ model: model.model, channel })
+        for (const channel of model.channels) {
+          next.push({ model: model.model, channel, metadata: model.metadata })
+        }
       }
       next.sort((a, b) => a.model.localeCompare(b.model) || a.channel.provider.localeCompare(b.channel.provider))
       setRows(next)
@@ -136,7 +139,7 @@ export function PricingView() {
           />
         </label>
         <span className="toolbar-count tabular">
-          {t('pricingCount').replace('{count}', String(visible.length))}
+          {t('pricingCount', { count: visible.length })}
         </span>
       </div>
 
@@ -241,17 +244,19 @@ export function PricingView() {
                           <td className="tabular">{formatPrice(row.channel.cacheReadPriceMicros)}</td>
                           <td className="tabular">{formatPrice(row.channel.cacheWritePriceMicros)}</td>
                           <td className="tabular muted">
-                            {formatReferencePrice(row.channel.inputPriceMicros)}
+                            {formatReferencePrice(row.metadata?.inputPriceNanos ?? null)}
                           </td>
                           <td>
-                            <button
-                              type="button"
-                              className="icon-button"
-                              onClick={() => startEdit(row)}
-                              aria-label={t('pricingEdit', { model: row.model })}
-                            >
-                              <Pencil size={15} />
-                            </button>
+                            {session?.can_edit && (
+                              <button
+                                type="button"
+                                className="icon-button"
+                                onClick={() => startEdit(row)}
+                                aria-label={t('pricingEdit', { model: row.model })}
+                              >
+                                <Pencil size={15} />
+                              </button>
+                            )}
                           </td>
                         </>
                       )}

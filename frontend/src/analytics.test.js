@@ -130,9 +130,33 @@ test('provider series is zero-filled on the heatmap bucket grid', () => {
   assert.deepEqual(providerSeriesBuckets('all', [], 1, now), [])
 })
 
+test('the all-time provider grid starts at the oldest bucket of any provider', () => {
+  const now = new Date('2026-12-04T12:30:00Z')
+  const rows = [
+    { time: '2026-12-03T00:00:00Z', provider_id: 1, attempts: 4 },
+    { time: '2026-11-30T00:00:00Z', provider_id: 2, attempts: 9 },
+  ]
+  // Provider 1 has no row before 12-03, yet its grid must still start at the
+  // oldest bucket in the window so both sparklines share one x axis.
+  const first = providerSeriesBuckets('all', rows, 1, now)
+  const second = providerSeriesBuckets('all', rows, 2, now)
+  assert.equal(first[0].time, '2026-11-30T00:00:00Z')
+  assert.equal(second[0].time, '2026-11-30T00:00:00Z')
+  assert.equal(first.length, second.length)
+  assert.equal(first.length, 5)
+  // A provider with no rows at all still gets the same grid, all zeros.
+  const third = providerSeriesBuckets('all', rows, 3, now)
+  assert.equal(third.length, first.length)
+  assert.deepEqual(third.filter((point) => point.attempts > 0), [])
+})
+
 test('sparkline points span the width and flatten an all-zero series', () => {
   assert.equal(sparklinePoints([], 100, 20), '')
   assert.equal(sparklinePoints([0, 0, 0], 100, 20), '0.0,10.0 50.0,10.0 100.0,10.0')
   assert.equal(sparklinePoints([1, 2], 100, 20), '0.0,10.0 100.0,0.0')
   assert.equal(sparklinePoints([5], 100, 20), '50.0,0.0')
+  // A shared peak keeps a quiet series low instead of filling its own box.
+  assert.equal(sparklinePoints([1, 2], 100, 20, 8), '0.0,17.5 100.0,15.0')
+  // A zero peak still sits on the midline.
+  assert.equal(sparklinePoints([0, 0], 100, 20, 0), '0.0,10.0 100.0,10.0')
 })

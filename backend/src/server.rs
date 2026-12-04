@@ -1221,7 +1221,9 @@ pub async fn relay(
                                 decoded.output_tokens,
                                 decoded.cached_tokens,
                                 decoded.cache_write_tokens,
-                                *protocol != Protocol::Anthropic,
+                                // Shared-model input is normalized to include
+                                // cached + cache-write for EVERY protocol.
+                                true,
                             )
                             .await
                             .unwrap_or(0);

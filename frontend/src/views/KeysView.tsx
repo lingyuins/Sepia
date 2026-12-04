@@ -215,6 +215,15 @@ export function KeysView() {
                 const value = createdKey?.id === key.id ? createdKey.value : ''
                 const traffic = usage[key.id]
                 const limits = quota[key.id]
+                // A limit of 0 means "no limit", so the used counter stands
+                // alone instead of rendering `12/0 RPM`. Without counters only
+                // the configured limits exist and an unlimited one is omitted,
+                // exactly like the overview key card.
+                const rateCell = limits
+                  ? `${key.rpm > 0 ? `${formatCount(limits.rpm_used, locale)}/${key.rpm}` : formatCount(limits.rpm_used, locale)} RPM · ${key.tpm > 0 ? `${formatCount(limits.tpm_used, locale)}/${key.tpm}` : formatCount(limits.tpm_used, locale)} TPM`
+                  : [key.rpm > 0 ? `${key.rpm} RPM` : '', key.tpm > 0 ? `${key.tpm} TPM` : '']
+                      .filter(Boolean)
+                      .join(' · ') || '—'
                 return (
                   <tr key={key.id} className={key.enabled ? '' : 'is-disabled'}>
                     <td>
@@ -261,11 +270,7 @@ export function KeysView() {
                       )}
                     </td>
                     <td className="tabular">{key.models.length}</td>
-                    <td className="tabular">
-                      {limits
-                        ? `${formatCount(limits.rpm_used, locale)}/${key.rpm} RPM · ${formatCount(limits.tpm_used, locale)}/${key.tpm} TPM`
-                        : `${key.rpm} RPM · ${key.tpm} TPM`}
-                    </td>
+                    <td className="tabular">{rateCell}</td>
                     <td className="tabular">
                       {limits
                         ? key.token_limit > 0

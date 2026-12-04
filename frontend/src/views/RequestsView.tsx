@@ -149,7 +149,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       }, null, 2))
     } else {
       const header =
-        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,status,key,cost\n'
+        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
       const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`
       downloadFile(
         'sepia-requests.csv',
@@ -166,10 +166,12 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
                 row.inputTokens,
                 row.outputTokens,
                 row.cachedTokens,
+                row.cacheWriteTokens,
                 row.reasoningTokens,
                 row.latencyMs,
                 row.firstByteMs ?? '',
                 row.clientIp ?? '',
+                row.userAgent ?? '',
                 row.status,
                 row.key,
                 row.cost,

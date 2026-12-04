@@ -16,7 +16,6 @@ export function useLocale() {
   return localeOf(useWorkspace().settings.language)
 }
 
-export type Page = 'Overview' | 'Providers' | 'Plaza' | 'Routing' | 'Plugins' | 'Requests' | 'Analytics' | 'Settings'
 export type ProviderKeyScope = { id: number; models: string[] | null; endpointId?: number }
 export type ProviderEndpoint = { id: number; endpoint: string; keys: ProviderKeyScope[] }
 export type Provider = {

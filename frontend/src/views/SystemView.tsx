@@ -40,14 +40,22 @@ export function SystemView() {
   }, [checkUpdate])
 
   const applyUpdate = async () => {
+    if (!updateCheck?.update_available || !updateCheck.platform_supported) return
+    const previous = version
     setUpdatePhase('applying')
     setUpdateError('')
     try {
-      const previous = version
       await api('/api/v1/update', { method: 'POST' })
       setUpdatePhase('restarting')
-      await waitForRestart(previous, async () => (await api<{ version: string }>('/api/v1/version')).version)
-      window.location.reload()
+      const restarted = await waitForRestart(previous, async () => (await api<{ version: string }>('/api/v1/version')).version)
+      if (restarted) {
+        window.location.reload()
+        return
+      }
+      // A timeout is not a success: reloading a gateway that never came back
+      // would leave the console on a dead page with no explanation.
+      setUpdatePhase('idle')
+      setUpdateError(t('updateRestartTimeout'))
     } catch (cause) {
       setUpdatePhase('idle')
       setUpdateError(cause instanceof Error ? cause.message : String(cause))
@@ -98,7 +106,7 @@ export function SystemView() {
               <dt>{t('projectRepository')}</dt>
               <dd>
                 <a
-                  className="link"
+                  className="button text-button"
                   href="https://github.com/lingyuins/Sepia"
                   target="_blank"
                   rel="noreferrer"
@@ -214,7 +222,7 @@ export function SystemView() {
             <p className="setting-note">{t('noReleaseNotes')}</p>
           )}
           {updateCheck.release_url && (
-            <a className="link" href={updateCheck.release_url} target="_blank" rel="noreferrer">
+            <a className="button text-button" href={updateCheck.release_url} target="_blank" rel="noreferrer">
               {t('viewRelease')}
               <ExternalLink size={13} />
             </a>

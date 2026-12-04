@@ -3,7 +3,7 @@ import { RefreshCw, Search } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
-import { SectionHeading, StatusText, Toggle } from '../components/UI'
+import { SectionHeading, StatusText, Toggle, InfoTip } from '../components/UI'
 
 // Wire shape of `GET /api/v1/audit` (`Store::mcp_audit`, newest first).
 type AuditRecord = {
@@ -103,7 +103,8 @@ export function AuditView() {
         </label>
         <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => setOnlyFailed((value) => !value)} />
         <span className="toolbar-count tabular">
-          {t('auditCount').replace('{count}', String(visible.length))}
+          {t('auditCount', { count: visible.length })}
+          <InfoTip text={t('auditWindowNote')} />
         </span>
       </div>
 
