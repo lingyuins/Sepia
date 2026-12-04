@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowUpRight, Globe2, Pencil, Plus, Search, Trash2 } from 'lucide-react'
+import { Globe2, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Provider } from '../workspace'
 import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
@@ -199,91 +199,104 @@ export function ProvidersView() {
       </div>
 
       {filtered.length ? (
-        <div className="providers-grid">
-          {filtered.map((provider) => (
-            <div
-              className={`provider-card glass-panel ${!provider.enabled ? 'is-paused' : ''}`}
-              key={provider.id}
-            >
-              <div className="provider-card-top">
-                <ProviderMark {...provider} />
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={provider.enabled}
-                  aria-label={t('toggleNamed', { name: provider.name })}
-                  onClick={() =>
-                    run(() =>
-                      api(`/api/v1/providers/${provider.id}/enabled`, {
-                        method: 'POST',
-                        body: JSON.stringify({ enabled: !provider.enabled }),
-                      }), ['providers', 'routes'],
-                    ).catch((cause) =>
-                      notify(cause instanceof Error ? cause.message : String(cause)),
-                    )
-                  }
-                  className={`toggle ${provider.enabled ? 'enabled' : ''}`}
-                >
-                  <span />
-                </button>
-              </div>
-
-              <h3>{provider.name}</h3>
-              <div className="channel-card-meta">
-                <span>{groupLabel(provider.group)}</span>
-                <span aria-hidden="true">·</span>
-                <span>{protocolLabel(provider.type)}</span>
-              </div>
-              <p className="tabular">
-                {provider.models} {t('models')} · {provider.requests} {t('requestsTodayShort')}
-              </p>
-
-              <div className="provider-card-stats tabular">
-                <span>
-                  <small>{t('successRate')}</small>
-                  <strong>{provider.success}</strong>
-                </span>
-                <span>
-                  <small>{t('avgLatency')}</small>
-                  <strong>{provider.latency ? `${provider.latency} ms` : '—'}</strong>
-                </span>
-              </div>
-
-              <div className="provider-card-foot">
-                <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
-                  {provider.enabled ? t('operational') : t('paused')}
-                </StatusText>
-                <button
-                  type="button"
-                  className="button text-button"
-                  onClick={() => {
-                    setEditing(provider)
-                    setDialogOpen(true)
-                  }}
-                >
-                  <Pencil size={12} />
-                  {t('manage')}
-                  <ArrowUpRight size={13} />
-                </button>
-              </div>
-            </div>
-          ))}
-
+        <>
+          <div className="table-scroll">
+            <table className="overview-table providers-table">
+              <thead>
+                <tr>
+                  <th>{t('channelColumn')}</th>
+                  <th>{t('protocol')}</th>
+                  <th>{t('endpointColumn')}</th>
+                  <th>{t('modelsColumn')}</th>
+                  <th>{t('keysColumn')}</th>
+                  <th>{t('attempts')}</th>
+                  <th>{t('successRate')}</th>
+                  <th>{t('avgLatency')}</th>
+                  <th>{t('status')}</th>
+                  <th>{t('actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((provider) => (
+                  <tr key={provider.id} className={provider.enabled ? '' : 'is-disabled'}>
+                    <td>
+                      <div className="overview-channel">
+                        <ProviderMark {...provider} />
+                        <div>
+                          <strong>{provider.name}</strong>
+                          <span className="muted">{groupLabel(provider.group)}</span>
+                        </div>
+                      </div>
+                    </td>
+                    <td>
+                      <span className="overview-type-badge">{protocolLabel(provider.type)}</span>
+                    </td>
+                    <td className="mono provider-endpoint" title={provider.endpoint}>
+                      {provider.endpoint || '—'}
+                    </td>
+                    <td className="tabular">{provider.models}</td>
+                    <td className="tabular">{provider.keyCount ?? 0}</td>
+                    <td className="tabular">{provider.requests}</td>
+                    <td className="tabular">{provider.success}</td>
+                    <td className="tabular">
+                      {provider.latency ? `${provider.latency} ms` : '—'}
+                    </td>
+                    <td>
+                      <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
+                        {provider.enabled ? t('operational') : t('paused')}
+                      </StatusText>
+                    </td>
+                    <td>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={provider.enabled}
+                          aria-label={t('toggleNamed', { name: provider.name })}
+                          onClick={() =>
+                            run(() =>
+                              api(`/api/v1/providers/${provider.id}/enabled`, {
+                                method: 'POST',
+                                body: JSON.stringify({ enabled: !provider.enabled }),
+                              }), ['providers', 'routes'],
+                            ).catch((cause) =>
+                              notify(cause instanceof Error ? cause.message : String(cause)),
+                            )
+                          }
+                          className={`toggle ${provider.enabled ? 'enabled' : ''}`}
+                        >
+                          <span />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={t('manage')}
+                          onClick={() => {
+                            setEditing(provider)
+                            setDialogOpen(true)
+                          }}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           <button
             type="button"
-            className="provider-card add-provider-card"
+            className="provider-table-foot"
             onClick={() => {
               setEditing(null)
               setDialogOpen(true)
             }}
           >
-            <span>
-              <Plus size={22} />
-            </span>
-            <h3>{t('bringProvider')}</h3>
-            <p>{t('bringProviderSubtitle')}</p>
+            <Plus size={15} />
+            {t('bringProvider')}
           </button>
-        </div>
+        </>
       ) : providers.length === 0 ? (
         <div className="empty-state glass-panel">
           <strong>{t('noProvidersConfigured')}</strong>

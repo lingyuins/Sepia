@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { ArrowUpRight, CheckCircle2, ChevronDown, DollarSign, Gauge, Inbox, KeyRound, Plus, RefreshCw } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { ArrowUpRight, CheckCircle2, ChevronDown, DollarSign, Gauge, Inbox, KeyRound, Plus, RefreshCw, Sigma } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { CopyButton } from '../components/Provider'
@@ -7,6 +7,8 @@ import { InfoTip, MetricCard, ProviderCell, SectionHeading, StatusDot, StatusTex
 import { OverviewHeatmap } from '../components/OverviewHeatmap'
 import { analyticsPeriodLabelKey, analyticsPeriods, type AnalyticsPeriod } from '../analytics'
 import { heatmapBuckets } from '../overview-heatmap'
+import { api } from '../api'
+import { cacheReadRate, formatCount, formatShare, reasoningShare, totalTokens, type UsageResponse } from '../usage'
 import type { Page } from '../nav'
 
 const PROVIDER_PREVIEW = 8
@@ -35,6 +37,28 @@ export function OverviewView({
   const [period, setPeriod] = useState<AnalyticsPeriod>('30 days')
   const [refreshing, setRefreshing] = useState(false)
   const [showAllProviders, setShowAllProviders] = useState(false)
+  // Token detail (cached / reasoning) only exists in the usage aggregate, not in
+  // the analytics window, so the token KPI reads its own endpoint.
+  const [usage, setUsage] = useState<UsageResponse['totals'] | null>(null)
+  const [usageFailed, setUsageFailed] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    api<UsageResponse>(`/api/v1/usage?period=${encodeURIComponent(period)}&group_by=key`)
+      .then((response) => {
+        if (cancelled) return
+        setUsage(response.totals)
+        setUsageFailed(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setUsage(null)
+        setUsageFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [period, analytics.requests])
 
   const enabledProviders = providers.filter((provider) => provider.enabled).length
   const buckets = useMemo(
@@ -131,6 +155,19 @@ export function OverviewView({
           foot={t(analyticsPeriodLabelKey(period))}
           icon={DollarSign}
           tip={t('kpiFootCost')}
+        />
+        <MetricCard
+          title={t('totalTokens')}
+          value={usage ? formatCount(totalTokens(usage), locale) : '—'}
+          foot={
+            usage
+              ? `${t('cacheReadRate')} ${formatShare(cacheReadRate(usage))} · ${t('reasoningShare')} ${formatShare(reasoningShare(usage))}`
+              : usageFailed
+                ? t('usageLoadFailed')
+                : t('loading')
+          }
+          icon={Sigma}
+          tip={t('insightsCacheNote')}
         />
       </div>
 

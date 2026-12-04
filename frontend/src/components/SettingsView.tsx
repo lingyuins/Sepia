@@ -41,6 +41,8 @@ import KeyPolicyDialog, { type PreviewKey } from './KeyPolicyDialog'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
 import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
+import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavPrefs } from '../nav'
+import { ArrowDown, ArrowUp, ChevronDown, PanelLeft } from 'lucide-react'
 import { PasskeySection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
 import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
@@ -53,6 +55,7 @@ type SettingsTab =
   | 'Proxy'
   | 'Appearance'
   | 'Security'
+  | 'Navigation'
   | 'About'
 
 const tabs = [
@@ -68,6 +71,7 @@ const tabs = [
   { name: 'Proxy', icon: Network, key: 'proxy', description: 'proxyDescription' },
   { name: 'Appearance', icon: Sun, key: 'appearance', description: 'appearanceDescription' },
   { name: 'Security', icon: ShieldCheck, key: 'security', description: 'securityDescription' },
+  { name: 'Navigation', icon: PanelLeft, key: 'navCustomize', description: 'navCustomizeDescription' },
   { name: 'About', icon: Info, key: 'about', description: 'aboutDescription' },
 ] as const
 
@@ -204,6 +208,17 @@ export default function SettingsView() {
   const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
+  const [navPrefs, setNavPrefs] = useState<NavPrefs>(() => readNavPrefs())
+  const persistNav = (next: NavPrefs) => {
+    setNavPrefs(next)
+    writeNavPrefs(next)
+    window.dispatchEvent(new Event('sepia-nav-prefs'))
+  }
+  useEffect(() => {
+    const sync = () => setNavPrefs(readNavPrefs())
+    window.addEventListener('sepia-nav-prefs', sync)
+    return () => window.removeEventListener('sepia-nav-prefs', sync)
+  }, [])
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(settings)
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
@@ -1024,6 +1039,85 @@ export default function SettingsView() {
                 </div>
               </section>
             </>
+          )}
+
+          {tab === 'Navigation' && (
+            <section className="settings-card glass-panel">
+              <h3>{t('navCustomize')}</h3>
+              <SettingRow title={t('navWidth')} description={t('navCustomizeDescription')}>
+                <SelectField
+                  label={t('navWidth')}
+                  value={String(navPrefs.width)}
+                  options={sidebarWidths.map((width) => String(width))}
+                  onChange={(value) => persistNav(setSidebarWidth(navPrefs, Number(value)))}
+                />
+              </SettingRow>
+              {navGroups.map((group) => {
+                const folded = navPrefs.folded.includes(group.id)
+                const pages = orderedGroupPages(navPrefs, group.id)
+                return (
+                  <div className="nav-editor-group" key={group.id}>
+                    <div className="nav-editor-head">
+                      <strong>{t(group.labelKey)}</strong>
+                      <button
+                        className="icon-button"
+                        type="button"
+                        aria-expanded={!folded}
+                        aria-label={folded ? t('navShow') : t('navFolded')}
+                        onClick={() => persistNav(toggleGroupFolded(navPrefs, group.id))}
+                      >
+                        <ChevronDown size={14} />
+                      </button>
+                    </div>
+                    {pages.map((page, index) => {
+                      const hidden = navPrefs.hidden.includes(page)
+                      const locked = lockedPages.includes(page)
+                      return (
+                        <div className="nav-editor-row" key={page}>
+                          <span>{t(navPages[page].labelKey)}</span>
+                          <div className="row-actions">
+                            <button
+                              className="icon-button"
+                              type="button"
+                              disabled={index === 0}
+                              aria-label={t('navMoveUp')}
+                              onClick={() => persistNav(movePageInGroup(navPrefs, page, -1))}
+                            >
+                              <ArrowUp size={14} />
+                            </button>
+                            <button
+                              className="icon-button"
+                              type="button"
+                              disabled={index === pages.length - 1}
+                              aria-label={t('navMoveDown')}
+                              onClick={() => persistNav(movePageInGroup(navPrefs, page, 1))}
+                            >
+                              <ArrowDown size={14} />
+                            </button>
+                            {locked ? (
+                              <span className="nav-editor-locked">{t('navShow')}</span>
+                            ) : (
+                              <Toggle
+                                label={hidden ? t('navHidden') : t('navShow')}
+                                checked={!hidden}
+                                onChange={() => persistNav(setPageHidden(navPrefs, page, !hidden))}
+                              />
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )
+              })}
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => persistNav(defaultNavPrefs)}
+              >
+                {t('navReset')}
+              </button>
+            </section>
           )}
 
           {tab === 'Security' && (

@@ -106,6 +106,14 @@ export function Sidebar({
     document.documentElement.style.setProperty('--sidebar-width', `${prefs.width}px`)
   }, [prefs])
 
+  // The navigation editor lives in Settings and writes the same localStorage
+  // key, so the sidebar re-reads it whenever that editor publishes a change.
+  useEffect(() => {
+    const sync = () => setPrefs(readNavPrefs())
+    window.addEventListener('sepia-nav-prefs', sync)
+    return () => window.removeEventListener('sepia-nav-prefs', sync)
+  }, [])
+
   const counts: Partial<Record<Page, number>> = {
     Providers: providers.length,
     Keys: clientKeys.length,

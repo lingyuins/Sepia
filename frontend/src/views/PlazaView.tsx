@@ -37,12 +37,14 @@ import {
   routeForModel,
   type CatalogResponse,
   type PlazaChannel,
+  type PlazaFamily,
   type PlazaFilters,
   type PlazaKind,
   type PlazaModel,
 } from '../model-plaza'
 import { compileNormalizeRules } from '../model-normalize'
 import { strategyLabelKey } from '../route-strategy'
+import { getModelBrand } from '../model-brand'
 
 const kindIcons: Record<PlazaKind, typeof MessageSquareText> = {
   chat: MessageSquareText,
@@ -202,6 +204,7 @@ export function PlazaView() {
   const [availableOnly, setAvailableOnly] = useState(true)
   const [routableOnly, setRoutableOnly] = useState(false)
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
+  const [groupBy, setGroupBy] = useState<'family' | 'vendor'>('family')
   const [page, setPage] = useState(1)
   const [reloadKey, setReloadKey] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -293,6 +296,25 @@ export function PlazaView() {
     [families, routes, query, kind, groupId, providerId, routableOnly, availableOnly],
   )
   const modelPage = paginateFamilies(visible, page, layout === 'grid' ? 48 : 60)
+  // Vendor mode keeps the family pagination and only inserts one heading per
+  // vendor in front of that vendor's families, so page size stays stable.
+  const gridItems = useMemo(() => {
+    if (groupBy !== 'vendor') return modelPage.items
+    const byVendor = new Map<string, PlazaFamily[]>()
+    for (const family of modelPage.items) {
+      const brand = getModelBrand(family.base)
+      const vendor = brand.label === 'Model' ? t('otherVendors') : brand.label
+      const bucket = byVendor.get(vendor)
+      if (bucket) bucket.push(family)
+      else byVendor.set(vendor, [family])
+    }
+    const sections: (PlazaFamily | { vendor: string; count: number })[] = []
+    for (const [vendor, families] of [...byVendor].sort((a, b) => b[1].length - a[1].length)) {
+      sections.push({ vendor, count: families.length })
+      sections.push(...families)
+    }
+    return sections
+  }, [modelPage.items, groupBy, t])
   const selectedFamily = families.find((family) => family.base === selected)
   const resetPage = useCallback(<Value,>(setter: (value: Value) => void) => (value: Value) => {
     setter(value)
@@ -394,6 +416,18 @@ export function PlazaView() {
                 ...groupOptions.map((id) => ({ value: id, label: groupLabel(id) })),
               ]}
               onChange={resetPage(setGroupId)}
+            />
+
+            <Dropdown
+              className="filter-select"
+              variant="compact"
+              label={t('plazaGroupBy')}
+              value={groupBy}
+              options={[
+                { value: 'family', label: t('groupByFamily') },
+                { value: 'vendor', label: t('groupByVendor') },
+              ]}
+              onChange={resetPage((value: string) => setGroupBy(value as 'family' | 'vendor'))}
             />
 
             <label className="plaza-switch">
@@ -512,7 +546,16 @@ export function PlazaView() {
           {!loading && !loadError && catalog && modelPage.items.length > 0 && (
             <>
             <div className={layout === 'grid' ? 'plaza-grid' : 'plaza-list'}>
-              {modelPage.items.map((family) => {
+              {gridItems.map((item) => {
+                if ('vendor' in item) {
+                  return (
+                    <div className="plaza-vendor-head" key={`vendor-${item.vendor}`}>
+                      <strong>{item.vendor}</strong>
+                      <span className="muted tabular">{item.count}</span>
+                    </div>
+                  )
+                }
+                const family = item
                 const channels = family.channels.filter((channel) =>
                   plazaChannelVisible(channel, filters),
                 )
