@@ -116,6 +116,7 @@ export type RequestRecord = {
   cost: string
   route: string
   clientIp: string | null
+  userAgent: string | null
   firstByteMs: number | null
   cachedTokens: number
   cacheWriteTokens: number

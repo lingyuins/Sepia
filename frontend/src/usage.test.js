@@ -90,6 +90,10 @@ test('client rows keep the raw user agent and map a family for display', () => {
   assert.equal(clientFamily('claude-code/0.9'), 'Claude Code')
   assert.equal(clientFamily('python-httpx/0.27'), 'Python HTTPX')
   assert.equal(clientFamily('curl/8.4.0'), 'curl')
+  assert.equal(clientFamily('Cursor/0.42'), 'Cursor')
+  assert.equal(clientFamily('roo-code/1.2'), 'Roo Code')
+  assert.equal(clientFamily('langchain/0.2'), 'LangChain')
+  assert.equal(clientFamily('Mozilla/5.0 (X11; Linux x86_64)'), 'Browser')
   assert.equal(clientFamily(''), '')
   assert.equal(clientFamily(null), '')
   // An unknown agent falls back to the raw string instead of a fabricated family.

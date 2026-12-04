@@ -20,6 +20,9 @@ pub struct RequestRecord {
     pub provider: Option<String>,
     pub key: Option<String>,
     pub client_ip: Option<String>,
+    /// Raw User-Agent recorded at relay time (capped at 256 bytes); `None` when
+    /// the client sent none or the row predates migration 0030.
+    pub user_agent: Option<String>,
     pub first_byte_ms: Option<i64>,
     pub cached_tokens: i64,
     pub cache_write_tokens: i64,
@@ -362,7 +365,7 @@ impl Store {
         Ok(row.map(|row| (row.get("request_body"), row.get("response_body"))))
     }
     pub async fn requests(&self) -> Result<Vec<RequestRecord>, String> {
-        let rows = sqlx::query("SELECT r.id, r.protocol, COALESCE((SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) model, r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, r.latency_ms, r.created_at, r.client_ip, r.first_byte_ms, r.cached_tokens, r.cache_write_tokens, r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, (SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) provider, k.name key FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id ORDER BY r.created_at DESC LIMIT 200").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT r.id, r.protocol, COALESCE((SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) model, r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, r.latency_ms, r.created_at, r.client_ip, r.user_agent, r.first_byte_ms, r.cached_tokens, r.cache_write_tokens, r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, (SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) provider, k.name key FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id ORDER BY r.created_at DESC LIMIT 200").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         let mut records: Vec<RequestRecord> = rows
             .into_iter()
             .map(|row| RequestRecord {
@@ -380,6 +383,7 @@ impl Store {
                 provider: row.get("provider"),
                 key: row.get("key"),
                 client_ip: row.get("client_ip"),
+                user_agent: row.get("user_agent"),
                 first_byte_ms: row.get("first_byte_ms"),
                 cached_tokens: row.get("cached_tokens"),
                 cache_write_tokens: row.get("cache_write_tokens"),

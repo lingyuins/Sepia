@@ -76,6 +76,7 @@ export const translations = {
   metadataOnly: ['Request content is redacted. Only metadata is shown.', '请求内容已隐藏，仅展示元数据。', 'リクエスト内容は秘匿され、メタデータのみ表示されます。'],
   bodiesRecorded: ['Request and response bodies are recorded for this request.', '此请求已记录请求与响应正文。', 'このリクエストは本文が記録されています。'],
   clientIp: ['Client IP', '客户端 IP', 'クライアント IP'],
+  userAgent: ['User agent', '客户端标识', 'ユーザーエージェント'],
   firstByte: ['Time to first byte', '首字延迟', '最初のバイトまで'],
   tps: ['Output speed', '输出速度', '出力速度'],
   cachedTokens: ['Cached input', '命中缓存', 'キャッシュ入力'],

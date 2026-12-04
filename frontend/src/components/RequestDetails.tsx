@@ -147,6 +147,12 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
             <dd className="mono">{request.clientIp}</dd>
           </div>
         )}
+        {request.userAgent && (
+          <div>
+            <dt>{t('userAgent')}</dt>
+            <dd className="mono">{request.userAgent}</dd>
+          </div>
+        )}
         {request.errors.length > 0 && (
           <div className="request-detail-wide request-detail-error">
             <dt>{t('status')}</dt>
