@@ -1836,6 +1836,33 @@ async fn analytics(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
+async fn usage(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let period = query.get("period").map(String::as_str).unwrap_or("30 days");
+    let group_by = query.get("group_by").map(String::as_str).unwrap_or("key");
+    match state.store.usage_for(period, group_by).await {
+        Ok(usage) => Json(usage).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn audit(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let limit = match query.get("limit") {
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(limit) => limit,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "limit must be an integer"),
+        },
+        None => 100,
+    };
+    match state.store.mcp_audit(limit).await {
+        Ok(records) => Json(records).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
 async fn groups(State(state): State<AppState>) -> Response {
     match state.store.channel_groups().await {
         Ok(groups) => Json(groups).into_response(),
@@ -2357,6 +2384,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/settings", get(settings).post(update_settings))
         .route("/analytics", get(analytics))
+        .route("/usage", get(usage))
+        .route("/audit", get(audit))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
