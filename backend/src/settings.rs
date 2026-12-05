@@ -326,6 +326,17 @@ impl Store {
         {
             return Err("unsupported workspace setting".into());
         }
+        // Normalization rules are validated as a SET (mapping stability and
+        // conflicts depend on the prefix/suffix lists): merge the candidate
+        // over the stored rules and run the same contract the console editor
+        // enforces, so neither the settings API nor MCP can persist a rule
+        // set that would corrupt plaza grouping.
+        if crate::normalize::is_normalize_key(key) {
+            let mut merged = self.settings().await?;
+            merged.insert(key.to_string(), value.clone());
+            let rules = crate::normalize::rules_from_settings(&merged)?;
+            crate::normalize::validate(&rules)?;
+        }
         // Range contract shared with snapshot::bounded_seconds so a persisted
         // value can never disagree with what the runtime would accept.
         if let Some((_, max)) = NUMERIC_SETTINGS.iter().find(|(name, _)| *name == key) {

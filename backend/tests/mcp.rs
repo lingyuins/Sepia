@@ -889,7 +889,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     );
 
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 27, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 28, "writer lost tools: {write_tools:?}");
 }
 
 #[tokio::test]
@@ -1203,7 +1203,7 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
         .iter()
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1579,4 +1579,128 @@ async fn mcp_read_tools_expose_the_console_surfaces() {
         )
         .await;
     assert_eq!(over["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn mcp_set_normalize_rules_validates_the_whole_set_before_writing() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+
+    // A protected-token suffix is rejected and NOTHING is written — the
+    // prefix list in the same call must not land either.
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "set_normalize_rules",
+            serde_json::json!({
+                "router_prefixes": ["myrouter-"],
+                "functional_suffixes": ["-mini"],
+                "explicit_mappings": []
+            }),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+    assert!(
+        tool_payload(&rejected)["error"]
+            .as_str()
+            .unwrap()
+            .contains("protected")
+    );
+    let settings = gateway.store.settings().await.unwrap();
+    assert!(
+        !settings.contains_key("model_normalize_router_prefixes"),
+        "a rejected rule set wrote the prefix list"
+    );
+
+    // A valid full replacement round-trips through get_settings.
+    let applied = gateway
+        .call(
+            &writer.plaintext,
+            "set_normalize_rules",
+            serde_json::json!({
+                "router_prefixes": ["myrouter-", "\\[[^\\]]+\\]-?"],
+                "functional_suffixes": ["-cc", "-\\d{8}"],
+                "explicit_mappings": [{"variant": "kimi-k2.5-cc", "canonical": "kimi-k2.5"}]
+            }),
+        )
+        .await;
+    assert_eq!(applied["result"]["isError"], false, "{applied:?}");
+    let read = gateway
+        .call(&writer.plaintext, "get_settings", serde_json::json!({}))
+        .await;
+    let settings = tool_payload(&read)["settings"].clone();
+    assert_eq!(
+        settings["model_normalize_router_prefixes"],
+        serde_json::json!(["myrouter-", "\\[[^\\]]+\\]-?"])
+    );
+    assert_eq!(
+        settings["model_normalize_functional_suffixes"],
+        serde_json::json!(["-cc", "-\\d{8}"])
+    );
+    assert_eq!(
+        settings["model_normalize_explicit_mappings"],
+        serde_json::json!([{"variant": "kimi-k2.5-cc", "canonical": "kimi-k2.5"}])
+    );
+
+    // The storage boundary enforces the same contract for the console API:
+    // a direct set_setting with a conflicting mapping set fails too.
+    assert!(
+        gateway
+            .store
+            .set_setting(
+                "model_normalize_explicit_mappings",
+                &serde_json::json!([
+                    {"variant": "claude-opus-4-6", "canonical": "claude-opus-4.6"},
+                    {"variant": "claude.opus.4.6", "canonical": "opus-4.6"}
+                ]),
+            )
+            .await
+            .is_err()
+    );
+    // Empty lists reset to builtins (stored as [], the runtime falls back).
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "set_normalize_rules",
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false, "{cleared:?}");
+    let settings = gateway.store.settings().await.unwrap();
+    assert_eq!(
+        settings["model_normalize_router_prefixes"],
+        serde_json::json!([])
+    );
+
+    // Read-only keys never see or run the write tool; the attempt is audited.
+    assert!(
+        !gateway
+            .tools(&reader.plaintext)
+            .await
+            .contains(&"set_normalize_rules".to_string())
+    );
+    let denied = gateway
+        .call(
+            &reader.plaintext,
+            "set_normalize_rules",
+            serde_json::json!({"functional_suffixes": ["-cc"]}),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], true);
+    let audit = gateway.store.mcp_audit(100).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.tool == "set_normalize_rules" && row.write && !row.ok)
+    );
 }

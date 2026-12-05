@@ -1240,6 +1240,83 @@ fn definitions() -> Vec<McpTool> {
                 Ok(json!({"route": route.slug, "candidates": results}))
             }),
         ),
+        tool(
+            "set_normalize_rules",
+            true,
+            "Replace the model-name normalization rules (Settings → Routing editor): router prefixes stripped after the last '/', functional suffixes stripped repeatedly, and explicit variant→canonical mappings. Only display grouping and AI route-generation families are affected — model ids, routing and request logs are never rewritten. Empty/omitted lists fall back to the builtin rules. The full set is validated before any write (protected tokens like -mini, context sizes, invalid regex, unstable or conflicting mappings are rejected); regex rules use the Rust engine (no lookaround/backreferences).",
+            schema(
+                json!({
+                    "router_prefixes": strings("Router prefixes, e.g. dmxapi-; literal rules must end with a separator (- / . : _ ] )), regex rules contain metacharacters. Empty array = builtin list"),
+                    "functional_suffixes": strings("Functional suffixes, e.g. -cc or -\\\\d{8}; must not contain protected model tokens. Empty array = builtin list"),
+                    "explicit_mappings": {"type": "array", "items": {"type": "object"}, "description": "Objects {variant, canonical}: variant model name → canonical base name; canonical must be stable under the rules"}
+                }),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let prefixes = args
+                    .optional_strings("router_prefixes")?
+                    .unwrap_or_default();
+                let suffixes = args
+                    .optional_strings("functional_suffixes")?
+                    .unwrap_or_default();
+                let mappings = match args.object()?.get("explicit_mappings") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        let mut mappings = Vec::new();
+                        for item in items {
+                            let variant = item.get("variant").and_then(Value::as_str).ok_or(
+                                "explicit_mappings entries need variant and canonical strings",
+                            )?;
+                            let canonical = item.get("canonical").and_then(Value::as_str).ok_or(
+                                "explicit_mappings entries need variant and canonical strings",
+                            )?;
+                            mappings.push((variant.to_string(), canonical.to_string()));
+                        }
+                        mappings
+                    }
+                    Some(_) => return Err("explicit_mappings must be an array of objects".into()),
+                };
+                let rules = crate::normalize::NormalizeRules {
+                    router_prefixes: prefixes,
+                    functional_suffixes: suffixes,
+                    explicit_mappings: mappings,
+                };
+                // Validate the whole set before the first write so a rejected
+                // mapping never leaves half-updated rule lists behind.
+                crate::normalize::validate(&rules)?;
+                state
+                    .store
+                    .set_setting(
+                        crate::normalize::PREFIXES_KEY,
+                        &json!(rules.router_prefixes),
+                    )
+                    .await?;
+                state
+                    .store
+                    .set_setting(
+                        crate::normalize::SUFFIXES_KEY,
+                        &json!(rules.functional_suffixes),
+                    )
+                    .await?;
+                state
+                    .store
+                    .set_setting(
+                        crate::normalize::MAPPINGS_KEY,
+                        &json!(rules
+                            .explicit_mappings
+                            .iter()
+                            .map(|(variant, canonical)| json!({"variant": variant, "canonical": canonical}))
+                            .collect::<Vec<_>>()),
+                    )
+                    .await?;
+                publish(&state, &["settings"]).await;
+                Ok(json!({
+                    "router_prefixes": rules.router_prefixes,
+                    "functional_suffixes": rules.functional_suffixes,
+                    "explicit_mappings": rules.explicit_mappings.iter().map(|(variant, canonical)| json!({"variant": variant, "canonical": canonical})).collect::<Vec<_>>(),
+                }))
+            }),
+        ),
     ]
 }
 

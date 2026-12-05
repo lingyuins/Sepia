@@ -11,6 +11,7 @@ pub mod events;
 pub mod lifecycle;
 pub mod mcp;
 pub mod metadata;
+pub mod normalize;
 pub mod observability;
 pub mod plugin;
 pub mod policy;

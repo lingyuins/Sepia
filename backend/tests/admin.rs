@@ -487,6 +487,39 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
         .await
         .unwrap();
     assert_eq!(loaded["model_normalize_router_prefixes"], json!([]));
+    // The storage boundary now enforces the console editor's rule contract:
+    // protected tokens, context sizes and unstable mappings are rejected
+    // server-side, not only by the frontend validator.
+    for bad in [
+        json!({"model_normalize_functional_suffixes": ["-mini"]}),
+        json!({"model_normalize_functional_suffixes": ["-\\d+k"]}),
+        json!({"model_normalize_router_prefixes": ["no-separator"]}),
+        json!({"model_normalize_explicit_mappings": [{"variant":"a-cc","canonical":"b-cc"}]}),
+        json!({"model_normalize_router_prefixes": "not-an-array"}),
+    ] {
+        let rejected = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "accepted bad rules: {bad}");
+    }
+    // The rejected writes never touched the stored suffix list.
+    let loaded: Value = client
+        .get(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded["model_normalize_functional_suffixes"],
+        json!(["-cc", "-\\d{8}"])
+    );
     let rejected = client
         .post(url("/api/v1/settings"))
         .header("cookie", &cookie)

@@ -202,7 +202,7 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
                 <p>{t('mcpHelpRead')}</p>
               </div>
               <div className="protocol-row">
-                <code className="mono">create_provider · update_provider · create_route · update_route · delete_route · set_provider_enabled · set_route_enabled · set_model_price · test_route</code>
+                <code className="mono">create_provider · update_provider · create_route · update_route · delete_route · set_provider_enabled · set_route_enabled · set_model_price · set_normalize_rules · test_route</code>
                 <p>{t('mcpHelpWrite')}</p>
               </div>
               <div className="help-note">
