@@ -9,6 +9,7 @@ use sepia_gateway::{
     server::{AppState, app},
 };
 use serde_json::{Value, json};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpListener;

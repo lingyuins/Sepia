@@ -141,6 +141,81 @@ impl Store {
         sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Inserts the in-flight attempt row for an open stream and returns its
+    /// id. `requests()` and the served-provider/model expressions already
+    /// resolve `status='streaming'` rows, so the console's live card shows the
+    /// real serving channel while the body is still arriving. The stream
+    /// overwrites the row with its terminal outcome (`conclude_attempt`);
+    /// aggregate queries exclude non-terminal requests, so the placeholder
+    /// never pollutes analytics.
+    pub async fn begin_streaming_attempt(&self, attempt: NewAttempt<'_>) -> Result<i64, String> {
+        let NewAttempt {
+            request_id,
+            provider_id,
+            provider_key_id,
+            model,
+            status,
+            error,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+        } = attempt;
+        let row = sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339()).fetch_one(&self.pool).await.map_err(|e| e.to_string())?;
+        Ok(row.get("id"))
+    }
+    /// Overwrites the streaming placeholder with the terminal attempt outcome;
+    /// the row keeps its id, so attempt ordering and per-request attempt counts
+    /// stay identical to the pre-live single-insert behavior.
+    pub async fn conclude_attempt(
+        &self,
+        attempt_id: i64,
+        status: &str,
+        error: Option<&str>,
+        input_tokens: u64,
+        output_tokens: u64,
+        latency_ms: i64,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE attempts SET status = ?, error = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?")
+            .bind(status)
+            .bind(error)
+            .bind(input_tokens as i64)
+            .bind(output_tokens as i64)
+            .bind(latency_ms)
+            .bind(attempt_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Marks any still-open streaming placeholders of a finished request as
+    /// cancelled. Runs on the guard's terminal paths (client disconnect drops
+    /// the stream mid-flight): a stale `streaming` row must never outlive its
+    /// request, or the card would spin forever and the live routing map would
+    /// keep treating the provider as serving.
+    pub async fn cancel_streaming_attempts(&self, request_id: &str) -> Result<(), String> {
+        sqlx::query("UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'")
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Persists the measured time-to-first-byte as soon as the upstream
+    /// headers arrive, so the in-flight card shows real TTFT; the terminal
+    /// `set_request_details` write repeats the same value.
+    pub async fn set_request_first_byte(
+        &self,
+        request_id: &str,
+        first_byte_ms: i64,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE requests SET first_byte_ms = ? WHERE id = ?")
+            .bind(first_byte_ms)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub async fn finish_request(
         &self,
         request_id: &str,

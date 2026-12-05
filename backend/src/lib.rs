@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod events;
 pub mod lifecycle;
+pub mod live;
 pub mod mcp;
 pub mod metadata;
 pub mod normalize;

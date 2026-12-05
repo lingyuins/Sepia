@@ -272,7 +272,9 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
         )),
         "route" => Ok((
             "r.route".to_string(),
-            "r.status != 'cancelled' AND r.route IS NOT NULL AND r.route != ''".to_string(),
+            format!(
+                "r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND r.route IS NOT NULL AND r.route != ''"
+            ),
             "route",
         )),
         "provider" => Ok((
@@ -461,7 +463,11 @@ impl Store {
         // distinct client requests. The attempt-level `successful` compat key was
         // dropped once the console read the split columns.
         let provider_predicates = concat_predicates(
-            &["a.provider_id IS NOT NULL", "r.status != 'cancelled'"],
+            &[
+                "a.provider_id IS NOT NULL",
+                "r.status != 'cancelled'",
+                NOT_IN_FLIGHT,
+            ],
             &predicates,
         );
         let by_provider_sql = format!(
