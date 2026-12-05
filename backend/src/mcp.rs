@@ -411,6 +411,50 @@ fn strings(description: &str) -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": description})
 }
 
+/// Period schema shared by every window-scoped read tool: the console's
+/// sliding + calendar windows plus `custom` with explicit ISO 8601 bounds.
+fn period_properties(default: &str) -> Value {
+    json!({
+        "period": {"type": "string", "enum": ["24 hours", "7 days", "30 days", "90 days", "today", "yesterday", "this week", "last week", "this month", "last month", "all", "custom"], "description": format!("Time window; defaults to {default}. Weeks start Monday; calendar windows are UTC")},
+        "from": string("Custom window start, ISO 8601 (period=custom only)"),
+        "to": string("Custom window end, ISO 8601, exclusive; span ≤ 366 days (period=custom only)")
+    })
+}
+
+/// Merges extra properties into the shared period schema.
+fn period_schema(default: &str, extra: Value) -> Value {
+    let mut properties = period_properties(default);
+    if let (Some(base), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    schema(properties, &[])
+}
+
+/// Reads the shared window arguments. Bounds validation lives in the store's
+/// `period_window` contract, the same one the console endpoints use.
+fn window_args(
+    args: &Args,
+    default: &str,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    Ok((
+        args.optional_str("period").unwrap_or(default).to_string(),
+        args.optional_str("from").map(str::to_string),
+        args.optional_str("to").map(str::to_string),
+    ))
+}
+
+/// Live-lane window argument: 1–3600 seconds, default 60 (the console's
+/// routing map pulse). Present-but-invalid is an error, never a silent clamp.
+fn live_window(args: &Args) -> Result<i64, String> {
+    match args.optional_i64("window")? {
+        Some(window) if (1..=3600).contains(&window) => Ok(window),
+        Some(_) => Err("window must be an integer between 1 and 3600 seconds".into()),
+        None => Ok(60),
+    }
+}
+
 fn provider_json(provider: &crate::Provider, mode: &str) -> Value {
     json!({
         "id": provider.id,
@@ -440,6 +484,10 @@ fn route_json(route: &crate::Route) -> Value {
         "strategy": route.strategy,
         "weights": route.weights,
         "max_attempts": route.max_attempts,
+        "headers": route.rewrite.headers,
+        "param_replace": route.rewrite.param_replace,
+        "prompt_replace": route.rewrite.prompt_replace,
+        "param_defaults": route.rewrite.param_defaults,
     })
 }
 
@@ -448,21 +496,40 @@ fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
         .map_err(|_| "protocol must be openai, openai-responses, anthropic or gemini".to_string())
 }
 
-/// The 14 management tools. Read tools need the key's MCP grant; write tools
+/// The management tools. Read tools need the key's MCP grant; write tools
 /// additionally need `mcp_write` (checked in `dispatch`, hidden in `tools/list`).
+/// Read surfaces mirror what the console can display; upstream key material,
+/// client-key plaintexts and plugin secrets are never exposed.
 fn definitions() -> Vec<McpTool> {
     vec![
         tool(
             "list_providers",
             false,
-            "List configured providers with protocol, address, mode, group, enabled state, model list and upstream key count. Never returns key material.",
+            "List configured providers with protocol, address, channel mode, group, enabled state, model list, upstream key count, proxy-pool binding, rewrite rules, address list (unified channels) and per-key model scopes. Never returns key material.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let providers = state.store.providers().await?;
                 let mut rows = Vec::new();
                 for provider in &providers {
                     let mode = state.store.provider_mode(provider.id).await?;
-                    rows.push(provider_json(provider, &mode));
+                    let keys = state.store.provider_keys(provider.id).await?;
+                    let endpoints = state.store.provider_endpoints(provider.id).await?;
+                    let mut row = provider_json(provider, &mode);
+                    row["proxy_pool_id"] = json!(provider.proxy_pool_id);
+                    row["headers"] = json!(provider.rewrite.headers);
+                    row["param_replace"] = json!(provider.rewrite.param_replace);
+                    row["prompt_replace"] = json!(provider.rewrite.prompt_replace);
+                    row["param_defaults"] = json!(provider.rewrite.param_defaults);
+                    row["keys"] = json!(keys.iter().map(|key| json!({"id": key.id, "models": key.models, "endpoint_id": key.endpoint_id})).collect::<Vec<_>>());
+                    row["endpoints"] = json!(
+                        endpoints
+                            .iter()
+                            .map(
+                                |endpoint| json!({"id": endpoint.id, "endpoint": endpoint.endpoint})
+                            )
+                            .collect::<Vec<_>>()
+                    );
+                    rows.push(row);
                 }
                 Ok(json!({"providers": rows}))
             }),
@@ -480,20 +547,24 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "get_usage",
             false,
-            "Token and cost usage over a window, grouped by key, route, provider or model. Counts each request once; provider/model groups count successful requests only. Grouping is by identity, so two keys sharing a name stay separate rows (key rows carry client_key_id, provider rows provider_id; the name is display-only). Global view: includes traffic from every key.",
-            schema(
+            "Token and cost usage over a window, grouped by key, route, provider, model, upstream_model (the served name after rewriting/failover) or client (raw User-Agent). Counts each request once; provider/model/upstream_model groups count successful requests only. Grouping is by identity, so two keys sharing a name stay separate rows (key rows carry client_key_id and a nested called-model breakdown, provider rows provider_id; the name is display-only). key_id scopes every measure to one client key. Global view: includes traffic from every key.",
+            period_schema(
+                "7 days",
                 json!({
-                    "period": {"type": "string", "enum": ["24 hours", "7 days", "30 days", "90 days", "all"], "description": "Time window; defaults to 7 days"},
-                    "group_by": {"type": "string", "enum": ["key", "route", "provider", "model"], "description": "Grouping dimension; defaults to route"}
+                    "group_by": {"type": "string", "enum": ["key", "route", "provider", "model", "upstream_model", "client"], "description": "Grouping dimension; defaults to route"},
+                    "key_id": integer("Scope every measure to this client key id; unknown ids are an error")
                 }),
-                &[],
             ),
             handler(|state, args, _caller| async move {
-                let period = args.optional_str("period").unwrap_or("7 days");
+                let (period, from, to) = window_args(&args, "7 days")?;
                 let group_by = args.optional_str("group_by").unwrap_or("route");
+                let key_id = args.optional_i64("key_id")?;
+                if let Some(id) = key_id {
+                    crate::admin::require_key_scope(&state, id).await?;
+                }
                 state
                     .store
-                    .usage_for(period, group_by, None, None, None)
+                    .usage_for(&period, group_by, from.as_deref(), to.as_deref(), key_id)
                     .await
             }),
         ),
@@ -531,13 +602,207 @@ fn definitions() -> Vec<McpTool> {
             false,
             "MCP call audit log: which key called which tool, when, with what masked arguments and outcome. Global view across every MCP-enabled key.",
             schema(
-                json!({"limit": integer("Maximum rows, 1-500; defaults to 50")}),
+                json!({"limit": integer("Maximum rows, 1-1000; defaults to 50")}),
                 &[],
             ),
             handler(|state, args, _caller| async move {
-                let limit = args.optional_i64("limit")?.unwrap_or(50);
+                let limit = match args.optional_i64("limit")? {
+                    Some(limit) if (1..=1000).contains(&limit) => limit,
+                    Some(_) => return Err("limit must be between 1 and 1000".into()),
+                    None => 50,
+                };
                 let rows = state.store.mcp_audit(limit).await?;
                 Ok(json!({"audit": rows}))
+            }),
+        ),
+        tool(
+            "get_analytics",
+            false,
+            "Window aggregates behind the console Overview and Trends: totals (requests, success, tokens, cost, latency, priced/unpriced request counts), the preceding comparison window (previous_totals, null for all), bucketed series, per-model success counts, per-provider attempt/request health, per-provider series and per-route performance, plus gateway-wide coverage. key_id scopes every aggregate to one client key (cancelled requests stay counted, like the console totals).",
+            period_schema(
+                "30 days",
+                json!({"key_id": integer("Scope every aggregate to this client key id; unknown ids are an error")}),
+            ),
+            handler(|state, args, _caller| async move {
+                let (period, from, to) = window_args(&args, "30 days")?;
+                let key_id = args.optional_i64("key_id")?;
+                if let Some(id) = key_id {
+                    crate::admin::require_key_scope(&state, id).await?;
+                }
+                state
+                    .store
+                    .analytics_for(&period, from.as_deref(), to.as_deref(), key_id)
+                    .await
+            }),
+        ),
+        tool(
+            "get_usage_series",
+            false,
+            "Per-dimension time series on the same bucket keys as get_analytics.series (hourly for spans ≤ 24 hours, daily otherwise; empty buckets omitted). Rows carry requests, input/output/cached/reasoning tokens and cost_micros per group per bucket. key_id scopes every row to one client key.",
+            period_schema(
+                "30 days",
+                json!({
+                    "group_by": {"type": "string", "enum": ["key", "route", "provider", "model", "upstream_model", "client"], "description": "Grouping dimension; defaults to key"},
+                    "key_id": integer("Scope every row to this client key id; unknown ids are an error")
+                }),
+            ),
+            handler(|state, args, _caller| async move {
+                let (period, from, to) = window_args(&args, "30 days")?;
+                let group_by = args.optional_str("group_by").unwrap_or("key");
+                let key_id = args.optional_i64("key_id")?;
+                if let Some(id) = key_id {
+                    crate::admin::require_key_scope(&state, id).await?;
+                }
+                state
+                    .store
+                    .usage_series(&period, group_by, from.as_deref(), to.as_deref(), key_id)
+                    .await
+            }),
+        ),
+        tool(
+            "get_live_usage",
+            false,
+            "Live pulse over the last window seconds: per client-key/model aggregates (requests, tokens, output tokens per second, cache hit rate) read straight from request rows. Cancelled requests excluded. This is what the Overview routing map polls.",
+            schema(
+                json!({"window": integer("Window in seconds, 1-3600; defaults to 60")}),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let window = live_window(&args)?;
+                state.store.usage_live(window).await
+            }),
+        ),
+        tool(
+            "get_live_routing",
+            false,
+            "Live routing map: every request whose END time falls in the last window seconds, each with its full ordered attempt chain (provider, upstream key id, per-hop status/error/latency), plus the upstream-key cooldowns currently in effect. Cancelled requests excluded.",
+            schema(
+                json!({"window": integer("Window in seconds, 1-3600; defaults to 60")}),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let window = live_window(&args)?;
+                crate::admin::routing_records_value(&state, window).await
+            }),
+        ),
+        tool(
+            "get_key_usage",
+            false,
+            "Per-key quota meters behind the console key rows and the Overview quota card: period usage (requests, successful, tokens, cost) plus the live counters limits are checked against — all-time token_limit_used, today's amount_used_today_micros and the current minute's rpm_used/tpm_used. Zero-filled for every existing key.",
+            period_schema("30 days", json!({})),
+            handler(|state, args, _caller| async move {
+                let (period, from, to) = window_args(&args, "30 days")?;
+                let keys = state
+                    .store
+                    .client_key_usage(&period, from.as_deref(), to.as_deref())
+                    .await?;
+                Ok(json!({"keys": keys}))
+            }),
+        ),
+        tool(
+            "list_client_keys",
+            false,
+            "Client API keys with metadata, limits, expiry, enabled state, MCP grants, the masked token hint and policy (model scope, model groups, IP whitelist, per-model quotas, allowed groups, excluded providers). Includes disabled keys. Never returns key material: token_hint is an irreversible display mask, not the plaintext.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let keys = crate::admin::client_keys_value(&state).await?;
+                Ok(json!({"keys": keys}))
+            }),
+        ),
+        tool(
+            "get_model_catalog",
+            false,
+            "Model Plaza catalog: every provider model with its base-model family, synced reference metadata (display name, context length, modalities, capabilities, reference prices in nanos/token) and per-channel rows (provider, group, protocol, enabled, scoped key count, configured prices in USD micros per million tokens, owning enabled routes). Reference prices are labeled reference; configured prices are what billing uses.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                crate::admin::model_catalog_value(&state).await
+            }),
+        ),
+        tool(
+            "get_request_attempts",
+            false,
+            "The full ordered attempt chain of one request (the RouteChain per-hop outcomes): provider id, upstream key id, upstream model, status, error, tokens, latency and timestamp per attempt. Unknown request ids return an empty list.",
+            schema(
+                json!({"request_id": string("Request id from list_requests")}),
+                &["request_id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.str("request_id")?;
+                let attempts = state.store.attempts(id).await?;
+                Ok(json!({"request_id": id, "attempts": attempts}))
+            }),
+        ),
+        tool(
+            "get_request_bodies",
+            false,
+            "The recorded raw inbound request body and reconstructed client-protocol response body of one request, when body logging was enabled at relay time. Error when no bodies were recorded (logging off, or the retention window removed them). Bodies may contain conversation content and are capped at 1 MiB each.",
+            schema(
+                json!({"request_id": string("Request id from list_requests (has_body=true)")}),
+                &["request_id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.str("request_id")?;
+                match state.store.request_bodies(id).await? {
+                    Some((request_body, response_body)) => Ok(json!({
+                        "request_id": id,
+                        "request_body": request_body,
+                        "response_body": response_body,
+                    })),
+                    None => Err("no bodies recorded for this request".into()),
+                }
+            }),
+        ),
+        tool(
+            "list_groups",
+            false,
+            "Both grouping surfaces the console edits: channel groups (provider organization) and model groups (client-key authorization scopes). The model-group list starts with the built-in virtual group id -1 (every enabled route slug plus its candidate models, recomputed live); it can never be edited or deleted.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let channel_groups = state.store.channel_groups().await?;
+                let model_groups = state.store.model_groups().await?;
+                Ok(json!({"channel_groups": channel_groups, "model_groups": model_groups}))
+            }),
+        ),
+        tool(
+            "list_plugins",
+            false,
+            "Installed WASM plugins: id, name, version, enabled state, runtime status, manifest events/permissions/priority, config schema and current config, sandboxed-UI presence, package SHA256 and timestamps. Never exposes wasm bytes, UI assets or plugin secrets.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let plugins = crate::admin::plugin_list_value(&state).await?;
+                Ok(json!({"plugins": plugins}))
+            }),
+        ),
+        tool(
+            "get_settings",
+            false,
+            "Gateway workspace settings as stored (the server-side fields the Settings page shows): runtime retry/timeout budgets, body logging and retention, workspace name and gateway address, normalization rules, AI-pool/proxy/MCP switches. Browser-local preferences (language, theme, layout) are not gateway state and never appear here.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let settings = state.store.settings().await?;
+                Ok(json!({"settings": settings}))
+            }),
+        ),
+        tool(
+            "list_proxy_pools",
+            false,
+            "Outbound proxy pools with their entries, passive per-entry health (consecutive failures, cooldown, last error/latency) and subscription feeds (masked URL only — the full URL embeds account tokens and never leaves the gateway). Entry credentials are presence-only (has_secret); tunnel entries show their loopback SOCKS inlet port. Includes the sing-box sidecar status.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                let pools = state.store.proxy_pools().await?;
+                let mut rows = Vec::new();
+                for pool in pools {
+                    let entries = state.store.proxy_entries(pool.id).await?;
+                    let health = state.store.proxy_health(pool.id).await?;
+                    let subscriptions = state.store.proxy_subscriptions(pool.id).await?;
+                    rows.push(json!({
+                        "pool": pool,
+                        "entries": entries,
+                        "health": health,
+                        "subscriptions": subscriptions,
+                    }));
+                }
+                Ok(json!({"pools": rows, "tunnel": state.tunnels.status()}))
             }),
         ),
         tool(

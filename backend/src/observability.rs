@@ -294,7 +294,7 @@ impl Store {
     /// gateway to serialize its whole audit history.
     pub async fn mcp_audit(&self, limit: i64) -> Result<Vec<McpAuditRecord>, String> {
         let rows = sqlx::query("SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit ORDER BY id DESC LIMIT ?")
-            .bind(limit.clamp(1, 500))
+            .bind(limit.clamp(1, 1000))
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

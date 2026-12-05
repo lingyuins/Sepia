@@ -866,7 +866,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     let read_tools = gateway.tools(&reader.plaintext).await;
     assert_eq!(
         read_tools.len(),
-        5,
+        18,
         "read-only key saw write tools: {read_tools:?}"
     );
     assert!(read_tools.contains(&"get_usage".to_string()));
@@ -889,7 +889,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     );
 
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 14, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 27, "writer lost tools: {write_tools:?}");
 }
 
 #[tokio::test]
@@ -1203,7 +1203,7 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
         .iter()
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 27);
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1229,4 +1229,354 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
         let name = tool["name"].as_str().unwrap();
         check(&tool["inputSchema"], name, name);
     }
+}
+
+#[tokio::test]
+async fn mcp_read_tools_expose_the_console_surfaces() {
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    gateway.handshake(&reader.plaintext).await;
+
+    // One provider + route + priced model, mirroring the console's Plaza row.
+    let provider = gateway
+        .store
+        .create_provider_without_keys(sepia_gateway::NewProvider {
+            name: "relay".into(),
+            protocol: sepia_gateway::ProviderProtocol::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1".into(),
+            models: vec!["m".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_model_price(provider.id, "m", 1000, 2000, 0, 0)
+        .await
+        .unwrap();
+    let route = gateway
+        .store
+        .create_route(sepia_gateway::NewRoute {
+            slug: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            patterns: vec!["demo".into()],
+            provider_id: provider.id,
+            model: "m".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "m".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    // One finished request with an attempt chain and recorded bodies.
+    let request_id = gateway
+        .store
+        .begin_request(reader.id, sepia_gateway::ProviderProtocol::OpenAI, "demo")
+        .await
+        .unwrap();
+    gateway
+        .store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &request_id,
+            provider_id: Some(provider.id),
+            provider_key_id: None,
+            model: "m",
+            status: "success",
+            error: None,
+            input_tokens: 10,
+            output_tokens: 5,
+            latency_ms: 42,
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_request_route(&request_id, "demo")
+        .await
+        .unwrap();
+    gateway
+        .store
+        .finish_request_with_cost(&request_id, "success", 10, 5, 25, 42)
+        .await
+        .unwrap();
+    gateway
+        .store
+        .save_request_body(&request_id, "{\"prompt\":\"hi\"}")
+        .await
+        .unwrap();
+    gateway
+        .store
+        .save_response_body(&request_id, "{\"reply\":\"hello\"}")
+        .await
+        .unwrap();
+
+    // Analytics: totals, comparison window echo, per-route performance.
+    let analytics = gateway
+        .call(
+            &reader.plaintext,
+            "get_analytics",
+            serde_json::json!({"period": "today", "key_id": reader.id}),
+        )
+        .await;
+    assert_eq!(analytics["result"]["isError"], false, "{analytics:?}");
+    let payload = tool_payload(&analytics);
+    assert_eq!(payload["requests"], 1);
+    assert_eq!(payload["successful"], 1);
+    assert!(payload["previous_totals"].is_object());
+    assert!(payload["window"]["bucket_seconds"].is_number());
+    assert_eq!(payload["by_route"][0]["route"], "demo");
+    assert!(payload["coverage"]["has_usage"].as_bool().unwrap());
+
+    // Custom bounds share the console's window contract; bad bounds error.
+    let custom = gateway
+        .call(
+            &reader.plaintext,
+            "get_usage",
+            serde_json::json!({
+                "period": "custom",
+                "from": "2020-01-01T00:00:00+00:00",
+                "to": "2020-01-02T00:00:00+00:00",
+                "group_by": "upstream_model"
+            }),
+        )
+        .await;
+    assert_eq!(custom["result"]["isError"], false, "{custom:?}");
+    assert_eq!(tool_payload(&custom)["group_by"], "upstream_model");
+    assert!(
+        tool_payload(&custom)["groups"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let bad_bounds = gateway
+        .call(
+            &reader.plaintext,
+            "get_usage",
+            serde_json::json!({"period": "7 days", "from": "2020-01-01T00:00:00+00:00"}),
+        )
+        .await;
+    assert_eq!(bad_bounds["result"]["isError"], true);
+    // An unknown key scope is an error, never a silent zero-traffic read.
+    let bad_key = gateway
+        .call(
+            &reader.plaintext,
+            "get_analytics",
+            serde_json::json!({"key_id": 99999}),
+        )
+        .await;
+    assert_eq!(bad_key["result"]["isError"], true);
+    assert!(
+        tool_payload(&bad_key)["error"]
+            .as_str()
+            .unwrap()
+            .contains("client key not found")
+    );
+
+    // Dimension series on the analytics bucket keys.
+    let series = gateway
+        .call(
+            &reader.plaintext,
+            "get_usage_series",
+            serde_json::json!({"period": "today", "group_by": "route"}),
+        )
+        .await;
+    assert_eq!(series["result"]["isError"], false, "{series:?}");
+    let series = tool_payload(&series);
+    assert_eq!(series["series"][0]["route"], "demo");
+    assert_eq!(series["series"][0]["requests"], 1);
+
+    // Live lanes: the finished request lands in both, keyed by its route.
+    let live = gateway
+        .call(
+            &reader.plaintext,
+            "get_live_usage",
+            serde_json::json!({"window": 60}),
+        )
+        .await;
+    assert_eq!(live["result"]["isError"], false, "{live:?}");
+    assert_eq!(tool_payload(&live)["window_seconds"], 60);
+    let routing = gateway
+        .call(&reader.plaintext, "get_live_routing", serde_json::json!({}))
+        .await;
+    assert_eq!(routing["result"]["isError"], false, "{routing:?}");
+    let routing = tool_payload(&routing);
+    let record = routing["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["request_id"] == request_id)
+        .expect("finished request missing from the live routing window");
+    assert_eq!(record["route"], "demo");
+    assert_eq!(record["attempts"][0]["provider_id"], provider.id);
+    assert!(routing["cooldowns"].is_array());
+    let bad_window = gateway
+        .call(
+            &reader.plaintext,
+            "get_live_usage",
+            serde_json::json!({"window": 0}),
+        )
+        .await;
+    assert_eq!(bad_window["result"]["isError"], true);
+
+    // Key list + quota meters: masked hint only, never the plaintext.
+    let keys = gateway
+        .call(&reader.plaintext, "list_client_keys", serde_json::json!({}))
+        .await;
+    assert_eq!(keys["result"]["isError"], false, "{keys:?}");
+    let keys = tool_payload(&keys);
+    let row = keys["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == reader.id)
+        .unwrap();
+    assert_eq!(row["mcp_enabled"], true);
+    assert!(row.get("ip_whitelist").is_some());
+    let serialized = serde_json::to_string(&keys).unwrap();
+    assert!(
+        !serialized.contains(&reader.plaintext),
+        "client-key plaintext leaked through list_client_keys"
+    );
+    let usage = gateway
+        .call(
+            &reader.plaintext,
+            "get_key_usage",
+            serde_json::json!({"period": "today"}),
+        )
+        .await;
+    assert_eq!(usage["result"]["isError"], false, "{usage:?}");
+    let usage = tool_payload(&usage);
+    let meter = usage["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == reader.id)
+        .unwrap();
+    assert_eq!(meter["requests"], 1);
+    assert!(meter.get("rpm_used").is_some());
+
+    // Plaza catalog: configured prices and the owning route on the channel.
+    let catalog = gateway
+        .call(
+            &reader.plaintext,
+            "get_model_catalog",
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(catalog["result"]["isError"], false, "{catalog:?}");
+    let catalog = tool_payload(&catalog);
+    let entry = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model"] == "m")
+        .unwrap();
+    let channel = &entry["channels"][0];
+    assert_eq!(channel["provider_id"], provider.id);
+    assert_eq!(channel["input_price_micros"], 1000);
+    assert_eq!(channel["routes"][0]["slug"], "demo");
+
+    // Request drill-down: attempt chain and recorded bodies.
+    let attempts = gateway
+        .call(
+            &reader.plaintext,
+            "get_request_attempts",
+            serde_json::json!({"request_id": request_id}),
+        )
+        .await;
+    assert_eq!(attempts["result"]["isError"], false, "{attempts:?}");
+    let attempts = tool_payload(&attempts);
+    assert_eq!(attempts["attempts"][0]["model"], "m");
+    assert_eq!(attempts["attempts"][0]["status"], "success");
+    let bodies = gateway
+        .call(
+            &reader.plaintext,
+            "get_request_bodies",
+            serde_json::json!({"request_id": request_id}),
+        )
+        .await;
+    assert_eq!(bodies["result"]["isError"], false, "{bodies:?}");
+    let bodies = tool_payload(&bodies);
+    assert_eq!(bodies["request_body"], "{\"prompt\":\"hi\"}");
+    assert_eq!(bodies["response_body"], "{\"reply\":\"hello\"}");
+    let missing = gateway
+        .call(
+            &reader.plaintext,
+            "get_request_bodies",
+            serde_json::json!({"request_id": "no-such-request"}),
+        )
+        .await;
+    assert_eq!(missing["result"]["isError"], true);
+
+    // Groups: the built-in all-routes group is first and carries the slug.
+    let groups = gateway
+        .call(&reader.plaintext, "list_groups", serde_json::json!({}))
+        .await;
+    assert_eq!(groups["result"]["isError"], false, "{groups:?}");
+    let groups = tool_payload(&groups);
+    assert_eq!(groups["model_groups"][0]["id"], -1);
+    assert!(
+        groups["model_groups"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member == "demo")
+    );
+    assert!(groups["channel_groups"].is_array());
+
+    // Settings, plugins and proxy pools answer with the console projections.
+    let settings = gateway
+        .call(&reader.plaintext, "get_settings", serde_json::json!({}))
+        .await;
+    assert_eq!(settings["result"]["isError"], false, "{settings:?}");
+    assert!(tool_payload(&settings)["settings"].is_object());
+    let plugins = gateway
+        .call(&reader.plaintext, "list_plugins", serde_json::json!({}))
+        .await;
+    assert_eq!(plugins["result"]["isError"], false, "{plugins:?}");
+    assert!(tool_payload(&plugins)["plugins"].is_array());
+    let pools = gateway
+        .call(&reader.plaintext, "list_proxy_pools", serde_json::json!({}))
+        .await;
+    assert_eq!(pools["result"]["isError"], false, "{pools:?}");
+    let pools = tool_payload(&pools);
+    assert!(pools["pools"].is_array());
+    assert!(pools["tunnel"]["state"].is_string());
+    assert!(pools["tunnel"]["ready"].is_number());
+
+    // list_providers now carries the console's address/key-scope detail.
+    let providers = gateway
+        .call(&reader.plaintext, "list_providers", serde_json::json!({}))
+        .await;
+    let providers = tool_payload(&providers);
+    let row = &providers["providers"][0];
+    assert_eq!(row["mode"], "single");
+    assert!(row["endpoints"].is_array());
+    assert!(row["keys"].is_array());
+    assert!(row.get("param_defaults").is_some());
+    let routes = gateway
+        .call(&reader.plaintext, "list_routes", serde_json::json!({}))
+        .await;
+    let routes = tool_payload(&routes);
+    assert!(routes["routes"][0].get("headers").is_some());
+    assert_eq!(routes["routes"][0]["id"], route.id);
+
+    // The audit limit ceiling matches the console endpoint (1-1000).
+    let over = gateway
+        .call(
+            &reader.plaintext,
+            "list_audit",
+            serde_json::json!({"limit": 1001}),
+        )
+        .await;
+    assert_eq!(over["result"]["isError"], true);
 }

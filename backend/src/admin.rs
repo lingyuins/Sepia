@@ -600,32 +600,24 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
         .into_response()
 }
 async fn model_catalog(State(state): State<AppState>) -> Response {
-    let providers = match state.store.providers().await {
-        Ok(providers) => providers,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    let routes = match state.store.routes().await {
-        Ok(routes) => routes,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    let prices = match state.store.model_prices().await {
-        Ok(prices) => prices,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    let metadata = match state.store.model_metadata().await {
-        Ok(metadata) => metadata,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    let (source, fetched_at) = match state.store.catalog_meta().await {
-        Ok(meta) => meta,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
+    match model_catalog_value(&state).await {
+        Ok(catalog) => Json(catalog).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+/// The model-catalog projection shared with the MCP `get_model_catalog` tool:
+/// every provider model with its channel prices, scoped key count and owning
+/// enabled routes, plus the synced reference metadata. One source of truth so
+/// the console and MCP never drift.
+pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, String> {
+    let providers = state.store.providers().await?;
+    let routes = state.store.routes().await?;
+    let prices = state.store.model_prices().await?;
+    let metadata = state.store.model_metadata().await?;
+    let (source, fetched_at) = state.store.catalog_meta().await?;
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
-        let keys = match state.store.provider_keys(provider.id).await {
-            Ok(keys) => keys,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
+        let keys = state.store.provider_keys(provider.id).await?;
         for model in &provider.models {
             let price = prices.iter().find(|(provider_id, priced, _, _, _, _)| {
                 *provider_id == provider.id && priced == model
@@ -650,7 +642,7 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
         }
     }
     models.sort_by(|(left, _), (right, _)| left.cmp(right));
-    Json(json!({
+    Ok(json!({
         "source": source,
         "fetched_at": fetched_at,
         "models": models.into_iter().map(|(model, channels)| {
@@ -663,7 +655,6 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
             })
         }).collect::<Vec<_>>(),
     }))
-    .into_response()
 }
 async fn preview_provider_models(
     State(state): State<AppState>,
@@ -1262,19 +1253,22 @@ async fn update_route(
     }
 }
 async fn keys(State(state): State<AppState>) -> Response {
-    let keys = match state.store.client_keys().await {
-        Ok(keys) => keys,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
+    match client_keys_value(&state).await {
+        Ok(records) => Json(records).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+/// The client-key projection shared with the MCP `list_client_keys` tool:
+/// metadata, masked token hint and policy ids. Never any key material —
+/// `token_hint` is the irreversible display hint, not the plaintext.
+pub(crate) async fn client_keys_value(state: &AppState) -> Result<Vec<Value>, String> {
+    let keys = state.store.client_keys().await?;
     let mut records = Vec::new();
     for key in keys {
-        let policy = match state.store.client_policy(key.id).await {
-            Ok(policy) => policy,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
+        let policy = state.store.client_policy(key.id).await?;
         records.push(json!({"id":key.id,"name":key.name,"token_hint":key.token_hint,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
     }
-    Json(records).into_response()
+    Ok(records)
 }
 async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) -> Response {
     match state
@@ -1332,6 +1326,15 @@ fn key_scope_error(bad: Option<i64>) -> Response {
     match bad {
         Some(_) => error(StatusCode::NOT_FOUND, "client key not found"),
         None => error(StatusCode::BAD_REQUEST, "key_id must be an integer"),
+    }
+}
+/// Tool-surface twin of `key_scope`: a missing id is no filter, an unknown id
+/// is an error — never a silent zero-traffic read on a stale subject.
+pub(crate) async fn require_key_scope(state: &AppState, id: i64) -> Result<(), String> {
+    if state.store.client_key_exists(id).await? {
+        Ok(())
+    } else {
+        Err("client key not found".to_string())
     }
 }
 /// `window` seconds shared by the live lane and the routing records; `None`
@@ -1408,25 +1411,28 @@ async fn usage_routing(
     let Some(window) = window_seconds(&query) else {
         return window_seconds_error();
     };
-    match state.store.usage_routing(window).await {
-        Ok(mut routing) => {
-            let now = chrono::Utc::now();
-            let cooldowns = state
-                .key_health
-                .lock()
-                .await
-                .cooldowns
-                .iter()
-                .filter(|(_, until)| **until > now)
-                .map(|(key_id, until)| {
-                    json!({"provider_key_id": key_id, "until": until.to_rfc3339()})
-                })
-                .collect::<Vec<_>>();
-            routing["cooldowns"] = json!(cooldowns);
-            Json(routing).into_response()
-        }
+    match routing_records_value(&state, window).await {
+        Ok(routing) => Json(routing).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
+}
+/// Live routing records plus the upstream-key cooldowns, shared with the MCP
+/// `get_live_routing` tool. The window is judged by request END time; expired
+/// cooldowns are filtered out.
+pub(crate) async fn routing_records_value(state: &AppState, window: i64) -> Result<Value, String> {
+    let mut routing = state.store.usage_routing(window).await?;
+    let now = chrono::Utc::now();
+    let cooldowns = state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .iter()
+        .filter(|(_, until)| **until > now)
+        .map(|(key_id, until)| json!({"provider_key_id": key_id, "until": until.to_rfc3339()}))
+        .collect::<Vec<_>>();
+    routing["cooldowns"] = json!(cooldowns);
+    Ok(routing)
 }
 async fn update_key(
     State(state): State<AppState>,
@@ -2113,35 +2119,40 @@ async fn clear_requests(State(state): State<AppState>) -> Response {
     }
 }
 async fn list_plugins(State(state): State<AppState>) -> Response {
-    match state.store.plugin_records().await {
-        Ok(records) => Json(json!(
-            records
-                .into_iter()
-                .map(|record| {
-                    json!({
-                        "id": record.id,
-                        "name": record.name,
-                        "version": record.version,
-                        "enabled": record.enabled,
-                        "status": record.status,
-                        "description": record.manifest.description,
-                        "events": record.manifest.events,
-                        "permissions": record.manifest.permissions,
-                        "priority": record.manifest.priority,
-                        "has_ui": record.manifest.ui.is_some(),
-                        "ui_title": record.manifest.ui.as_ref().map(|ui| ui.title.clone()).unwrap_or_default(),
-                        "config_schema": record.manifest.config_schema,
-                        "config": record.config,
-                        "sha256": record.sha256,
-                        "installed_at": record.installed_at,
-                        "updated_at": record.updated_at,
-                    })
-                })
-                .collect::<Vec<_>>()
-        ))
-        .into_response(),
+    match plugin_list_value(&state).await {
+        Ok(records) => Json(records).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
+}
+/// The plugin-list projection shared with the MCP `list_plugins` tool.
+/// Never exposes wasm bytes, the UI bundle or plugin secrets.
+pub(crate) async fn plugin_list_value(state: &AppState) -> Result<Vec<Value>, String> {
+    Ok(state
+        .store
+        .plugin_records()
+        .await?
+        .into_iter()
+        .map(|record| {
+            json!({
+                "id": record.id,
+                "name": record.name,
+                "version": record.version,
+                "enabled": record.enabled,
+                "status": record.status,
+                "description": record.manifest.description,
+                "events": record.manifest.events,
+                "permissions": record.manifest.permissions,
+                "priority": record.manifest.priority,
+                "has_ui": record.manifest.ui.is_some(),
+                "ui_title": record.manifest.ui.as_ref().map(|ui| ui.title.clone()).unwrap_or_default(),
+                "config_schema": record.manifest.config_schema,
+                "config": record.config,
+                "sha256": record.sha256,
+                "installed_at": record.installed_at,
+                "updated_at": record.updated_at,
+            })
+        })
+        .collect())
 }
 async fn install_plugin(
     State(state): State<AppState>,
