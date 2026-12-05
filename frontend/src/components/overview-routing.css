@@ -280,7 +280,8 @@
 }
 
 .ov-route-meta > .ov-route-tag,
-.ov-route-meta > .ov-route-failures {
+.ov-route-meta > .ov-route-failures,
+.ov-route-meta > .ov-route-cooling {
   flex: none;
 }
 
@@ -290,6 +291,14 @@
 
 .ov-route-failures {
   color: var(--ov-danger);
+}
+
+/* A provider whose credential is cooling down: a warning badge and a dimmed face. */
+.ov-route-cooling {
+  color: var(--ov-warning);
+}
+.ov-route-card.is-cooling .ov-route-tile {
+  opacity: 0.55;
 }
 
 /* The light a request leaves on a card as it docks, and the verdict it comes

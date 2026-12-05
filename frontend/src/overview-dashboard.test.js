@@ -39,15 +39,42 @@ import {
 const now = new Date('2026-12-05T10:30:00Z')
 const at = (time, rest) => ({ time, requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, cost_micros: 0, ...rest })
 
-test('a window has a length in minutes and the one before it; all time has neither', () => {
-  assert.equal(windowMinutes('24 hours'), 1440)
-  assert.equal(windowMinutes('30 days'), 43_200)
-  assert.equal(windowMinutes('all'), null)
-  assert.deepEqual(previousWindow('24 hours', now.getTime()), {
+test('a window has a length in minutes and the one before it; all time spans from its first request', () => {
+  const dayWindow = { from: '2026-12-04T10:30:00+00:00', to: '2026-12-05T10:30:00+00:00', bucket_seconds: 3600 }
+  assert.equal(windowMinutes(dayWindow, now.getTime()), 1440)
+  assert.equal(windowMinutes({ from: '2026-11-05T10:30:00+00:00', to: '2026-12-05T10:30:00+00:00', bucket_seconds: 86400 }, now.getTime()), 43_200)
+  assert.equal(windowMinutes(null, now.getTime()), null)
+  // All time: no fixed length, but coverage gives the rate a start.
+  const all = { from: null, to: null, bucket_seconds: 86400 }
+  assert.equal(windowMinutes(all, now.getTime()), null)
+  assert.equal(windowMinutes(all, now.getTime(), '2026-12-05T09:30:00+00:00'), 60)
+  assert.deepEqual(previousWindow('24 hours', now.getTime(), dayWindow), {
     from: Date.parse('2026-12-03T10:30:00Z'),
     to: Date.parse('2026-12-04T10:30:00Z'),
   })
-  assert.equal(previousWindow('all', now.getTime()), null)
+  assert.equal(previousWindow('all', now.getTime(), all), null)
+  // Calendar windows compare against the previous calendar segment.
+  assert.deepEqual(previousWindow('today', now.getTime()), {
+    from: Date.parse('2026-12-04T00:00:00Z'),
+    to: Date.parse('2026-12-05T00:00:00Z'),
+  })
+  assert.deepEqual(previousWindow('yesterday', now.getTime()), {
+    from: Date.parse('2026-12-03T00:00:00Z'),
+    to: Date.parse('2026-12-04T00:00:00Z'),
+  })
+  // 2026-12-05 is a Saturday; this week opened Monday 11-30.
+  assert.deepEqual(previousWindow('this week', now.getTime()), {
+    from: Date.parse('2026-11-23T00:00:00Z'),
+    to: Date.parse('2026-11-30T00:00:00Z'),
+  })
+  assert.deepEqual(previousWindow('this month', now.getTime()), {
+    from: Date.parse('2026-11-01T00:00:00Z'),
+    to: Date.parse('2026-12-01T00:00:00Z'),
+  })
+  assert.deepEqual(previousWindow('last month', now.getTime()), {
+    from: Date.parse('2026-10-01T00:00:00Z'),
+    to: Date.parse('2026-11-01T00:00:00Z'),
+  })
 })
 
 test('the trend grid is zero-filled and sums every key into its bucket', () => {
@@ -122,10 +149,16 @@ test('dashboard figures print in the dashboard styles', () => {
   assert.equal(formatPerRequest(2), '<$0.01')
 })
 
-test('the cost caption depends on whether anything ran and whether it cost anything', () => {
-  assert.deepEqual(costCaption(8_380_000, 334), { kind: 'per_request', perRequestMicros: 25_089.82035928144 })
+test('the cost caption depends on whether anything ran, what it cost and the pricing coverage', () => {
+  assert.deepEqual(costCaption(8_380_000, 334), { kind: 'per_request', perRequestMicros: 25_089.82035928144, priced: null, total: 334 })
   assert.deepEqual(costCaption(0, 5), { kind: 'unpriced' })
   assert.deepEqual(costCaption(500, 0), { kind: 'empty' })
+  // With coverage: the average spans the priced requests only.
+  assert.deepEqual(costCaption(900, 3, 3), { kind: 'per_request', perRequestMicros: 300, priced: 3, total: 3 })
+  assert.deepEqual(costCaption(900, 4, 3), { kind: 'partial', priced: 3, total: 4 })
+  assert.deepEqual(costCaption(0, 4, 0), { kind: 'unpriced' })
+  // A fully priced window that cost nothing still reports its coverage.
+  assert.deepEqual(costCaption(0, 2, 2), { kind: 'per_request', perRequestMicros: 0, priced: 2, total: 2 })
 })
 
 test('groups rank by tokens, merge one client family, and fold the tail', () => {
@@ -207,19 +240,19 @@ test('a key whose usage read has not arrived is unread, never shown as full', ()
   assert.equal(board.serving, 0)
 })
 
-test('a provider strip scales each bucket against the row own peak', () => {
+test('a provider strip scales each bucket against the row own peak and carries its own verdict', () => {
   const rows = [
-    { time: '2026-12-05T09:00:00Z', provider_id: 1, attempts: 9 },
-    { time: '2026-12-05T10:00:00Z', provider_id: 1, attempts: 1 },
+    { time: '2026-12-05T09:00:00Z', provider_id: 1, attempts: 9, successful_attempts: 9 },
+    { time: '2026-12-05T10:00:00Z', provider_id: 1, attempts: 1, successful_attempts: 0 },
     { time: '2026-12-05T09:00:00Z', provider_id: 2, attempts: 100 },
   ]
   const blocks = providerActivity('24 hours', rows, 1, now)
   assert.equal(blocks.length, 25)
   assert.deepEqual(blocks.slice(23), [
-    { time: '2026-12-05T09:00:00Z', attempts: 9, fill: 1 },
-    { time: '2026-12-05T10:00:00Z', attempts: 1, fill: 1 / 3 },
+    { time: '2026-12-05T09:00:00Z', attempts: 9, successful: 9, fill: 1, tone: 'success', failedShare: 0 },
+    { time: '2026-12-05T10:00:00Z', attempts: 1, successful: 0, fill: 1 / 3, tone: 'danger', failedShare: 1 },
   ])
-  assert.deepEqual(providerActivity('24 hours', rows, 3, now)[23], { time: '2026-12-05T09:00:00Z', attempts: 0, fill: 0 })
+  assert.deepEqual(providerActivity('24 hours', rows, 3, now)[23], { time: '2026-12-05T09:00:00Z', attempts: 0, successful: 0, fill: 0, tone: 'neutral', failedShare: 0 })
 })
 
 test('a success rate reads on the one published band', () => {
@@ -254,14 +287,22 @@ test('moving a widget steps past hidden ones and never leaves the edge', () => {
 test('board preferences round-trip and fall back when the browser hands back junk', () => {
   const store = new Map()
   const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => { store.set(key, String(value)) } }
-  assert.deepEqual(readOverviewPrefs(storage), { period: '30 days', compare: true, layout: DEFAULT_OVERVIEW_LAYOUT })
-  assert.equal(writeOverviewPrefs({ period: '7 days', compare: false, layout: setOverviewWidgetHidden(DEFAULT_OVERVIEW_LAYOUT, 'cost', true) }, storage), true)
+  assert.deepEqual(readOverviewPrefs(storage), { period: '30 days', range: null, compare: true, layout: DEFAULT_OVERVIEW_LAYOUT })
+  assert.equal(writeOverviewPrefs({ period: '7 days', range: null, compare: false, layout: setOverviewWidgetHidden(DEFAULT_OVERVIEW_LAYOUT, 'cost', true) }, storage), true)
   const read = readOverviewPrefs(storage)
   assert.equal(read.period, '7 days')
   assert.equal(read.compare, false)
   assert.equal(read.layout[5].hidden, true)
   store.set('sepia.overview.v1', '{not json')
   assert.equal(readOverviewPrefs(storage).period, '30 days')
+  // Calendar periods are remembered; a custom period needs valid bounds.
   store.set('sepia.overview.v1', JSON.stringify({ period: 'today', compare: 'yes', layout: [] }))
-  assert.deepEqual(readOverviewPrefs(storage), { period: '30 days', compare: true, layout: DEFAULT_OVERVIEW_LAYOUT })
+  assert.deepEqual(readOverviewPrefs(storage), { period: 'today', range: null, compare: true, layout: DEFAULT_OVERVIEW_LAYOUT })
+  const range = { from: '2026-11-01T00:00:00.000Z', to: '2026-11-08T00:00:00.000Z' }
+  store.set('sepia.overview.v1', JSON.stringify({ period: 'custom', range }))
+  assert.equal(readOverviewPrefs(storage).period, 'custom')
+  assert.deepEqual(readOverviewPrefs(storage).range, range)
+  store.set('sepia.overview.v1', JSON.stringify({ period: 'custom', range: { from: 'nope', to: 'later' } }))
+  assert.equal(readOverviewPrefs(storage).period, '30 days')
+  assert.equal(readOverviewPrefs(storage).range, null)
 })

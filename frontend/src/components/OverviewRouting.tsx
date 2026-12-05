@@ -22,13 +22,12 @@ import { AlertTriangle, KeyRound } from 'lucide-react'
 import { api } from '../api'
 import type { TranslationKey } from '../i18n'
 import { ModelAvatar } from '../model-brand'
-import type { LiveUsageResponse } from '../usage'
+import type { LiveUsageResponse, UsageRoutingResponse } from '../usage'
 import {
   useLocale,
   useTranslation,
   useWorkspace,
   type Provider,
-  type RequestRecord,
 } from '../workspace'
 import {
   MAX_LIVE_PACKETS,
@@ -49,6 +48,7 @@ import {
   reconcilePresence,
   routingMetrics,
   routingPulseOf,
+  routingRecordsOf,
   type LivePulse,
   type PacketRoute,
   type PacketTone,
@@ -57,6 +57,7 @@ import {
   type RoutingEdge,
   type RoutingLayout,
   type RoutingNode,
+  type RoutingRecord,
 } from '../overview-routing'
 import { ProviderMark } from './Provider'
 import './overview-routing.css'
@@ -95,15 +96,50 @@ const nodeKey = (node: RoutingNode) => node.id
 const edgeKey = (edge: RoutingEdge) => edge.id
 
 export function OverviewRouting(props: {
-  /** Workspace request page: the newest ~200 records, newest first; the gateway's event stream refreshes it. */
-  requests: RequestRecord[]
   /** Card activation: client key cards → 'Keys', model cards → 'Routing', provider cards → 'Providers'. */
   onNavigate: (page: 'Keys' | 'Routing' | 'Providers') => void
 }) {
-  const { requests, onNavigate } = props
+  const { onNavigate } = props
   const t = useTranslation()
   const locale = useLocale()
-  const { providers, settings } = useWorkspace()
+  const { providers, settings, analytics } = useWorkspace()
+
+  /* ---- The rolling minute's records: the gateway's per-attempt read, polled ---- */
+
+  const [records, setRecords] = useState<RoutingRecord[]>([])
+  const [recordsFailed, setRecordsFailed] = useState(false)
+  const [cooldowns, setCooldowns] = useState<Map<number, number>>(new Map())
+  const providerNames = useMemo(() => new Map(providers.map((provider) => [provider.id, provider.name])), [providers])
+
+  useEffect(() => {
+    let cancelled = false
+    const load = () => {
+      if (document.visibilityState !== 'visible') return
+      api<UsageRoutingResponse>('/api/v1/usage/routing?window=60')
+        .then((response) => {
+          if (cancelled) return
+          setRecords(routingRecordsOf(response.records, (id) => providerNames.get(id) ?? `#${id}`))
+          setCooldowns(new Map(response.cooldowns.map((entry) => [entry.provider_key_id, Date.parse(entry.until)])))
+          setRecordsFailed(false)
+        })
+        .catch(() => {
+          if (!cancelled) setRecordsFailed(true)
+        })
+    }
+    load()
+    const timer = window.setInterval(load, LIVE_POLL_MS)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+    // The gateway's event stream bumps analytics on every finished request: a
+    // burst refreshes the map at once instead of waiting for the next poll.
+  }, [providerNames, analytics.requests, analytics.successful])
 
   /* ---- The rolling minute: an exact-expiry clock, nothing while hidden ---- */
 
@@ -114,7 +150,7 @@ export function OverviewRouting(props: {
     let timer: number | undefined
     const schedule = () => {
       if (document.visibilityState === 'hidden') return
-      const delay = nextRoutingExpiryDelayMs(requests, Date.now())
+      const delay = nextRoutingExpiryDelayMs(records, Date.now())
       if (delay === null) return
       timer = window.setTimeout(() => {
         timer = undefined
@@ -136,11 +172,26 @@ export function OverviewRouting(props: {
       if (timer !== undefined) window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [requests])
+  }, [records])
 
-  const live = useMemo(() => liveRoutingRecords(requests, nowMs), [requests, nowMs])
+  const live = useMemo(() => liveRoutingRecords(records, nowMs), [records, nowMs])
   const topology = useMemo(() => buildRoutingTopology(live), [live])
   const isEmpty = topology.requests === 0
+
+  // A provider card reads as cooling while ANY of the credentials the window's
+  // attempts used on it is still inside its cooldown.
+  const coolingProviders = useMemo(() => {
+    const names = new Set<string>()
+    for (const record of live) {
+      for (const attempt of record.attempts) {
+        if (attempt.providerKeyId === null || !attempt.provider) continue
+        const until = cooldowns.get(attempt.providerKeyId)
+        if (until !== undefined && until > nowMs) names.add(attempt.provider)
+      }
+    }
+    return names
+  }, [live, cooldowns, nowMs])
+  const isTargetCooling = (name: string) => coolingProviders.has(name)
 
   /* ---- The minute's figures (server window, polled) ---- */
 
@@ -435,7 +486,7 @@ export function OverviewRouting(props: {
 
   const previousIdsRef = useRef<Set<string> | null>(null)
   if (previousIdsRef.current === null) {
-    previousIdsRef.current = new Set(requests.map((record) => record.id))
+    previousIdsRef.current = new Set(records.map((record) => record.id))
   }
   const shownSinceRef = useRef<number>(
     typeof document !== 'undefined' && document.visibilityState === 'visible'
@@ -453,11 +504,11 @@ export function OverviewRouting(props: {
 
   useEffect(() => {
     const previousIds = previousIdsRef.current ?? new Set<string>()
-    previousIdsRef.current = new Set(requests.map((record) => record.id))
+    previousIdsRef.current = new Set(records.map((record) => record.id))
     if (document.visibilityState !== 'visible' || reducedMotionRef.current) return
-    const routes = freshPacketRoutes(requests, previousIds, shownSinceRef.current)
+    const routes = freshPacketRoutes(records, previousIds, shownSinceRef.current)
     if (routes.length > 0) playerRef.current?.play(routes)
-  }, [requests])
+  }, [records])
 
   /* ---- Render ---- */
 
@@ -488,7 +539,7 @@ export function OverviewRouting(props: {
         </dl>
       </div>
 
-      {pulseFailed ? (
+      {pulseFailed || recordsFailed ? (
         <div className="ov-route-alert" role="status">
           <AlertTriangle size={14} className="ov-route-alert-icon" aria-hidden="true" />
           <span>{t('dashRoutingLoadError')}</span>
@@ -560,6 +611,7 @@ export function OverviewRouting(props: {
                   isDark={isDark}
                   locale={locale}
                   reducedMotion={reducedMotion}
+                  cooling={item.stage === 'target' && isTargetCooling(item.name)}
                   onNavigate={onNavigate}
                   cardRef={cards.ref(key)}
                   washRef={washes.ref(key)}
@@ -779,6 +831,7 @@ function RoutingCard({
   isDark,
   locale,
   reducedMotion,
+  cooling,
   onNavigate,
   cardRef,
   washRef,
@@ -792,6 +845,8 @@ function RoutingCard({
   isDark: boolean
   locale: string
   reducedMotion: boolean
+  /** A credential this provider served with is inside its cooldown. */
+  cooling: boolean
   onNavigate: (page: 'Keys' | 'Routing' | 'Providers') => void
   cardRef: (element: HTMLDivElement | null) => void
   washRef: (element: HTMLElement | null) => void
@@ -824,9 +879,9 @@ function RoutingCard({
     <div className="ov-route-slot" role="listitem" data-phase={phase} data-node={node.id} ref={setSlotRef}>
       <button
         type="button"
-        className={`ov-route-card${node.isFailedTarget ? ' ov-route-card-danger' : ''}`}
+        className={`ov-route-card${node.isFailedTarget ? ' ov-route-card-danger' : ''}${cooling ? ' is-cooling' : ''}`}
         onClick={() => onNavigate(page)}
-        title={isCompact ? `${name} · ${rate}` : undefined}
+        title={cooling ? t('dashRoutingCooling') : isCompact ? `${name} · ${rate}` : undefined}
       >
         <span ref={haloRef} className="ov-route-halo" aria-hidden="true" />
         <span ref={washRef} className="ov-route-wash" aria-hidden="true" />
@@ -851,6 +906,7 @@ function RoutingCard({
             ) : null}
             <span className="ov-route-meta-text">{rate}</span>
             {failures ? <span className="ov-route-failures">{failures}</span> : null}
+            {cooling ? <span className="ov-route-cooling">{t('dashRoutingCooling')}</span> : null}
           </span>
         </span>
       </button>

@@ -30,12 +30,16 @@ import { StackedColumns } from './StackedColumns'
 import { useIsDarkSurface } from './UI'
 
 export type ModelLens = 'models' | 'clients'
+/** Which name the model lens groups by: the called alias or the upstream model that served. */
+export type ModelNaming = 'call' | 'upstream'
 
 type Focus = { key: string }
 
 type ModelPanelsValue = {
   lens: ModelLens
   setLens: (lens: ModelLens) => void
+  naming: ModelNaming
+  setNaming: (naming: ModelNaming) => void
   focus: Focus | null
   toggleFocus: (key: string) => void
   clearFocus: () => void
@@ -52,8 +56,9 @@ type ModelPanelsValue = {
 
 const ModelPanelsContext = createContext<ModelPanelsValue | null>(null)
 
-export type ModelPanelsData = Pick<ModelPanelsValue, 'lens' | 'groups' | 'rows' | 'points' | 'state' | 'stale' | 'reload'> & {
+export type ModelPanelsData = Pick<ModelPanelsValue, 'lens' | 'naming' | 'groups' | 'rows' | 'points' | 'state' | 'stale' | 'reload'> & {
   onLensChange: (lens: ModelLens) => void
+  onNamingChange: (naming: ModelNaming) => void
 }
 
 /**
@@ -61,7 +66,7 @@ export type ModelPanelsData = Pick<ModelPanelsValue, 'lens' | 'groups' | 'rows' 
  * views of one ranking, so "the model I am reading" is one fact. The lens is not
  * stored — the page opens on models, the cards' primary reading.
  */
-export function OverviewModelsProvider({ children, lens, onLensChange, ...data }: ModelPanelsData & { children: ReactNode }) {
+export function OverviewModelsProvider({ children, lens, onLensChange, naming, onNamingChange, ...data }: ModelPanelsData & { children: ReactNode }) {
   const [focus, setFocus] = useState<Focus | null>(null)
   const toggleFocus = useCallback(
     (key: string) => setFocus((current) => (current?.key === key ? null : { key })),
@@ -76,9 +81,17 @@ export function OverviewModelsProvider({ children, lens, onLensChange, ...data }
     },
     [onLensChange],
   )
+  // A regrouping renames every series, so the naming switch clears the focus too.
+  const setNaming = useCallback(
+    (next: ModelNaming) => {
+      setFocus(null)
+      onNamingChange(next)
+    },
+    [onNamingChange],
+  )
   const value = useMemo<ModelPanelsValue>(
-    () => ({ lens, setLens, focus, toggleFocus, clearFocus, ...data }),
-    [lens, setLens, focus, toggleFocus, clearFocus, data],
+    () => ({ lens, setLens, naming, setNaming, focus, toggleFocus, clearFocus, ...data }),
+    [lens, setLens, naming, setNaming, focus, toggleFocus, clearFocus, data],
   )
   return <ModelPanelsContext.Provider value={value}>{children}</ModelPanelsContext.Provider>
 }
@@ -156,20 +169,33 @@ function LensTabs() {
 }
 
 /**
- * How a model is named: by the call point a client asked for. Grouping by the
- * upstream model that served it needs a gateway grouping Sepia does not
- * expose yet, so that option waits, disabled, beside the one that works.
+ * How a model is named: by the call point a client asked for, or by the
+ * upstream model that actually served the request (after rewriting and
+ * failover) — the gateway's `group_by=upstream_model` dimension.
  */
 function NamingViewToggle() {
+  const panel = useModelPanels()
   const t = useTranslation()
   return (
     <div className="segmented ov-view-toggle" role="group" aria-label={t('dashViewToggleLabel')}>
-      <button type="button" className="active" aria-pressed="true">
+      <button
+        type="button"
+        className={panel.naming === 'call' ? 'active' : ''}
+        aria-pressed={panel.naming === 'call'}
+        title={t('dashViewCallTip')}
+        onClick={() => panel.setNaming('call')}
+      >
         {t('dashViewCall')}
       </button>
-      <span className="ov-view-pending" tabIndex={0} title={t('dashViewUpstreamPending')}>
+      <button
+        type="button"
+        className={panel.naming === 'upstream' ? 'active' : ''}
+        aria-pressed={panel.naming === 'upstream'}
+        title={t('dashViewUpstreamTip')}
+        onClick={() => panel.setNaming('upstream')}
+      >
         {t('dashViewModel')}
-      </span>
+      </button>
     </div>
   )
 }
@@ -258,9 +284,10 @@ export function OverviewModelTrend({ hasLensTabs = false }: { hasLensTabs?: bool
   const title = t('dashTrendTitle')
   const isClients = panel.lens === 'clients'
   const unnamed = isClients ? t('usageClientUnknown') : t('dashUnnamedModel')
+  const dimension = isClients ? 'client' : panel.naming === 'upstream' ? 'upstream_model' : 'model'
   const values = useMemo(
-    () => trendColumns(panel.groups, panel.rows, panel.points, isClients ? 'client' : 'model', unnamed),
-    [panel.groups, panel.rows, panel.points, isClients, unnamed],
+    () => trendColumns(panel.groups, panel.rows, panel.points, dimension, unnamed),
+    [panel.groups, panel.rows, panel.points, dimension, unnamed],
   )
   const buckets = useMemo(() => panel.points.map((point) => Date.parse(point.time)), [panel.points])
   const tickIndices = useMemo(() => evenTickIndices(buckets.length, 4), [buckets.length])

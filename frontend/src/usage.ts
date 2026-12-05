@@ -2,9 +2,9 @@
 // which the MCP `get_usage` tool already used). The label field name follows
 // `group_by`, and identity columns are present only for the key/provider
 // dimensions because `client_keys.name` has no unique constraint.
-export type UsageDimension = 'key' | 'model' | 'provider' | 'route' | 'client'
+export type UsageDimension = 'key' | 'model' | 'upstream_model' | 'provider' | 'route' | 'client'
 
-export const usageDimensions: UsageDimension[] = ['key', 'model', 'provider', 'route', 'client']
+export const usageDimensions: UsageDimension[] = ['key', 'model', 'upstream_model', 'provider', 'route', 'client']
 
 export type UsageMeasures = {
   requests: number
@@ -24,14 +24,18 @@ export type UsageGroup = UsageMeasures & {
   route?: string
   provider?: string
   model?: string
+  upstream_model?: string
   client?: string
   client_key_id?: number | null
   provider_id?: number | null
+  /** `group_by=key` rows nest the key's called-model breakdown (requested names). */
+  models?: { model: string; requests: number; input_tokens: number; output_tokens: number; cost_micros: number }[]
 }
 
 export type UsageResponse = {
   period: string
   group_by: string
+  window?: { from: string | null; to: string | null; bucket_seconds: number }
   totals: UsageMeasures
   groups: UsageGroup[]
 }
@@ -51,6 +55,7 @@ export type UsageSeriesRow = {
   route?: string
   provider?: string
   model?: string
+  upstream_model?: string
   client?: string
   client_key_id?: number | null
   provider_id?: number | null
@@ -59,6 +64,7 @@ export type UsageSeriesRow = {
 export type UsageSeriesResponse = {
   period: string
   group_by: string
+  window?: { from: string | null; to: string | null; bucket_seconds: number }
   series: UsageSeriesRow[]
 }
 
@@ -94,6 +100,35 @@ export type KeyUsageRow = {
 }
 
 export type KeyUsageResponse = { keys: KeyUsageRow[] }
+
+// `GET /api/v1/usage/routing?window=<1..3600>`: per-request attempt chains over
+// the last N seconds (judged by request END time), plus the live upstream-key
+// cooldowns. Cancelled requests are excluded server-side.
+export type RoutingAttemptWire = {
+  provider_id: number | null
+  provider_key_id: number | null
+  status: string
+  error: string | null
+  latency_ms: number
+}
+
+export type RoutingRecordWire = {
+  request_id: string
+  created_at: string
+  latency_ms: number
+  client_key_id: number | null
+  key_name: string
+  route: string | null
+  model: string
+  status: string
+  attempts: RoutingAttemptWire[]
+}
+
+export type UsageRoutingResponse = {
+  window_seconds: number
+  records: RoutingRecordWire[]
+  cooldowns: { provider_key_id: number; until: string }[]
+}
 
 export function usageLabel(group: UsageGroup, dimension: UsageDimension): string {
   return group[dimension] ?? ''
@@ -195,7 +230,8 @@ export function formatLastActive(value: string | null | undefined, locale: strin
 // raw value for the tooltip. An unknown agent falls back to the raw string.
 const clientFamilies: [RegExp, string][] = [
   [/opencode/i, 'OpenCode'],
-  [/claude[-_ ]?code/i, 'Claude Code'],
+  // claude-cli is Claude Code's own User-Agent (`claude-cli/2.1.0 (external, cli)`).
+  [/claude[-_ ]?(code|cli)/i, 'Claude Code'],
   [/codex/i, 'Codex'],
   [/cursor/i, 'Cursor'],
   [/cline/i, 'Cline'],

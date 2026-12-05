@@ -97,6 +97,8 @@ test('ranking sorts by the selected metric without mutating the input', () => {
 test('client rows keep the raw user agent and map a family for display', () => {
   assert.equal(clientFamily('opencode/1.2.3'), 'OpenCode')
   assert.equal(clientFamily('claude-code/0.9'), 'Claude Code')
+  // Claude Code's own CLI User-Agent, as recorded on real requests.
+  assert.equal(clientFamily('claude-cli/2.1.0 (external, cli)'), 'Claude Code')
   assert.equal(clientFamily('python-httpx/0.27'), 'Python HTTPX')
   assert.equal(clientFamily('curl/8.4.0'), 'curl')
   assert.equal(clientFamily('Cursor/0.42'), 'Cursor')

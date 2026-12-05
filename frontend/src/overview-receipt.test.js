@@ -139,15 +139,21 @@ test('tokens print in the compact English scale and optional rows stay away at z
   assert.equal(row(sheet.tokens, 'dashReceiptCacheRate').value, '42.0%')
 })
 
-test('itemised lines keep the order and the fold the caller gave them', () => {
+test('itemised lines keep the order and the fold the caller gave them, models nested under their key', () => {
   const sheet = sheetOf({
     keys: [
-      { label: 'production', detail: 'sk-…a91f', requests: 70, tokens: 0, costMicros: 9_000_000 },
+      {
+        label: 'production',
+        detail: 'sk-…a91f',
+        requests: 70,
+        tokens: 0,
+        costMicros: 9_000_000,
+        models: [
+          { label: 'gpt-4o', model: 'gpt-4o', requests: 60, tokens: 800_000, costMicros: 8_000_000 },
+          { label: '3 more models', requests: 10, tokens: 434_567, costMicros: 1_000_000, isMuted: true },
+        ],
+      },
       { label: '2 more keys', requests: 30, tokens: 0, costMicros: 3_340_000, isMuted: true },
-    ],
-    models: [
-      { label: 'gpt-4o', model: 'gpt-4o', requests: 60, tokens: 800_000, costMicros: 8_000_000 },
-      { label: '3 more models', requests: 40, tokens: 434_567, costMicros: 4_340_000, isMuted: true },
     ],
   })
   assert.equal(sheet.itemsHeader[0], 'dashReceiptItemsName')
@@ -156,10 +162,21 @@ test('itemised lines keep the order and the fold the caller gave them', () => {
   assert.equal(sheet.keys[0].requests, '70')
   assert.equal(sheet.keys[0].amount, '$9.00')
   assert.equal(sheet.keys[1].isMuted, true)
-  assert.deepEqual(sheet.models.map((line) => line.label), ['gpt-4o', '3 more models'])
-  assert.equal(sheet.models[0].model, 'gpt-4o')
-  assert.equal(sheet.models[1].isMuted, true)
+  assert.deepEqual(sheet.keys[0].models.map((line) => line.label), ['gpt-4o', '3 more models'])
+  assert.equal(sheet.keys[0].models[0].model, 'gpt-4o')
+  assert.equal(sheet.keys[0].models[0].amount, '$8.00')
+  assert.equal(sheet.keys[0].models[1].isMuted, true)
+  assert.equal(sheet.keys[1].models, undefined)
   assert.equal(sheet.placeholder, undefined)
+})
+
+test('pricing coverage prints as a summary row when the gateway reports it', () => {
+  const covered = sheetOf({ pricedRequests: 92 })
+  assert.equal(row(covered.summary, 'dashReceiptPriced').value, 'dashCostPricedCount:priced=92:total=100')
+  assert.equal(row(covered.summary, 'dashReceiptPriced').tone, undefined)
+  const full = sheetOf({ pricedRequests: 100 })
+  assert.equal(row(full.summary, 'dashReceiptPriced').tone, 'muted')
+  assert.equal(row(sheetOf().summary, 'dashReceiptPriced'), undefined)
 })
 
 test('the paper keeps its own colours, face and tear line in the exported sheet', () => {

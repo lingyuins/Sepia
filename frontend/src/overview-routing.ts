@@ -3,12 +3,22 @@
  * apps/web/src/features/dashboard/components/routing/routingLayout.ts and the
  * pure parts of shared/types/usageRouting.ts and routingPackets.ts.
  *
- * OMCP records one attempt per upstream call and folds several attempts sharing
- * a request id into a route. Sepia's request page carries no request id: one
- * row is one attempt that names the provider that served it, so a route is one
- * row and the request and attempt counts of a window coincide.
+ * The gateway's `GET /api/v1/usage/routing` records one row per request with
+ * its full attempt chain; `routingRecordsOf` adapts that wire shape into the
+ * map's records, keeping every hop so a failover draws each provider it tried.
  */
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
+
+import type { RoutingRecordWire } from './usage.ts'
+
+export type RoutingAttempt = {
+  /** The provider's display name; empty when the hop named none. */
+  provider: string
+  providerId: number | null
+  providerKeyId: number | null
+  status: string
+  latencyMs: number
+}
 
 export type RoutingRecord = {
   id: string
@@ -20,6 +30,37 @@ export type RoutingRecord = {
   status: string
   latencyMs: number
   key: string
+  /** Every upstream hop, in order; the last successful one is `provider`. */
+  attempts: RoutingAttempt[]
+}
+
+/** Adapts the wire records: provider ids resolve to names through the workspace list. */
+export function routingRecordsOf(
+  wire: readonly RoutingRecordWire[],
+  providerName: (id: number) => string,
+): RoutingRecord[] {
+  return wire.map((record) => {
+    const attempts = record.attempts.map((attempt) => ({
+      provider: attempt.provider_id !== null ? providerName(attempt.provider_id) : '',
+      providerId: attempt.provider_id,
+      providerKeyId: attempt.provider_key_id,
+      status: attempt.status,
+      latencyMs: attempt.latency_ms,
+    }))
+    const served = [...attempts].reverse().find((attempt) => attempt.status === 'success' || attempt.status === 'streaming')
+    return {
+      id: record.request_id,
+      createdAt: record.created_at,
+      model: record.model,
+      requestedModel: record.model,
+      provider: served?.provider ?? '',
+      route: record.route ?? '',
+      status: record.status,
+      latencyMs: record.latency_ms,
+      key: record.key_name,
+      attempts,
+    }
+  })
 }
 
 /** The rolling minute the map draws: a row belongs to the minute it finished in. */
@@ -193,10 +234,26 @@ export function orderColumns(
   return ordered
 }
 
+/** One request's hops as the map draws them: every tried provider, else the single failed node. */
+export function recordHops(record: RoutingRecord): { targetId: string; name: string; failed: boolean; latencyMs: number }[] {
+  if (record.attempts.length > 0) {
+    return record.attempts.map((attempt) => ({
+      targetId: attempt.provider ? `provider:${attempt.provider}` : FAILED_TARGET_ID,
+      name: attempt.provider,
+      failed: attempt.status !== 'success' && attempt.status !== 'streaming',
+      latencyMs: attempt.latencyMs,
+    }))
+  }
+  const targetId = targetNodeId(record)
+  if (!targetId) return []
+  return [{ targetId, name: record.provider, failed: isRoutingFailure(record.status), latencyMs: record.latencyMs }]
+}
+
 /**
- * Builds the map from the window's rows: who called, what they named, and the
- * provider each attempt reached. Volume decides only which nodes are drawn when
- * a column holds more than four; a link is drawn between drawn nodes only.
+ * Builds the map from the window's rows: who called, what they named, and
+ * every provider each request's attempt chain reached. Volume decides only
+ * which nodes are drawn when a column holds more than four; a link is drawn
+ * between drawn nodes only.
  */
 export function buildRoutingTopology(records: readonly RoutingRecord[]): RoutingTopology {
   const clients = new Map<string, RoutingNode>()
@@ -211,9 +268,9 @@ export function buildRoutingTopology(records: readonly RoutingRecord[]): Routing
     record: RoutingRecord,
     name: string,
     meta: string,
+    failed: boolean,
   ) => {
     const finished = finishedAt(record)
-    const failed = isRoutingFailure(record.status)
     const node = nodes.get(id)
     if (!node) {
       nodes.set(id, {
@@ -247,26 +304,22 @@ export function buildRoutingTopology(records: readonly RoutingRecord[]): Routing
     edgeCounts.set(id, { id, from, to, count: 1, failures: failed ? 1 : 0 })
   }
 
+  let attempts = 0
   for (const record of records) {
     const failed = isRoutingFailure(record.status)
     const clientId = clientNodeId(record.key)
     const modelId = modelNodeId(record)
-    tally(clients, clientId, 'client', record, clientNodeName(record.key), '')
-    tally(models, modelId, 'model', record, callModelOf(record), record.route || '')
+    tally(clients, clientId, 'client', record, clientNodeName(record.key), '', failed)
+    tally(models, modelId, 'model', record, callModelOf(record), record.route || '', failed)
     bump(clientId, modelId, failed)
-    const targetId = targetNodeId(record)
-    if (!targetId) continue
-    const target = targets.get(targetId)
-    if (target && targetId === FAILED_TARGET_ID) target.isFailedTarget = true
-    tally(
-      targets,
-      targetId,
-      'target',
-      record,
-      record.provider,
-      '',
-    )
-    bump(modelId, targetId, failed)
+    const hops = recordHops(record)
+    attempts += hops.length
+    for (const hop of hops) {
+      const target = targets.get(hop.targetId)
+      if (target && hop.targetId === FAILED_TARGET_ID) target.isFailedTarget = true
+      tally(targets, hop.targetId, 'target', record, hop.name, '', hop.failed)
+      bump(modelId, hop.targetId, hop.failed)
+    }
   }
   const failedNode = targets.get(FAILED_TARGET_ID)
   if (failedNode) failedNode.isFailedTarget = true
@@ -296,7 +349,7 @@ export function buildRoutingTopology(records: readonly RoutingRecord[]): Routing
     targets: orderedTargets,
     edges,
     requests: records.length,
-    attempts: records.length,
+    attempts,
     hidden: {
       client: clients.size - drawnClients.length,
       model: models.size - drawnModels.length,
@@ -684,17 +737,12 @@ export function freshPacketRoutes(
     .filter((entry) => Number.isFinite(entry.finished) && entry.finished >= finishedSinceMs)
     .sort((left, right) => left.finished - right.finished)
     .slice(-MAX_REPLAYED_ROUTES)
-  return fresh.map(({ record }) => {
-    const targetId = targetNodeId(record)
-    return {
-      key: record.id,
-      clientId: clientNodeId(record.key),
-      modelId: modelNodeId(record),
-      attempts: targetId
-        ? [{ targetId, failed: isRoutingFailure(record.status), latencyMs: record.latencyMs }]
-        : [],
-    }
-  })
+  return fresh.map(({ record }) => ({
+    key: record.id,
+    clientId: clientNodeId(record.key),
+    modelId: modelNodeId(record),
+    attempts: recordHops(record).map((hop) => ({ targetId: hop.targetId, failed: hop.failed, latencyMs: hop.latencyMs })),
+  }))
 }
 
 const CUBIC_PATH =

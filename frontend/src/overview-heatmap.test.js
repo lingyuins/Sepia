@@ -59,3 +59,20 @@ test('the calendar opens on the Monday `weeks` weeks back and ends today', () =>
   assert.equal(heatmapCalendarBuckets(undefined, now, 53).length, buckets.length)
   assert.equal(heatmapCalendarBuckets(undefined, now, 2).length, 12)
 })
+
+test('the window echo drives the grid: a closed custom span ends at its own bound', () => {
+  const window = { from: '2026-11-26T00:00:00+00:00', to: '2026-12-03T00:00:00+00:00', bucket_seconds: 86400 }
+  const buckets = heatmapBuckets('custom', [{ time: '2026-11-28T00:00:00Z', requests: 5 }], now, undefined, window)
+  assert.equal(buckets[0].time, '2026-11-26T00:00:00Z')
+  assert.equal(buckets.at(-1).time, '2026-12-03T00:00:00Z')
+  assert.deepEqual(buckets.filter((bucket) => bucket.requests > 0), [{ time: '2026-11-28T00:00:00Z', requests: 5 }])
+})
+
+test('an open calendar window buckets hourly from its start to the clock', () => {
+  const window = { from: '2026-12-04T00:00:00+00:00', to: '2026-12-04T15:30:00+00:00', bucket_seconds: 3600 }
+  const buckets = heatmapBuckets('today', [{ time: '2026-12-04T09:00:00Z', requests: 2 }], now, undefined, window)
+  assert.equal(buckets.length, 16)
+  assert.equal(buckets[0].time, '2026-12-04T00:00:00Z')
+  assert.equal(buckets.at(-1).time, '2026-12-04T15:00:00Z')
+  assert.deepEqual(buckets.filter((bucket) => bucket.requests > 0), [{ time: '2026-12-04T09:00:00Z', requests: 2 }])
+})

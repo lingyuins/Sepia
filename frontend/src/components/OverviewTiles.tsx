@@ -29,11 +29,15 @@ export type TileId = 'requests' | 'tokens' | 'rpm' | 'tpm' | 'cache_rate' | 'cos
 export type TileData = {
   loading: boolean
   period: string
+  /** The window's bucket width in seconds, from the response echo; drives the axis label style. */
+  bucketSeconds?: number
   requests: number
   successful: number
   /** Token detail; null until the usage read lands. */
   tokens: { total: number; input: number; output: number; cacheRead: number; reasoning: number } | null
   costMicros: number
+  /** Requests served by a priced channel; null when the gateway reports no coverage. */
+  pricedRequests: number | null
   rpm: number | null
   tpm: number | null
   cacheRate: number | null
@@ -133,7 +137,7 @@ export function OverviewTile({
   if (data.loading) return <TileSkeleton wide={id === 'requests' || id === 'tokens'} />
   const count = (value: number) => formatCount(value, locale)
   const at = (point: TrendPoint) => Date.parse(point.time)
-  const time = (ms: number) => chartTimeLabel(new Date(ms).toISOString(), data.period, locale)
+  const time = (ms: number) => chartTimeLabel(new Date(ms).toISOString(), data.period, locale, undefined, data.bucketSeconds)
   const stamp = (ms: number) =>
     new Date(ms).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
   const tip = data.previous ? t('dashCompareTip', { from: stamp(data.previous.from), to: stamp(data.previous.to) }) : ''
@@ -255,7 +259,7 @@ export function OverviewTile({
         </Tile>
       )
     case 'cost': {
-      const caption = costCaption(data.costMicros, data.requests)
+      const caption = costCaption(data.costMicros, data.requests, data.pricedRequests)
       return (
         <Tile
           label={t('dashTotalCost')}
@@ -268,7 +272,20 @@ export function OverviewTile({
           </div>
           <div className="ov-tile-caption">
             {caption.kind === 'per_request' ? (
-              <span>{t('dashCostPerRequest')} <b>{formatPerRequest(caption.perRequestMicros)}</b></span>
+              <>
+                <span>{t('dashCostPerRequest')} <b>{formatPerRequest(caption.perRequestMicros)}</b></span>
+                {caption.priced !== null && (
+                  <span>{t('dashCostPricedCount', { priced: caption.priced, total: caption.total })}</span>
+                )}
+              </>
+            ) : caption.kind === 'partial' ? (
+              <span
+                className="ov-caption-note"
+                tabIndex={0}
+                title={t('dashCostPartialNote', { unpriced: caption.total - caption.priced, total: caption.total })}
+              >
+                {t('dashCostPartial')} · {t('dashCostPricedCount', { priced: caption.priced, total: caption.total })}
+              </span>
             ) : caption.kind === 'unpriced' ? (
               <span className="ov-caption-note" tabIndex={0} title={t('dashCostPlaceholderNote')}>
                 {t('dashCostNoPrices')}

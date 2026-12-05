@@ -7,7 +7,7 @@ import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import { useMemo, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { useLocale, useTranslation, type Provider } from '../workspace'
 import type { ApiAnalytics } from '../api'
-import { chartTimeLabel, type AnalyticsPeriod } from '../analytics'
+import { chartTimeLabel } from '../analytics'
 import { providerActivity, successRateTone, type ProviderBlock, type Verdict } from '../overview-dashboard'
 import { formatCount } from '../usage'
 import { ProviderMark } from './Provider'
@@ -22,10 +22,10 @@ const RATE_TONE_COLOR: Record<Verdict, string> = {
   neutral: 'var(--ov-meta)',
 }
 
-function ActivityStrip({ name, blocks, period }: { name: string; blocks: ProviderBlock[]; period: AnalyticsPeriod }) {
+function ActivityStrip({ name, blocks, period, bucketSeconds }: { name: string; blocks: ProviderBlock[]; period: string; bucketSeconds?: number }) {
   const t = useTranslation()
   const locale = useLocale()
-  const reading = (index: number) => `${chartTimeLabel(blocks[index]!.time, period, locale)}: ${t('dashProvidersActivityBlock', { n: blocks[index]!.attempts })}`
+  const reading = (index: number) => `${chartTimeLabel(blocks[index]!.time, period, locale, undefined, bucketSeconds)}: ${t('dashProvidersActivityBlock', { n: blocks[index]!.attempts, ok: blocks[index]!.successful })}`
   const active = blocks.flatMap((block, index) => (block.attempts > 0 ? [index] : []))
   // One focus stop gives keyboard and screen-reader users the whole history without turning
   // dozens of decorative bars into dozens of tab stops.
@@ -41,7 +41,16 @@ function ActivityStrip({ name, blocks, period }: { name: string; blocks: Provide
     <div className="ov-provider-strip" role="img" aria-label={t('dashProvidersActivity', { name })} tabIndex={0} title={summary}>
       {blocks.map((block, index) =>
         block.attempts > 0 ? (
-          <span key={index} className="ov-provider-bar" style={{ '--bar-fill': block.fill } as CSSProperties} title={reading(index)} />
+          <span
+            key={index}
+            className="ov-provider-bar"
+            style={{
+              '--bar-fill': block.fill,
+              '--bar-tone': RATE_TONE_COLOR[block.tone],
+              '--bar-failed': block.failedShare,
+            } as CSSProperties}
+            title={reading(index)}
+          />
         ) : (
           <span key={index} className="ov-provider-bar is-idle" />
         ),
@@ -59,8 +68,8 @@ export function OverviewProvidersList({
 }: {
   providers: Provider[]
   /** The window's provider aggregates and per-bucket attempts; null until the first read lands. */
-  stats: Pick<ApiAnalytics, 'by_provider' | 'by_provider_series'> | null
-  period: AnalyticsPeriod
+  stats: Pick<ApiAnalytics, 'by_provider' | 'by_provider_series' | 'window'> | null
+  period: string
   onOpen: () => void
   onAdd: () => void
 }) {
@@ -78,7 +87,7 @@ export function OverviewProvidersList({
   const activity = useMemo(
     () => new Map(visible.map(({ provider }) => [
       provider.id,
-      stats ? providerActivity(period, stats.by_provider_series, provider.id, now) : null,
+      stats ? providerActivity(period, stats.by_provider_series, provider.id, now, stats.window) : null,
     ])),
     // `visible` is a new list every render; the inputs it is cut from are the memo's inputs.
     [rows, showAll, stats, period, now],
@@ -138,7 +147,7 @@ export function OverviewProvidersList({
                     <div className="ov-provider-rate" style={{ color: RATE_TONE_COLOR[successRateTone(rate)] }}>
                       {rate === null ? '—' : `${(rate * 100).toFixed(2)}%`}
                     </div>
-                    <div className="ov-provider-visual">{blocks && <ActivityStrip name={provider.name} blocks={blocks} period={period} />}</div>
+                    <div className="ov-provider-visual">{blocks && <ActivityStrip name={provider.name} blocks={blocks} period={period} bucketSeconds={stats?.window?.bucket_seconds} />}</div>
                   </div>
                 )
               })}

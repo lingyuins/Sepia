@@ -1,12 +1,12 @@
 // Ported from Oh-My-CPA apps/web/src/features/dashboard/components/receipt:
 // ReceiptPaper.tsx (the sheet's shape), receiptStyles.ts (RECEIPT_CSS) and the
-// wording half of ReceiptShowcase.tsx buildSheet(). Sepia has no key x model
-// cube, so the caller folds the two lists and this module only words them.
+// wording half of ReceiptShowcase.tsx buildSheet(). Each key line nests the
+// models it called (the gateway's key × model breakdown); this module words them.
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
 import type { TranslationKey } from './i18n'
 
-/** One already-folded line: a key, or a model with its brand mark. */
+/** One already-folded line: a key with its nested models, or a bare model. */
 export type ReceiptItem = {
   label: string
   detail?: string
@@ -15,6 +15,8 @@ export type ReceiptItem = {
   tokens: number
   costMicros: number
   isMuted?: boolean
+  /** A key line's called-model breakdown, already ranked and folded. */
+  models?: ReceiptItem[]
 }
 
 export type ReceiptInput = {
@@ -33,6 +35,8 @@ export type ReceiptInput = {
   costMicros: number
   /** No per-request figure to print when null. */
   costPerRequestMicros: number | null
+  /** Requests served by a priced channel; null when the gateway reports no coverage. */
+  pricedRequests?: number | null
   /** Success-only averages; null hides the row. */
   latencyMs: number | null
   firstByteMs: number | null
@@ -42,8 +46,7 @@ export type ReceiptInput = {
   /** 0..1, or null when there is no cache read to hit. */
   cacheRate: number | null
   keys: ReceiptItem[]
-  models: ReceiptItem[]
-  /** The per-key / per-model read failed. */
+  /** The per-key read failed. */
   isItemsUnavailable?: boolean
 }
 
@@ -58,6 +61,8 @@ export type ReceiptLine = {
   requests: string
   amount: string
   isMuted?: boolean
+  /** A key line's nested model lines. */
+  models?: ReceiptLine[]
 }
 
 /** Everything the paper prints, already worded and formatted. */
@@ -71,7 +76,6 @@ export type ReceiptSheet = {
   summary: ReceiptRow[]
   itemsHeader: [string, string, string]
   keys: ReceiptLine[]
-  models: ReceiptLine[]
   /** What the itemised section says instead of lines. */
   placeholder?: string
   tokens: ReceiptRow[]
@@ -167,6 +171,13 @@ export function buildReceiptSheet(
   if (input.costPerRequestMicros !== null) {
     summary.push({ label: t('dashReceiptPerRequest'), value: money(input.costPerRequestMicros) })
   }
+  if (input.pricedRequests !== null && input.pricedRequests !== undefined && input.requests > 0) {
+    summary.push({
+      label: t('dashReceiptPriced'),
+      value: t('dashCostPricedCount', { priced: input.pricedRequests, total: input.requests }),
+      tone: input.pricedRequests < input.requests ? undefined : 'muted',
+    })
+  }
   if (input.latencyMs !== null) summary.push({ label: t('dashReceiptLatency'), value: latency(input.latencyMs) })
   if (input.firstByteMs !== null) summary.push({ label: t('dashReceiptTtft'), value: latency(input.firstByteMs) })
 
@@ -177,9 +188,10 @@ export function buildReceiptSheet(
     requests: COUNT.format(item.requests),
     amount: money(item.costMicros),
     isMuted: item.isMuted,
+    models: item.models?.map(line),
   })
 
-  const isEmpty = input.keys.length === 0 && input.models.length === 0
+  const isEmpty = input.keys.length === 0
   const placeholder = input.isItemsUnavailable
     ? t('dashReceiptItemsUnavailable')
     : isEmpty && input.requests === 0 ? t('dashReceiptItemsEmpty') : undefined
@@ -207,7 +219,6 @@ export function buildReceiptSheet(
     summary,
     itemsHeader: [t('dashReceiptItemsName'), t('dashReceiptItemsQty'), t('dashReceiptItemsAmount')],
     keys: input.keys.map(line),
-    models: input.models.map(line),
     placeholder,
     tokens: tokenRows,
     footer: REPOSITORY,
@@ -291,7 +302,6 @@ export const RECEIPT_CSS = `
 .ov-receipt-line-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ov-receipt-line-name > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-receipt-items-head { margin-bottom: 6px; color: var(--muted); font-size: 12px; letter-spacing: 0.04em; }
-.ov-receipt-items-break { height: 8px; }
 .ov-receipt-key { margin-top: 10px; font-weight: 700; }
 .ov-receipt-key > :nth-child(2) { color: var(--ink-2); font-weight: 400; }
 .ov-receipt-key-detail { margin: -2px 0 2px; color: var(--muted); font-size: 12px; }

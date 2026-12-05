@@ -1,4 +1,4 @@
-import type { AnalyticsPeriod } from './analytics'
+import type { WindowEcho } from './analytics'
 
 export type HeatmapBucket = { time: string; requests: number }
 
@@ -15,36 +15,59 @@ export function bucketKey(ms: number) {
   return `${new Date(ms).toISOString().slice(0, 13)}:00:00Z`
 }
 
-export function heatmapSpan(period: AnalyticsPeriod, now: number, earliest?: string) {
+/**
+ * The grid's span. With the response's `window` echo the boundaries are the
+ * gateway's own (`from` inclusive, `to` exclusive — the last drawn bucket is
+ * the one containing `to - 1ms`); without it the legacy period names derive
+ * the same sliding windows locally.
+ */
+export function heatmapSpan(period: string, now: number, earliest?: string, window?: WindowEcho | null) {
+  if (window) {
+    const step = window.bucket_seconds * 1000
+    const bounded = (rawFrom: string | null, end: number) => {
+      const from = rawFrom ? Date.parse(rawFrom) : earliest ? Date.parse(earliest) : Number.NaN
+      const start = Number.isNaN(from) ? end : Math.floor(from / step) * step
+      return { start: Math.min(start, end), end, step }
+    }
+    // The gateway echoes whole-second bounds while requests carry fractional
+    // RFC3339 timestamps: a row in `to`'s own second sorts after the bound, so
+    // the grid keeps that bucket. A window still following the clock keeps the
+    // bucket the clock is in, like the sliding windows always did.
+    const end = window.to
+      ? Math.floor(Date.parse(window.to) / step) * step
+      : Math.floor(now / step) * step
+    return bounded(window.from, end)
+  }
   const step = period === '24 hours' ? HOUR : DAY
   const end = Math.floor(now / step) * step
   if (period === 'all') {
     const first = earliest ? Date.parse(earliest) : Number.NaN
     return { start: Number.isNaN(first) ? end : Math.floor(first / step) * step, end, step }
   }
-  const window = period === '24 hours'
-    ? 24 * HOUR
-    : (period === '7 days' ? 7 : period === '30 days' ? 30 : 90) * DAY
-  return { start: Math.floor((now - window) / step) * step, end, step }
+  const days = period === '7 days' ? 7 : period === '30 days' ? 30 : period === '90 days' ? 90 : 1
+  const length = period === '24 hours' ? 24 * HOUR : days * DAY
+  return { start: Math.floor((now - length) / step) * step, end, step }
 }
 
 export function heatmapBuckets(
-  period: AnalyticsPeriod,
+  period: string,
   series: { time: string; requests: number }[] | undefined,
   now: Date,
   earliest?: string,
+  window?: WindowEcho | null,
 ): HeatmapBucket[] {
   const points = series ?? []
-  // An all-time window has no lower bound of its own; without a single bucket
+  // An unbounded window has no lower bound of its own; without a single bucket
   // (and without a caller-supplied start) there is nothing to place on the grid.
-  if (period === 'all' && !points.length && !earliest) return []
+  const unbounded = window ? window.from === null : period === 'all'
+  if (unbounded && !points.length && !earliest) return []
   // The rows are not guaranteed to be sorted, so the start is the oldest bucket
   // rather than whichever row happens to come first.
   const oldest = points.reduce<string | undefined>(
     (min, point) => (!min || point.time < min ? point.time : min),
     undefined,
   )
-  const { start, end, step } = heatmapSpan(period, now.getTime(), earliest ?? oldest)
+  const { start, end, step } = heatmapSpan(period, now.getTime(), earliest ?? oldest, window)
   const counts = new Map(points.map((point) => [point.time, point.requests]))
   const buckets: HeatmapBucket[] = []
   for (let ms = start; ms <= end; ms += step) {

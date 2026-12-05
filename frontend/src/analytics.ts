@@ -3,16 +3,66 @@ import { heatmapBuckets } from './overview-heatmap.ts'
 
 export const analyticsPeriods = ['24 hours', '7 days', '30 days', '90 days', 'all'] as const
 export type AnalyticsPeriod = (typeof analyticsPeriods)[number]
-const periodLabelKeys: Record<AnalyticsPeriod, TranslationKey> = {
+
+/** The Overview's fuller range list: sliding windows, UTC calendar segments and a custom span. */
+export const overviewPeriods = [
+  'today',
+  'yesterday',
+  'this week',
+  'last week',
+  'this month',
+  'last month',
+  '24 hours',
+  '7 days',
+  '30 days',
+  '90 days',
+  'all',
+  'custom',
+] as const
+export type OverviewPeriod = (typeof overviewPeriods)[number]
+
+/** A custom range: both ends are ISO 8601 instants, `to` exclusive, span ≤ 366 days. */
+export type CustomRange = { from: string; to: string }
+
+const periodLabelKeys: Record<OverviewPeriod, TranslationKey> = {
+  today: 'dashPeriodToday',
+  yesterday: 'dashPeriodYesterday',
+  'this week': 'dashPeriodThisWeek',
+  'last week': 'dashPeriodLastWeek',
+  'this month': 'dashPeriodThisMonth',
+  'last month': 'dashPeriodLastMonth',
   '24 hours': '24h',
   '7 days': '7d',
   '30 days': '30d',
   '90 days': '90d',
   all: 'allTime',
+  custom: 'dashPeriodCustom',
 }
 
 export function analyticsPeriodLabelKey(period: string): TranslationKey {
-  return periodLabelKeys[period as AnalyticsPeriod] ?? '30d'
+  return periodLabelKeys[period as OverviewPeriod] ?? '30d'
+}
+
+/**
+ * The query string every period-scoped endpoint reads. `custom` carries its
+ * bounds; a custom range without valid bounds falls back to the default window
+ * rather than sending a request the gateway would reject.
+ */
+export function periodQuery(period: string, range?: CustomRange | null): string {
+  if (period === 'custom' && range && customRangeError(range) === null) {
+    return `period=custom&from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`
+  }
+  return `period=${encodeURIComponent(period === 'custom' ? '30 days' : period)}`
+}
+
+/** The gateway's custom-range contract, mirrored for the form: null when valid. */
+export function customRangeError(range: CustomRange): 'bounds' | 'order' | 'span' | null {
+  const from = Date.parse(range.from)
+  const to = Date.parse(range.to)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return 'bounds'
+  if (to <= from) return 'order'
+  if (to - from > 366 * 86_400_000) return 'span'
+  return null
 }
 
 // Request records span days (retention allows up to 3650 days), so every
@@ -30,10 +80,17 @@ export function formatRequestDateTime(value: string, locale: string) {
   return `${date.toLocaleDateString(locale, { month: 'numeric', day: 'numeric' })} ${time}`
 }
 
-export function chartTimeLabel(value: string, period: string, language: string, timeZone?: string) {
+/**
+ * One bucket's axis label. The hourly/daily choice follows the window's actual
+ * bucket width when the caller knows it (`bucketSeconds`, from the response's
+ * `window` echo); the legacy `24 hours` string check remains for callers that
+ * only carry a period name.
+ */
+export function chartTimeLabel(value: string, period: string, language: string, timeZone?: string, bucketSeconds?: number) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return new Intl.DateTimeFormat(language, period === '24 hours'
+  const hourly = bucketSeconds !== undefined ? bucketSeconds <= 3600 : period === '24 hours'
+  return new Intl.DateTimeFormat(language, hourly
     ? { hour: '2-digit', minute: '2-digit', hour12: false, timeZone }
     : { month: 'numeric', day: 'numeric', timeZone },
   ).format(date)
@@ -79,7 +136,10 @@ export function rankRoutePerformance<T extends { requests: number }>(rows: T[], 
   return { ranked, top: ranked.slice(0, limit), hasMore: ranked.length > limit }
 }
 
-export type ProviderSeriesRow = { time: string; provider_id: number; attempts: number }
+export type ProviderSeriesRow = { time: string; provider_id: number; attempts: number; successful_attempts?: number }
+
+/** The `window` echo every period-scoped response carries. */
+export type WindowEcho = { from: string | null; to: string | null; bucket_seconds: number }
 
 // `by_provider_series` shares the `series` bucket keys and omits empty buckets,
 // so a per-provider trend is rebuilt on the same contiguous grid the heatmap
@@ -87,21 +147,23 @@ export type ProviderSeriesRow = { time: string; provider_id: number; attempts: n
 // starts at the oldest bucket of ANY provider, so every provider row has the
 // same length and the sparklines stay comparable.
 export function providerSeriesBuckets(
-  period: AnalyticsPeriod,
+  period: string,
   rows: ProviderSeriesRow[] | undefined,
   providerId: number,
   now: Date,
-): { time: string; attempts: number }[] {
+  window?: WindowEcho | null,
+): { time: string; attempts: number; successful: number }[] {
   const all = rows ?? []
-  const points = all
-    .filter((row) => row.provider_id === providerId)
-    .map((row) => ({ time: row.time, requests: row.attempts }))
+  const own = all.filter((row) => row.provider_id === providerId)
+  const points = own.map((row) => ({ time: row.time, requests: row.attempts }))
+  const successOf = new Map(own.map((row) => [row.time, row.successful_attempts ?? 0]))
   const earliest = all.reduce<string | undefined>(
     (min, row) => (!min || row.time < min ? row.time : min),
     undefined,
   )
-  return heatmapBuckets(period, points, now, earliest).map((bucket) => ({
+  return heatmapBuckets(period, points, now, earliest, window).map((bucket) => ({
     time: bucket.time,
     attempts: bucket.requests,
+    successful: successOf.get(bucket.time) ?? 0,
   }))
 }

@@ -4,7 +4,10 @@ import test from 'node:test'
 import {
   analyticsPeriodLabelKey,
   chartTimeLabel,
+  customRangeError,
   modelPerformanceRows,
+  overviewPeriods,
+  periodQuery,
   providerSeriesBuckets,
   rankRoutePerformance,
   routeAggregate,
@@ -96,20 +99,20 @@ test('route performance is empty when every route is idle', () => {
 test('provider series is zero-filled on the heatmap bucket grid', () => {
   const now = new Date('2026-12-04T12:30:00Z')
   const rows = [
-    { time: '2026-12-03T00:00:00Z', provider_id: 1, attempts: 4 },
+    { time: '2026-12-03T00:00:00Z', provider_id: 1, attempts: 4, successful_attempts: 3 },
     { time: '2026-12-04T00:00:00Z', provider_id: 2, attempts: 9 },
   ]
   const first = providerSeriesBuckets('7 days', rows, 1, now)
   assert.equal(first.length, 8)
   assert.deepEqual(
     first.filter((point) => point.attempts > 0),
-    [{ time: '2026-12-03T00:00:00Z', attempts: 4 }],
+    [{ time: '2026-12-03T00:00:00Z', attempts: 4, successful: 3 }],
   )
   // Another provider's rows never leak into this provider's series.
   const second = providerSeriesBuckets('7 days', rows, 2, now)
   assert.deepEqual(
     second.filter((point) => point.attempts > 0),
-    [{ time: '2026-12-04T00:00:00Z', attempts: 9 }],
+    [{ time: '2026-12-04T00:00:00Z', attempts: 9, successful: 0 }],
   )
   // An all-time window without rows has no grid to draw.
   assert.deepEqual(providerSeriesBuckets('all', [], 1, now), [])
@@ -133,4 +136,37 @@ test('the all-time provider grid starts at the oldest bucket of any provider', (
   const third = providerSeriesBuckets('all', rows, 3, now)
   assert.equal(third.length, first.length)
   assert.deepEqual(third.filter((point) => point.attempts > 0), [])
+})
+
+test('the overview range list covers calendar segments and a custom span', () => {
+  for (const period of ['today', 'yesterday', 'this week', 'last week', 'this month', 'last month', 'custom']) {
+    assert.ok(overviewPeriods.includes(period), period)
+    assert.notEqual(analyticsPeriodLabelKey(period), '30d', period)
+  }
+  assert.equal(analyticsPeriodLabelKey('today'), 'dashPeriodToday')
+  assert.equal(analyticsPeriodLabelKey('custom'), 'dashPeriodCustom')
+})
+
+test('the period query encodes custom bounds and never sends an invalid custom range', () => {
+  assert.equal(periodQuery('7 days'), 'period=7%20days')
+  const range = { from: '2026-11-01T00:00:00+00:00', to: '2026-11-08T00:00:00+00:00' }
+  assert.equal(periodQuery('custom', range), 'period=custom&from=2026-11-01T00%3A00%3A00%2B00%3A00&to=2026-11-08T00%3A00%3A00%2B00%3A00')
+  // A custom period without usable bounds falls back rather than sending a 400.
+  assert.equal(periodQuery('custom'), 'period=30%20days')
+  assert.equal(periodQuery('custom', { from: 'nope', to: 'later' }), 'period=30%20days')
+})
+
+test('the custom-range contract mirrors the gateway: order, span and parseability', () => {
+  assert.equal(customRangeError({ from: '2026-11-01T00:00:00Z', to: '2026-11-08T00:00:00Z' }), null)
+  assert.equal(customRangeError({ from: '', to: '2026-11-08T00:00:00Z' }), 'bounds')
+  assert.equal(customRangeError({ from: '2026-11-08T00:00:00Z', to: '2026-11-01T00:00:00Z' }), 'order')
+  assert.equal(customRangeError({ from: '2026-11-08T00:00:00Z', to: '2026-11-08T00:00:00Z' }), 'order')
+  assert.equal(customRangeError({ from: '2025-01-01T00:00:00Z', to: '2026-01-03T00:00:00Z' }), 'span')
+  assert.equal(customRangeError({ from: '2025-01-01T00:00:00Z', to: '2026-01-02T00:00:00Z' }), null)
+})
+
+test('the bucket width drives the axis label style when the window echo is known', () => {
+  // A calendar `today` window buckets hourly even though its name is not '24 hours'.
+  assert.equal(chartTimeLabel('2026-12-05T09:00:00Z', 'today', 'en-US', 'UTC', 3600), '09:00')
+  assert.equal(chartTimeLabel('2026-12-05T00:00:00Z', 'custom', 'en-US', 'UTC', 86400), '12/5')
 })

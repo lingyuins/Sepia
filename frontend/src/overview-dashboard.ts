@@ -3,7 +3,7 @@
 // from Oh-My-CPA's dashboard (apps/web/src/features/dashboard and
 // apps/web/src/shared/types/dashboard*.ts), MIT License — see
 // frontend/THIRD_PARTY_NOTICES.md. Pure: no React, no DOM.
-import { analyticsPeriods, providerSeriesBuckets, type AnalyticsPeriod } from './analytics.ts'
+import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
 import type { ApiClientKey, ApiProviderSeriesPoint } from './api.ts'
@@ -11,26 +11,70 @@ import type { TranslationKey } from './i18n'
 
 export const NO_READING = '—'
 
-/** Window length in whole minutes; the all-time window has no fixed length, so no rate reads off it. */
-export function windowMinutes(period: string): number | null {
-  if (period === '24 hours') return 24 * 60
-  if (period === '7 days') return 7 * 24 * 60
-  if (period === '30 days') return 30 * 24 * 60
-  if (period === '90 days') return 90 * 24 * 60
+/**
+ * Window length in whole minutes, read from the response's `window` echo.
+ * The all-time window has no fixed length; its rate spans from the first
+ * recorded request (`coverage.first_request_at`) to now instead.
+ */
+export function windowMinutes(window: WindowEcho | null | undefined, now: number, firstRequestAt?: string | null): number | null {
+  if (!window) return null
+  if (window.from && window.to) {
+    return Math.max(0, (Date.parse(window.to) - Date.parse(window.from)) / 60_000)
+  }
+  if (!window.from && firstRequestAt) {
+    const first = Date.parse(firstRequestAt)
+    if (Number.isFinite(first) && now > first) return (now - first) / 60_000
+  }
   return null
 }
 
-/** Minutes in one trend bucket: the hourly window buckets by hour, every other window by day. */
-export function bucketMinutes(period: string): number {
-  return period === '24 hours' ? 60 : 1440
+/** Minutes in one trend bucket, from the response's `window` echo (daily until the first read lands). */
+export function bucketMinutes(window: WindowEcho | null | undefined): number {
+  return window ? Math.max(1, Math.round(window.bucket_seconds / 60)) : 1440
 }
 
-/** The window just before `period`'s own, for the comparison tooltip; none for all time. */
-export function previousWindow(period: string, now: number): { from: number; to: number } | null {
-  const minutes = windowMinutes(period)
-  if (minutes === null) return null
-  const length = minutes * 60_000
-  return { from: now - 2 * length, to: now - length }
+/**
+ * The comparison window's bounds for the delta tooltip. Sliding and custom
+ * windows compare against the immediately preceding equal-length span;
+ * calendar windows against the previous calendar segment (the gateway's own
+ * rule, mirrored here for the tooltip only — the figures come from
+ * `previous_totals`). All time has none.
+ */
+export function previousWindow(
+  period: string,
+  now: number,
+  window?: WindowEcho | null,
+): { from: number; to: number } | null {
+  if (period === 'all') return null
+  const day = 86_400_000
+  const utcMidnight = (ms: number) => Math.floor(ms / day) * day
+  if (period === 'today') {
+    const start = utcMidnight(now)
+    return { from: start - day, to: start }
+  }
+  if (period === 'yesterday') {
+    const start = utcMidnight(now)
+    return { from: start - 2 * day, to: start - day }
+  }
+  if (period === 'this week' || period === 'last week') {
+    const today = utcMidnight(now)
+    const monday = today - ((new Date(today).getUTCDay() + 6) % 7) * day
+    const start = period === 'this week' ? monday : monday - 7 * day
+    return { from: start - 7 * day, to: start }
+  }
+  if (period === 'this month' || period === 'last month') {
+    const date = new Date(now)
+    const first = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)
+    const before = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1)
+    const start = period === 'this month' ? first : before
+    const previous = period === 'this month' ? before : Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 2, 1)
+    return { from: previous, to: start }
+  }
+  if (!window?.from || !window?.to) return null
+  const from = Date.parse(window.from)
+  const to = Date.parse(window.to)
+  const length = to - from
+  return { from: from - length, to: from }
 }
 
 /** One window bucket on the trend grid. */
@@ -49,13 +93,14 @@ export type TrendPoint = {
  * key selected every figure comes from that key's rows only.
  */
 export function trendPoints(args: {
-  period: AnalyticsPeriod
+  period: string
   now: Date
   analyticsSeries: { time: string; requests: number }[] | undefined
   usageSeries: UsageSeriesRow[] | undefined
   keyId: number | null
+  window?: WindowEcho | null
 }): TrendPoint[] {
-  const grid = heatmapBuckets(args.period, args.analyticsSeries, args.now)
+  const grid = heatmapBuckets(args.period, args.analyticsSeries, args.now, undefined, args.window)
   const sums = new Map<string, { requests: number; tokens: number; cacheRead: number; costMicros: number }>()
   for (const row of args.usageSeries ?? []) {
     if (args.keyId !== null && row.client_key_id !== args.keyId) continue
@@ -155,23 +200,33 @@ export function formatFull(value: number): string {
 }
 
 export type CostCaption =
-  | { kind: 'per_request'; perRequestMicros: number }
+  | { kind: 'per_request'; perRequestMicros: number; priced: number | null; total: number }
+  | { kind: 'partial'; priced: number; total: number }
   | { kind: 'unpriced' }
   | { kind: 'empty' }
 
 /**
- * The one-line caption under the cost tile: the per-request average whenever
- * the window cost something, otherwise whether anything ran at all. Sepia
- * records no "priced request" count, so a partial figure cannot be told from a
- * complete one; the average always spans every request in the window.
+ * The one-line caption under the cost tile. With the gateway's pricing
+ * coverage (`priced`/`total` from analytics totals) a partially priced window
+ * says so, and a fully priced one shows the average over the PRICED requests
+ * beside the coverage count. Without coverage (older gateway) the average
+ * spans every request, as before.
  */
-export function costCaption(costMicros: number, requests: number): CostCaption {
+export function costCaption(costMicros: number, requests: number, priced?: number | null): CostCaption {
   if (requests <= 0) return { kind: 'empty' }
-  if (costMicros <= 0) return { kind: 'unpriced' }
-  return { kind: 'per_request', perRequestMicros: costMicros / requests }
+  const covered = priced !== null && priced !== undefined
+  if (covered && priced === 0) return { kind: 'unpriced' }
+  if (covered && priced < requests) return { kind: 'partial', priced, total: requests }
+  if (costMicros <= 0) return covered ? { kind: 'per_request', perRequestMicros: 0, priced, total: requests } : { kind: 'unpriced' }
+  return {
+    kind: 'per_request',
+    perRequestMicros: costMicros / (covered ? priced : requests),
+    priced: covered ? priced : null,
+    total: requests,
+  }
 }
 
-export type RankDimension = 'model' | 'client'
+export type RankDimension = 'model' | 'upstream_model' | 'client'
 
 export const RANK_LIMIT = 5
 
@@ -380,25 +435,31 @@ export function successRateTone(rate: number | null): Verdict {
 }
 
 /** One bucket of a provider's window on the activity strip. */
-export type ProviderBlock = { time: string; attempts: number; fill: number }
+export type ProviderBlock = { time: string; attempts: number; successful: number; fill: number; tone: Verdict; failedShare: number }
 
 /**
- * One provider's window, bucket by bucket: the attempts in each bucket and
- * the height of its bar against the row's own busiest bucket. The square root
- * keeps a quiet hour visible beside a busy one.
+ * One provider's window, bucket by bucket: the attempts in each bucket, the
+ * height of its bar against the row's own busiest bucket (square root keeps a
+ * quiet hour visible), and the bucket's OWN success verdict — the share of
+ * attempts belonging to requests that finally succeeded — with the failed
+ * share drawn as a dark cap on the bar's top.
  */
 export function providerActivity(
-  period: AnalyticsPeriod,
+  period: string,
   rows: ApiProviderSeriesPoint[] | undefined,
   providerId: number,
   now: Date,
+  window?: WindowEcho | null,
 ): ProviderBlock[] {
-  const buckets = providerSeriesBuckets(period, rows, providerId, now)
+  const buckets = providerSeriesBuckets(period, rows, providerId, now, window)
   const peak = buckets.reduce((max, bucket) => Math.max(max, bucket.attempts), 0)
   return buckets.map((bucket) => ({
     time: bucket.time,
     attempts: bucket.attempts,
+    successful: bucket.successful,
     fill: peak > 0 ? Math.sqrt(bucket.attempts / peak) : 0,
+    tone: successRateTone(bucket.attempts > 0 ? bucket.successful / bucket.attempts : null),
+    failedShare: bucket.attempts > 0 ? Math.max(0, 1 - bucket.successful / bucket.attempts) : 0,
   }))
 }
 
@@ -499,7 +560,9 @@ export function setOverviewWidgetHidden(layout: OverviewLayout, id: OverviewWidg
 }
 
 export type OverviewPrefs = {
-  period: AnalyticsPeriod
+  period: OverviewPeriod
+  /** The custom range's bounds; kept only when valid, used only under `custom`. */
+  range: CustomRange | null
   compare: boolean
   layout: OverviewLayout
 }
@@ -507,18 +570,26 @@ export type OverviewPrefs = {
 /** Browser preference holding the board's period, comparison switch and arrangement. */
 export const OVERVIEW_PREFS_KEY = 'sepia.overview.v1'
 
-const DEFAULT_PREFS: OverviewPrefs = { period: '30 days', compare: true, layout: DEFAULT_OVERVIEW_LAYOUT }
+const DEFAULT_PREFS: OverviewPrefs = { period: '30 days', range: null, compare: true, layout: DEFAULT_OVERVIEW_LAYOUT }
 
 export function readOverviewPrefs(storage?: Pick<Storage, 'getItem'>): OverviewPrefs {
   try {
     const raw = (storage ?? window.localStorage).getItem(OVERVIEW_PREFS_KEY)
     if (!raw) return DEFAULT_PREFS
     const parsed = JSON.parse(raw) as Record<string, unknown>
-    const period = (analyticsPeriods as readonly string[]).includes(parsed.period as AnalyticsPeriod)
-      ? parsed.period as AnalyticsPeriod
+    let period = (overviewPeriods as readonly string[]).includes(parsed.period as OverviewPeriod)
+      ? parsed.period as OverviewPeriod
       : DEFAULT_PREFS.period
+    const candidate = parsed.range as Partial<CustomRange> | null | undefined
+    const range = candidate && typeof candidate.from === 'string' && typeof candidate.to === 'string'
+      && customRangeError({ from: candidate.from, to: candidate.to }) === null
+      ? { from: candidate.from, to: candidate.to }
+      : null
+    // A remembered custom period without usable bounds opens on the default window.
+    if (period === 'custom' && range === null) period = DEFAULT_PREFS.period
     return {
       period,
+      range,
       compare: typeof parsed.compare === 'boolean' ? parsed.compare : DEFAULT_PREFS.compare,
       layout: parseOverviewLayout(parsed.layout) ?? DEFAULT_OVERVIEW_LAYOUT,
     }

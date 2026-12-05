@@ -18,6 +18,7 @@ type TrendMetric = 'requests' | 'tokens' | 'cost'
 const dimensionLabelKeys: Record<UsageDimension, TranslationKey> = {
   key: 'usageKey',
   model: 'usageModel',
+  upstream_model: 'usageUpstreamModel',
   provider: 'usageProvider',
   route: 'usageRoute',
   client: 'usageClient',

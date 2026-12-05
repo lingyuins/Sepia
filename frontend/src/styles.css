@@ -635,7 +635,6 @@ kbd { font-family: var(--font-mono); }
 .ov-lens-tab.is-active { color: var(--ov-ink); }
 .ov-lens-tab.is-active::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--ov-accent); }
 .ov-view-toggle { flex: none; }
-.ov-view-pending { display: inline-flex; align-items: center; padding: 5px 9px; border-radius: 5px; color: var(--ov-meta); font-size: 12px; cursor: help; }
 .ov-alert { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 10px; border-radius: var(--ov-radius-lg); background: color-mix(in srgb, var(--ov-warning) 12%, transparent); color: var(--ov-ink-2); font-size: var(--ov-text-caption); }
 .ov-alert > svg { flex: none; color: var(--ov-warning); }
 .ov-alert > span { flex: 1; min-width: 0; }
@@ -757,9 +756,10 @@ kbd { font-family: var(--font-mono); }
 .ov-provider-rate { color: var(--ov-muted); font-size: var(--ov-text-body); font-family: var(--ov-font-mono); font-variant-numeric: tabular-nums; }
 .ov-provider-visual { display: flex; flex-direction: column; justify-content: center; min-width: 0; }
 .ov-provider-strip { display: flex; align-items: flex-end; gap: 2px; height: 14px; }
-/* A bar is a mark: its height is the bucket's volume against the row's busiest bucket, its ink deepens
-   with volume, and an idle bucket is a tick of the track on the baseline. */
-.ov-provider-bar { flex: 1 1 0; min-width: 2px; height: max(2px, calc(var(--bar-fill, 0) * 100%)); border-radius: var(--ov-radius-xs); background: color-mix(in oklch, var(--ov-success) calc(40% + 60% * var(--bar-fill, 0)), var(--ov-line)); }
+/* A bar is a mark: its height is the bucket's volume against the row's busiest bucket, its colour is
+   the bucket's OWN success verdict (--bar-tone), and the failed share sits on top as a dark cap
+   (--bar-failed). An idle bucket is a tick of the track on the baseline. */
+.ov-provider-bar { flex: 1 1 0; min-width: 2px; height: max(2px, calc(var(--bar-fill, 0) * 100%)); border-radius: var(--ov-radius-xs); background: linear-gradient(to top, color-mix(in oklch, var(--bar-tone, var(--ov-success)) calc(40% + 60% * var(--bar-fill, 0)), var(--ov-line)) calc((1 - var(--bar-failed, 0)) * 100%), color-mix(in oklch, var(--ov-danger) 72%, var(--ov-ink)) calc((1 - var(--bar-failed, 0)) * 100%)); }
 .ov-provider-bar.is-idle { background: var(--ov-line); }
 .ov-provider-toggle { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 10px 18px; border: 0; border-top: 1px solid var(--ov-line-soft); background: transparent; color: var(--ov-muted); font-size: var(--ov-text-body); transition: background-color var(--ov-motion-fast) var(--ov-ease-standard), color var(--ov-motion-fast) var(--ov-ease-standard); }
 .ov-provider-toggle:hover { background: var(--ov-hover-inset); color: var(--ov-ink); }
@@ -769,6 +769,13 @@ kbd { font-family: var(--font-mono); }
 /* ── notices and the footnote ── */
 .ov-notice { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; padding: 10px 14px; border-radius: var(--ov-radius-lg); background: color-mix(in srgb, var(--ov-accent) 10%, transparent); color: var(--ov-ink-2); font-size: var(--ov-text-body); }
 .ov-notice .button { min-height: 32px; padding: 4px 10px; }
+/* The custom-range form: two UTC datetime inputs beside the apply/cancel pair. */
+.ov-range-form { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; padding: 12px 14px; border: 1px solid var(--ov-line); border-radius: var(--ov-radius-lg); background: var(--ov-surface); }
+.ov-range-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--ov-text-caption); color: var(--ov-muted); }
+.ov-range-field input { min-height: 36px; padding: 4px 10px; border: 1px solid var(--ov-line); border-radius: var(--ov-radius-md); background: var(--ov-bg); color: var(--ov-ink); font: inherit; font-size: var(--ov-text-body); color-scheme: light dark; }
+.ov-range-form .button { min-height: 36px; }
+.ov-range-hint { flex-basis: 100%; font-size: var(--ov-text-caption); color: var(--ov-meta); }
+.ov-range-error { flex-basis: 100%; font-size: var(--ov-text-caption); color: var(--ov-danger); }
 .ov-panel-state.is-page { margin-bottom: 32px; }
 .ov-panel-empty.is-page { margin-bottom: 16px; padding: 40px 24px; }
 .ov-panel-empty.is-page p { color: var(--ov-ink); font-size: var(--ov-text-title); font-weight: 600; }

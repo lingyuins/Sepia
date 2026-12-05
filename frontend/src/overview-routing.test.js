@@ -30,12 +30,13 @@ import {
   spreadColumn,
   targetNodeId,
 } from './overview-routing.ts'
+import { routingRecordsOf } from './overview-routing.ts'
 
 const T0 = Date.parse('2026-12-05T10:00:00Z')
 const iso = (offset) => new Date(T0 + offset).toISOString()
 
 function record(overrides = {}) {
-  return {
+  const base = {
     id: 'r1',
     createdAt: iso(0),
     model: 'claude-sonnet',
@@ -45,8 +46,20 @@ function record(overrides = {}) {
     status: 'success',
     latencyMs: 1000,
     key: 'laptop',
+    attempts: [],
     ...overrides,
   }
+  // Without an explicit chain, the record's own provider is its single hop.
+  if (overrides.attempts === undefined && base.provider) {
+    base.attempts = [{
+      provider: base.provider,
+      providerId: 1,
+      providerKeyId: null,
+      status: base.status === 'success' ? 'success' : 'failed',
+      latencyMs: base.latencyMs,
+    }]
+  }
+  return base
 }
 
 test('a row belongs to the minute it finished in', () => {
@@ -397,4 +410,45 @@ test('the pulse sums the window and weighs the cache rate by tokens', () => {
     cache: null,
   })
   assert.deepEqual(routingPulseOf([]), { requests: 0, tokens: 0, tps: 0, cache: null })
+})
+
+test('the wire adapter resolves provider names and keeps every hop of a failover', () => {
+  const wire = [{
+    request_id: 'req-1',
+    created_at: iso(0),
+    latency_ms: 4200,
+    client_key_id: 3,
+    key_name: 'production',
+    route: 'gpt',
+    model: 'gpt-5',
+    status: 'success',
+    attempts: [
+      { provider_id: 1, provider_key_id: 9, status: 'retry', error: 'upstream HTTP 503', latency_ms: 640 },
+      { provider_id: 2, provider_key_id: 11, status: 'success', error: null, latency_ms: 3560 },
+    ],
+  }]
+  const names = new Map([[1, 'Flaky'], [2, 'Steady']])
+  const [adapted] = routingRecordsOf(wire, (id) => names.get(id) ?? `#${id}`)
+  assert.equal(adapted.id, 'req-1')
+  assert.equal(adapted.key, 'production')
+  assert.equal(adapted.provider, 'Steady')
+  assert.equal(adapted.route, 'gpt')
+  assert.deepEqual(adapted.attempts.map((attempt) => [attempt.provider, attempt.providerKeyId, attempt.status]), [
+    ['Flaky', 9, 'retry'],
+    ['Steady', 11, 'success'],
+  ])
+  // Both hops draw: the failed first provider stays on the map with its failure.
+  const topology = buildRoutingTopology([adapted])
+  assert.equal(topology.requests, 1)
+  assert.equal(topology.attempts, 2)
+  assert.deepEqual(topology.targets.map((node) => [node.name, node.count, node.failures]).sort(), [['Flaky', 1, 1], ['Steady', 1, 0]])
+  // The replay walks the whole chain: refusal at Flaky, success at Steady.
+  const [route] = freshPacketRoutes([adapted], new Set(), T0)
+  assert.deepEqual(route.attempts, [
+    { targetId: 'provider:Flaky', failed: true, latencyMs: 640 },
+    { targetId: 'provider:Steady', failed: false, latencyMs: 3560 },
+  ])
+  // An unknown provider id keeps a readable placeholder rather than vanishing.
+  const [unknown] = routingRecordsOf(wire, () => '')
+  assert.equal(unknown.provider, '')
 })

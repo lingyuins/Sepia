@@ -1,8 +1,8 @@
 // Ported from Oh-My-CPA apps/web/src/features/dashboard/components/receipt:
 // ReceiptShowcase.tsx (stage, printer, release, actions, modal behaviour),
 // ReceiptPaper.tsx (the paper's DOM) and receiptImage.ts (the exported picture).
-// The itemisation is two folded lists (keys, then models) because Sepia has no
-// key x model cube.
+// Each key line nests the models it called (the gateway's key × model
+// breakdown), ranked and folded by the caller.
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -275,18 +275,17 @@ export function OverviewReceipt({
                           <span>{line.amount}</span>
                         </div>
                         {line.detail && <p className="ov-receipt-key-detail">{line.detail}</p>}
+                        {(line.models ?? []).map((model, modelIndex) => (
+                          <div key={`model-${model.label}-${modelIndex}`} className={`ov-receipt-line ov-receipt-model${model.isMuted ? ' is-muted' : ''}`}>
+                            <span className="ov-receipt-line-name">
+                              <ModelMark model={model.model} />
+                              <span>{model.label}</span>
+                            </span>
+                            <span>{model.requests}</span>
+                            <span>{model.amount}</span>
+                          </div>
+                        ))}
                       </Fragment>
-                    ))}
-                    {sheet.keys.length > 0 && sheet.models.length > 0 && <div className="ov-receipt-items-break" aria-hidden="true" />}
-                    {sheet.models.map((line, index) => (
-                      <div key={`model-${line.label}-${index}`} className={`ov-receipt-line ov-receipt-model${line.isMuted ? ' is-muted' : ''}`}>
-                        <span className="ov-receipt-line-name">
-                          <ModelMark model={line.model} />
-                          <span>{line.label}</span>
-                        </span>
-                        <span>{line.requests}</span>
-                        <span>{line.amount}</span>
-                      </div>
                     ))}
                   </div>
                   <hr className="ov-receipt-rule" />

@@ -27,6 +27,7 @@ const TOP = 10
 const dimensionKeys: Record<UsageDimension, TranslationKey> = {
   key: 'usageKey',
   model: 'usageModel',
+  upstream_model: 'usageUpstreamModel',
   provider: 'usageProvider',
   route: 'usageRoute',
   client: 'usageClient',
