@@ -45,14 +45,18 @@ pub fn base_model(value: &str) -> String {
             break;
         }
     }
-    if base.len() > 9 && base.as_bytes()[base.len() - 9] == b'-' {
-        let tail = &base[base.len() - 8..];
-        if tail.bytes().all(|byte| byte.is_ascii_digit()) {
-            base.truncate(base.len() - 9);
-        }
+    // Byte-indexed suffix checks must land on char boundaries: a CJK model id
+    // (e.g. 「临界协议」, 12 bytes) used to panic the catalog handler mid-slice.
+    if base.len() > 9
+        && base.as_bytes()[base.len() - 9] == b'-'
+        && let Some(tail) = base.get(base.len() - 8..)
+        && tail.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        base.truncate(base.len() - 9);
     }
-    if base.len() > 11 {
-        let tail = &base[base.len() - 11..];
+    if base.len() > 11
+        && let Some(tail) = base.get(base.len() - 11..)
+    {
         let bytes = tail.as_bytes();
         if bytes[0] == b'-'
             && bytes[5] == b'-'
@@ -730,6 +734,17 @@ mod tests {
         assert_eq!(base_model("Kimi-K3"), "kimi-k3");
         assert_eq!(base_model("gpt-4o"), "gpt-4o");
         assert_eq!(base_model("o3"), "o3");
+    }
+
+    #[test]
+    fn base_model_survives_multibyte_model_ids() {
+        // Byte-length suffix windows must never slice inside a UTF-8 char.
+        assert_eq!(base_model("临界协议"), "临界协议");
+        assert_eq!(base_model("安魂"), "安魂");
+        assert_eq!(base_model("模型测试abc"), "模型测试abc");
+        assert_eq!(base_model("通义千问-2024-08-06"), "通义千问");
+        assert_eq!(base_model("千问-20241120"), "千问");
+        assert_eq!(base_model("临界协议:free"), "临界协议");
     }
 
     #[test]
