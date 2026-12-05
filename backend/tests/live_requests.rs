@@ -395,3 +395,121 @@ async fn client_disconnect_cancels_the_streaming_placeholder_and_clears_live() {
     assert_eq!(attempts[0].status, "cancelled");
     assert!(state.live.snapshot().is_empty());
 }
+
+/// One active stream plus one completed request: terminal aggregates must see
+/// ONLY the completed request — the streaming placeholder must not add an
+/// attempt, drag the provider's mean latency, or count as priced coverage.
+#[tokio::test]
+async fn active_stream_does_not_pollute_aggregates_beside_a_completed_request() {
+    let (steps_tx, steps_rx) = mpsc::channel::<String>(8);
+    let upstream = gated_sse_upstream(steps_rx).await;
+    let (store, key) = gateway_fixture("live-mixed.db", upstream).await;
+    // Configure prices so PRICED_EXISTS has something to (mis)classify.
+    let provider_id = store.providers().await.unwrap()[0].id;
+    store
+        .set_model_price(provider_id, "upstream-model", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let base = format!("http://{}", serve(app(state.clone())).await);
+    let client = reqwest::Client::new();
+    let cookie = login(&client, &base).await;
+
+    // Completed request first (non-streaming JSON path).
+    let json_upstream = serve(Router::new().fallback(post(|| async {
+        axum::Json(json!({"id":"msg_done","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}))
+    })))
+    .await;
+    // Point the provider at the JSON upstream for the completed request, then
+    // back at the gated SSE upstream for the active stream.
+    store
+        .sync_provider_endpoints(provider_id, &[format!("http://{json_upstream}")])
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let completed = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), 200);
+    store
+        .sync_provider_endpoints(provider_id, &[format!("http://{upstream}")])
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+
+    // Active stream: first delta consumed, body still open.
+    let mut response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    read_until(&mut response, "你好").await;
+    assert_eq!(state.live.snapshot().len(), 1);
+
+    let analytics: Value = client
+        .get(format!("{base}/api/v1/analytics?period=all"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Provider health sees exactly the completed request's one attempt.
+    assert_eq!(analytics["by_provider"].as_array().unwrap().len(), 1);
+    assert_eq!(analytics["by_provider"][0]["attempts"], json!(1));
+    assert_eq!(analytics["by_provider"][0]["requests"], json!(1));
+    assert_eq!(analytics["by_provider"][0]["successful_attempts"], json!(1));
+    // Coverage: only the completed request is priced; the active one is not
+    // classified until its terminal outcome bills it.
+    assert_eq!(analytics["priced_requests"], json!(1));
+    assert_eq!(analytics["unpriced_requests"], json!(1));
+    let usage: Value = client
+        .get(format!("{base}/api/v1/usage?period=all&group_by=key"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["groups"][0]["requests"], json!(1));
+    let routing: Value = client
+        .get(format!("{base}/api/v1/usage/routing?window=60"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(routing["records"].as_array().unwrap().len(), 1);
+
+    // Finish the stream; the completed request's aggregates stay intact and
+    // the former placeholder joins them as a real attempt.
+    steps_tx.send(usage_frame()).await.unwrap();
+    steps_tx.send(stop_frame()).await.unwrap();
+    steps_tx.send("data: [DONE]\n\n".into()).await.unwrap();
+    drop(steps_tx);
+    while response.chunk().await.unwrap().is_some() {}
+    let analytics: Value = client
+        .get(format!("{base}/api/v1/analytics?period=all"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(analytics["by_provider"][0]["attempts"], json!(2));
+    assert_eq!(analytics["by_provider"][0]["requests"], json!(2));
+    assert_eq!(analytics["priced_requests"], json!(2));
+    assert_eq!(analytics["unpriced_requests"], json!(0));
+}

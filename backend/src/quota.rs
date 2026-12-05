@@ -9,8 +9,10 @@ pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_mi
 /// Whether request row `r` was served by a channel with configured prices —
 /// the same `PRICED_GATE` `model_cost` bills with, resolved through the FINAL
 /// SUCCESSFUL attempt's provider + upstream model. Failed/cancelled requests
-/// (no serving attempt) are unpriced.
-pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
+/// (no serving attempt) are unpriced, and so are in-flight (`pending`/`routing`)
+/// requests: their `streaming` placeholder must not reclassify coverage totals
+/// before the terminal outcome bills them.
+pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE r.status NOT IN ('pending', 'routing') AND pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
 
 impl Store {
     pub async fn authorize_model(&self, key_id: i64, model: &str) -> Result<bool, String> {
