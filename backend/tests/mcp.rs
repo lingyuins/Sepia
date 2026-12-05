@@ -483,7 +483,10 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .await
         .unwrap();
 
-    let usage = store.usage_for("all", "provider").await.unwrap();
+    let usage = store
+        .usage_for("all", "provider", None, None, None)
+        .await
+        .unwrap();
     let groups = usage["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1, "the failed leg was billed too: {groups:?}");
     assert_eq!(groups[0]["provider"], "second");
@@ -496,13 +499,19 @@ async fn usage_groups_attribute_tokens_once_per_request() {
     assert_eq!(usage["totals"]["cached_tokens"], 40);
     assert_eq!(usage["totals"]["reasoning_tokens"], 7);
 
-    let by_model = store.usage_for("all", "model").await.unwrap();
+    let by_model = store
+        .usage_for("all", "model", None, None, None)
+        .await
+        .unwrap();
     let groups = by_model["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["model"], "resolved");
     assert_eq!(groups[0]["input_tokens"], 100);
 
-    let by_key = store.usage_for("all", "key").await.unwrap();
+    let by_key = store
+        .usage_for("all", "key", None, None, None)
+        .await
+        .unwrap();
     let groups = by_key["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 2, "cancelled rows leaked into by_key");
     let ops = groups.iter().find(|row| row["key"] == "ops").unwrap();
@@ -529,7 +538,10 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .finish_request_with_cost(&twin_request, "success", 7, 3, 11, 4)
         .await
         .unwrap();
-    let split = store.usage_for("all", "key").await.unwrap();
+    let split = store
+        .usage_for("all", "key", None, None, None)
+        .await
+        .unwrap();
     let groups = split["groups"].as_array().unwrap();
     let named_ops: Vec<_> = groups.iter().filter(|row| row["key"] == "ops").collect();
     assert_eq!(
@@ -552,7 +564,10 @@ async fn usage_groups_attribute_tokens_once_per_request() {
     assert_eq!(split["totals"]["cost_micros"], 911);
 
     // The twin request carries no route, so route totals stay unchanged.
-    let by_route = store.usage_for("all", "route").await.unwrap();
+    let by_route = store
+        .usage_for("all", "route", None, None, None)
+        .await
+        .unwrap();
     let groups = by_route["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0]["route"], "demo");
@@ -562,14 +577,27 @@ async fn usage_groups_attribute_tokens_once_per_request() {
 
     // Every group dimension answers the same shape for a windowed period.
     for group in ["key", "route", "provider", "model"] {
-        let windowed = store.usage_for("7 days", group).await.unwrap();
+        let windowed = store
+            .usage_for("7 days", group, None, None, None)
+            .await
+            .unwrap();
         assert!(windowed["totals"].is_object());
         assert!(windowed["groups"].is_array());
         assert_eq!(windowed["period"], "7 days");
         assert_eq!(windowed["group_by"], group);
     }
-    assert!(store.usage_for("1 hour", "key").await.is_err());
-    assert!(store.usage_for("all", "protocol").await.is_err());
+    assert!(
+        store
+            .usage_for("1 hour", "key", None, None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .usage_for("all", "protocol", None, None, None)
+            .await
+            .is_err()
+    );
 }
 
 // --- MCP HTTP surface -------------------------------------------------------

@@ -1299,6 +1299,58 @@ async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) 
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
+/// Optional custom-range bounds (`period=custom`); validated by the store's
+/// shared window contract, not here.
+fn range_bounds(query: &std::collections::HashMap<String, String>) -> (Option<&str>, Option<&str>) {
+    (
+        query.get("from").map(String::as_str),
+        query.get("to").map(String::as_str),
+    )
+}
+/// Optional `key_id` scope. `Err(None)` = malformed id (400); `Err(Some(id))`
+/// = a well-formed id that no longer exists (404), so a stale console filter
+/// never silently reads as zero traffic on the wrong subject.
+async fn key_scope(
+    state: &AppState,
+    query: &std::collections::HashMap<String, String>,
+) -> Result<Option<i64>, Option<i64>> {
+    let Some(raw) = query.get("key_id") else {
+        return Ok(None);
+    };
+    let Ok(id) = raw.trim().parse::<i64>() else {
+        return Err(None);
+    };
+    match state.store.client_key_exists(id).await {
+        Ok(true) => Ok(Some(id)),
+        Ok(false) => Err(Some(id)),
+        // A storage failure is not a missing key; treat it as malformed-input
+        // handling's sibling: surface a 400 rather than a false 404.
+        Err(_) => Err(None),
+    }
+}
+fn key_scope_error(bad: Option<i64>) -> Response {
+    match bad {
+        Some(_) => error(StatusCode::NOT_FOUND, "client key not found"),
+        None => error(StatusCode::BAD_REQUEST, "key_id must be an integer"),
+    }
+}
+/// `window` seconds shared by the live lane and the routing records; `None`
+/// means the parameter was present but invalid.
+fn window_seconds(query: &std::collections::HashMap<String, String>) -> Option<i64> {
+    match query.get("window") {
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(window) if (1..=3600).contains(&window) => Some(window),
+            _ => None,
+        },
+        None => Some(60),
+    }
+}
+fn window_seconds_error() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "window must be an integer between 1 and 3600 seconds",
+    )
+}
 /// Per-key period usage plus the live quota counters the limits are checked
 /// against. GET for every authenticated role; publishes no SSE domain.
 async fn key_usage(
@@ -1306,7 +1358,8 @@ async fn key_usage(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let period = query.get("period").map(String::as_str).unwrap_or("30 days");
-    match state.store.client_key_usage(period).await {
+    let (from, to) = range_bounds(&query);
+    match state.store.client_key_usage(period, from, to).await {
         Ok(keys) => Json(json!({"keys": keys})).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -1318,7 +1371,16 @@ async fn usage_series(
 ) -> Response {
     let period = query.get("period").map(String::as_str).unwrap_or("30 days");
     let group_by = query.get("group_by").map(String::as_str).unwrap_or("key");
-    match state.store.usage_series(period, group_by).await {
+    let (from, to) = range_bounds(&query);
+    let key_id = match key_scope(&state, &query).await {
+        Ok(key_id) => key_id,
+        Err(bad) => return key_scope_error(bad),
+    };
+    match state
+        .store
+        .usage_series(period, group_by, from, to, key_id)
+        .await
+    {
         Ok(series) => Json(series).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -1328,20 +1390,41 @@ async fn usage_live(
     State(state): State<AppState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let window = match query.get("window") {
-        Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(window) if (1..=3600).contains(&window) => window,
-            _ => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "window must be an integer between 1 and 3600 seconds",
-                );
-            }
-        },
-        None => 60,
+    let Some(window) = window_seconds(&query) else {
+        return window_seconds_error();
     };
     match state.store.usage_live(window).await {
         Ok(live) => Json(live).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+/// Per-request routing records (attempt chains) over the last `window`
+/// seconds, plus the live upstream-key cooldowns. GET for every authenticated
+/// role; publishes no SSE domain.
+async fn usage_routing(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(window) = window_seconds(&query) else {
+        return window_seconds_error();
+    };
+    match state.store.usage_routing(window).await {
+        Ok(mut routing) => {
+            let now = chrono::Utc::now();
+            let cooldowns = state
+                .key_health
+                .lock()
+                .await
+                .cooldowns
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(key_id, until)| {
+                    json!({"provider_key_id": key_id, "until": until.to_rfc3339()})
+                })
+                .collect::<Vec<_>>();
+            routing["cooldowns"] = json!(cooldowns);
+            Json(routing).into_response()
+        }
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -1881,7 +1964,12 @@ async fn analytics(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let period = query.get("period").map(String::as_str).unwrap_or("30 days");
-    match state.store.analytics_for(period).await {
+    let (from, to) = range_bounds(&query);
+    let key_id = match key_scope(&state, &query).await {
+        Ok(key_id) => key_id,
+        Err(bad) => return key_scope_error(bad),
+    };
+    match state.store.analytics_for(period, from, to, key_id).await {
         Ok(analytics) => Json(analytics).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -1892,7 +1980,16 @@ async fn usage(
 ) -> Response {
     let period = query.get("period").map(String::as_str).unwrap_or("30 days");
     let group_by = query.get("group_by").map(String::as_str).unwrap_or("key");
-    match state.store.usage_for(period, group_by).await {
+    let (from, to) = range_bounds(&query);
+    let key_id = match key_scope(&state, &query).await {
+        Ok(key_id) => key_id,
+        Err(bad) => return key_scope_error(bad),
+    };
+    match state
+        .store
+        .usage_for(period, group_by, from, to, key_id)
+        .await
+    {
         Ok(usage) => Json(usage).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -2443,6 +2540,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/usage", get(usage))
         .route("/usage/series", get(usage_series))
         .route("/usage/live", get(usage_live))
+        .route("/usage/routing", get(usage_routing))
         .route("/audit", get(audit))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/{id}/attempts", get(attempts))

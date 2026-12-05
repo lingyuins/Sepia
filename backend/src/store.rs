@@ -1351,6 +1351,17 @@ impl Store {
         }
         Ok(created)
     }
+    /// Whether a client key id exists, for read-only `key_id` scopes: a stale
+    /// console filter must 404, never silently read as another key's zero.
+    pub async fn client_key_exists(&self, id: i64) -> Result<bool, String> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM client_keys WHERE id = ?)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(exists)
+    }
     /// Sets the MCP grants of an existing key. `None` keeps the stored value;
     /// turning read off always drops write with it. Metadata edits through
     /// `update_client_key` never touch these columns.

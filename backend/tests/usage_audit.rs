@@ -28,6 +28,7 @@ async fn harness() -> (
     Store,
     tempfile::TempDir,
     tokio::task::JoinHandle<std::io::Result<()>>,
+    AppState,
 ) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("usage-audit.db"))
@@ -61,10 +62,11 @@ async fn harness() -> (
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let served = state.clone();
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            app(served).into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await
     });
@@ -74,6 +76,7 @@ async fn harness() -> (
         store,
         directory,
         server,
+        state,
     )
 }
 
@@ -123,7 +126,7 @@ async fn get_as(client: &reqwest::Client, url: String, cookie: &str) -> reqwest:
 
 #[tokio::test]
 async fn usage_endpoint_passes_the_store_shape_through() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
 
@@ -261,13 +264,13 @@ async fn usage_endpoint_passes_the_store_shape_through() {
     let body: Value = bad_group.json().await.unwrap();
     assert_eq!(
         body["error"]["message"],
-        "group_by must be key, route, provider, model or client"
+        "group_by must be key, route, provider, model, upstream_model or client"
     );
 }
 
 #[tokio::test]
 async fn audit_endpoint_lists_newest_first_and_rejects_a_bad_limit() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
 
@@ -348,7 +351,7 @@ async fn audit_endpoint_lists_newest_first_and_rejects_a_bad_limit() {
 
 #[tokio::test]
 async fn viewer_role_reads_both_endpoints() {
-    let (base, client, _store, _directory, _server) = harness().await;
+    let (base, client, _store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let created = client
@@ -374,7 +377,7 @@ async fn viewer_role_reads_both_endpoints() {
 
 #[tokio::test]
 async fn usage_for_reports_ttft_and_last_active() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let created = store.create_client_key(key_input("ttft")).await.unwrap();
@@ -423,14 +426,17 @@ async fn usage_for_reports_ttft_and_last_active() {
     assert_eq!(body["totals"]["avg_first_byte_ms"], 50.0);
     assert_eq!(body["totals"]["last_active"], last_active);
     // A window with no rows reports null, never a fabricated zero.
-    let empty = store.usage_for("24 hours", "route").await.unwrap();
+    let empty = store
+        .usage_for("24 hours", "route", None, None, None)
+        .await
+        .unwrap();
     assert!(empty["totals"]["avg_first_byte_ms"].is_null());
     assert!(empty["totals"]["last_active"].is_null());
 }
 
 #[tokio::test]
 async fn usage_series_buckets_match_analytics_series_keys() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let created = store.create_client_key(key_input("series")).await.unwrap();
@@ -509,7 +515,7 @@ async fn usage_series_buckets_match_analytics_series_keys() {
 
 #[tokio::test]
 async fn live_usage_window_is_bounded_to_the_requested_seconds() {
-    let (base, client, store, directory, _server) = harness().await;
+    let (base, client, store, directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let created = store.create_client_key(key_input("live")).await.unwrap();
@@ -593,7 +599,7 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
 
 #[tokio::test]
 async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let keys = KeyStore::testing();
@@ -661,7 +667,7 @@ async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
 
 #[tokio::test]
 async fn user_agent_is_recorded_and_grouped_without_leaking_raw_headers() {
-    let (base, client, store, _directory, _server) = harness().await;
+    let (base, client, store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
     let admin = login_cookie(&client, &base, "admin", "admin-password").await;
     let created = store.create_client_key(key_input("ua")).await.unwrap();
@@ -734,4 +740,617 @@ async fn user_agent_is_recorded_and_grouped_without_leaking_raw_headers() {
     pool.close().await;
     assert!(stored.len() <= 256);
     assert!(long.starts_with(&stored));
+}
+
+/// One finished success's token/cost measures for `seed_success`.
+struct SeedUsage {
+    input: u64,
+    output: u64,
+    cost: i64,
+}
+/// Seeds one finished success with a serving attempt, so aggregates resolve
+/// the upstream model/provider the same way production rows do.
+async fn seed_success(
+    store: &Store,
+    key_id: i64,
+    provider_id: i64,
+    requested: &str,
+    served: &str,
+    usage: SeedUsage,
+) -> String {
+    let SeedUsage {
+        input,
+        output,
+        cost,
+    } = usage;
+    let request = store
+        .begin_request(key_id, ProviderProtocol::OpenAI, requested)
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &request,
+            provider_id: Some(provider_id),
+            provider_key_id: None,
+            model: served,
+            status: "success",
+            error: None,
+            input_tokens: input,
+            output_tokens: output,
+            latency_ms: 20,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&request, "success", input, output, cost, 20)
+        .await
+        .unwrap();
+    request
+}
+
+async fn seed_provider(store: &Store, name: &str, models: &[&str]) -> i64 {
+    store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: name.into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: models.iter().map(|model| model.to_string()).collect(),
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn calendar_and_custom_windows_share_bounds_across_the_period_endpoints() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("windows")).await.unwrap();
+    let provider = seed_provider(&store, "windows", &["m"]).await;
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "m",
+        "m",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 42,
+        },
+    )
+    .await;
+    for period in [
+        "today",
+        "yesterday",
+        "this week",
+        "last week",
+        "this month",
+        "last month",
+    ] {
+        let analytics: Value = get_as(
+            &client,
+            format!("{base}/api/v1/analytics?period={period}"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let usage: Value = get_as(
+            &client,
+            format!("{base}/api/v1/usage?period={period}&group_by=key"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let series: Value = get_as(
+            &client,
+            format!("{base}/api/v1/usage/series?period={period}&group_by=key"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let window = &analytics["window"];
+        assert!(window["from"].is_string(), "{period}: {window:?}");
+        assert!(window["to"].is_string(), "{period}: {window:?}");
+        assert_eq!(usage["window"], *window, "{period} usage window");
+        assert_eq!(series["window"], *window, "{period} series window");
+        // `today` holds the fresh row; closed past segments do not.
+        if period == "today" {
+            assert_eq!(analytics["requests"], 1);
+            assert!(analytics["previous_totals"].is_object());
+        }
+        if period == "yesterday" || period == "last week" || period == "last month" {
+            assert_eq!(analytics["requests"], 0);
+        }
+    }
+    // Custom range: both ends inclusive to the second, echoed verbatim, and
+    // the preceding equal-length span drives previous_totals.
+    // `+` in a query string decodes to a space: offsets must be percent-encoded.
+    let from = "2020-01-01T00:00:00+00:00";
+    let to = "2020-01-02T00:00:00+00:00";
+    let custom_response = get_as(
+        &client,
+        format!(
+            "{base}/api/v1/analytics?period=custom&from=2020-01-01T00:00:00%2B00:00&to=2020-01-02T00:00:00%2B00:00"
+        ),
+        &admin,
+    )
+    .await;
+    assert_eq!(custom_response.status(), 200);
+    let custom: Value = custom_response.json().await.unwrap();
+    assert_eq!(custom["window"]["from"], from);
+    assert_eq!(custom["window"]["to"], to);
+    // A span of exactly 24 hours stays hourly (≤ 24h rule).
+    assert_eq!(custom["window"]["bucket_seconds"], 3600);
+    assert_eq!(custom["requests"], 0);
+    assert!(custom["previous_totals"].is_object());
+    // Bad ranges are 400 on every period endpoint.
+    for query in [
+        "period=custom",
+        "period=custom&from=nope&to=2020-01-02T00:00:00Z",
+        "period=custom&from=2020-01-02T00:00:00Z&to=2020-01-01T00:00:00Z",
+        "period=custom&from=2020-01-01T00:00:00Z&to=2021-01-02T00:00:00Z",
+        "period=7 days&from=2020-01-01T00:00:00Z&to=2020-01-02T00:00:00Z",
+    ] {
+        for endpoint in ["analytics", "usage", "usage/series", "keys/usage"] {
+            let response =
+                get_as(&client, format!("{base}/api/v1/{endpoint}?{query}"), &admin).await;
+            assert_eq!(response.status(), 400, "{endpoint}?{query}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn upstream_model_grouping_and_key_filter_scope_every_aggregate() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let alice = store.create_client_key(key_input("alice")).await.unwrap();
+    let bob = store.create_client_key(key_input("bob")).await.unwrap();
+    let provider = seed_provider(&store, "scoped", &["served-name"]).await;
+    // The client asked for `alias`; the serving attempt used `served-name`
+    // (rewriting/failover outcome). The two dimensions must stay separate.
+    seed_success(
+        &store,
+        alice.id,
+        provider,
+        "alias",
+        "served-name",
+        SeedUsage {
+            input: 100,
+            output: 50,
+            cost: 900,
+        },
+    )
+    .await;
+    seed_success(
+        &store,
+        bob.id,
+        provider,
+        "other",
+        "other",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 42,
+        },
+    )
+    .await;
+    let cancelled = store
+        .begin_request(alice.id, ProviderProtocol::OpenAI, "alias")
+        .await
+        .unwrap();
+    store
+        .finish_request(&cancelled, "cancelled", 0, 0, 10)
+        .await
+        .unwrap();
+
+    let upstream: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=upstream_model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let groups = upstream["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let served = groups
+        .iter()
+        .find(|row| row["upstream_model"] == "served-name")
+        .unwrap();
+    assert_eq!(served["requests"], 1);
+    assert_eq!(served["cost_micros"], 900);
+    assert!(
+        groups.iter().all(|row| row["upstream_model"] != "alias"),
+        "the requested alias leaked into the upstream dimension: {groups:?}"
+    );
+    let by_model: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(
+        by_model["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["model"] == "alias")
+    );
+    let upstream_series: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=upstream_model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(
+        upstream_series["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["upstream_model"] == "served-name")
+    );
+
+    // key_id scopes analytics (cancelled INCLUDED, like unfiltered totals),
+    // usage and usage/series consistently.
+    let analytics: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all&key_id={}", alice.id),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(analytics["requests"], 2);
+    assert_eq!(analytics["successful"], 1);
+    assert_eq!(analytics["cost_micros"], 900);
+    assert_eq!(analytics["by_model"].as_array().unwrap().len(), 1);
+    assert_eq!(analytics["by_provider"][0]["requests"], 1);
+    assert_eq!(analytics["by_provider_series"][0]["attempts"], 1);
+    let usage: Value = get_as(
+        &client,
+        format!(
+            "{base}/api/v1/usage?period=all&group_by=upstream_model&key_id={}",
+            alice.id
+        ),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(usage["totals"]["requests"], 1);
+    let series: Value = get_as(
+        &client,
+        format!(
+            "{base}/api/v1/usage/series?period=all&group_by=key&key_id={}",
+            alice.id
+        ),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let rows = series["series"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["client_key_id"], alice.id);
+    assert_eq!(rows[0]["requests"], 1);
+    // Unknown key = 404, malformed = 400, on every filtered endpoint.
+    for endpoint in ["analytics", "usage", "usage/series"] {
+        let missing = get_as(
+            &client,
+            format!("{base}/api/v1/{endpoint}?key_id=999999"),
+            &admin,
+        )
+        .await;
+        assert_eq!(missing.status(), 404, "{endpoint}");
+        let malformed = get_as(
+            &client,
+            format!("{base}/api/v1/{endpoint}?key_id=abc"),
+            &admin,
+        )
+        .await;
+        assert_eq!(malformed.status(), 400, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn key_usage_rows_nest_their_called_models() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("receipt")).await.unwrap();
+    let provider = seed_provider(&store, "receipt", &["served-a", "served-b"]).await;
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "model-a",
+        "served-a",
+        SeedUsage {
+            input: 100,
+            output: 50,
+            cost: 900,
+        },
+    )
+    .await;
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "model-a",
+        "served-a",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 90,
+        },
+    )
+    .await;
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "model-b",
+        "served-b",
+        SeedUsage {
+            input: 7,
+            output: 3,
+            cost: 11,
+        },
+    )
+    .await;
+    let usage: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let groups = usage["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    let models = groups[0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "{models:?}");
+    assert_eq!(models[0]["model"], "model-a");
+    assert_eq!(models[0]["requests"], 2);
+    assert_eq!(models[0]["input_tokens"], 110);
+    assert_eq!(models[0]["output_tokens"], 55);
+    assert_eq!(models[0]["cost_micros"], 990);
+    assert_eq!(models[1]["model"], "model-b");
+    assert_eq!(models[1]["cost_micros"], 11);
+}
+
+#[tokio::test]
+async fn analytics_reports_pricing_coverage_and_gateway_wide_coverage() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let empty: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(empty["coverage"]["has_usage"], false);
+    assert!(empty["coverage"]["first_request_at"].is_null());
+    assert!(empty["coverage"]["latest_request_at"].is_null());
+
+    let key = store.create_client_key(key_input("pricing")).await.unwrap();
+    let priced = seed_provider(&store, "priced", &["m"]).await;
+    let unpriced = seed_provider(&store, "unpriced", &["m"]).await;
+    store
+        .set_model_price(priced, "m", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    let priced_request = seed_success(
+        &store,
+        key.id,
+        priced,
+        "m",
+        "m",
+        SeedUsage {
+            input: 100,
+            output: 50,
+            cost: 200,
+        },
+    )
+    .await;
+    seed_success(
+        &store,
+        key.id,
+        unpriced,
+        "m",
+        "m",
+        SeedUsage {
+            input: 100,
+            output: 50,
+            cost: 0,
+        },
+    )
+    .await;
+    let failed = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&failed, "failed", 0, 0, 10)
+        .await
+        .unwrap();
+    let analytics: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    // One served-by-priced-channel request, one unpriced channel, one failed
+    // request with no serving attempt. Zero cost alone never means unpriced.
+    assert_eq!(analytics["priced_requests"], 1);
+    assert_eq!(analytics["unpriced_requests"], 2);
+    assert!(
+        analytics["previous_totals"].is_null(),
+        "period=all has no previous window"
+    );
+    assert_eq!(analytics["coverage"]["has_usage"], true);
+    assert!(analytics["coverage"]["first_request_at"].is_string());
+    assert!(analytics["coverage"]["latest_request_at"].is_string());
+    // Coverage is gateway-wide: a key filter never narrows it.
+    let filtered: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all&key_id={}", key.id),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(filtered["coverage"], analytics["coverage"]);
+    assert_eq!(filtered["priced_requests"], 1);
+    let _ = priced_request;
+}
+
+#[tokio::test]
+async fn usage_routing_lists_attempt_chains_and_cooldowns() {
+    let (base, client, store, directory, _server, harness_state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("routing")).await.unwrap();
+    let first = seed_provider(&store, "first", &["m"]).await;
+    let second = seed_provider(&store, "second", &["m"]).await;
+    // One request that failed over: two hops, the second one served.
+    let request = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_route(&request, "m").await.unwrap();
+    for (provider_id, status, error) in [
+        (first, "retry", Some("upstream HTTP 503 (chat)")),
+        (second, "success", None),
+    ] {
+        store
+            .record_attempt(NewAttempt {
+                request_id: &request,
+                provider_id: Some(provider_id),
+                provider_key_id: Some(provider_id * 10),
+                model: "m",
+                status,
+                error,
+                input_tokens: 10,
+                output_tokens: 5,
+                latency_ms: 30,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .finish_request_with_cost(&request, "success", 10, 5, 42, 60)
+        .await
+        .unwrap();
+    // A stale request whose END time falls outside the window.
+    let stale = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&stale, "success", 1, 1, 1, 10)
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("usage-audit.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-120 seconds') WHERE id = ?")
+        .bind(&stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    // Seed live cooldowns into the SAME AppState the harness server runs, so
+    // the session cookie stays valid; a second app() would have its own
+    // session store and answer 401.
+    harness_state.key_health.lock().await.cooldowns.insert(
+        first * 10,
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    );
+    harness_state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .insert(-1, chrono::Utc::now() - chrono::Duration::seconds(60));
+    let routing_response = get_as(
+        &client,
+        format!("{base}/api/v1/usage/routing?window=60"),
+        &admin,
+    )
+    .await;
+    assert_eq!(routing_response.status(), 200);
+    let routing: Value = routing_response.json().await.unwrap();
+    assert_eq!(routing["window_seconds"], 60);
+    let records = routing["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["request_id"], request);
+    assert_eq!(record["client_key_id"], key.id);
+    assert_eq!(record["key_name"], "routing");
+    assert_eq!(record["route"], "m");
+    assert_eq!(record["status"], "success");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["provider_id"], first);
+    assert_eq!(attempts[0]["provider_key_id"], first * 10);
+    assert_eq!(attempts[0]["status"], "retry");
+    assert_eq!(attempts[0]["error"], "upstream HTTP 503 (chat)");
+    assert_eq!(attempts[1]["provider_id"], second);
+    assert_eq!(attempts[1]["status"], "success");
+    assert!(attempts[1]["error"].is_null());
+    let cooldowns = routing["cooldowns"].as_array().unwrap();
+    assert_eq!(cooldowns.len(), 1, "expired cooldown leaked: {cooldowns:?}");
+    assert_eq!(cooldowns[0]["provider_key_id"], first * 10);
+    assert!(cooldowns[0]["until"].is_string());
+    for bad in ["0", "3601", "abc"] {
+        let response = get_as(
+            &client,
+            format!("{base}/api/v1/usage/routing?window={bad}"),
+            &admin,
+        )
+        .await;
+        assert_eq!(response.status(), 400, "window={bad}");
+    }
 }

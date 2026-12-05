@@ -1,7 +1,7 @@
 use crate::Store;
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use sqlx::Row;
-
 /// (key, inclusive maximum); minimum is always 1. `max_attempts` is validated
 /// separately because 0 is legal there (unlimited retries).
 const NUMERIC_SETTINGS: &[(&str, u64)] = &[
@@ -10,22 +10,241 @@ const NUMERIC_SETTINGS: &[(&str, u64)] = &[
     ("stream_idle_timeout_seconds", 600),
     ("retry_after_cap_seconds", 60),
 ];
-/// Analytics/usage periods share one window contract. `window` is the SQLite
-/// modifier for the RFC3339 cutoff (`CUTOFF_FORMAT`); `bucket` is the strftime
-/// format both `analytics.series` and `usage/series` group by; `previous` is
-/// the modifier reaching the start of the preceding window of equal length
-/// (`all` has no previous window).
+/// Analytics/usage periods share one window contract: `[from, to)` UTC
+/// boundaries in the SAME `CUTOFF_FORMAT` shape `requests.created_at` uses, so
+/// the SQL predicates are plain lexicographic comparisons against bound
+/// values. `bucket` is the strftime format both `analytics.series` and
+/// `usage/series` group by (hourly for spans ≤ 24 hours, daily otherwise);
+/// `previous` is the immediately preceding comparison window — the equal
+/// length span for sliding/custom windows, the same calendar segment before
+/// it for calendar periods (`today` compares against yesterday, not against
+/// the elapsed hours so far). `all` has neither bounds nor a previous window.
+pub(crate) struct PeriodWindow {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub previous: Option<(String, String)>,
+    pub bucket: &'static str,
+    pub bucket_seconds: i64,
+}
+const HOUR_BUCKET: &str = "%Y-%m-%dT%H:00:00Z";
+const DAY_BUCKET: &str = "%Y-%m-%dT00:00:00Z";
+fn cutoff(time: DateTime<Utc>) -> String {
+    // Round UP to the next whole second: `begin_request` writes fractional
+    // RFC3339 (`…31.123+00:00`), which sorts AFTER a same-second whole
+    // cutoff; a truncated `to` bound would drop every fresh row.
+    let rounded = if time.timestamp_subsec_nanos() > 0 {
+        time + Duration::seconds(1)
+    } else {
+        time
+    };
+    rounded.format(CUTOFF_FORMAT).to_string()
+}
+/// UTC midnight of `time`'s day.
+fn day_start(time: DateTime<Utc>) -> DateTime<Utc> {
+    Utc.from_utc_datetime(&time.date_naive().and_hms_opt(0, 0, 0).unwrap())
+}
+/// The first day of `time`'s month.
+fn month_start(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap()
+}
+/// The first day of the month before `date`'s month.
+fn previous_month_start(date: NaiveDate) -> NaiveDate {
+    if date.month() == 1 {
+        NaiveDate::from_ymd_opt(date.year() - 1, 12, 1).unwrap()
+    } else {
+        NaiveDate::from_ymd_opt(date.year(), date.month() - 1, 1).unwrap()
+    }
+}
+fn at_midnight(date: NaiveDate) -> DateTime<Utc> {
+    Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+}
+/// Sliding window ending now, with the preceding equal-length comparison span.
+fn sliding(
+    now: DateTime<Utc>,
+    span: Duration,
+    bucket: &'static str,
+    bucket_seconds: i64,
+) -> PeriodWindow {
+    let from = now - span;
+    PeriodWindow {
+        from: Some(cutoff(from)),
+        to: Some(cutoff(now)),
+        previous: Some((cutoff(from - span), cutoff(from))),
+        bucket,
+        bucket_seconds,
+    }
+}
+/// Bounded calendar/custom window `[from, to)` with an explicit comparison span.
+fn bounded(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    previous: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> PeriodWindow {
+    let hourly = to - from <= Duration::hours(24);
+    PeriodWindow {
+        from: Some(cutoff(from)),
+        to: Some(cutoff(to)),
+        previous: previous.map(|(a, b)| (cutoff(a), cutoff(b))),
+        bucket: if hourly { HOUR_BUCKET } else { DAY_BUCKET },
+        bucket_seconds: if hourly { 3600 } else { 86400 },
+    }
+}
 pub(crate) fn period_window(
     period: &str,
-) -> Result<(Option<&'static str>, &'static str, Option<&'static str>), String> {
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<PeriodWindow, String> {
+    let now = Utc::now();
+    if period == "custom" {
+        let (from, to) = match (from, to) {
+            (Some(from), Some(to)) => (from, to),
+            _ => return Err("custom period requires from and to".into()),
+        };
+        let parse = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .map(|time| time.with_timezone(&Utc))
+                .map_err(|_| "from and to must be ISO 8601 timestamps".to_string())
+        };
+        let from = parse(from)?;
+        let to = parse(to)?;
+        if to <= from {
+            return Err("to must be after from".into());
+        }
+        let span = to - from;
+        if span > Duration::days(366) {
+            return Err("custom period span must not exceed 366 days".into());
+        }
+        return Ok(bounded(from, to, Some((from - span, from))));
+    }
+    if from.is_some() || to.is_some() {
+        return Err("from and to require period=custom".into());
+    }
+    let today = day_start(now);
     match period {
-        "24 hours" => Ok((Some("-24 hours"), "%Y-%m-%dT%H:00:00Z", Some("-48 hours"))),
-        "7 days" => Ok((Some("-7 days"), "%Y-%m-%dT00:00:00Z", Some("-14 days"))),
-        "30 days" => Ok((Some("-30 days"), "%Y-%m-%dT00:00:00Z", Some("-60 days"))),
-        "90 days" => Ok((Some("-90 days"), "%Y-%m-%dT00:00:00Z", Some("-180 days"))),
-        "all" => Ok((None, "%Y-%m-%dT00:00:00Z", None)),
+        "24 hours" => Ok(sliding(now, Duration::hours(24), HOUR_BUCKET, 3600)),
+        "7 days" => Ok(sliding(now, Duration::days(7), DAY_BUCKET, 86400)),
+        "30 days" => Ok(sliding(now, Duration::days(30), DAY_BUCKET, 86400)),
+        "90 days" => Ok(sliding(now, Duration::days(90), DAY_BUCKET, 86400)),
+        "today" => Ok(bounded(
+            today,
+            now,
+            Some((today - Duration::days(1), today)),
+        )),
+        "yesterday" => Ok(bounded(
+            today - Duration::days(1),
+            today,
+            Some((today - Duration::days(2), today - Duration::days(1))),
+        )),
+        "this week" => {
+            // Weeks start on Monday (UTC, like every bucket key).
+            let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            Ok(bounded(
+                monday,
+                now,
+                Some((monday - Duration::days(7), monday)),
+            ))
+        }
+        "last week" => {
+            let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            Ok(bounded(
+                monday - Duration::days(7),
+                monday,
+                Some((monday - Duration::days(14), monday - Duration::days(7))),
+            ))
+        }
+        "this month" => {
+            let first = at_midnight(month_start(now.date_naive()));
+            Ok(bounded(
+                first,
+                now,
+                Some((at_midnight(previous_month_start(now.date_naive())), first)),
+            ))
+        }
+        "last month" => {
+            let first = month_start(now.date_naive());
+            let previous = previous_month_start(now.date_naive());
+            Ok(bounded(
+                at_midnight(previous),
+                at_midnight(first),
+                Some((
+                    at_midnight(previous_month_start(previous)),
+                    at_midnight(previous),
+                )),
+            ))
+        }
+        "all" => Ok(PeriodWindow {
+            from: None,
+            to: None,
+            previous: None,
+            bucket: DAY_BUCKET,
+            bucket_seconds: 86400,
+        }),
         _ => Err("unsupported analytics period".into()),
     }
+}
+/// Time predicates over one `created_at`-shaped column, with the bound values
+/// in bind order. Both bounds use `CUTOFF_FORMAT` strings (see `PeriodWindow`).
+fn window_predicates(window: &PeriodWindow, column: &str) -> (Vec<String>, Vec<String>) {
+    let mut predicates = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(from) = &window.from {
+        predicates.push(format!("{column} >= ?"));
+        binds.push(from.clone());
+    }
+    if let Some(to) = &window.to {
+        predicates.push(format!("{column} < ?"));
+        binds.push(to.clone());
+    }
+    (predicates, binds)
+}
+/// `WHERE` clause for a predicate list (empty when unbounded/unfiltered).
+fn where_clause(predicates: &[String]) -> String {
+    if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicates.join(" AND "))
+    }
+}
+/// ` AND …` continuation appended after an existing `WHERE` condition.
+fn and_clause(predicates: &[String]) -> String {
+    if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", predicates.join(" AND "))
+    }
+}
+/// Fixed predicates first, then the window/key predicates, in bind order.
+fn concat_predicates(fixed: &[&str], rest: &[String]) -> Vec<String> {
+    fixed
+        .iter()
+        .map(|predicate| predicate.to_string())
+        .chain(rest.iter().cloned())
+        .collect()
+}
+/// Binds the window/key values in order. Cutoffs bind as `CUTOFF_FORMAT`
+/// text; numeric ids MUST bind as integers — SQLite applies column affinity
+/// to the column side only, so a TEXT bind against `client_key_id INTEGER`
+/// would compare `3 = '3'` as false and silently zero every key filter.
+fn bind_strings<'q>(
+    mut query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    values: &'q [String],
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+    for value in values {
+        match value.parse::<i64>() {
+            Ok(number) => query = query.bind(number),
+            Err(_) => query = query.bind(value),
+        }
+    }
+    query
+}
+/// The `window` echo every period-scoped response carries so the console reads
+/// the actual boundaries instead of re-deriving them from the period string.
+fn window_json(window: &PeriodWindow) -> serde_json::Value {
+    serde_json::json!({
+        "from": window.from,
+        "to": window.to,
+        "bucket_seconds": window.bucket_seconds,
+    })
 }
 /// The serving attempt's provider/model, resolved once per request row.
 pub(crate) const SERVED_PROVIDER: &str = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
@@ -64,12 +283,20 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
             ),
             "model",
         )),
+        // The upstream name actually served (after rewriting/failover), never
+        // the client-requested alias. Failed requests have no serving attempt
+        // and stay out of this dimension, like `model`/`provider`.
+        "upstream_model" => Ok((
+            SERVED_MODEL.to_string(),
+            format!("r.status = 'success' AND COALESCE({SERVED_MODEL}, '') != ''"),
+            "upstream_model",
+        )),
         "client" => Ok((
             "COALESCE(r.user_agent, '')".to_string(),
             "r.status != 'cancelled'".to_string(),
             "client",
         )),
-        _ => Err("group_by must be key, route, provider, model or client".into()),
+        _ => Err("group_by must be key, route, provider, model, upstream_model or client".into()),
     }
 }
 impl Store {
@@ -170,55 +397,78 @@ impl Store {
             .and_then(Value::as_bool)
             .unwrap_or(true))
     }
-    pub async fn analytics_for(&self, period: &str) -> Result<serde_json::Value, String> {
-        // `None` means no time window at all: "all" aggregates every recorded request
-        // through the same day buckets, so the series/by_model/by_provider/by_route
-        // shapes stay identical to the windowed periods.
-        let (window, bucket, previous) = period_window(period)?;
-        let time_filter = |column: &str, connector: &str| match window {
-            Some(_) => format!(" {connector} {column} >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
-            None => String::new(),
-        };
+    /// Window aggregates for the console dashboard. `key_id` scopes every
+    /// aggregate to one client key (cancelled requests stay counted, exactly
+    /// like the unfiltered totals); `None` aggregates every key.
+    pub async fn analytics_for(
+        &self,
+        period: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        key_id: Option<i64>,
+    ) -> Result<serde_json::Value, String> {
+        let window = period_window(period, from, to)?;
+        let (time_predicates, time_binds) = window_predicates(&window, "r.created_at");
+        let mut predicates = time_predicates;
+        let mut binds = time_binds;
+        if let Some(key_id) = key_id {
+            predicates.push("r.client_key_id = ?".to_string());
+            binds.push(key_id.to_string());
+        }
         // `latency_ms` averages every request (including failed/cancelled);
-        // `successful_latency_ms` is the success-only mean.
-        let totals_measures = "COUNT(*) requests, COALESCE(SUM(input_tokens), 0) input_tokens, COALESCE(SUM(output_tokens), 0) output_tokens, COALESCE(SUM(cost_micros), 0) cost_micros, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(AVG(latency_ms), 0.0) latency_ms, COALESCE(AVG(CASE WHEN status = 'success' THEN latency_ms END), 0.0) successful_latency_ms";
+        // `successful_latency_ms` is the success-only mean. Pricing coverage
+        // uses the SAME price-row lookup as billing (`quota.rs` `PRICED_ROW`:
+        // the serving attempt's provider + upstream model, both prices > 0),
+        // so a zero-cost request on a priced channel still counts as priced.
+        let totals_measures = format!(
+            "COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(AVG(r.latency_ms), 0.0) latency_ms, COALESCE(AVG(CASE WHEN r.status = 'success' THEN r.latency_ms END), 0.0) successful_latency_ms, COALESCE(SUM({PRICED_EXISTS}), 0) priced_requests, COALESCE(SUM(NOT {PRICED_EXISTS}), 0) unpriced_requests",
+            PRICED_EXISTS = crate::quota::PRICED_EXISTS
+        );
         let totals_sql = format!(
-            "SELECT {totals_measures} FROM requests{}",
-            time_filter("created_at", "WHERE")
+            "SELECT {totals_measures} FROM requests r{}",
+            where_clause(&predicates)
         );
         let series_sql = format!(
-            "SELECT strftime(?, created_at) time, COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(cost_micros), 0) cost_micros, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(AVG(latency_ms), 0.0) latency_ms FROM requests{} GROUP BY time ORDER BY time",
-            time_filter("created_at", "WHERE")
+            "SELECT strftime(?, r.created_at) time, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(r.latency_ms), 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
+            where_clause(&predicates)
         );
         // Non-Gemini inbound requests store an empty `requests.model`; resolve it to
         // the final successful attempt's upstream model. Only successful requests are
         // counted: cancelled/failed records (often with no upstream attempt at all)
         // used to collapse into one large unnamed bar in the model chart.
         let by_model_sql = format!(
-            "SELECT COALESCE(NULLIF(r.model, ''), (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) AS resolved_model, COUNT(*) requests FROM requests r WHERE r.status = 'success'{} GROUP BY resolved_model HAVING resolved_model != '' ORDER BY requests DESC",
-            time_filter("r.created_at", "AND")
+            "SELECT COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, r.model) AS resolved_model, COUNT(*) requests FROM requests r WHERE r.status = 'success'{} GROUP BY resolved_model HAVING resolved_model != '' ORDER BY requests DESC",
+            and_clause(&predicates)
         );
         // Provider health keeps failed attempts (they are the failure signal behind
         // the success-rate column) but skips cancelled requests entirely.
         // `attempts` counts attempt rows; `requests`/`successful_requests` count
         // distinct client requests. The attempt-level `successful` compat key was
         // dropped once the console read the split columns.
+        let provider_predicates = concat_predicates(
+            &["a.provider_id IS NOT NULL", "r.status != 'cancelled'"],
+            &predicates,
+        );
         let by_provider_sql = format!(
-            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, COALESCE(SUM(r.status = 'success'), 0) successful_attempts, COALESCE(AVG(a.latency_ms), 0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id WHERE a.provider_id IS NOT NULL AND r.status != 'cancelled'{} GROUP BY a.provider_id",
-            time_filter("r.created_at", "AND")
+            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, COALESCE(SUM(r.status = 'success'), 0) successful_attempts, COALESCE(AVG(a.latency_ms), 0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY a.provider_id",
+            where_clause(&provider_predicates)
         );
         // Per-provider trend rows use exactly the `series` bucket keys; empty
         // buckets are omitted (the console zero-fills them client-side).
+        // `successful_attempts` counts attempts of requests that finally
+        // succeeded, so each bar can carry its own success rate.
         let by_provider_series_sql = format!(
-            "SELECT strftime(?, r.created_at) time, a.provider_id, COUNT(*) attempts FROM attempts a JOIN requests r ON r.id = a.request_id WHERE a.provider_id IS NOT NULL AND r.status != 'cancelled'{} GROUP BY time, a.provider_id ORDER BY time, a.provider_id",
-            time_filter("r.created_at", "AND")
+            "SELECT strftime(?, r.created_at) time, a.provider_id, COUNT(*) attempts, COALESCE(SUM(r.status = 'success'), 0) successful_attempts FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY time, a.provider_id ORDER BY time, a.provider_id",
+            where_clause(&provider_predicates)
         );
         // Route performance must be aggregated over the whole window instead of the
         // newest request page, so routes whose recent traffic fell out of that page
         // still report their real totals. Direct (unrouted) requests are excluded.
+        let route_predicates =
+            concat_predicates(&["r.route IS NOT NULL", "r.route != ''"], &predicates);
         let by_route_sql = format!(
-            "SELECT route, COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(AVG(latency_ms), 0.0) latency_ms FROM requests WHERE route IS NOT NULL AND route != ''{} GROUP BY route ORDER BY requests DESC",
-            time_filter("created_at", "AND")
+            "SELECT r.route, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(r.latency_ms), 0.0) latency_ms FROM requests r{} GROUP BY r.route ORDER BY requests DESC",
+            where_clause(&route_predicates)
         );
         let read_totals = |row: &sqlx::sqlite::SqliteRow| {
             serde_json::json!({
@@ -229,52 +479,65 @@ impl Store {
                 "successful": row.get::<i64, _>("successful"),
                 "latency_ms": row.get::<f64, _>("latency_ms"),
                 "successful_latency_ms": row.get::<f64, _>("successful_latency_ms"),
+                "priced_requests": row.get::<i64, _>("priced_requests"),
+                "unpriced_requests": row.get::<i64, _>("unpriced_requests"),
             })
         };
-        let mut totals = sqlx::query(&totals_sql);
-        let mut series = sqlx::query(&series_sql).bind(bucket);
-        let mut by_model = sqlx::query(&by_model_sql);
-        let mut by_provider = sqlx::query(&by_provider_sql);
-        let mut by_provider_series = sqlx::query(&by_provider_series_sql).bind(bucket);
-        let mut by_route = sqlx::query(&by_route_sql);
-        if let Some(window) = window {
-            totals = totals.bind(window);
-            series = series.bind(window);
-            by_model = by_model.bind(window);
-            by_provider = by_provider.bind(window);
-            by_provider_series = by_provider_series.bind(window);
-            by_route = by_route.bind(window);
-        }
         let totals = read_totals(
-            &totals
+            &bind_strings(sqlx::query(&totals_sql), &binds)
                 .fetch_one(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?,
         );
-        // Period-over-period: the immediately preceding window of equal length.
-        // `all` has no previous window and reports null.
-        let previous_totals = match (window, previous) {
-            (Some(window), Some(previous)) => {
+        // Period-over-period: the preceding comparison span (equal length for
+        // sliding/custom windows, the previous calendar segment for calendar
+        // periods). `all` has no previous window and reports null.
+        let previous_totals = match &window.previous {
+            Some((previous_from, previous_to)) => {
+                let mut previous_predicates = vec![
+                    "r.created_at >= ?".to_string(),
+                    "r.created_at < ?".to_string(),
+                ];
+                let mut previous_binds = vec![previous_from.clone(), previous_to.clone()];
+                if let Some(key_id) = key_id {
+                    previous_predicates.push("r.client_key_id = ?".to_string());
+                    previous_binds.push(key_id.to_string());
+                }
                 let sql = format!(
-                    "SELECT {totals_measures} FROM requests WHERE created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) AND created_at < strftime('{CUTOFF_FORMAT}', 'now', ?)"
+                    "SELECT {totals_measures} FROM requests r{}",
+                    where_clause(&previous_predicates)
                 );
-                let row = sqlx::query(&sql)
-                    .bind(previous)
-                    .bind(window)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                read_totals(&row)
+                read_totals(
+                    &bind_strings(sqlx::query(&sql), &previous_binds)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
             }
-            _ => serde_json::Value::Null,
+            None => serde_json::Value::Null,
         };
-        let series = series.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_model = by_model.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
-        let by_provider = by_provider.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_provider_series = by_provider_series.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts")})).collect::<Vec<_>>();
-        let by_route = by_route.fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let series = bind_strings(sqlx::query(&series_sql).bind(window.bucket), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let by_model = bind_strings(sqlx::query(&by_model_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
+        let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql).bind(window.bucket), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
+        let by_route = bind_strings(sqlx::query(&by_route_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        // Coverage is gateway-wide (never period- or key-scoped): it answers
+        // "has this gateway ever served traffic" and gives the `all` window a
+        // start for RPM/TPM without a second `period=all` fetch.
+        let coverage = sqlx::query(
+            "SELECT COUNT(*) > 0 has_usage, MIN(created_at) first_request_at, MAX(created_at) latest_request_at FROM requests",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let mut response = totals;
         response["previous_totals"] = previous_totals;
+        response["window"] = window_json(&window);
+        response["coverage"] = serde_json::json!({
+            "has_usage": coverage.get::<bool, _>("has_usage"),
+            "first_request_at": coverage.get::<Option<String>, _>("first_request_at"),
+            "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
+        });
         response["series"] = serde_json::json!(series);
         response["by_model"] = serde_json::json!(by_model);
         response["by_provider"] = serde_json::json!(by_provider);
@@ -283,19 +546,23 @@ impl Store {
         Ok(response)
     }
     /// Token/cost usage over one window, grouped by key, route, provider,
-    /// model or client (User-Agent). Attribution is per REQUEST row: tokens
-    /// and cost are counted once, never summed across attempts, and the
-    /// provider is the last successful attempt's provider (the one that
-    /// actually served the reply). `model`/`provider` groups count successful
-    /// requests only — the same convention the console charts use;
-    /// `key`/`route`/`client` groups count every non-cancelled request and
-    /// report `successful` separately.
+    /// model, upstream_model or client (User-Agent). Attribution is per
+    /// REQUEST row: tokens and cost are counted once, never summed across
+    /// attempts, and the provider is the last successful attempt's provider
+    /// (the one that actually served the reply). `model`/`upstream_model`/
+    /// `provider` groups count successful requests only — the same convention
+    /// the console charts use; `key`/`route`/`client` groups count every
+    /// non-cancelled request and report `successful` separately. `key_id`
+    /// scopes every measure to one client key.
     pub async fn usage_for(
         &self,
         period: &str,
         group_by: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        key_id: Option<i64>,
     ) -> Result<serde_json::Value, String> {
-        let (window, _, _) = period_window(period)?;
+        let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
         // For route/model/client the identity IS the display value; `label`
         // reads the grouping expression directly because a bare SELECT alias
@@ -305,10 +572,12 @@ impl Store {
             "provider" => "COALESCE(p.name, '(deleted provider)')".to_string(),
             _ => group_expr.clone(),
         };
-        let time_filter = match window {
-            Some(_) => format!(" AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
-            None => String::new(),
-        };
+        let (mut predicates, mut binds) = window_predicates(&window, "r.created_at");
+        if let Some(key_id) = key_id {
+            predicates.push("r.client_key_id = ?".to_string());
+            binds.push(key_id.to_string());
+        }
+        let filters = and_clause(&predicates);
         // TTFT averages successful requests only (failed/cancelled rows carry
         // no or partial first-byte timing); `last_active` is the newest
         // request timestamp in the window.
@@ -321,15 +590,11 @@ impl Store {
         // first, and `providers.group_id` exists — aliasing the model group as
         // `group_id` would silently regroup every row by the channel group.
         let groups_sql = format!(
-            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{time_filter} GROUP BY {group_expr} ORDER BY requests DESC, label"
+            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{filters} GROUP BY {group_expr} ORDER BY requests DESC, label"
         );
-        let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{time_filter}");
-        let mut groups = sqlx::query(&groups_sql);
-        let mut totals = sqlx::query(&totals_sql);
-        if let Some(window) = window {
-            groups = groups.bind(window);
-            totals = totals.bind(window);
-        }
+        let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{filters}");
+        let groups = bind_strings(sqlx::query(&groups_sql), &binds);
+        let totals = bind_strings(sqlx::query(&totals_sql), &binds);
         let read = |row: &sqlx::sqlite::SqliteRow| {
             serde_json::json!({
                 "requests": row.get::<i64, _>("requests"),
@@ -343,7 +608,7 @@ impl Store {
                 "last_active": row.get::<Option<String>, _>("last_active"),
             })
         };
-        let groups = groups
+        let mut groups = groups
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?
@@ -365,6 +630,37 @@ impl Store {
                 entry
             })
             .collect::<Vec<_>>();
+        if group_by == "key" {
+            // Billing cross-detail: each key row carries its called-model
+            // breakdown (the client-requested name, same convention as
+            // `group_by=model`), so the receipt needs one request, not two
+            // flat lists. Cancelled requests stay excluded, like the row.
+            let models_sql = format!(
+                "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}) AS resolved_model, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r WHERE r.status != 'cancelled' AND COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') != ''{filters} GROUP BY r.client_key_id, resolved_model ORDER BY requests DESC, resolved_model"
+            );
+            let rows = bind_strings(sqlx::query(&models_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut by_key: std::collections::HashMap<Option<i64>, Vec<serde_json::Value>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                by_key
+                    .entry(row.get::<Option<i64>, _>("client_key_id"))
+                    .or_default()
+                    .push(serde_json::json!({
+                        "model": row.get::<String, _>("resolved_model"),
+                        "requests": row.get::<i64, _>("requests"),
+                        "input_tokens": row.get::<i64, _>("input_tokens"),
+                        "output_tokens": row.get::<i64, _>("output_tokens"),
+                        "cost_micros": row.get::<i64, _>("cost_micros"),
+                    }));
+            }
+            for entry in &mut groups {
+                let id = entry["client_key_id"].as_i64();
+                entry["models"] = serde_json::json!(by_key.remove(&id).unwrap_or_default());
+            }
+        }
         let totals = read(
             &totals
                 .fetch_one(&self.pool)
@@ -374,37 +670,41 @@ impl Store {
         Ok(serde_json::json!({
             "period": period,
             "group_by": group_by,
+            "window": window_json(&window),
             "totals": totals,
             "groups": groups,
         }))
     }
     /// Dimension time series with exactly the `analytics.series` bucket keys
-    /// (hourly for `24 hours`, daily otherwise). Empty buckets are omitted —
-    /// the console zero-fills them. Grouping reuses the `usage_for` identity
-    /// expressions; `label` is display-only, `group_value` carries the id.
+    /// (hourly for spans ≤ 24 hours, daily otherwise). Empty buckets are
+    /// omitted — the console zero-fills them. Grouping reuses the `usage_for`
+    /// identity expressions; `label` is display-only, `group_value` carries
+    /// the id. `key_id` scopes every row to one client key.
     pub async fn usage_series(
         &self,
         period: &str,
         group_by: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        key_id: Option<i64>,
     ) -> Result<serde_json::Value, String> {
-        let (window, bucket, _) = period_window(period)?;
+        let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
         let display_expr = match group_by {
             "key" => "COALESCE(k.name, '(deleted key)')".to_string(),
             "provider" => "COALESCE(p.name, '(deleted provider)')".to_string(),
             _ => group_expr.clone(),
         };
-        let time_filter = match window {
-            Some(_) => format!(" AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
-            None => String::new(),
-        };
-        let sql = format!(
-            "SELECT strftime(?, r.created_at) time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{time_filter} GROUP BY time, {group_expr} ORDER BY time, requests DESC, label"
-        );
-        let mut query = sqlx::query(&sql).bind(bucket);
-        if let Some(window) = window {
-            query = query.bind(window);
+        let (mut predicates, mut binds) = window_predicates(&window, "r.created_at");
+        if let Some(key_id) = key_id {
+            predicates.push("r.client_key_id = ?".to_string());
+            binds.push(key_id.to_string());
         }
+        let filters = and_clause(&predicates);
+        let sql = format!(
+            "SELECT strftime(?, r.created_at) time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{filters} GROUP BY time, {group_expr} ORDER BY time, requests DESC, label"
+        );
+        let query = bind_strings(sqlx::query(&sql).bind(window.bucket), &binds);
         let series = query
             .fetch_all(&self.pool)
             .await
@@ -438,6 +738,7 @@ impl Store {
         Ok(serde_json::json!({
             "period": period,
             "group_by": group_by,
+            "window": window_json(&window),
             "series": series,
         }))
     }
@@ -476,16 +777,66 @@ impl Store {
             "groups": groups,
         }))
     }
+    /// Per-request routing records for the live routing graph: every request
+    /// whose END time (`created_at + latency_ms`, computed in SQL so the
+    /// cutoff stays DST/format-safe) falls inside the last `window_seconds`,
+    /// each with its full ordered attempt chain (provider, upstream key,
+    /// per-hop outcome). Cancelled requests stay excluded like `usage_live`.
+    pub async fn usage_routing(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
+        let modifier = format!("-{window_seconds} seconds");
+        let rows = sqlx::query(&format!(
+            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
+        ))
+        .bind(&modifier)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        for row in &rows {
+            let id: String = row.get("id");
+            let attempts = sqlx::query(
+                "SELECT provider_id, provider_key_id, status, error, latency_ms FROM attempts WHERE request_id = ? ORDER BY id",
+            )
+            .bind(&id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            records.push(serde_json::json!({
+                "request_id": id,
+                "created_at": row.get::<String, _>("created_at"),
+                "latency_ms": row.get::<i64, _>("latency_ms"),
+                "client_key_id": row.get::<Option<i64>, _>("client_key_id"),
+                "key_name": row.get::<String, _>("key_name"),
+                "route": row.get::<Option<String>, _>("route"),
+                "model": row.get::<String, _>("model"),
+                "status": row.get::<String, _>("status"),
+                "attempts": attempts.iter().map(|attempt| serde_json::json!({
+                    "provider_id": attempt.get::<Option<i64>, _>("provider_id"),
+                    "provider_key_id": attempt.get::<Option<i64>, _>("provider_key_id"),
+                    "status": attempt.get::<String, _>("status"),
+                    "error": attempt.get::<Option<String>, _>("error"),
+                    "latency_ms": attempt.get::<i64, _>("latency_ms"),
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        Ok(serde_json::json!({
+            "window_seconds": window_seconds,
+            "records": records,
+        }))
+    }
     /// Per-key period usage plus the quota counters the limits are actually
     /// checked against: `token_limit` uses the all-time `quota_usage` token
     /// sum, `max_amount_micros` today's UTC day bucket, `rpm`/`tpm` the
     /// current UTC minute bucket. Keys without any rows report zeros.
-    pub async fn client_key_usage(&self, period: &str) -> Result<Vec<serde_json::Value>, String> {
-        let (window, _, _) = period_window(period)?;
-        let time_filter = match window {
-            Some(_) => format!(" AND created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?)"),
-            None => String::new(),
-        };
+    pub async fn client_key_usage(
+        &self,
+        period: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let window = period_window(period, from, to)?;
+        let (predicates, binds) = window_predicates(&window, "created_at");
+        let filters = and_clause(&predicates);
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM client_keys ORDER BY id")
             .fetch_all(&self.pool)
             .await
@@ -493,11 +844,11 @@ impl Store {
         let mut keys = Vec::new();
         for id in ids {
             let usage_sql = format!(
-                "SELECT COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(SUM(cost_micros), 0) cost_micros FROM requests WHERE client_key_id = ?{time_filter}"
+                "SELECT COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(SUM(cost_micros), 0) cost_micros FROM requests WHERE client_key_id = ?{filters}"
             );
             let mut usage = sqlx::query(&usage_sql).bind(id);
-            if let Some(window) = window {
-                usage = usage.bind(window);
+            for value in &binds {
+                usage = usage.bind(value);
             }
             let usage = usage
                 .fetch_one(&self.pool)

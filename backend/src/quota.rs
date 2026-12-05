@@ -2,6 +2,15 @@ use crate::Store;
 use chrono::Utc;
 use sqlx::Row;
 use uuid::Uuid;
+/// The "configured price" gate shared by billing and analytics coverage:
+/// a channel counts as priced only when BOTH prices are > 0 (a cache-only
+/// sync row must never look priced).
+pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_micros > 0";
+/// Whether request row `r` was served by a channel with configured prices —
+/// the same `PRICED_GATE` `model_cost` bills with, resolved through the FINAL
+/// SUCCESSFUL attempt's provider + upstream model. Failed/cancelled requests
+/// (no serving attempt) are unpriced.
+pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
 
 impl Store {
     pub async fn authorize_model(&self, key_id: i64, model: &str) -> Result<bool, String> {
@@ -202,7 +211,7 @@ impl Store {
         // Same "configured price" gate as `model_prices` (both columns > 0):
         // a channel holding only a sync-filled cache price must never
         // bill uncached/output tokens at zero while the catalog shows unset.
-        let row = sqlx::query("SELECT input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE model = ? AND input_price_micros > 0 AND output_price_micros > 0 ORDER BY (input_price_micros + output_price_micros) DESC LIMIT 1").bind(model).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+        let row = sqlx::query(&format!("SELECT input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} ORDER BY (input_price_micros + output_price_micros) DESC LIMIT 1")).bind(model).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(row
             .map(|row| {
                 let input_price = row.get::<i64, _>("input_price_micros") as i128;

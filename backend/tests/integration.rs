@@ -6,7 +6,10 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
     let store = Store::connect(&directory.path().join("integration.db"))
         .await
         .unwrap();
-    let empty = store.analytics_for("30 days").await.unwrap();
+    let empty = store
+        .analytics_for("30 days", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(empty["requests"], 0);
     assert_eq!(empty["latency_ms"], 0.0);
     assert_eq!(empty["by_route"], serde_json::json!([]));
@@ -138,7 +141,10 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
         .unwrap();
     let groups = store.channel_groups().await.unwrap();
     assert!(groups.iter().any(|group| group.id == "official"));
-    let analytics = store.analytics_for("24 hours").await.unwrap();
+    let analytics = store
+        .analytics_for("24 hours", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(analytics["requests"], 1);
     assert_eq!(analytics["successful"], 1);
     assert_eq!(analytics["by_provider"][0]["requests"], 1);
@@ -262,13 +268,31 @@ async fn analytics_periods_cover_ninety_days_and_all_history() {
 
     // Unchanged narrow periods still exclude the older seeded records.
     assert_eq!(
-        store.analytics_for("24 hours").await.unwrap()["requests"],
+        store
+            .analytics_for("24 hours", None, None, None)
+            .await
+            .unwrap()["requests"],
         1
     );
-    assert_eq!(store.analytics_for("7 days").await.unwrap()["requests"], 1);
-    assert_eq!(store.analytics_for("30 days").await.unwrap()["requests"], 1);
+    assert_eq!(
+        store
+            .analytics_for("7 days", None, None, None)
+            .await
+            .unwrap()["requests"],
+        1
+    );
+    assert_eq!(
+        store
+            .analytics_for("30 days", None, None, None)
+            .await
+            .unwrap()["requests"],
+        1
+    );
 
-    let ninety = store.analytics_for("90 days").await.unwrap();
+    let ninety = store
+        .analytics_for("90 days", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(ninety["requests"], 2);
     assert_eq!(ninety["input_tokens"], 20);
     assert!(day_buckets(&ninety));
@@ -297,7 +321,7 @@ async fn analytics_periods_cover_ninety_days_and_all_history() {
         30
     );
 
-    let all = store.analytics_for("all").await.unwrap();
+    let all = store.analytics_for("all", None, None, None).await.unwrap();
     assert_eq!(all["requests"], 3);
     assert_eq!(all["input_tokens"], 30);
     assert_eq!(all["output_tokens"], 15);
@@ -320,7 +344,10 @@ async fn analytics_periods_cover_ninety_days_and_all_history() {
     );
 
     assert_eq!(
-        store.analytics_for("2 days").await.unwrap_err(),
+        store
+            .analytics_for("2 days", None, None, None)
+            .await
+            .unwrap_err(),
         "unsupported analytics period"
     );
 }
@@ -376,7 +403,10 @@ async fn analytics_by_route_aggregates_routes_outside_the_newest_request_page() 
         .await
         .unwrap();
 
-    let analytics = store.analytics_for("30 days").await.unwrap();
+    let analytics = store
+        .analytics_for("30 days", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(analytics["requests"], 209);
     let routes = analytics["by_route"].as_array().unwrap();
     assert_eq!(routes.len(), 2);
@@ -400,7 +430,10 @@ async fn analytics_by_route_aggregates_routes_outside_the_newest_request_page() 
     assert_eq!(routed, 208);
 
     // The narrow window still excludes the backdated route while keeping the rest.
-    let day = store.analytics_for("24 hours").await.unwrap();
+    let day = store
+        .analytics_for("24 hours", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(day["by_route"].as_array().unwrap().len(), 1);
     assert_eq!(day["by_route"][0]["route"], "busy-route");
 }
@@ -462,7 +495,7 @@ async fn analytics_by_model_resolves_empty_stored_models_to_the_successful_attem
         .unwrap();
     pool.close().await;
 
-    let analytics = store.analytics_for("all").await.unwrap();
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
     let models = analytics["by_model"].as_array().unwrap();
     assert_eq!(models.len(), 2);
     assert_eq!(models[0]["model"], "glm-5.3");
@@ -566,7 +599,7 @@ async fn analytics_exclude_cancelled_and_failed_requests_from_the_model_chart() 
         .await
         .unwrap();
 
-    let analytics = store.analytics_for("all").await.unwrap();
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
     assert_eq!(analytics["requests"], 4);
     assert_eq!(analytics["successful"], 1);
     let models = analytics["by_model"].as_array().unwrap();
@@ -671,7 +704,7 @@ async fn by_provider_reports_attempts_and_requests_separately() {
         .finish_request(&failed, "failed", 0, 0, 30)
         .await
         .unwrap();
-    let analytics = store.analytics_for("all").await.unwrap();
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
     let row = &analytics["by_provider"][0];
     assert_eq!(row["attempts"], 3);
     assert_eq!(row["requests"], 2);
@@ -688,12 +721,17 @@ async fn by_provider_reports_attempts_and_requests_separately() {
         .map(|point| point["time"].as_str().unwrap())
         .collect();
     let mut attempts = 0;
+    let mut successful_attempts = 0;
     for point in series {
         assert_eq!(point["provider_id"], provider.id);
         assert!(bucket_keys.contains(point["time"].as_str().unwrap()));
         attempts += point["attempts"].as_i64().unwrap();
+        // Per-bucket success attribution matches the window-level split: the
+        // recovered request's two attempts count, the failed one's does not.
+        successful_attempts += point["successful_attempts"].as_i64().unwrap();
     }
     assert_eq!(attempts, 3);
+    assert_eq!(successful_attempts, 2);
     // Success-only latency excludes the failed request's 30 ms.
     assert_eq!(analytics["successful_latency_ms"], 50.0);
     assert!(analytics["latency_ms"].as_f64().unwrap() < 50.0);
@@ -741,7 +779,10 @@ async fn analytics_previous_window_matches_the_preceding_span() {
     // 7-day window: previous spans [-14d, -7d); -20d is outside both.
     backdate_request(&path, &previous, "-10 days").await;
     backdate_request(&path, &older, "-20 days").await;
-    let week = store.analytics_for("7 days").await.unwrap();
+    let week = store
+        .analytics_for("7 days", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(week["requests"], 1);
     let previous_totals = &week["previous_totals"];
     assert_eq!(previous_totals["requests"], 1);
@@ -752,10 +793,13 @@ async fn analytics_previous_window_matches_the_preceding_span() {
     assert_eq!(previous_totals["latency_ms"], 25.0);
     assert_eq!(previous_totals["successful_latency_ms"], 25.0);
     // The 24-hour previous window [-48h, -24h) holds nothing.
-    let day = store.analytics_for("24 hours").await.unwrap();
+    let day = store
+        .analytics_for("24 hours", None, None, None)
+        .await
+        .unwrap();
     assert_eq!(day["previous_totals"]["requests"], 0);
     // `all` has no preceding window.
-    let all = store.analytics_for("all").await.unwrap();
+    let all = store.analytics_for("all", None, None, None).await.unwrap();
     assert!(all["previous_totals"].is_null());
     assert_eq!(all["requests"], 3);
 }

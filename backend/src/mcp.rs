@@ -491,7 +491,10 @@ fn definitions() -> Vec<McpTool> {
             handler(|state, args, _caller| async move {
                 let period = args.optional_str("period").unwrap_or("7 days");
                 let group_by = args.optional_str("group_by").unwrap_or("route");
-                state.store.usage_for(period, group_by).await
+                state
+                    .store
+                    .usage_for(period, group_by, None, None, None)
+                    .await
             }),
         ),
         tool(
