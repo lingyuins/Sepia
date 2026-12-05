@@ -16,8 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Minimum gap between two published snapshots of one stream; the first
-/// snapshot of a stream always publishes immediately.
+/// Minimum gap between two publication timestamps of one stream. The stored
+/// snapshot is ALWAYS the latest update; only the publish clock is throttled,
+/// so a burst inside the window is coalesced, never dropped.
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,9 +57,11 @@ impl LiveRequests {
         Self::default()
     }
 
-    /// Publishes a progress snapshot, throttled to one per second per stream.
-    /// The first snapshot of a stream always lands so the console sees the
-    /// serving provider's usage as early as the protocol reports it.
+    /// Records a progress snapshot. The LATEST state always replaces the
+    /// stored one — a burst of deltas inside the throttle window must never
+    /// be lost, only its publication is rate-limited: the next read after the
+    /// window (or the next update once it elapsed) carries the accumulated
+    /// count, and an early usage frame can never freeze later real counts.
     pub fn update(&self, snapshot: LiveRequest) {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -69,13 +72,13 @@ impl LiveRequests {
                 snapshot: snapshot.clone(),
                 last_publish: None,
             });
-        if let Some(last) = entry.last_publish
-            && now.duration_since(last) < PUBLISH_INTERVAL
-        {
-            return;
-        }
         entry.snapshot = snapshot;
-        entry.last_publish = Some(now);
+        let publish_due = entry
+            .last_publish
+            .is_none_or(|last| now.duration_since(last) >= PUBLISH_INTERVAL);
+        if publish_due {
+            entry.last_publish = Some(now);
+        }
     }
 
     /// Drops the stream's snapshot; called on every terminal path AND on
@@ -132,18 +135,37 @@ mod tests {
     }
 
     #[test]
-    fn first_snapshot_publishes_and_later_bursts_are_throttled() {
+    fn bursts_replace_the_snapshot_and_the_next_read_includes_both_deltas() {
         let live = LiveRequests::new();
         live.update(sample("r1", 5));
         assert_eq!(live.snapshot()[0].output_chars, 5);
+        // Two deltas inside the throttle window: publication is rate-limited,
+        // but the stored state must already carry BOTH — the next read never
+        // loses the burst.
+        live.update(sample("r1", 20));
         live.update(sample("r1", 50));
-        // Inside the 1 s window the burst does not republish.
-        assert_eq!(live.snapshot()[0].output_chars, 5);
+        assert_eq!(live.snapshot()[0].output_chars, 50);
         live.remove("r1");
         assert!(live.snapshot().is_empty());
         // A fresh stream (new entry) publishes immediately again.
         live.update(sample("r1", 7));
         assert_eq!(live.snapshot()[0].output_chars, 7);
+    }
+
+    #[test]
+    fn an_early_usage_frame_never_freezes_later_counts() {
+        let live = LiveRequests::new();
+        // Anthropic-style message_start usage arrives first…
+        let mut early = sample("r1", 0);
+        early.input_tokens = 10;
+        live.update(early);
+        // …then real output accumulates inside the same second.
+        let mut later = sample("r1", 42);
+        later.input_tokens = 10;
+        live.update(later);
+        let snapshot = live.snapshot();
+        assert_eq!(snapshot[0].output_chars, 42);
+        assert_eq!(snapshot[0].input_tokens, 10);
     }
 
     #[test]
