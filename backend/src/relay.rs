@@ -266,6 +266,12 @@ pub async fn json_response(
 }
 pub struct StreamContext {
     pub store: Store,
+    /// Live progress fan-out for the console's log cards (Issue #10).
+    pub live: crate::live::LiveRequests,
+    /// The in-flight `streaming` attempt row inserted before the stream opened;
+    /// concluded in place with the terminal outcome. `None` when the insert
+    /// failed (observability is best-effort) — the legacy insert path runs.
+    pub attempt_id: Option<i64>,
     pub routing_stats: std::sync::Arc<crate::strategy::RoutingStats>,
     pub route_id: i64,
     pub request_id: String,
@@ -314,6 +320,9 @@ pub fn stream_response(
     let first_byte_ms = context.first_byte_ms;
     let stream = async_stream::stream! {
         let _inflight = context.inflight.take();
+        // Dropped at stream end AND on client disconnect: the live snapshot
+        // must never outlive the stream it describes.
+        let _live_guard = crate::live::LiveGuard::new(context.live.clone(), context.request_id.clone());
         let mut buffer = Vec::new();
         let mut responses = match inbound {
             crate::server::InboundProtocol::OpenAIResponses => match &start {
@@ -341,6 +350,10 @@ pub fn stream_response(
         let mut stopped = false;
         let mut terminal = None;
         let mut usage = (0, 0, 0, 0, 0);
+        // Accumulated delta TEXT (Unicode code points), not tokens: OpenAI and
+        // Responses upstreams report usage only in the final frame.
+        let mut output_chars: u64 = 0;
+        let mut live_dirty = false;
         let mut failed = false;
         let mut failure_reason: Option<String> = None;
         let mut decoder = SseDecoder::new(outbound);
@@ -366,16 +379,30 @@ pub fn stream_response(
                         let (stops, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| matches!(event, StreamEvent::Stop(_)));
                         if let Some(stop) = stops.into_iter().next() { terminal = Some(stop); }
                         stopped |= terminal.is_some();
-                        for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); } }
+                        for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); live_dirty = true; } }
                         for event in &events {
                             match event {
-                                StreamEvent::Delta(text) => recorded_content.push(crate::protocol::ContentBlock::Text(text.clone())),
-                                StreamEvent::Content(block) => recorded_content.push(block.clone()),
+                                StreamEvent::Delta(text) => { output_chars += text.chars().count() as u64; live_dirty = true; recorded_content.push(crate::protocol::ContentBlock::Text(text.clone())); },
+                                StreamEvent::Content(block) => { if let crate::protocol::ContentBlock::Text(text) = &block { output_chars += text.chars().count() as u64; live_dirty = true; } recorded_content.push(block.clone()); },
                                 StreamEvent::ToolCallStart { id, name, .. } => recorded_content.push(crate::protocol::ContentBlock::ToolCall { id:id.clone(), name:name.clone(), arguments:String::new() }),
                                 StreamEvent::ToolCallDelta { arguments, .. } => { if let Some(crate::protocol::ContentBlock::ToolCall { arguments: existing, .. }) = recorded_content.iter_mut().rev().find(|block| matches!(block, crate::protocol::ContentBlock::ToolCall { .. })) { existing.push_str(arguments); } }
                                 StreamEvent::Stop(reason) => terminal_reason = Some(*reason),
                                 _ => {}
                             }
+                        }
+                        // Throttled inside LiveRequests (≥1 s per stream); a
+                        // frame burst costs at most one snapshot per second.
+                        if live_dirty {
+                            live_dirty = false;
+                            context.live.update(crate::live::LiveRequest {
+                                request_id: context.request_id.clone(),
+                                input_tokens: usage.0,
+                                output_tokens: usage.1,
+                                cached_tokens: usage.2,
+                                cache_write_tokens: usage.3,
+                                reasoning_tokens: usage.4,
+                                output_chars,
+                            });
                         }
                         yield Ok(encode(&inbound, &events, &mut responses));
                     },
@@ -430,7 +457,11 @@ pub fn stream_response(
             });
             let _ = context.store.save_response_body(&context.request_id, &capped_body(&value.to_string())).await;
         }
-        let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: context.started.elapsed().as_millis() as i64 }).await;
+        let attempt_latency = context.started.elapsed().as_millis() as i64;
+        match context.attempt_id {
+            Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency).await; },
+            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
+        }
         // Shared-model input is normalized to include cached + cache-write for
         // every upstream protocol (the Anthropic decoder adds the parts in).
         let cost = context.store.model_cost(&context.model, usage.0, usage.1, usage.2, usage.3, true).await.unwrap_or(0);

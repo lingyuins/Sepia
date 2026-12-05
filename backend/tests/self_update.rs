@@ -155,6 +155,7 @@ async fn gateway(directory: &std::path::Path) -> (SocketAddr, String) {
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
         tunnels: sepia_gateway::tunnel::shared(),
         events: Default::default(),
+        live: Default::default(),
         secure_cookie: false,
         trusted_proxy: false,
         metadata_source: sepia_gateway::metadata::DEFAULT_SOURCE.into(),

@@ -95,6 +95,11 @@ export function isKnownStatus(status: string) {
   return Object.prototype.hasOwnProperty.call(STATUS_META, status)
 }
 
+/** The in-flight statuses render a spinning icon instead of a static one. */
+export function isActiveStatus(status: string): boolean {
+  return status === 'pending' || status === 'routing'
+}
+
 export function statusMeta(status: string): StatusMeta {
   return isKnownStatus(status) ? STATUS_META[status] : UNKNOWN_STATUS
 }

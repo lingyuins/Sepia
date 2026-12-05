@@ -16,9 +16,15 @@ import {
 } from 'lucide-react'
 import { useTranslation, useLocale, type RequestRecord } from '../workspace'
 import { formatRequestDateTime } from '../analytics'
-import { statusMeta } from '../status'
+import { isActiveStatus, statusMeta } from '../status'
 import { cacheHitRate, formatTps } from './RequestDetails'
 import { realInputTokens, requestTotalTokens } from '../request-tokens'
+import {
+  elapsedSeconds,
+  formatElapsedSeconds,
+  liveCharsPerSecond,
+  type LiveRequestProgress,
+} from '../request-live'
 import { StatusBadge } from './UI'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 
@@ -60,10 +66,14 @@ export function RequestLogCards({
   rows,
   onSelect,
   isDark,
+  live,
+  nowMs,
 }: {
   rows: RequestRecord[]
   onSelect: (row: RequestRecord) => void
   isDark: boolean
+  live?: Map<string, LiveRequestProgress>
+  nowMs?: number
 }) {
   const t = useTranslation()
   const locale = useLocale()
@@ -84,26 +94,50 @@ export function RequestLogCards({
         // includes cache reads and writes — see request-tokens.ts.
         const realInput = realInputTokens(row)
         const totalTokens = requestTotalTokens(row)
-        const metrics: { icon: typeof Clock; color: string; text: string; title: string; strong?: string }[] = [
-          { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
-          { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
-          ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
-          ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),
-          { icon: Cpu, color: '#3b82f6', text: `${t('logTotalTime')} ${row.latencyMs < 1000 ? `${row.latencyMs}ms` : `${(row.latencyMs / 1000).toFixed(2)}s`}`, title: t('latency') },
-          { icon: Gauge, color: '#84cc16', text: `${t('logTps')} ${formatTps(row)}`, title: t('tps') },
-          ...(row.cachedTokens > 0 ? [{ icon: Percent, color: '#14b8a6', text: `${t('cacheHitRate')} ${cacheHitRate(row)}`, title: t('cacheHitRate') }] : []),
-          { icon: ArrowDownToLine, color: '#22c55e', text: `${row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput')} ${number(realInput)}`, title: row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput') },
-          ...(row.cachedTokens > 0 ? [{ icon: ArrowDownToLine, color: '#14b8a6', text: `${t('cachedTokens')} ${number(row.cachedTokens)}`, title: t('cachedTokens') }] : []),
-          ...(row.cacheWriteTokens > 0 ? [{ icon: ArrowDownToLine, color: '#0d9488', text: `${t('cacheWriteTokens')} ${number(row.cacheWriteTokens)}`, title: t('cacheWriteTokens') }] : []),
-          { icon: ArrowUpFromLine, color: '#a855f7', text: `${t('logOutput')} ${number(row.outputTokens)}`, title: t('logOutput') },
-          { icon: Sigma, color: '#f43f5e', text: `${t('totalTokens')} ${number(totalTokens)}`, title: t('totalTokens'), strong: 'log-metric-rose' },
-          { icon: DollarSign, color: '#10b981', text: `${t('logCost')} ${formatCost(row.cost)}`, title: t('estimatedCost'), strong: 'log-metric-emerald' },
-          ...(row.reasoningTokens > 0 ? [{ icon: Brain, color: '#6366f1', text: `${t('logReasoning')} ${number(row.reasoningTokens)}${t('logReasoningUnit')}`, title: t('reasoningTokens') }] : []),
-        ]
+        const active = isActiveStatus(row.status)
+        const progress = active ? live?.get(row.id) : undefined
+        const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
+        const charsPerSecond =
+          active && progress && nowMs !== undefined
+            ? liveCharsPerSecond(progress, nowMs - Date.parse(row.createdAt), row.firstByteMs)
+            : null
+        // In-flight cards show real progress only: the locally ticking elapsed
+        // time, the gateway's live delta-text count (字, never invented tokens)
+        // and whatever usage the upstream has actually reported so far. Cost
+        // and total tokens stay hidden until the terminal row bills them.
+        const metrics: { icon: typeof Clock; color: string; text: string; title: string; strong?: string }[] = active
+          ? [
+              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
+              { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
+              ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
+              ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),
+              { icon: Cpu, color: '#3b82f6', text: `${t('logElapsed')} ${elapsed === null ? '—' : formatElapsedSeconds(elapsed)}`, title: t('logElapsed') },
+              { icon: ArrowUpFromLine, color: '#a855f7', text: `${t('logOutputChars')} ${number(progress?.outputChars ?? 0)}${t('logOutputCharsUnit')}`, title: t('logOutputChars') },
+              ...(charsPerSecond !== null ? [{ icon: Gauge, color: '#84cc16', text: `${charsPerSecond.toFixed(1)} c/s`, title: t('logCharsPerSecond') }] : []),
+              ...(progress && progress.inputTokens > 0 ? [{ icon: ArrowDownToLine, color: '#22c55e', text: `${t('logLiveInput')} ${number(progress.inputTokens)}`, title: t('logLiveInput') }] : []),
+              ...(progress && progress.cachedTokens > 0 ? [{ icon: ArrowDownToLine, color: '#14b8a6', text: `${t('cachedTokens')} ${number(progress.cachedTokens)}`, title: t('cachedTokens') }] : []),
+              ...(progress && progress.outputTokens > 0 ? [{ icon: Sigma, color: '#f43f5e', text: `${t('logOutput')} ${number(progress.outputTokens)}`, title: t('logOutput'), strong: 'log-metric-rose' }] : []),
+            ]
+          : [
+              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
+              { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
+              ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
+              ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),
+              { icon: Cpu, color: '#3b82f6', text: `${t('logTotalTime')} ${row.latencyMs < 1000 ? `${row.latencyMs}ms` : `${(row.latencyMs / 1000).toFixed(2)}s`}`, title: t('latency') },
+              { icon: Gauge, color: '#84cc16', text: `${t('logTps')} ${formatTps(row)}`, title: t('tps') },
+              ...(row.cachedTokens > 0 ? [{ icon: Percent, color: '#14b8a6', text: `${t('cacheHitRate')} ${cacheHitRate(row)}`, title: t('cacheHitRate') }] : []),
+              { icon: ArrowDownToLine, color: '#22c55e', text: `${row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput')} ${number(realInput)}`, title: row.cachedTokens > 0 || row.cacheWriteTokens > 0 ? t('logRealInput') : t('logInput') },
+              ...(row.cachedTokens > 0 ? [{ icon: ArrowDownToLine, color: '#14b8a6', text: `${t('cachedTokens')} ${number(row.cachedTokens)}`, title: t('cachedTokens') }] : []),
+              ...(row.cacheWriteTokens > 0 ? [{ icon: ArrowDownToLine, color: '#0d9488', text: `${t('cacheWriteTokens')} ${number(row.cacheWriteTokens)}`, title: t('cacheWriteTokens') }] : []),
+              { icon: ArrowUpFromLine, color: '#a855f7', text: `${t('logOutput')} ${number(row.outputTokens)}`, title: t('logOutput') },
+              { icon: Sigma, color: '#f43f5e', text: `${t('totalTokens')} ${number(totalTokens)}`, title: t('totalTokens'), strong: 'log-metric-rose' },
+              { icon: DollarSign, color: '#10b981', text: `${t('logCost')} ${formatCost(row.cost)}`, title: t('estimatedCost'), strong: 'log-metric-emerald' },
+              ...(row.reasoningTokens > 0 ? [{ icon: Brain, color: '#6366f1', text: `${t('logReasoning')} ${number(row.reasoningTokens)}${t('logReasoningUnit')}`, title: t('reasoningTokens') }] : []),
+            ]
         return (
           <article
             key={row.id}
-            className={`log-card ${failed ? 'log-card-error' : ''}`}
+            className={`log-card ${failed ? 'log-card-error' : ''} ${active ? 'log-card-live' : ''}`}
             onClick={() => onSelect(row)}
             onKeyDown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {

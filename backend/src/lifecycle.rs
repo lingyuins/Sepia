@@ -73,6 +73,9 @@ impl RequestGuard {
                 self.started.elapsed().as_millis() as i64,
             )
             .await?;
+        // A streaming placeholder must never outlive its request's terminal
+        // row (the stream concludes its own attempt before calling complete).
+        let _ = self.store.cancel_streaming_attempts(&self.request_id).await;
         self.state
             .lock()
             .map_err(|_| "request state poisoned")?
@@ -104,6 +107,7 @@ impl Drop for RequestGuard {
                 let _ = store
                     .finish_request(&request_id, "cancelled", 0, 0, 0)
                     .await;
+                let _ = store.cancel_streaming_attempts(&request_id).await;
                 events.publish(crate::events::REQUESTS_CHANGED);
             });
         }

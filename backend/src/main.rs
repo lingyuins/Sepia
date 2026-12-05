@@ -168,6 +168,7 @@ async fn main() -> Result<(), String> {
         proxies: proxies.clone(),
         tunnels: sepia_gateway::tunnel::shared(),
         events,
+        live: sepia_gateway::live::LiveRequests::new(),
     };
     // sing-box sidecar sweep: keeps the local tunnel inlets in sync with the
     // enabled tunnel entries (spawn/respawn/restart on spec change, download

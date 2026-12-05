@@ -11,6 +11,11 @@ use tokio::sync::broadcast;
 /// recorded request feeds both panels.
 pub const REQUESTS_CHANGED: &[&str] = &["requests", "analytics"];
 
+/// A new request row exists (pending). Requests only — starting a request
+/// changes no aggregate, and refreshing analytics for it would be pure noise.
+/// Terminal outcomes still publish `REQUESTS_CHANGED`.
+pub const REQUESTS_STARTED: &[&str] = &["requests"];
+
 /// Burst capacity; a subscriber that falls further behind receives a
 /// "refresh everything" hint instead of individual events.
 const CHANNEL_CAPACITY: usize = 256;

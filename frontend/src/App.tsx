@@ -26,7 +26,7 @@ import { RequestDetails } from './components/RequestDetails'
 const resolveHashPage = (): Page => resolvePage(window.location.hash)
 
 function App() {
-  const { settings, providers, notify, run, version } = useWorkspace()
+  const { settings, providers, requests, notify, run, version } = useWorkspace()
   const t = useTranslation()
 
   const [page, setPage] = useState<Page>(resolveHashPage)
@@ -36,6 +36,11 @@ function App() {
   const [helpOpen, setHelpOpen] = useState(false)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null)
+  // The details dialog follows the live workspace row: an in-flight request
+  // keeps updating (status, provider, tokens) until its terminal record lands.
+  const selectedLive = selectedRequest
+    ? requests.find((row) => row.id === selectedRequest.id) ?? selectedRequest
+    : null
 
   const navigate = (next: Page) => {
     setPage(next)
@@ -139,7 +144,7 @@ function App() {
         title={t('requestDetails')}
         description={t('requestDetailsSubtitle')}
       >
-        {selectedRequest && <RequestDetails request={selectedRequest} />}
+        {selectedLive && <RequestDetails request={selectedLive} />}
       </Modal>
 
       <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />

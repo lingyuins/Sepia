@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
-import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Clock, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
 import { ProviderMark } from './Provider'
 import { statusMeta, type StatusIcon } from '../status'
@@ -156,7 +156,7 @@ const STATUS_ICONS: Record<StatusIcon, LucideIcon> = {
   denied: Lock,
   quota: Flag,
   invalid: AlertTriangle,
-  pending: Clock,
+  pending: Loader2,
   routing: Loader2,
   unknown: HelpCircle,
 }
@@ -172,7 +172,7 @@ export function StatusBadge({ status }: { status: string }) {
     <span className={`status-text tone-${meta.tone}`} title={t(meta.descriptionKey)}>
       <Icon
         size={13}
-        className={meta.icon === 'routing' ? 'spin' : undefined}
+        className={meta.icon === 'routing' || meta.icon === 'pending' ? 'spin' : undefined}
         aria-hidden="true"
       />
       {meta.icon === 'unknown' ? status : t(meta.labelKey)}

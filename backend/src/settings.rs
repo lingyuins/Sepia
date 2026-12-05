@@ -249,6 +249,10 @@ fn window_json(window: &PeriodWindow) -> serde_json::Value {
 /// The serving attempt's provider/model, resolved once per request row.
 pub(crate) const SERVED_PROVIDER: &str = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 pub(crate) const SERVED_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+/// In-flight requests (`pending`/`routing`) carry zero accounting and a
+/// `streaming` attempt placeholder; every aggregate that counts requests must
+/// exclude them so a live card never inflates usage, rates or provider health.
+pub(crate) const NOT_IN_FLIGHT: &str = "r.status NOT IN ('pending', 'routing')";
 /// `requests.created_at` is stored as chrono RFC3339 (`…T…+00:00`). Window
 /// cutoffs must use the SAME shape: `datetime('now', ?)` yields a
 /// space-separated string, and `'T' > ' '` makes every same-day row compare
@@ -263,7 +267,7 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
     match group_by {
         "key" => Ok((
             "r.client_key_id".to_string(),
-            "r.status != 'cancelled'".to_string(),
+            format!("r.status != 'cancelled' AND {NOT_IN_FLIGHT}"),
             "key",
         )),
         "route" => Ok((
@@ -293,7 +297,7 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
         )),
         "client" => Ok((
             "COALESCE(r.user_agent, '')".to_string(),
-            "r.status != 'cancelled'".to_string(),
+            format!("r.status != 'cancelled' AND {NOT_IN_FLIGHT}"),
             "client",
         )),
         _ => Err("group_by must be key, route, provider, model, upstream_model or client".into()),
@@ -647,7 +651,7 @@ impl Store {
             // `group_by=model`), so the receipt needs one request, not two
             // flat lists. Cancelled requests stay excluded, like the row.
             let models_sql = format!(
-                "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}) AS resolved_model, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r WHERE r.status != 'cancelled' AND COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') != ''{filters} GROUP BY r.client_key_id, resolved_model ORDER BY requests DESC, resolved_model"
+                "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}) AS resolved_model, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') != ''{filters} GROUP BY r.client_key_id, resolved_model ORDER BY requests DESC, resolved_model"
             );
             let rows = bind_strings(sqlx::query(&models_sql), &binds)
                 .fetch_all(&self.pool)
@@ -761,7 +765,7 @@ impl Store {
     pub async fn usage_live(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
         let modifier = format!("-{window_seconds} seconds");
         let rows = sqlx::query(&format!(
-            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, COUNT(*) requests, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens FROM requests r WHERE r.status != 'cancelled' AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) GROUP BY r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') ORDER BY requests DESC"
+            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, COUNT(*) requests, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) GROUP BY r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') ORDER BY requests DESC"
         ))
         .bind(&modifier)
         .fetch_all(&self.pool)
@@ -796,7 +800,7 @@ impl Store {
     pub async fn usage_routing(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
         let modifier = format!("-{window_seconds} seconds");
         let rows = sqlx::query(&format!(
-            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
+            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
         ))
         .bind(&modifier)
         .fetch_all(&self.pool)
@@ -855,7 +859,7 @@ impl Store {
         let mut keys = Vec::new();
         for id in ids {
             let usage_sql = format!(
-                "SELECT COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(SUM(cost_micros), 0) cost_micros FROM requests WHERE client_key_id = ?{filters}"
+                "SELECT COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(SUM(cost_micros), 0) cost_micros FROM requests WHERE status NOT IN ('pending', 'routing') AND client_key_id = ?{filters}"
             );
             let mut usage = sqlx::query(&usage_sql).bind(id);
             for value in &binds {

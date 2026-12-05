@@ -693,6 +693,8 @@ async fn forward(
             );
         }
     };
+    // Auxiliary requests join the same live log stream as inference.
+    state.announce_request();
     let _ = state
         .store
         .set_request_client_ip(&request_id, &peer.to_string())

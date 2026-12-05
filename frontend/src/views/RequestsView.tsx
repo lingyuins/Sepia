@@ -12,9 +12,16 @@ import {
 import { downloadFile, useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
 import { InfoTip, ProviderCell, SectionHeading, StatusBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
-import { api } from '../api'
+import { api, type ApiLiveRequests } from '../api'
 import { formatRequestDateTime } from '../analytics'
-import { requestStatuses, statusMeta } from '../status'
+import { isActiveStatus, requestStatuses, statusMeta } from '../status'
+import {
+  elapsedSeconds,
+  formatElapsedSeconds,
+  hasActiveRequests,
+  liveProgressMap,
+  type LiveRequestProgress,
+} from '../request-live'
 import { themeSkin } from '../theme'
 import { RequestLogCards } from '../components/RequestLogCards'
 
@@ -22,10 +29,14 @@ export function RequestsTable({
   compact = false,
   rows,
   onSelect,
+  live,
+  nowMs,
 }: {
   compact?: boolean
   rows: RequestRecord[]
   onSelect: (row: RequestRecord) => void
+  live?: Map<string, LiveRequestProgress>
+  nowMs?: number
 }) {
   const t = useTranslation()
   const locale = useLocale()
@@ -49,6 +60,9 @@ export function RequestsTable({
         </thead>
         <tbody>
           {rows.map((row) => {
+            const active = isActiveStatus(row.status)
+            const progress = active ? live?.get(row.id) : undefined
+            const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
             return (
               <tr key={row.id} onClick={() => onSelect(row)} className="clickable-row">
                 <td className="muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
@@ -69,8 +83,12 @@ export function RequestsTable({
                     <span className="key-label">{row.key}</span>
                   </td>
                 )}
-                <td className="muted num-col tabular">{formatTokens(row.tokens)}</td>
-                <td className="muted num-col tabular">{row.latency}</td>
+                <td className="muted num-col tabular">
+                  {active ? (progress?.outputChars ?? 0).toLocaleString(locale) + t('logOutputCharsUnit') : formatTokens(row.tokens)}
+                </td>
+                <td className="muted num-col tabular">
+                  {active ? (elapsed === null ? '—' : formatElapsedSeconds(elapsed)) : row.latency}
+                </td>
                 <td>
                   <StatusBadge status={row.status} />
                 </td>
@@ -117,6 +135,45 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       notify(cause instanceof Error ? cause.message : String(cause)),
     )
   }, [])
+
+  // Live log stream (Issue #10): while any row is in flight, one 1 s clock
+  // drives the elapsed counters AND the progress poll — the gateway throttles
+  // snapshots to 1 s per stream, so polling faster would only re-read the same
+  // numbers. Nothing runs without active rows or while the tab is hidden.
+  const active = hasActiveRequests(requests)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [live, setLive] = useState<Map<string, LiveRequestProgress>>(new Map())
+
+  useEffect(() => {
+    if (!active) {
+      setLive(new Map())
+      return
+    }
+    let cancelled = false
+    const tick = () => {
+      if (document.visibilityState !== 'visible') return
+      setNowMs(Date.now())
+      api<ApiLiveRequests>('/api/v1/requests/live')
+        .then((response) => {
+          if (!cancelled) setLive(liveProgressMap(response.requests))
+        })
+        .catch(() => {
+          // A failed progress read keeps the last snapshot; the terminal row
+          // always arrives through the workspace refresh.
+        })
+    }
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') tick()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [active])
 
   const filtered = useMemo(
     () =>
@@ -308,11 +365,15 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
             rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
             onSelect={onSelect}
             isDark={settings.theme !== 'Octopus light'}
+            live={live}
+            nowMs={nowMs}
           />
         ) : (
           <RequestsTable
             rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
             onSelect={onSelect}
+            live={live}
+            nowMs={nowMs}
           />
         )}
 

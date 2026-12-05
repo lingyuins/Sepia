@@ -274,6 +274,7 @@
 .log-card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); cursor: pointer; transition: border-color .15s var(--ease-out), box-shadow .15s var(--ease-out); }
 .log-card:hover { border-color: var(--border-strong); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); }
 .log-card-error { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.log-card-live { border-color: color-mix(in srgb, var(--connection) 45%, transparent); }
 .log-card-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .log-card-chain { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; color: var(--text-muted); }
 .log-card-chain > strong { color: var(--text); font-size: 14px; font-weight: 600; min-width: 0; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

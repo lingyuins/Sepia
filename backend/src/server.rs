@@ -51,6 +51,9 @@ pub struct AppState {
     pub tunnels: crate::tunnel::TunnelSupervisor,
     /// Workspace change fan-out for the console SSE stream.
     pub events: crate::events::Events,
+    /// In-flight stream progress for the console's live log cards; process
+    /// memory only, never persisted (terminal accounting stays in SQLite).
+    pub live: crate::live::LiveRequests,
 }
 impl AppState {
     /// The shared outbound client, rebuilt only when the configured TCP
@@ -94,6 +97,11 @@ impl AppState {
             .finish_request(request_id, "routing", 0, 0, 0)
             .await;
     }
+    /// Publishes the new request row so open consoles show the in-flight card
+    /// immediately; the request list refreshes again on the terminal outcome.
+    pub fn announce_request(&self) {
+        self.events.publish(crate::events::REQUESTS_STARTED);
+    }
     pub async fn for_testing(store: Store) -> Self {
         Self {
             store: store.clone(),
@@ -117,6 +125,7 @@ impl AppState {
             proxies: crate::proxy::ProxyRuntime::shared(),
             tunnels: crate::tunnel::shared(),
             events: Default::default(),
+            live: crate::live::LiveRequests::new(),
         }
     }
 }
@@ -583,6 +592,9 @@ pub async fn relay(
         .store
         .set_request_model(&request_id, &request.model)
         .await;
+    // The row now carries its requested model; open consoles show the
+    // in-flight card from here until the terminal outcome publishes again.
+    state.announce_request();
     if path.is_some_and(|p| p.1) {
         request.stream = true;
     }
@@ -1082,6 +1094,34 @@ pub async fn relay(
                                 id: request_id.clone(),
                                 model: request.model.clone(),
                             };
+                            // The streaming attempt row makes the serving provider and
+                            // upstream model resolvable on the in-flight card; the
+                            // stream overwrites it with the terminal outcome.
+                            let attempt_id = state
+                                .store
+                                .begin_streaming_attempt(crate::observability::NewAttempt {
+                                    request_id: &request_id,
+                                    provider_id: Some(provider.id),
+                                    provider_key_id: Some(key_id),
+                                    model,
+                                    status: "streaming",
+                                    error: None,
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    latency_ms: first_byte_ms,
+                                })
+                                .await
+                                .inspect_err(|cause| {
+                                    eprintln!("begin_streaming_attempt failed: {cause}")
+                                })
+                                .ok();
+                            // First-byte timing is a real measurement already taken;
+                            // persist it now so the live card can show TTFT and a
+                            // generation-window speed while the body is still arriving.
+                            let _ = state
+                                .store
+                                .set_request_first_byte(&request_id, first_byte_ms)
+                                .await;
                             let stream = stream_response(
                                 inbound,
                                 *protocol,
@@ -1089,6 +1129,8 @@ pub async fn relay(
                                 start,
                                 crate::relay::StreamContext {
                                     store: state.store.clone(),
+                                    live: state.live.clone(),
+                                    attempt_id,
                                     routing_stats: state.routing_stats.clone(),
                                     route_id: route.id,
                                     request_id,

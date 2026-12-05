@@ -1489,6 +1489,12 @@ async fn requests(State(state): State<AppState>) -> Response {
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// In-flight stream progress (Issue #10): process-memory snapshots only, no
+/// database read. The console overlays these on its pending/routing rows while
+/// a request is active; terminal accounting always comes from `/requests`.
+async fn requests_live(State(state): State<AppState>) -> Response {
+    Json(json!({ "requests": state.live.snapshot() })).into_response()
+}
 async fn attempts(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.store.attempts(&id).await {
         Ok(attempts) => Json(json!(attempts)).into_response(),
@@ -2554,6 +2560,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/usage/routing", get(usage_routing))
         .route("/audit", get(audit))
         .route("/requests", get(requests).delete(clear_requests))
+        .route("/requests/live", get(requests_live))
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
         .route("/plugins", get(list_plugins))
