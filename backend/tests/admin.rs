@@ -639,12 +639,13 @@ async fn multi_key_normalize_settings_validate_the_whole_set_before_writing() {
     assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
 }
 
-/// A legal whole-set replacement whose INTERMEDIATE states are invalid must
-/// still succeed: stored suffix -old with no mappings → new suffix -new plus
-/// canonical foo-old. Writing suffixes first leaves canonical foo-old
-/// unstable under the OLD stored state check; writing mappings first leaves
-/// foo-old unstable under -old. Only validating the FINAL merged set once and
-/// writing it in one transaction accepts this in any key order.
+/// A legal whole-set replacement whose mapping-first intermediate state is
+/// invalid must still succeed: stored suffix -old with no mappings → new
+/// suffix -new plus canonical foo-old. Writing mappings first leaves foo-old
+/// unstable under the stored -old; suffixes-first happens to pass. The old
+/// per-key path therefore rejected this legal swap at random (HashMap order);
+/// validating the FINAL merged set once and writing it in one transaction
+/// accepts it in any key order.
 #[tokio::test]
 async fn legal_normalize_replacement_with_invalid_intermediate_states_succeeds() {
     let directory = tempfile::tempdir().unwrap();
@@ -703,8 +704,8 @@ async fn legal_normalize_replacement_with_invalid_intermediate_states_succeeds()
         .await
         .unwrap();
     assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
-    // Repeat: HashMap iteration order is randomized per process, and both
-    // single-key intermediate states are invalid — every attempt must pass.
+    // Repeat: HashMap iteration order is randomized per process, and the
+    // mapping-first order is an invalid intermediate — every attempt must pass.
     for attempt in 0..8 {
         let saved = client
             .post(url("/api/v1/settings"))
