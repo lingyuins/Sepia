@@ -406,3 +406,182 @@ async fn cache_write_tokens_bill_at_the_cache_write_price() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn provider_save_backfills_reference_prices_without_waiting_for_a_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("save-backfill.db"))
+        .await
+        .unwrap();
+    let keys = sepia_gateway::KeyStore::testing();
+    let reference = |id: &str| {
+        (
+            id.to_string(),
+            sepia_gateway::metadata::ModelMeta {
+                source_id: id.into(),
+                base_model: id.into(),
+                display_name: String::new(),
+                description: String::new(),
+                context_length: 128_000,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                capabilities: vec![],
+                input_price_nanos: Some(1_000),
+                output_price_nanos: Some(3_000),
+                cache_read_price_nanos: Some(30),
+                cache_write_price_nanos: Some(1_250),
+            },
+        )
+    };
+    // The catalog was synced before the provider existed.
+    store
+        .replace_model_metadata("test", &[reference("ergo-1.0"), reference("gpt-x")])
+        .await
+        .unwrap();
+    // Creating the provider after the sync must backfill from the stored
+    // catalog immediately — no second sync required.
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "late".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["ergo-1.0".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let prices = store.model_prices().await.unwrap();
+    let row = prices
+        .iter()
+        .find(|(_, model, ..)| model == "ergo-1.0")
+        .unwrap();
+    assert_eq!(
+        (row.2, row.3, row.4, row.5),
+        (1_000_000, 3_000_000, 30_000, 1_250_000)
+    );
+    // A configured price survives a later provider save — including cache
+    // columns the operator explicitly cleared to 0; only a NEWLY added model
+    // in the same save takes the reference prices.
+    store
+        .set_model_price(provider.id, "ergo-1.0", 5_000_000, 9_000_000, 0, 0)
+        .await
+        .unwrap();
+    store
+        .patch_provider(
+            provider.id,
+            sepia_gateway::updates::ProviderPatch {
+                models: Some(&["ergo-1.0".to_string(), "gpt-x".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let prices = store.model_prices().await.unwrap();
+    let ergo = prices
+        .iter()
+        .find(|(_, model, ..)| model == "ergo-1.0")
+        .unwrap();
+    assert_eq!((ergo.2, ergo.3), (5_000_000, 9_000_000));
+    // The explicit set cleared the cache columns; the save must NOT re-fill
+    // them on an existing channel.
+    assert_eq!((ergo.4, ergo.5), (0, 0));
+    let gpt = prices
+        .iter()
+        .find(|(_, model, ..)| model == "gpt-x")
+        .unwrap();
+    assert_eq!(
+        (gpt.2, gpt.3, gpt.4, gpt.5),
+        (1_000_000, 3_000_000, 30_000, 1_250_000)
+    );
+}
+
+#[tokio::test]
+async fn embedding_reference_prices_fill_input_only_and_stay_out_of_billing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("embed-fill.db"))
+        .await
+        .unwrap();
+    // LiteLLM-shaped embedding reference: input price only, no output price.
+    let embed = (
+        "text-embedding-3-small".to_string(),
+        sepia_gateway::metadata::ModelMeta {
+            source_id: "text-embedding-3-small".into(),
+            base_model: "text-embedding-3-small".into(),
+            display_name: String::new(),
+            description: String::new(),
+            context_length: 8_191,
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["text".into()],
+            capabilities: vec![],
+            input_price_nanos: Some(20),
+            output_price_nanos: None,
+            cache_read_price_nanos: None,
+            cache_write_price_nanos: None,
+        },
+    );
+    let filled = store
+        .replace_model_metadata("test", std::slice::from_ref(&embed))
+        .await
+        .unwrap();
+    assert_eq!(filled, 0);
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "embed".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["text-embedding-3-small".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &sepia_gateway::KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    // The save backfills the input price alone; output stays 0.
+    let rows = store.channel_price_rows().await.unwrap();
+    let row = rows
+        .iter()
+        .find(|(pid, model, ..)| *pid == provider.id && model == "text-embedding-3-small")
+        .unwrap();
+    assert_eq!((row.2, row.3), (20_000, 0));
+    // A later sync keeps the fill idempotent and does not invent an output price.
+    let filled = store
+        .replace_model_metadata("test", std::slice::from_ref(&embed))
+        .await
+        .unwrap();
+    assert_eq!(filled, 0);
+    let rows = store.channel_price_rows().await.unwrap();
+    let row = rows
+        .iter()
+        .find(|(pid, model, ..)| *pid == provider.id && model == "text-embedding-3-small")
+        .unwrap();
+    assert_eq!((row.2, row.3), (20_000, 0));
+    // Billing and the priced-channel gate stay dual-price: an input-only
+    // display fill never bills tokens at a zero output price.
+    assert!(
+        store
+            .model_prices()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, model, ..)| model != "text-embedding-3-small")
+    );
+    assert_eq!(
+        store
+            .model_cost("text-embedding-3-small", 10_000, 0, 0, 0, true)
+            .await
+            .unwrap(),
+        0
+    );
+}

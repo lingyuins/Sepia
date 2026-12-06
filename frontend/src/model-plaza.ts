@@ -27,6 +27,8 @@ export type ModelMeta = {
   capabilities: string[]
   inputPriceNanos: number | null
   outputPriceNanos: number | null
+  cacheReadPriceNanos: number | null
+  cacheWritePriceNanos: number | null
 }
 
 export type PlazaModel = {
@@ -59,6 +61,8 @@ export type ApiCatalogModel = {
     capabilities: string[]
     input_price_nanos: number | null
     output_price_nanos: number | null
+    cache_read_price_nanos: number | null
+    cache_write_price_nanos: number | null
   } | null
   channels: {
     provider_id: number
@@ -97,6 +101,8 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
           capabilities: entry.metadata.capabilities,
           inputPriceNanos: entry.metadata.input_price_nanos,
           outputPriceNanos: entry.metadata.output_price_nanos,
+          cacheReadPriceNanos: entry.metadata.cache_read_price_nanos,
+          cacheWritePriceNanos: entry.metadata.cache_write_price_nanos,
         }
       : null,
     channels: entry.channels.map((channel) => ({

@@ -379,7 +379,7 @@ export function OverviewModelTrend({ hasLensTabs = false }: { hasLensTabs?: bool
   )
 }
 
-function ModelCost({ group, onOpenPricing }: { group: RankGroup; onOpenPricing: () => void }) {
+function ModelCost({ group, onOpenPlaza }: { group: RankGroup; onOpenPlaza: () => void }) {
   const t = useTranslation()
   const isUnpriced = group.costMicros <= 0
   if (!isUnpriced) return <span className="ov-usage-cost">{formatCostMicros(group.costMicros)}</span>
@@ -392,14 +392,14 @@ function ModelCost({ group, onOpenPricing }: { group: RankGroup; onOpenPricing: 
       className="ov-usage-cost is-unpriced ov-usage-cost-action"
       title={`${note}. ${t('dashSetPrice')}`}
       aria-label={`${note}. ${t('dashSetPrice')}`}
-      onClick={onOpenPricing}
+      onClick={onOpenPlaza}
     >
       —
     </button>
   )
 }
 
-export function OverviewModelUsage({ hasViewToggle = false, onOpenPricing }: { hasViewToggle?: boolean; onOpenPricing: () => void }) {
+export function OverviewModelUsage({ hasViewToggle = false, onOpenPlaza }: { hasViewToggle?: boolean; onOpenPlaza: () => void }) {
   const panel = useModelPanels()
   const t = useTranslation()
   const { focusedKey, toggle } = useSeriesFocus()
@@ -462,7 +462,7 @@ export function OverviewModelUsage({ hasViewToggle = false, onOpenPricing }: { h
                       <SeriesName group={group} />
                     </button>
                   </span>
-                  <ModelCost group={group} onOpenPricing={onOpenPricing} />
+                  <ModelCost group={group} onOpenPlaza={onOpenPlaza} />
                   {/* The exact count lives in the accessible name: the compact cell is for scanning. */}
                   <span className="ov-usage-tokens" title={`${formatFull(group.tokens)} ${t('dashUnitTokens')}`}>
                     {formatTokensCompact(group.tokens)}

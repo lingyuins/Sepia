@@ -818,13 +818,21 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?
         .last_insert_rowid();
-        for model in input.models {
+        for model in &input.models {
             sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
                 .bind(id)
                 .bind(model)
                 .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+        // A model added after the last metadata sync must not wait for the
+        // next sync to get its reference prices: backfill from the stored
+        // catalog in the same transaction (configured prices stay untouched).
+        let entries = Self::metadata_rows(&mut transaction).await?;
+        if !entries.is_empty() {
+            crate::metadata::backfill_channel_prices(&mut transaction, &entries, id, &input.models)
+                .await?;
         }
         if let (Some((secret, key_scopes)), Some(key_store)) = (keys, key_store) {
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
@@ -1069,7 +1077,34 @@ impl Store {
             .collect()
     }
     pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
-        let rows = sqlx::query("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE input_price_micros > 0 AND output_price_micros > 0")
+        // Same configured-price gate as billing (`quota::PRICED_GATE`): both
+        // prices > 0. Input-only sync fills stay display-only in the catalog.
+        let rows = sqlx::query(&format!("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE {}", crate::quota::PRICED_GATE))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get("provider_id"),
+                    row.get("model"),
+                    row.get("input_price_micros"),
+                    row.get("output_price_micros"),
+                    row.get("cache_read_price_micros"),
+                    row.get("cache_write_price_micros"),
+                )
+            })
+            .collect())
+    }
+    /// Every channel price row, including input-only sync fills and cache-only
+    /// rows. The catalog DISPLAY reads this (an embedding channel shows its
+    /// synced input price); billing/strategy keep the dual-price
+    /// `model_prices` gate.
+    pub async fn channel_price_rows(
+        &self,
+    ) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
+        let rows = sqlx::query("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models")
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

@@ -1854,7 +1854,7 @@ kbd { font-family: var(--font-mono); }
 .plaza-vendor-head { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; }
 .plaza-vendor-head strong { font-size: 13px; font-weight: 600; }
 
-/* Shared toolbar and table affordances for the key, audit, pricing, insights and ranking pages. */
+/* Shared toolbar and table affordances for the key, audit, insights and ranking pages. */
 .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; margin-bottom: 14px; }
 .toolbar-count { margin-left: auto; color: var(--text-muted); font-size: 12.5px; }
 /* Toolbar and panel-heading dropdowns share the 40px control box of the request
@@ -1866,7 +1866,6 @@ kbd { font-family: var(--font-mono); }
 .key-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .key-cell .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
-.price-input { width: 96px; min-height: 34px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 12.5px; text-align: right; }
 .audit-args { display: block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 12px; }
 .audit-error { display: block; margin-top: 3px; font-size: 12px; }
 

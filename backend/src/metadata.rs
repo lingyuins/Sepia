@@ -553,6 +553,79 @@ fn match_price_meta<'a>(entries: &'a [(String, ModelMeta)], local: &str) -> Opti
     match_meta(entries, local)
 }
 
+/// Re-derives the auto-fillable channel prices from reference entries for one
+/// provider's models. Only fully-unset channels (both price columns 0) take
+/// input/output values, and only unset cache columns take cache values —
+/// configured prices are never overwritten. Runs inside the caller's
+/// transaction so a provider save and its price backfill commit together.
+pub(crate) async fn backfill_channel_prices(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entries: &[(String, ModelMeta)],
+    provider_id: i64,
+    models: &[String],
+) -> Result<usize, String> {
+    let mut filled = 0usize;
+    for model in models {
+        let Some(meta) = match_price_meta(entries, model) else {
+            continue;
+        };
+        // nanos/token → micros/token is ×1000 (1 micro = 1000 nanos).
+        // Input/output fill only fully-unset channels (both 0). A positive
+        // reference input price always fills; the output column takes the
+        // reference output price when one exists, else stays 0 (embedding /
+        // rerank rows carry no output price) — display-only until an operator
+        // configures the pair, billing keeps the dual-price gate.
+        if let Some(input_nanos) = meta.input_price_nanos {
+            let input_micros = input_nanos * 1000;
+            let output_micros = meta.output_price_nanos.unwrap_or(0) * 1000;
+            if input_micros > 0 {
+                let updated = sqlx::query(
+                    "UPDATE provider_models SET input_price_micros = ?, output_price_micros = ? WHERE provider_id = ? AND model = ? AND input_price_micros = 0 AND output_price_micros = 0",
+                )
+                .bind(input_micros)
+                .bind(output_micros)
+                .bind(provider_id)
+                .bind(model)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                filled += updated.rows_affected() as usize;
+            }
+        }
+        // Cache prices fill only unset columns (0), independent of the
+        // input/output gate above.
+        if let Some(cache_nanos) = meta.cache_read_price_nanos {
+            let cache_micros = cache_nanos * 1000;
+            if cache_micros > 0 {
+                sqlx::query(
+                    "UPDATE provider_models SET cache_read_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_read_price_micros = 0",
+                )
+                .bind(cache_micros)
+                .bind(provider_id)
+                .bind(model)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(write_nanos) = meta.cache_write_price_nanos {
+            let write_micros = write_nanos * 1000;
+            if write_micros > 0 {
+                sqlx::query(
+                    "UPDATE provider_models SET cache_write_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_write_price_micros = 0",
+                )
+                .bind(write_micros)
+                .bind(provider_id)
+                .bind(model)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(filled)
+}
+
 impl Store {
     /// Replaces the reference catalog and fills unset channel prices from
     /// matched reference prices in the same transaction. Configured prices
@@ -601,72 +674,30 @@ impl Store {
                 .fetch_all(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
-        let mut filled = 0usize;
+        let mut by_provider: std::collections::BTreeMap<i64, Vec<String>> =
+            std::collections::BTreeMap::new();
         for (provider_id, model) in channels {
-            let Some(meta) = match_price_meta(entries, &model) else {
-                continue;
-            };
-            // nanos/token → micros/token is ×1000 (1 micro = 1000 nanos).
-            // Input/output fill only fully-unset channels (both 0) and need
-            // both reference prices; configured values are never overwritten.
-            if let (Some(input_nanos), Some(output_nanos)) =
-                (meta.input_price_nanos, meta.output_price_nanos)
-            {
-                let input_micros = input_nanos * 1000;
-                let output_micros = output_nanos * 1000;
-                if input_micros > 0 && output_micros > 0 {
-                    let updated = sqlx::query(
-                        "UPDATE provider_models SET input_price_micros = ?, output_price_micros = ? WHERE provider_id = ? AND model = ? AND input_price_micros = 0 AND output_price_micros = 0",
-                    )
-                    .bind(input_micros)
-                    .bind(output_micros)
-                    .bind(provider_id)
-                    .bind(&model)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    filled += updated.rows_affected() as usize;
-                }
-            }
-            // Cache-read reference price fills only unset channels (0),
-            // independent of the input/output gate above.
-            if let Some(cache_nanos) = meta.cache_read_price_nanos {
-                let cache_micros = cache_nanos * 1000;
-                if cache_micros > 0 {
-                    sqlx::query(
-                        "UPDATE provider_models SET cache_read_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_read_price_micros = 0",
-                    )
-                    .bind(cache_micros)
-                    .bind(provider_id)
-                    .bind(&model)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            // Cache-write reference price fills only unset channels (0),
-            // independent of the input/output gate above.
-            if let Some(write_nanos) = meta.cache_write_price_nanos {
-                let write_micros = write_nanos * 1000;
-                if write_micros > 0 {
-                    sqlx::query(
-                        "UPDATE provider_models SET cache_write_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_write_price_micros = 0",
-                    )
-                    .bind(write_micros)
-                    .bind(provider_id)
-                    .bind(&model)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                }
-            }
+            by_provider.entry(provider_id).or_default().push(model);
+        }
+        let mut filled = 0usize;
+        for (provider_id, models) in by_provider {
+            filled +=
+                backfill_channel_prices(&mut transaction, entries, provider_id, &models).await?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(filled)
     }
     pub async fn model_metadata(&self) -> Result<Vec<(String, ModelMeta)>, String> {
+        let mut connection = self.pool.acquire().await.map_err(|e| e.to_string())?;
+        Self::metadata_rows(&mut connection).await
+    }
+    /// Reads the stored reference catalog on a caller-held connection, so a
+    /// provider save can backfill prices inside its own transaction.
+    pub(crate) async fn metadata_rows(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<(String, ModelMeta)>, String> {
         let rows = sqlx::query("SELECT model, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos FROM model_metadata ORDER BY model")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(|e| e.to_string())?;
         rows.into_iter()

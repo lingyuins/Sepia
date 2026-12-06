@@ -16,7 +16,6 @@ export type Page =
   | 'Insights'
   | 'Trends'
   | 'Ranking'
-  | 'Pricing'
   | 'Plugins'
   | 'Settings'
   | 'System'
@@ -33,7 +32,7 @@ export const navGroups: { id: NavGroupId; labelKey: TranslationKey; pages: reado
   { id: 'operate', labelKey: 'navOperate', pages: ['Overview', 'Routing'] },
   { id: 'gateway', labelKey: 'navGateway', pages: ['Providers', 'Keys', 'Plaza'] },
   { id: 'records', labelKey: 'navRecords', pages: ['Requests', 'Audit'] },
-  { id: 'analytics', labelKey: 'navAnalytics', pages: ['Insights', 'Trends', 'Ranking', 'Pricing'] },
+  { id: 'analytics', labelKey: 'navAnalytics', pages: ['Insights', 'Trends', 'Ranking'] },
   { id: 'plugins', labelKey: 'navPlugins', pages: ['Plugins'] },
   { id: 'control', labelKey: 'navControl', pages: ['Settings', 'System'] },
 ]
@@ -49,7 +48,6 @@ export const navPages: Record<Page, { labelKey: TranslationKey; group: NavGroupI
   Insights: { labelKey: 'insights', group: 'analytics' },
   Trends: { labelKey: 'trends', group: 'analytics' },
   Ranking: { labelKey: 'ranking', group: 'analytics' },
-  Pricing: { labelKey: 'pricing', group: 'analytics' },
   Plugins: { labelKey: 'plugins', group: 'plugins' },
   Settings: { labelKey: 'settings', group: 'control' },
   System: { labelKey: 'system', group: 'control' },
@@ -214,9 +212,10 @@ export function setSidebarWidth(prefs: NavPrefs, width: number): NavPrefs {
 }
 
 // `Analytics` was the single destination before the split into Insights /
-// Trends / Ranking / Pricing, so an old bookmark must keep working: it resolves
-// to the trend view instead of silently landing on the overview.
-const hashAliases: Record<string, Page> = { Analytics: 'Trends' }
+// Trends / Ranking, so an old bookmark must keep working: it resolves to the
+// trend view instead of silently landing on the overview. `Pricing` was removed
+// (the plaza owns channel prices); its bookmarks land on the plaza.
+const hashAliases: Record<string, Page> = { Analytics: 'Trends', Pricing: 'Plaza' }
 
 export function resolveHashPage(hash: string): Page {
   const value = hash.replace(/^#/, '')

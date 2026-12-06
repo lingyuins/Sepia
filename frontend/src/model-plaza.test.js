@@ -26,6 +26,7 @@ const meta = (overrides = {}) => ({
   source_id: 'openai/gpt-x', base_model: 'gpt-x', display_name: 'GPT-X', description: 'a model',
   context_length: 128000, input_modalities: ['text', 'image'], output_modalities: ['text'],
   capabilities: ['tools', 'reasoning', 'vision'], input_price_nanos: 1_000, output_price_nanos: 2_000,
+  cache_read_price_nanos: 100, cache_write_price_nanos: null,
   ...overrides,
 })
 
@@ -47,6 +48,9 @@ test('mapCatalog converts snake_case records including metadata', () => {
   assert.equal(mapCatalog([{ model: 'm', base_model: 'm', metadata: null, channels: [channel({ cache_read_price_micros: null })] }])[0].channels[0].cacheReadPriceMicros, null)
   assert.equal(models[0].channels[0].cacheWritePriceMicros, 200_000)
   assert.equal(mapCatalog([{ model: 'm', base_model: 'm', metadata: null, channels: [channel({ cache_write_price_micros: null })] }])[0].channels[0].cacheWritePriceMicros, null)
+  assert.equal(models[0].metadata.cacheReadPriceNanos, 100)
+  assert.equal(models[0].metadata.cacheWritePriceNanos, null)
+  assert.equal(mapCatalog([{ model: 'm', base_model: 'm', metadata: meta({ cache_read_price_nanos: null, cache_write_price_nanos: 250 }), channels: [] }])[0].metadata.cacheWritePriceNanos, 250)
   assert.equal(models[2].metadata, null)
 })
 

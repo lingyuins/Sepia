@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   ArrowUpRight,
-  BadgeDollarSign,
   Blocks,
   ChevronDown,
   ChevronRight,
@@ -57,7 +56,6 @@ const pageIcons: Record<Page, LucideIcon> = {
   Insights: Lightbulb,
   Trends: TrendingUp,
   Ranking: Trophy,
-  Pricing: BadgeDollarSign,
   Plugins: Blocks,
   Settings: Settings,
   System: Server,

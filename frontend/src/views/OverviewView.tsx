@@ -527,7 +527,7 @@ export function OverviewView({
       case 'model_trend':
         return <OverviewModelTrend hasLensTabs={hidden('model_usage')} />
       case 'model_usage':
-        return <OverviewModelUsage hasViewToggle={hidden('model_trend')} onOpenPricing={() => navigate('Pricing')} />
+        return <OverviewModelUsage hasViewToggle={hidden('model_trend')} onOpenPlaza={() => navigate('Plaza')} />
       case 'routing':
         return <OverviewRouting onNavigate={navigate} />
       case 'token_activity':

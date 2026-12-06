@@ -581,12 +581,16 @@ export function PlazaView() {
                 const groups = new Set(channels.map((channel) => channel.groupId))
                 const input = priceRange(channels, (channel) => channel.inputPriceMicros)
                 const output = priceRange(channels, (channel) => channel.outputPriceMicros)
+                const cacheRead = priceRange(channels, (channel) => channel.cacheReadPriceMicros)
+                const cacheWrite = priceRange(channels, (channel) => channel.cacheWritePriceMicros)
                 const lead = channels[0]
                 const leadProvider = lead
                   ? providers.find((item) => item.id === lead.providerId)
                   : undefined
                 const refInput = formatReferencePrice(family.metadata?.inputPriceNanos ?? null)
                 const refOutput = formatReferencePrice(family.metadata?.outputPriceNanos ?? null)
+                const refCacheRead = formatReferencePrice(family.metadata?.cacheReadPriceNanos ?? null)
+                const refCacheWrite = formatReferencePrice(family.metadata?.cacheWritePriceNanos ?? null)
 
                 return (
                   <button
@@ -646,15 +650,38 @@ export function PlazaView() {
                         {t('plazaOutputPrice')} <strong>{output}</strong>
                         {output !== '—' && <em>{t('plazaPriceUnit')}</em>}
                       </span>
-                      {input === '—' && output === '—' && (
+                      {cacheRead !== '—' && (
+                        <span>
+                          {t('plazaCacheReadPrice')} <strong>{cacheRead}</strong>
+                          <em>{t('plazaPriceUnit')}</em>
+                        </span>
+                      )}
+                      {cacheWrite !== '—' && (
+                        <span>
+                          {t('plazaCacheWritePrice')} <strong>{cacheWrite}</strong>
+                          <em>{t('plazaPriceUnit')}</em>
+                        </span>
+                      )}
+                      {input === '—' && output === '—' && cacheRead === '—' && cacheWrite === '—' && (
                         <span className="meta-token muted">{t('plazaPriceUnset')}</span>
                       )}
                     </div>
 
-                    {family.metadata && (refInput !== '—' || refOutput !== '—') && (
+                    {family.metadata &&
+                      (refInput !== '—' || refOutput !== '—' || refCacheRead !== '—' || refCacheWrite !== '—') && (
                       <div className="plaza-reference tabular">
                         {t('plazaReferencePrice')} <strong>{refInput}</strong> /{' '}
                         <strong>{refOutput}</strong>
+                        {refCacheRead !== '—' && (
+                          <span>
+                            {' · '}{t('plazaCacheReadPrice')} <strong>{refCacheRead}</strong>
+                          </span>
+                        )}
+                        {refCacheWrite !== '—' && (
+                          <span>
+                            {' · '}{t('plazaCacheWritePrice')} <strong>{refCacheWrite}</strong>
+                          </span>
+                        )}
                         {family.metadata.contextLength > 0 && (
                           <em>
                             {t('plazaContext')} {formatContext(family.metadata.contextLength)}
@@ -795,6 +822,22 @@ export function PlazaView() {
                       /{' '}
                       <strong>
                         {formatReferencePrice(selectedFamily.metadata.outputPriceNanos)}
+                      </strong>
+                    </span>
+                  )}
+                  {selectedFamily.metadata.cacheReadPriceNanos !== null && (
+                    <span>
+                      {t('plazaCacheReadPrice')}{' '}
+                      <strong>
+                        {formatReferencePrice(selectedFamily.metadata.cacheReadPriceNanos)}
+                      </strong>
+                    </span>
+                  )}
+                  {selectedFamily.metadata.cacheWritePriceNanos !== null && (
+                    <span>
+                      {t('plazaCacheWritePrice')}{' '}
+                      <strong>
+                        {formatReferencePrice(selectedFamily.metadata.cacheWritePriceNanos)}
                       </strong>
                     </span>
                   )}

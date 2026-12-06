@@ -79,10 +79,23 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        let mut added: Vec<String> = Vec::new();
         for model in models {
-            sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            let inserted = sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            if inserted.rows_affected() > 0 {
+                added.push(model.clone());
+            }
         }
         sqlx::query("DELETE FROM provider_models WHERE provider_id = ? AND model NOT IN (SELECT value FROM json_each(?))").bind(id).bind(serde_json::to_string(models).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        // Only NEWLY added models backfill reference prices from the stored
+        // catalog: an existing channel keeps every stored price, including
+        // cache columns an operator explicitly cleared to 0.
+        if !added.is_empty() {
+            let entries = Self::metadata_rows(&mut tx).await?;
+            if !entries.is_empty() {
+                crate::metadata::backfill_channel_prices(&mut tx, &entries, id, &added).await?;
+            }
+        }
         // Models removed from the catalog can no longer be served: drop their
         // route candidates, then remove only the affected routes left without
         // any candidate. Pre-existing empty routes (update_route accepts an

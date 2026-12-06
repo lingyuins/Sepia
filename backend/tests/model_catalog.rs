@@ -251,6 +251,116 @@ async fn catalog_aggregates_channels_prices_scopes_and_routes() {
 }
 
 #[tokio::test]
+async fn catalog_shows_input_only_embedding_fills_while_billing_stays_dual_price() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("embed-catalog.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    // Sync FIRST: an input-only embedding reference lands in the catalog
+    // before any provider serves the model.
+    let embed = (
+        "text-embedding-3-small".to_string(),
+        sepia_gateway::metadata::ModelMeta {
+            source_id: "text-embedding-3-small".into(),
+            base_model: "text-embedding-3-small".into(),
+            display_name: "Embedding".into(),
+            description: String::new(),
+            context_length: 8_191,
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["text".into()],
+            capabilities: vec![],
+            input_price_nanos: Some(20),
+            output_price_nanos: None,
+            cache_read_price_nanos: None,
+            cache_write_price_nanos: None,
+        },
+    );
+    store
+        .replace_model_metadata("test", std::slice::from_ref(&embed))
+        .await
+        .unwrap();
+    // THEN the provider is created: the save backfills the input price alone.
+    store
+        .create_provider(
+            NewProvider {
+                name: "embed".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://embed.example/v1".into(),
+                models: vec!["text-embedding-3-small".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "embed-key",
+            &[],
+            &state.keys,
+        )
+        .await
+        .unwrap();
+    let address = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                sepia_gateway::server::app(state.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .into_future(),
+        );
+        address
+    };
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":state.bootstrap_token}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let catalog: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = &catalog["models"][0];
+    assert_eq!(entry["model"], "text-embedding-3-small");
+    // The HTTP catalog displays the synced input price; output stays unset.
+    assert_eq!(entry["channels"][0]["input_price_micros"], 20_000);
+    assert!(entry["channels"][0]["output_price_micros"].is_null());
+    // Billing keeps the dual-price gate: the display fill never bills.
+    assert!(store.model_prices().await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .model_cost("text-embedding-3-small", 10_000, 0, 0, 0, true)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn metadata_sync_fetches_source_and_matches_variants() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("metadata.db"))

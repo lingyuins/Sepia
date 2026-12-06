@@ -612,7 +612,9 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
 pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, String> {
     let providers = state.store.providers().await?;
     let routes = state.store.routes().await?;
-    let prices = state.store.model_prices().await?;
+    // Display reads every price row (input-only embedding fills included);
+    // billing and cost-optimized ordering keep the dual-price gate.
+    let prices = state.store.channel_price_rows().await?;
     let metadata = state.store.model_metadata().await?;
     let (source, fetched_at) = state.store.catalog_meta().await?;
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
@@ -629,8 +631,8 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
                 "protocol": provider.protocol,
                 "enabled": provider.enabled,
                 "key_count": keys.iter().filter(|key| key.models.as_ref().is_none_or(|models| models.iter().any(|item| item == model))).count(),
-                "input_price_micros": price.map(|(_, _, input, _, _, _)| *input),
-                "output_price_micros": price.map(|(_, _, _, output, _, _)| *output),
+                "input_price_micros": price.and_then(|(_, _, input, _, _, _)| (*input > 0).then_some(*input)),
+                "output_price_micros": price.and_then(|(_, _, _, output, _, _)| (*output > 0).then_some(*output)),
                 "cache_read_price_micros": price.and_then(|(_, _, _, _, cache, _)| (*cache > 0).then_some(*cache)),
                 "cache_write_price_micros": price.and_then(|(_, _, _, _, _, write)| (*write > 0).then_some(*write)),
                 "routes": routes.iter().filter(|route| route.enabled && route.candidates.iter().any(|(_, candidate)| candidate == model)).map(|route| json!({"slug":route.slug,"name":route.name,"strategy":route.strategy})).collect::<Vec<_>>(),
