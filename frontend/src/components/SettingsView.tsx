@@ -17,9 +17,10 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react'
-import { downloadFile, useWorkspace, useTranslation, type Settings } from '../workspace'
+import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
 import { gatewayUrl } from '../gateway'
+import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, Modal, Toggle, SectionHeading } from '../components/UI'
 import { Dropdown } from './Dropdown'
@@ -170,6 +171,7 @@ export default function SettingsView() {
     session,
   } = useWorkspace()
   const t = useTranslation()
+  const locale = useLocale()
   const [tab, setTab] = useState<SettingsTab>('General')
   const isAdmin = session?.role === 'admin'
   const [draft, setDraft] = useState(settings)
@@ -178,6 +180,7 @@ export default function SettingsView() {
   const [mcpBusy, setMcpBusy] = useState(false)
   const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
+  const [clearHistoryOpen, setClearHistoryOpen] = useState(false)
   const [navPrefs, setNavPrefs] = useState<NavPrefs>(() => readNavPrefs())
   const persistNav = (next: NavPrefs) => {
     setNavPrefs(next)
@@ -408,6 +411,61 @@ export default function SettingsView() {
     notify(t('workspaceExported'))
   }
 
+  // Request-log export lives here (the Requests page is a pure log view): the
+  // gateway returns the latest 200 records, exported in full — the settings
+  // page has no request filters.
+  const exportRequests = (format: 'json' | 'csv') => {
+    const exported = requests.map((row) => ({
+      ...row,
+      time: formatRequestDateTime(row.createdAt, locale),
+      tokens: Number(row.tokens.split(',').join('')).toLocaleString(locale),
+    }))
+    if (format === 'json') {
+      downloadFile('sepia-requests.json', JSON.stringify({
+        scope: t('requestExportScope'),
+        exported_at: new Date().toISOString(),
+        count: requests.length,
+        requests: exported,
+      }, null, 2))
+    } else {
+      const header =
+        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
+      const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`
+      downloadFile(
+        'sepia-requests.csv',
+        `# ${t('requestExportScope')}\n` + header +
+          exported
+            .map((row) =>
+              [
+                row.id,
+                row.time,
+                row.model,
+                row.route,
+                row.provider,
+                row.tokens,
+                row.inputTokens,
+                row.outputTokens,
+                row.cachedTokens,
+                row.cacheWriteTokens,
+                row.reasoningTokens,
+                row.latencyMs,
+                row.firstByteMs ?? '',
+                row.clientIp ?? '',
+                row.userAgent ?? '',
+                row.status,
+                row.key,
+                row.cost,
+              ]
+                .map(escape)
+                .join(','),
+            )
+            .join('\n'),
+        'text/csv',
+      )
+    }
+    notify(`${requests.length} ${t('requestRecordsExported')} · ${format.toUpperCase()}`)
+  }
+
   const activeTabMeta = tabs.find((item) => item.name === tab)!
 
   return (
@@ -562,7 +620,55 @@ export default function SettingsView() {
                     {t('export')}
                   </button>
                 </SettingRow>
+                <SettingRow
+                  title={t('exportRequests')}
+                  description={t('exportRequestsDescription')}
+                >
+                  <div className="settings-export-buttons">
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={requests.length === 0}
+                      onClick={() => exportRequests('csv')}
+                    >
+                      <Download size={14} />
+                      CSV
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      disabled={requests.length === 0}
+                      onClick={() => exportRequests('json')}
+                    >
+                      <Download size={14} />
+                      JSON
+                    </button>
+                  </div>
+                </SettingRow>
               </section>
+
+              {isAdmin && (
+                <section className="settings-card glass-panel">
+                  <div className="settings-card-title">
+                    <div>
+                      <h3>{t('clearHistory')}</h3>
+                      <p>{t('clearHistoryCardDescription')}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="button danger-solid"
+                      disabled={requests.length === 0}
+                      onClick={() => setClearHistoryOpen(true)}
+                    >
+                      <Trash2 size={14} />
+                      {t('clearHistory')}
+                    </button>
+                  </div>
+                  {requests.length === 0 && (
+                    <div className="empty-state">{t('noRequestsToClear')}</div>
+                  )}
+                </section>
+              )}
             </>
           )}
 
@@ -1079,6 +1185,29 @@ export default function SettingsView() {
           <DialogActions
             onClose={() => setDeleteAllRoutesOpen(false)}
             label={t('removeAllRoutesConfirm', { count: routes.length })}
+            danger
+          />
+        </form>
+      </Modal>
+
+      <Modal
+        open={clearHistoryOpen}
+        onClose={() => setClearHistoryOpen(false)}
+        title={t('clearHistoryTitle')}
+        description={t('clearHistoryDescription', { count: requests.length })}
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            setClearHistoryOpen(false)
+            run(() => api('/api/v1/requests', { method: 'DELETE' }), ['requests', 'analytics'])
+              .then(() => notify(t('historyCleared')))
+              .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
+          }}
+        >
+          <DialogActions
+            onClose={() => setClearHistoryOpen(false)}
+            label={t('clearHistoryConfirmAction', { count: requests.length })}
             danger
           />
         </form>

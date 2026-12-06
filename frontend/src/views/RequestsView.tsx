@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  ArrowDownRight,
   Bot,
   ChevronLeft,
   ChevronRight,
-  Clock3,
   Filter,
+  RefreshCw,
   Search,
   X,
 } from 'lucide-react'
-import { downloadFile, useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { InfoTip, ProviderCell, SectionHeading, StatusBadge } from '../components/UI'
+import { useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
+import { ProviderCell, StatusBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api, type ApiLiveRequests } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -116,14 +115,12 @@ export function RequestsTable({
 }
 
 export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => void }) {
-  const { requests, notify, run, refresh, settings } = useWorkspace()
+  const { requests, notify, refresh, settings } = useWorkspace()
   const t = useTranslation()
-  const locale = useLocale()
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState('All providers')
   const [status, setStatus] = useState('All statuses')
   const [page, setPage] = useState(1)
-  const [clearOpen, setClearOpen] = useState(false)
   const pageSize = 8
   const octopus = themeSkin(settings.theme) === 'octopus'
 
@@ -206,261 +203,129 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
   const currentPage = Math.min(page, pages)
 
-  const exportLogs = (format: 'json' | 'csv') => {
-    const exported = filtered.map((row) => ({
-      ...row,
-      time: formatRequestDateTime(row.createdAt, locale),
-      tokens: Number(row.tokens.split(',').join('')).toLocaleString(locale),
-    }))
-    if (format === 'json') {
-      downloadFile('sepia-requests.json', JSON.stringify({
-        scope: t('requestExportScope'),
-        exported_at: new Date().toISOString(),
-        count: filtered.length,
-        requests: exported,
-      }, null, 2))
-    } else {
-      const header =
-        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
-      const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`
-      downloadFile(
-        'sepia-requests.csv',
-        `# ${t('requestExportScope')}\n` + header +
-          exported
-            .map((row) =>
-              [
-                row.id,
-                row.time,
-                row.model,
-                row.route,
-                row.provider,
-                row.tokens,
-                row.inputTokens,
-                row.outputTokens,
-                row.cachedTokens,
-                row.cacheWriteTokens,
-                row.reasoningTokens,
-                row.latencyMs,
-                row.firstByteMs ?? '',
-                row.clientIp ?? '',
-                row.userAgent ?? '',
-                row.status,
-                row.key,
-                row.cost,
-              ]
-                .map(escape)
-                .join(','),
-            )
-            .join('\n'),
-        'text/csv',
-      )
-    }
-    notify(`${filtered.length} ${t('requestRecordsExported')} · ${format.toUpperCase()} · ${t('requestWindowNote')}`)
-  }
-
   return (
-    <>
-      <SectionHeading
-        eyebrow={t('requests')}
-        title={t('requests')}
-        description={t('requestsSubtitle')}
-        action={
-          <div className="heading-actions">
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => {
-                refresh(undefined, ['requests', 'analytics']).catch((cause) =>
-                  notify(cause instanceof Error ? cause.message : String(cause)),
-                )
-              }}
-            >
-              {t('refresh')}
-            </button>
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => exportLogs('csv')}
-            >
-              <ArrowDownRight size={15} />
-              CSV
-            </button>
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => exportLogs('json')}
-            >
-              <ArrowDownRight size={15} />
-              JSON
-            </button>
-          </div>
-        }
-      />
-
-      <div className="request-summary tabular">
-        <span>
-          {t('localHistory')}
-          <InfoTip text={t('requestWindowNote')} />
-        </span>
-        <span>
-          {requests.length.toLocaleString(locale)} {t('records')} · {t('metadataShort')}
-        </span>
-      </div>
-
-      <section className="requests-full glass-panel">
-        <div className="request-filters">
-          <div className="search-field">
-            <Search size={15} />
-            <input
-              aria-label={t('searchRequests')}
-              placeholder={t('searchRequests')}
-              value={query}
-              onChange={(e) => {
-                setQuery(e.target.value)
-                setPage(1)
-              }}
-            />
-            {query && (
-              <button
-                type="button"
-                className="icon-button"
-                onClick={() => setQuery('')}
-                aria-label={t('clearSearch')}
-              >
-                <X size={13} />
-              </button>
-            )}
-          </div>
-
-          <Dropdown
-            className="filter-select"
-            variant="compact"
-            icon={<Filter size={13} />}
-            label={t('allProviders')}
-            value={provider}
-            options={[
-              { value: 'All providers', label: t('allProviders') },
-              ...Array.from(new Set(requests.map((row) => row.provider))).map((item) => ({
-                value: item,
-                label: item,
-              })),
-            ]}
-            onChange={(value) => {
-              setProvider(value)
+    <section className="requests-full glass-panel">
+      <div className="request-filters">
+        <div className="search-field">
+          <Search size={15} />
+          <input
+            aria-label={t('searchRequests')}
+            placeholder={t('searchRequests')}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value)
               setPage(1)
             }}
           />
-
-          <Dropdown
-            className="filter-select"
-            variant="compact"
-            label={t('allStatuses')}
-            value={status}
-            options={[
-              { value: 'All statuses', label: t('allStatuses') },
-              ...requestStatuses.map((value) => ({
-                value,
-                label: t(statusMeta(value).labelKey),
-              })),
-            ]}
-            onChange={(value) => {
-              setStatus(value)
-              setPage(1)
-            }}
-          />
-
-          <span className="period-label">
-            <Clock3 size={14} />
-            {t('recentRequests')}
-          </span>
-        </div>
-
-        {octopus ? (
-          <RequestLogCards
-            rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
-            onSelect={onSelect}
-            isDark={settings.theme !== 'Octopus light'}
-            live={live}
-            nowMs={nowMs}
-          />
-        ) : (
-          <RequestsTable
-            rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
-            onSelect={onSelect}
-            live={live}
-            nowMs={nowMs}
-          />
-        )}
-
-        <div className="table-pagination tabular">
-          <span>
-            {filtered.length ? (currentPage - 1) * pageSize + 1 : 0}–
-            {Math.min(currentPage * pageSize, filtered.length)} / {filtered.length}
-          </span>
-          <div>
+          {query && (
             <button
               type="button"
               className="icon-button"
-              disabled={currentPage === 1}
-              onClick={() => setPage(currentPage - 1)}
-              aria-label={t('previousPage')}
-            >
-              <ChevronLeft size={15} />
-            </button>
-            <span>
-              {currentPage} / {pages}
-            </span>
-            <button
-              type="button"
-              className="icon-button"
-              disabled={currentPage === pages}
-              onClick={() => setPage(currentPage + 1)}
-              aria-label={t('nextPage')}
-            >
-              <ChevronRight size={15} />
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <div className="request-clear">
-        <button
-          type="button"
-          className="button text-button"
-          onClick={() => setClearOpen(true)}
-        >
-          {t('clearHistory')}
-        </button>
-        {clearOpen && (
-          <>
-            <span>{t('clearHistoryConfirm')}</span>
-            <button
-              type="button"
-              className="button text-button danger-text"
-              onClick={() => {
-                run(() => api('/api/v1/requests', { method: 'DELETE' }), ['requests', 'analytics'])
-                  .then(() => {
-                    setClearOpen(false)
-                    notify(t('historyCleared'))
-                  })
-                  .catch((cause) =>
-                    notify(cause instanceof Error ? cause.message : String(cause)),
-                  )
-              }}
-            >
-              {t('confirmClear')}
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              onClick={() => setClearOpen(false)}
-              aria-label={t('cancel')}
+              onClick={() => setQuery('')}
+              aria-label={t('clearSearch')}
             >
               <X size={13} />
             </button>
-          </>
-        )}
+          )}
+        </div>
+
+        <Dropdown
+          className="filter-select"
+          variant="compact"
+          icon={<Filter size={13} />}
+          label={t('allProviders')}
+          value={provider}
+          options={[
+            { value: 'All providers', label: t('allProviders') },
+            ...Array.from(new Set(requests.map((row) => row.provider))).map((item) => ({
+              value: item,
+              label: item,
+            })),
+          ]}
+          onChange={(value) => {
+            setProvider(value)
+            setPage(1)
+          }}
+        />
+
+        <Dropdown
+          className="filter-select"
+          variant="compact"
+          label={t('allStatuses')}
+          value={status}
+          options={[
+            { value: 'All statuses', label: t('allStatuses') },
+            ...requestStatuses.map((value) => ({
+              value,
+              label: t(statusMeta(value).labelKey),
+            })),
+          ]}
+          onChange={(value) => {
+            setStatus(value)
+            setPage(1)
+          }}
+        />
+
+        <button
+          type="button"
+          className="button secondary request-refresh"
+          onClick={() => {
+            refresh(undefined, ['requests', 'analytics']).catch((cause) =>
+              notify(cause instanceof Error ? cause.message : String(cause)),
+            )
+          }}
+        >
+          <RefreshCw size={14} />
+          {t('refresh')}
+        </button>
       </div>
-    </>
+
+      {octopus ? (
+        <RequestLogCards
+          rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
+          onSelect={onSelect}
+          isDark={settings.theme !== 'Octopus light'}
+          live={live}
+          nowMs={nowMs}
+        />
+      ) : (
+        <RequestsTable
+          rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
+          onSelect={onSelect}
+          live={live}
+          nowMs={nowMs}
+        />
+      )}
+
+      <div className="table-pagination tabular">
+        <span>
+          {filtered.length ? (currentPage - 1) * pageSize + 1 : 0}–
+          {Math.min(currentPage * pageSize, filtered.length)} / {filtered.length}
+        </span>
+        <div>
+          <button
+            type="button"
+            className="icon-button"
+            disabled={currentPage === 1}
+            onClick={() => setPage(currentPage - 1)}
+            aria-label={t('previousPage')}
+          >
+            <ChevronLeft size={15} />
+          </button>
+          <span>
+            {currentPage} / {pages}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            disabled={currentPage === pages}
+            onClick={() => setPage(currentPage + 1)}
+            aria-label={t('nextPage')}
+          >
+            <ChevronRight size={15} />
+          </button>
+        </div>
+      </div>
+    </section>
   )
 }
