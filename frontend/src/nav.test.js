@@ -128,5 +128,7 @@ test('a hash resolves to its page, legacy Analytics to trends and removed Pricin
   assert.equal(resolveHashPage('System'), 'System')
   assert.equal(resolveHashPage('#Analytics'), 'Trends')
   assert.equal(resolveHashPage('#Pricing'), 'Plaza')
+  // The routing map's client cards deep-link with a query; the page still resolves.
+  assert.equal(resolveHashPage('#Insights?group=client'), 'Insights')
   assert.equal(resolveHashPage(''), 'Overview')
 })

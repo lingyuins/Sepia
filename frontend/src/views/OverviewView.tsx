@@ -99,7 +99,7 @@ export function OverviewView({
   onNotify,
 }: {
   providers: Provider[]
-  navigate: (page: Page) => void
+  navigate: (page: Page, query?: string) => void
   onAdd: () => void
   onNotify: (message: string) => void
 }) {
@@ -529,7 +529,11 @@ export function OverviewView({
       case 'model_usage':
         return <OverviewModelUsage hasViewToggle={hidden('model_trend')} onOpenPlaza={() => navigate('Plaza')} />
       case 'routing':
-        return <OverviewRouting onNavigate={navigate} />
+        return (
+          <OverviewRouting
+            onNavigate={(page) => navigate(page === 'Insights?group=client' ? 'Insights' : page, page === 'Insights?group=client' ? 'group=client' : undefined)}
+          />
+        )
       case 'token_activity':
         return <OverviewTokenHeatmap days={heatDays} />
       case 'credential_quota':

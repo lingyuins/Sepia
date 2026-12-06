@@ -46,6 +46,8 @@ function record(overrides = {}) {
     status: 'success',
     latencyMs: 1000,
     key: 'laptop',
+    client: '',
+    userAgent: '',
     attempts: [],
     ...overrides,
   }
@@ -105,14 +107,14 @@ test('builds a client, a model and a provider with their lanes', () => {
   assert.deepEqual(
     topology.edges.map((edge) => [edge.from, edge.to, edge.count]),
     [
-      [clientNodeId('laptop'), 'model:gpt-5', 1],
+      [clientNodeId({ client: '', key: 'laptop' }), 'model:gpt-5', 1],
       ['model:gpt-5', 'provider:OpenAI', 1],
     ],
   )
   assert.deepEqual(topology.hidden, { client: 0, model: 0, target: 0 })
 })
 
-test('rows without a key are one anonymous client', () => {
+test('rows without a key or agent are one anonymous client', () => {
   const topology = buildRoutingTopology([
     record({ id: 'a', key: '' }),
     record({ id: 'b', key: '   ' }),
@@ -120,7 +122,31 @@ test('rows without a key are one anonymous client', () => {
   assert.equal(topology.clients.length, 1)
   assert.equal(topology.clients[0].name, '—')
   assert.equal(topology.clients[0].count, 2)
-  assert.equal(clientNodeId('  edge '), 'client:edge')
+  assert.equal(clientNodeId({ client: '', key: '  edge ' }), 'client:edge')
+})
+
+test('the client column groups by agent family across keys, OMCP parity', () => {
+  const topology = buildRoutingTopology([
+    record({ id: 'a', key: 'laptop', client: 'Claude Code', userAgent: 'claude-cli/2.1.0 (external, cli)' }),
+    record({ id: 'b', key: 'server', client: 'Claude Code', userAgent: 'claude-cli/2.1.0 (external, cli)' }),
+    record({ id: 'c', key: 'laptop', client: 'Codex', userAgent: 'codex_cli_rs/0.98' }),
+    record({ id: 'd', key: 'ci', client: '', userAgent: '' }),
+  ])
+  // Columns are link-ordered, not volume-ordered; compare as a set.
+  assert.deepEqual(
+    topology.clients.map((node) => [node.name, node.count]).sort(),
+    [['Claude Code', 2], ['Codex', 1], ['ci', 1]].sort(),
+  )
+  // The raw User-Agent rides on meta for the card tooltip.
+  assert.equal(topology.clients.find((node) => node.name === 'Claude Code')?.meta, 'claude-cli/2.1.0 (external, cli)')
+  assert.equal(clientNodeId({ client: 'Claude Code', key: 'laptop' }), 'client:Claude Code')
+  // The replay docks on the agent node, not the key.
+  const routes = freshPacketRoutes(
+    [record({ id: 'x', key: 'laptop', client: 'Claude Code', userAgent: 'claude-cli/2.1.0' })],
+    new Set(),
+    T0,
+  )
+  assert.equal(routes[0].clientId, 'client:Claude Code')
 })
 
 test('a model is named by what the caller asked for, else the model that answered', () => {
@@ -422,6 +448,7 @@ test('the wire adapter resolves provider names and keeps every hop of a failover
     route: 'gpt',
     model: 'gpt-5',
     status: 'success',
+    user_agent: 'claude-cli/2.1.0 (external, cli)',
     attempts: [
       { provider_id: 1, provider_key_id: 9, status: 'retry', error: 'upstream HTTP 503', latency_ms: 640 },
       { provider_id: 2, provider_key_id: 11, status: 'success', error: null, latency_ms: 3560 },
@@ -432,6 +459,8 @@ test('the wire adapter resolves provider names and keeps every hop of a failover
   assert.equal(adapted.id, 'req-1')
   assert.equal(adapted.key, 'production')
   assert.equal(adapted.provider, 'Steady')
+  assert.equal(adapted.client, 'Claude Code')
+  assert.equal(adapted.userAgent, 'claude-cli/2.1.0 (external, cli)')
   assert.equal(adapted.route, 'gpt')
   assert.deepEqual(adapted.attempts.map((attempt) => [attempt.provider, attempt.providerKeyId, attempt.status]), [
     ['Flaky', 9, 'retry'],
@@ -451,4 +480,9 @@ test('the wire adapter resolves provider names and keeps every hop of a failover
   // An unknown provider id keeps a readable placeholder rather than vanishing.
   const [unknown] = routingRecordsOf(wire, () => '')
   assert.equal(unknown.provider, '')
+  // A row without a User-Agent keeps an empty family and falls back to its key.
+  const [legacy] = routingRecordsOf([{ ...wire[0], user_agent: null }], () => '')
+  assert.equal(legacy.client, '')
+  assert.equal(legacy.userAgent, '')
+  assert.equal(clientNodeId(legacy), 'client:production')
 })

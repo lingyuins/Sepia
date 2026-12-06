@@ -41,9 +41,11 @@ function App() {
     ? requests.find((row) => row.id === selectedRequest.id) ?? selectedRequest
     : null
 
-  const navigate = (next: Page) => {
+  // `query` seeds a destination view (`#Insights?group=client` from the routing
+  // map's client cards); every other navigation writes the bare page hash.
+  const navigate = (next: Page, query?: string) => {
     setPage(next)
-    window.location.hash = next
+    window.location.hash = query ? `${next}?${query}` : next
     setMobileNav(false)
     window.scrollTo({ top: 0, behavior: settings.reducedMotion ? 'auto' : 'smooth' })
   }

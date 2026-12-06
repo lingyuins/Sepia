@@ -1296,6 +1296,10 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
         .finish_request_with_cost(&request, "success", 10, 5, 42, 60)
         .await
         .unwrap();
+    store
+        .set_request_user_agent(&request, "claude-cli/2.1.0 (external, cli)")
+        .await
+        .unwrap();
     // A stale request whose END time falls outside the window.
     let stale = store
         .begin_request(key.id, ProviderProtocol::OpenAI, "m")
@@ -1349,6 +1353,7 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
     assert_eq!(record["key_name"], "routing");
     assert_eq!(record["route"], "m");
     assert_eq!(record["status"], "success");
+    assert_eq!(record["user_agent"], "claude-cli/2.1.0 (external, cli)");
     let attempts = record["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["provider_id"], first);

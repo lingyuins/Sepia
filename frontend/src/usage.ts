@@ -121,6 +121,7 @@ export type RoutingRecordWire = {
   route: string | null
   model: string
   status: string
+  user_agent: string | null
   attempts: RoutingAttemptWire[]
 }
 

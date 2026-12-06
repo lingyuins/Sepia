@@ -18,10 +18,11 @@ import {
   useState,
 } from 'react'
 import type { CSSProperties, RefObject } from 'react'
-import { AlertTriangle, KeyRound } from 'lucide-react'
+import { AlertTriangle, Code, Globe, KeyRound } from 'lucide-react'
 import { api } from '../api'
 import type { TranslationKey } from '../i18n'
 import { ModelAvatar } from '../model-brand'
+import { getClientGlyph } from '../client-brand'
 import type { LiveUsageResponse, UsageRoutingResponse } from '../usage'
 import {
   useLocale,
@@ -96,8 +97,8 @@ const nodeKey = (node: RoutingNode) => node.id
 const edgeKey = (edge: RoutingEdge) => edge.id
 
 export function OverviewRouting(props: {
-  /** Card activation: client key cards → 'Keys', model cards → 'Routing', provider cards → 'Providers'. */
-  onNavigate: (page: 'Keys' | 'Routing' | 'Providers') => void
+  /** Card activation: client cards → Insights (client grouping), model cards → 'Routing', provider cards → 'Providers'. */
+  onNavigate: (page: 'Routing' | 'Providers' | 'Insights?group=client') => void
 }) {
   const { onNavigate } = props
   const t = useTranslation()
@@ -847,7 +848,7 @@ function RoutingCard({
   reducedMotion: boolean
   /** A credential this provider served with is inside its cooldown. */
   cooling: boolean
-  onNavigate: (page: 'Keys' | 'Routing' | 'Providers') => void
+  onNavigate: (page: 'Routing' | 'Providers' | 'Insights?group=client') => void
   cardRef: (element: HTMLDivElement | null) => void
   washRef: (element: HTMLElement | null) => void
   haloRef: (element: HTMLElement | null) => void
@@ -872,8 +873,10 @@ function RoutingCard({
     node.failures > 0
       ? t('dashRoutingFailedCount', { count: node.failures.toLocaleString(locale) })
       : ''
-  // The failed node has no provider page: failures read on the routing board.
-  const page = node.stage === 'client' ? 'Keys' : node.stage === 'model' ? 'Routing' : node.isFailedTarget ? 'Routing' : 'Providers'
+  // Client cards read the agent's traffic on Insights (client dimension);
+  // the failed node has no provider page: failures read on the routing board.
+  const page = node.stage === 'client' ? 'Insights?group=client' : node.stage === 'model' ? 'Routing' : node.isFailedTarget ? 'Routing' : 'Providers'
+  const clientGlyph = node.stage === 'client' ? getClientGlyph(node.name) : undefined
 
   return (
     <div className="ov-route-slot" role="listitem" data-phase={phase} data-node={node.id} ref={setSlotRef}>
@@ -881,13 +884,38 @@ function RoutingCard({
         type="button"
         className={`ov-route-card${node.isFailedTarget ? ' ov-route-card-danger' : ''}${cooling ? ' is-cooling' : ''}`}
         onClick={() => onNavigate(page)}
-        title={cooling ? t('dashRoutingCooling') : isCompact ? `${name} · ${rate}` : undefined}
+        title={
+          cooling
+            ? t('dashRoutingCooling')
+            : node.stage === 'client' && node.meta
+              ? node.meta
+              : isCompact
+                ? `${name} · ${rate}`
+                : undefined
+        }
       >
         <span ref={haloRef} className="ov-route-halo" aria-hidden="true" />
         <span ref={washRef} className="ov-route-wash" aria-hidden="true" />
         <span className="ov-route-tile" aria-hidden="true">
           {node.stage === 'client' ? (
-            <KeyRound size={Math.round(tile * 0.46)} strokeWidth={1.9} />
+            clientGlyph ? (
+              <svg
+                width={Math.round(tile * clientGlyph.scale)}
+                height={Math.round(tile * clientGlyph.scale)}
+                viewBox="0 0 24 24"
+                fill="currentColor"
+              >
+                {clientGlyph.paths.map((d, index) => (
+                  <path key={index} d={d} fillRule="evenodd" clipRule="evenodd" />
+                ))}
+              </svg>
+            ) : node.name === 'Browser' ? (
+              <Globe size={Math.round(tile * 0.46)} strokeWidth={1.9} />
+            ) : node.name === '—' || node.meta === '' ? (
+              <KeyRound size={Math.round(tile * 0.46)} strokeWidth={1.9} />
+            ) : (
+              <Code size={Math.round(tile * 0.46)} strokeWidth={1.9} />
+            )
           ) : node.stage === 'model' ? (
             <ModelAvatar model={node.name} size={tile} isDark={isDark} />
           ) : provider ? (

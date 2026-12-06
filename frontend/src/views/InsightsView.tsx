@@ -48,7 +48,13 @@ const metricKeys: Record<UsageMetric, TranslationKey> = {
 export function InsightsView() {
   const t = useTranslation()
   const locale = useLocale()
-  const [dimension, setDimension] = useState<UsageDimension>('key')
+  // The routing map's client cards land here on the client dimension: a
+  // `#Insights?group=client` hash seeds the grouping once per navigation.
+  const [dimension, setDimension] = useState<UsageDimension>(() =>
+    new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('group') === 'client'
+      ? 'client'
+      : 'key',
+  )
   const [period, setPeriod] = useState('30 days')
   const [metric, setMetric] = useState<UsageMetric>('cost')
   const [data, setData] = useState<UsageResponse | null>(null)

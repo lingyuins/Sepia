@@ -218,7 +218,9 @@ export function setSidebarWidth(prefs: NavPrefs, width: number): NavPrefs {
 const hashAliases: Record<string, Page> = { Analytics: 'Trends', Pricing: 'Plaza' }
 
 export function resolveHashPage(hash: string): Page {
-  const value = hash.replace(/^#/, '')
+  // A hash may carry a query (`#Insights?group=client` — the routing map's
+  // client cards seed the Insights grouping); only the path names the page.
+  const value = hash.replace(/^#/, '').split('?')[0]
   if (isPage(value)) return value
   return hashAliases[value] ?? 'Overview'
 }

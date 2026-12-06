@@ -9,7 +9,7 @@
  */
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
-import type { RoutingRecordWire } from './usage.ts'
+import { clientFamily, type RoutingRecordWire } from './usage.ts'
 
 export type RoutingAttempt = {
   /** The provider's display name; empty when the hop named none. */
@@ -30,6 +30,10 @@ export type RoutingRecord = {
   status: string
   latencyMs: number
   key: string
+  /** The client program's display family (Claude Code, Codex…); empty when the row carries no User-Agent. */
+  client: string
+  /** The raw User-Agent, kept for the card's tooltip. */
+  userAgent: string
   /** Every upstream hop, in order; the last successful one is `provider`. */
   attempts: RoutingAttempt[]
 }
@@ -58,6 +62,8 @@ export function routingRecordsOf(
       status: record.status,
       latencyMs: record.latency_ms,
       key: record.key_name,
+      client: clientFamily(record.user_agent),
+      userAgent: record.user_agent ?? '',
       attempts,
     }
   })
@@ -65,7 +71,7 @@ export function routingRecordsOf(
 
 /** The rolling minute the map draws: a row belongs to the minute it finished in. */
 export const ROUTING_WINDOW_MS = 60_000
-/** A caller whose key is gone (or never named) is one anonymous client. */
+/** A caller with no recognisable agent and no named key is one anonymous client. */
 export const UNKNOWN_CLIENT = '—'
 /** The one target that stands for failures no provider answered. */
 export const FAILED_TARGET_ID = 'target:failed'
@@ -118,9 +124,9 @@ export type RoutingStage = 'client' | 'model' | 'target'
 export type RoutingNode = {
   id: string
   stage: RoutingStage
-  /** The card's title: a key name, a called model, a provider — or nothing for the failed node. */
+  /** The card's title: a client agent (or key name), a called model, a provider — or nothing for the failed node. */
   name: string
-  /** A model's route slug; empty elsewhere. */
+  /** A model's route slug, a client's raw User-Agent; empty elsewhere. */
   meta: string
   /** Requests that finished in the window (one row is one request). */
   count: number
@@ -160,12 +166,17 @@ export function edgeIdOf(from: string, to: string): string {
   return JSON.stringify([from, to])
 }
 
-export function clientNodeId(key: string): string {
-  return `client:${key.trim() || UNKNOWN_CLIENT}`
+/**
+ * The client column groups by AGENT (OMCP parity): every key a coding agent
+ * called through folds into one card. A row without a recognisable User-Agent
+ * falls back to its key name, so pre-migration traffic still reads.
+ */
+export function clientLabelOf(record: Pick<RoutingRecord, 'client' | 'key'>): string {
+  return record.client?.trim() || record.key?.trim() || UNKNOWN_CLIENT
 }
 
-export function clientNodeName(key: string): string {
-  return key.trim() || UNKNOWN_CLIENT
+export function clientNodeId(record: Pick<RoutingRecord, 'client' | 'key'>): string {
+  return `client:${clientLabelOf(record)}`
 }
 
 /** The model a caller named: the requested alias, else the model that answered. */
@@ -307,9 +318,9 @@ export function buildRoutingTopology(records: readonly RoutingRecord[]): Routing
   let attempts = 0
   for (const record of records) {
     const failed = isRoutingFailure(record.status)
-    const clientId = clientNodeId(record.key)
+    const clientId = clientNodeId(record)
     const modelId = modelNodeId(record)
-    tally(clients, clientId, 'client', record, clientNodeName(record.key), '', failed)
+    tally(clients, clientId, 'client', record, clientLabelOf(record), record.userAgent || '', failed)
     tally(models, modelId, 'model', record, callModelOf(record), record.route || '', failed)
     bump(clientId, modelId, failed)
     const hops = recordHops(record)
@@ -739,7 +750,7 @@ export function freshPacketRoutes(
     .slice(-MAX_REPLAYED_ROUTES)
   return fresh.map(({ record }) => ({
     key: record.id,
-    clientId: clientNodeId(record.key),
+    clientId: clientNodeId(record),
     modelId: modelNodeId(record),
     attempts: recordHops(record).map((hop) => ({ targetId: hop.targetId, failed: hop.failed, latencyMs: hop.latencyMs })),
   }))

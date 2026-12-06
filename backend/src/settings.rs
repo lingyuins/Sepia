@@ -837,7 +837,7 @@ impl Store {
     pub async fn usage_routing(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
         let modifier = format!("-{window_seconds} seconds");
         let rows = sqlx::query(&format!(
-            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
+            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status, r.user_agent FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
         ))
         .bind(&modifier)
         .fetch_all(&self.pool)
@@ -862,6 +862,7 @@ impl Store {
                 "route": row.get::<Option<String>, _>("route"),
                 "model": row.get::<String, _>("model"),
                 "status": row.get::<String, _>("status"),
+                "user_agent": row.get::<Option<String>, _>("user_agent"),
                 "attempts": attempts.iter().map(|attempt| serde_json::json!({
                     "provider_id": attempt.get::<Option<i64>, _>("provider_id"),
                     "provider_key_id": attempt.get::<Option<i64>, _>("provider_key_id"),
