@@ -137,9 +137,10 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   }, [])
 
   // Live log stream (Issue #10): while any row is in flight, one 1 s clock
-  // drives the elapsed counters AND the progress poll — the gateway throttles
-  // snapshots to 1 s per stream, so polling faster would only re-read the same
-  // numbers. Nothing runs without active rows or while the tab is hidden.
+  // drives the elapsed counters AND the progress poll — the gateway keeps
+  // only the latest snapshot per stream, so a faster poll would just re-read
+  // fresher numbers at a cost the display cannot show. Nothing runs without
+  // active rows or while the tab is hidden.
   const active = hasActiveRequests(requests)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [live, setLive] = useState<Map<string, LiveRequestProgress>>(new Map())
@@ -150,12 +151,26 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       return
     }
     let cancelled = false
+    // Ids seen in the previous successful live read: when one disappears the
+    // stream has ended server-side, and the terminal row must arrive even if
+    // its SSE-triggered refresh failed once — otherwise the card would spin
+    // forever with its char count reset to 0.
+    let seen = new Set<string>()
     const tick = () => {
       if (document.visibilityState !== 'visible') return
       setNowMs(Date.now())
       api<ApiLiveRequests>('/api/v1/requests/live')
         .then((response) => {
-          if (!cancelled) setLive(liveProgressMap(response.requests))
+          if (cancelled) return
+          const next = liveProgressMap(response.requests)
+          const vanished = [...seen].some((id) => !next.has(id))
+          seen = new Set(next.keys())
+          setLive(next)
+          if (vanished) {
+            refresh(undefined, ['requests']).catch(() => {
+              // The next event or visibility flush retries the read.
+            })
+          }
         })
         .catch(() => {
           // A failed progress read keeps the last snapshot; the terminal row
@@ -173,7 +188,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [active])
+  }, [active, refresh])
 
   const filtered = useMemo(
     () =>

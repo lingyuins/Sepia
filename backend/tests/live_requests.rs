@@ -333,10 +333,19 @@ async fn inflight_stream_announces_resolves_provider_and_reports_live_progress()
         body.push_str(std::str::from_utf8(&chunk).unwrap());
     }
     assert!(body.contains("[DONE]"), "{body}");
-    let event = tokio::time::timeout(Duration::from_secs(5), next_event(&mut events))
-        .await
-        .expect("terminal event");
-    assert_eq!(event["domains"], json!(["requests", "analytics"]));
+    // The serving-attempt hint (requests only) precedes the terminal hint;
+    // skip past it to the one carrying analytics.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = next_event(&mut events).await;
+            if event["domains"] == json!(["requests", "analytics"]) {
+                return event;
+            }
+            assert_eq!(event["domains"], json!(["requests"]), "{event}");
+        }
+    })
+    .await
+    .expect("terminal event");
 
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
@@ -512,4 +521,66 @@ async fn active_stream_does_not_pollute_aggregates_beside_a_completed_request() 
     assert_eq!(analytics["by_provider"][0]["requests"], json!(2));
     assert_eq!(analytics["priced_requests"], json!(2));
     assert_eq!(analytics["unpriced_requests"], json!(0));
+}
+
+/// The console's ONLY re-read trigger while a stream is open is a requests
+/// event: the start hint fires before route selection, so a read it triggers
+/// lands before the serving provider/TTFT exist. A second requests-only hint
+/// must follow the streaming attempt + first-byte writes, or the in-flight
+/// card shows no provider/model/TTFT until the terminal row.
+#[tokio::test]
+async fn serving_attempt_and_first_byte_publish_a_requests_hint() {
+    let (steps_tx, steps_rx) = mpsc::channel::<String>(8);
+    let upstream = gated_sse_upstream(steps_rx).await;
+    let (store, key) = gateway_fixture("live-hint.db", upstream).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let base = format!("http://{}", serve(app(state.clone())).await);
+    let client = reqwest::Client::new();
+    let cookie = login(&client, &base).await;
+    let mut events = client
+        .get(format!("{base}/api/v1/events"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), 200);
+    let mut response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // First hint: the new row exists (provider still unresolved).
+    let event = tokio::time::timeout(Duration::from_secs(5), next_event(&mut events))
+        .await
+        .expect("request start event");
+    assert_eq!(event["domains"], json!(["requests"]));
+    // Second hint: the streaming attempt + TTFT are persisted; a requests
+    // read triggered NOW resolves the serving channel on the in-flight card.
+    let event = tokio::time::timeout(Duration::from_secs(5), next_event(&mut events))
+        .await
+        .expect("serving-attempt event");
+    assert_eq!(event["domains"], json!(["requests"]));
+    // The hint is published after both writes completed, so the console's
+    // read resolves the serving channel immediately (the list is a bare array).
+    let wire: Value = client
+        .get(format!("{base}/api/v1/requests"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = &wire[0];
+    assert_eq!(row["provider"], json!("live-upstream"));
+    assert_eq!(row["model"], json!("upstream-model"));
+    assert!(row["first_byte_ms"].is_number(), "{row:?}");
+    // Finish the stream so no task outlives the test.
+    steps_tx.send(stop_frame()).await.unwrap();
+    steps_tx.send("data: [DONE]\n\n".into()).await.unwrap();
+    drop(steps_tx);
+    while response.chunk().await.unwrap().is_some() {}
 }

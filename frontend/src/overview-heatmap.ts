@@ -30,11 +30,13 @@ export function heatmapSpan(period: string, now: number, earliest?: string, wind
       return { start: Math.min(start, end), end, step }
     }
     // The gateway echoes whole-second bounds while requests carry fractional
-    // RFC3339 timestamps: a row in `to`'s own second sorts after the bound, so
-    // the grid keeps that bucket. A window still following the clock keeps the
-    // bucket the clock is in, like the sliding windows always did.
+    // RFC3339 timestamps.
+    // `to` is exclusive: the last drawn bucket is the one containing
+    // `to - 1ms`. Flooring `to` itself would append a phantom zero bucket
+    // whenever the bound sits on a bucket boundary (every calendar period).
+    // A window still following the clock keeps the bucket the clock is in.
     const end = window.to
-      ? Math.floor(Date.parse(window.to) / step) * step
+      ? Math.floor((Date.parse(window.to) - 1) / step) * step
       : Math.floor(now / step) * step
     return bounded(window.from, end)
   }

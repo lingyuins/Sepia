@@ -68,4 +68,6 @@ test('live char speed measures generation time after the first byte only', () =>
   assert.equal(liveCharsPerSecond(mapLiveRequest({ request_id: 'r1', output_chars: 0 }), 3000, 500), null)
   assert.equal(liveCharsPerSecond(progress, 3000, null), null)
   assert.equal(liveCharsPerSecond(progress, 400, 500), null)
+  // An unparseable start timestamp yields null, like elapsedSeconds — never NaN.
+  assert.equal(liveCharsPerSecond(progress, Number.NaN, 500), null)
 })

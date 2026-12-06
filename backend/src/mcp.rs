@@ -1247,7 +1247,7 @@ fn definitions() -> Vec<McpTool> {
             schema(
                 json!({
                     "router_prefixes": strings("Router prefixes, e.g. dmxapi-; literal rules must end with a separator (- / . : _ ] )), regex rules contain metacharacters. Empty array = builtin list"),
-                    "functional_suffixes": strings("Functional suffixes, e.g. -cc or -\\\\d{8}; must not contain protected model tokens. Empty array = builtin list"),
+                    "functional_suffixes": strings("Functional suffixes, e.g. -cc or -\\d{8}; must not contain protected model tokens. Empty array = builtin list"),
                     "explicit_mappings": {"type": "array", "items": {"type": "object"}, "description": "Objects {variant, canonical}: variant model name → canonical base name; canonical must be stable under the rules"}
                 }),
                 &[],
@@ -1281,34 +1281,29 @@ fn definitions() -> Vec<McpTool> {
                     functional_suffixes: suffixes,
                     explicit_mappings: mappings,
                 };
-                // Validate the whole set before the first write so a rejected
-                // mapping never leaves half-updated rule lists behind.
+                // Validate the whole FINAL set once, then write all three keys
+                // in one transaction: a legal replacement whose single-key
+                // intermediate states are invalid must not be re-checked
+                // against half-updated stored rules.
                 crate::normalize::validate(&rules)?;
-                state
-                    .store
-                    .set_setting(
-                        crate::normalize::PREFIXES_KEY,
-                        &json!(rules.router_prefixes),
-                    )
-                    .await?;
-                state
-                    .store
-                    .set_setting(
-                        crate::normalize::SUFFIXES_KEY,
-                        &json!(rules.functional_suffixes),
-                    )
-                    .await?;
-                state
-                    .store
-                    .set_setting(
-                        crate::normalize::MAPPINGS_KEY,
-                        &json!(rules
-                            .explicit_mappings
-                            .iter()
-                            .map(|(variant, canonical)| json!({"variant": variant, "canonical": canonical}))
-                            .collect::<Vec<_>>()),
-                    )
-                    .await?;
+                let mut entries = std::collections::HashMap::new();
+                entries.insert(
+                    crate::normalize::PREFIXES_KEY.to_string(),
+                    json!(rules.router_prefixes),
+                );
+                entries.insert(
+                    crate::normalize::SUFFIXES_KEY.to_string(),
+                    json!(rules.functional_suffixes),
+                );
+                entries.insert(
+                    crate::normalize::MAPPINGS_KEY.to_string(),
+                    json!(rules
+                        .explicit_mappings
+                        .iter()
+                        .map(|(variant, canonical)| json!({"variant": variant, "canonical": canonical}))
+                        .collect::<Vec<_>>()),
+                );
+                state.store.set_settings_batch(&entries).await?;
                 publish(&state, &["settings"]).await;
                 Ok(json!({
                     "router_prefixes": rules.router_prefixes,

@@ -442,7 +442,9 @@ export function OverviewView({
         options={overviewPeriods.map((item) => ({ value: item, label: t(analyticsPeriodLabelKey(item)), title: item === 'today' || item === 'this week' || item === 'this month' || item === 'custom' ? t('dashCustomHint') : undefined }))}
         onChange={(value) => {
           if (value === 'custom') {
-            setRangeDraft({ from: range?.from ?? '', to: range?.to ?? '' })
+            // datetime-local cannot carry the stored ISO instant's zone/seconds:
+            // seed the UTC wall-clock prefix (toIso reads it back as UTC).
+            setRangeDraft({ from: range?.from.slice(0, 16) ?? '', to: range?.to.slice(0, 16) ?? '' })
             setRangeError(false)
             if (range) updatePrefs({ period: 'custom' })
             return

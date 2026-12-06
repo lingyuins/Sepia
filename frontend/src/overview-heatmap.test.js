@@ -60,12 +60,21 @@ test('the calendar opens on the Monday `weeks` weeks back and ends today', () =>
   assert.equal(heatmapCalendarBuckets(undefined, now, 2).length, 12)
 })
 
-test('the window echo drives the grid: a closed custom span ends at its own bound', () => {
+test('the window echo drives the grid: a closed span ends BEFORE its exclusive bound', () => {
   const window = { from: '2026-11-26T00:00:00+00:00', to: '2026-12-03T00:00:00+00:00', bucket_seconds: 86400 }
   const buckets = heatmapBuckets('custom', [{ time: '2026-11-28T00:00:00Z', requests: 5 }], now, undefined, window)
   assert.equal(buckets[0].time, '2026-11-26T00:00:00Z')
-  assert.equal(buckets.at(-1).time, '2026-12-03T00:00:00Z')
+  // `to` is exclusive: the bucket STARTING at it belongs to the next window.
+  assert.equal(buckets.at(-1).time, '2026-12-02T00:00:00Z')
+  assert.equal(buckets.length, 7)
   assert.deepEqual(buckets.filter((bucket) => bucket.requests > 0), [{ time: '2026-11-28T00:00:00Z', requests: 5 }])
+  // Yesterday: exactly one day bucket, not a phantom zero for today.
+  const yesterday = heatmapBuckets('yesterday', [], now, undefined, {
+    from: '2026-12-03T00:00:00+00:00',
+    to: '2026-12-04T00:00:00+00:00',
+    bucket_seconds: 86400,
+  })
+  assert.deepEqual(yesterday, [{ time: '2026-12-03T00:00:00Z', requests: 0 }])
 })
 
 test('an open calendar window buckets hourly from its start to the clock', () => {

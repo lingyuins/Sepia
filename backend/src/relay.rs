@@ -390,8 +390,8 @@ pub fn stream_response(
                                 _ => {}
                             }
                         }
-                        // Throttled inside LiveRequests (≥1 s per stream); a
-                        // frame burst costs at most one snapshot per second.
+                        // One snapshot write per dirty frame batch; the store
+                        // keeps only the latest, the console's 1 s poll reads it.
                         if live_dirty {
                             live_dirty = false;
                             context.live.update(crate::live::LiveRequest {

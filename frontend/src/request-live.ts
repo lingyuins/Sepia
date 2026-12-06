@@ -67,7 +67,7 @@ export function liveCharsPerSecond(
   elapsedMs: number,
   firstByteMs: number | null,
 ): number | null {
-  if (progress.outputChars <= 0 || firstByteMs === null) return null
+  if (progress.outputChars <= 0 || firstByteMs === null || Number.isNaN(elapsedMs)) return null
   const generationMs = elapsedMs - firstByteMs
   if (generationMs <= 0) return null
   return (progress.outputChars / generationMs) * 1000

@@ -55,10 +55,35 @@ export function periodQuery(period: string, range?: CustomRange | null): string 
   return `period=${encodeURIComponent(period === 'custom' ? '30 days' : period)}`
 }
 
-/** The gateway's custom-range contract, mirrored for the form: null when valid. */
+/**
+ * The gateway's custom-range contract, mirrored for the form: null when
+ * valid. Bounds must be RFC 3339 instants WITH an explicit offset — the
+ * gateway's parser rejects date-only or offset-less strings that a lax
+ * Date.parse would accept (and read in the browser's local zone).
+ */
+const RFC3339_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/
+// Date.parse rolls invalid calendar dates over (02-30 → March); the gateway's
+// chrono parser rejects them. Shift the written fields to UTC by the offset
+// and round-trip Y/M/D so only real dates pass.
+function realInstant(value: string): number {
+  const parts = RFC3339_INSTANT.exec(value)
+  if (!parts) return Number.NaN
+  const ms = Date.parse(value)
+  if (!Number.isFinite(ms)) return Number.NaN
+  const offsetMinutes = parts[7] === undefined
+    ? 0
+    : (parts[7] === '-' ? -1 : 1) * (Number(parts[8]) * 60 + Number(parts[9]))
+  const utc = new Date(ms + offsetMinutes * 60_000)
+  if (
+    utc.getUTCFullYear() !== Number(parts[1]) ||
+    utc.getUTCMonth() + 1 !== Number(parts[2]) ||
+    utc.getUTCDate() !== Number(parts[3])
+  ) return Number.NaN
+  return ms
+}
 export function customRangeError(range: CustomRange): 'bounds' | 'order' | 'span' | null {
-  const from = Date.parse(range.from)
-  const to = Date.parse(range.to)
+  const from = realInstant(range.from)
+  const to = realInstant(range.to)
   if (!Number.isFinite(from) || !Number.isFinite(to)) return 'bounds'
   if (to <= from) return 'order'
   if (to - from > 366 * 86_400_000) return 'span'

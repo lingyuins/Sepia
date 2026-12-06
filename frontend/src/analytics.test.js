@@ -163,6 +163,19 @@ test('the custom-range contract mirrors the gateway: order, span and parseabilit
   assert.equal(customRangeError({ from: '2026-11-08T00:00:00Z', to: '2026-11-08T00:00:00Z' }), 'order')
   assert.equal(customRangeError({ from: '2025-01-01T00:00:00Z', to: '2026-01-03T00:00:00Z' }), 'span')
   assert.equal(customRangeError({ from: '2025-01-01T00:00:00Z', to: '2026-01-02T00:00:00Z' }), null)
+  // The gateway parses RFC 3339 (offset required); Date.parse alone is laxer.
+  assert.equal(customRangeError({ from: '2026-11-01', to: '2026-11-08' }), 'bounds')
+  assert.equal(customRangeError({ from: '2026-11-01T00:00:00', to: '2026-11-08T00:00:00' }), 'bounds')
+  // Invalid calendar dates: Date.parse rolls 02-30 over to March, the gateway rejects.
+  assert.equal(customRangeError({ from: '2026-02-30T00:00:00Z', to: '2026-03-05T00:00:00Z' }), 'bounds')
+  assert.equal(customRangeError({ from: '2026-11-31T00:00:00Z', to: '2026-12-05T00:00:00Z' }), 'bounds')
+  assert.equal(customRangeError({ from: '2026-13-01T00:00:00Z', to: '2026-12-05T00:00:00Z' }), 'bounds')
+  // RFC 3339 requires the colon in the offset; +0530 parses in V8 but the gateway rejects it.
+  assert.equal(customRangeError({ from: '2026-11-01T00:00:00+0530', to: '2026-11-08T00:00:00Z' }), 'bounds')
+  // The round-trip compares UTC fields: an offset shifts the calendar day, so
+  // 03-01T01:00+02:00 is 02-28T23:00 UTC — the written day need not be the UTC day.
+  assert.equal(customRangeError({ from: '2026-03-01T01:00:00+02:00', to: '2026-03-05T00:00:00Z' }), null)
+  assert.equal(periodQuery('custom', { from: '2026-11-01', to: '2026-11-08' }), 'period=30%20days')
 })
 
 test('the bucket width drives the axis label style when the window echo is known', () => {

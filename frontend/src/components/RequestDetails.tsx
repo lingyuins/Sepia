@@ -28,6 +28,10 @@ function BodyViewer({ request }: { request: RequestRecord }) {
   const [error, setError] = useState('')
   const [tab, setTab] = useState<'request' | 'response'>('request')
 
+  // The response body is only recorded when the request finishes: a dialog
+  // opened on an in-flight row must re-fetch once the terminal status lands,
+  // or the Response tab would keep showing "unavailable" for a recorded body.
+  const terminal = request.status !== 'pending' && request.status !== 'routing'
   useEffect(() => {
     let active = true
     setBodies(null)
@@ -43,7 +47,7 @@ function BodyViewer({ request }: { request: RequestRecord }) {
     return () => {
       active = false
     }
-  }, [request.id])
+  }, [request.id, terminal])
 
   const text = tab === 'request' ? bodies?.request_body : bodies?.response_body
   const pretty = (() => {

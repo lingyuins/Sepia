@@ -307,6 +307,51 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
 }
 impl Store {
     pub async fn set_setting(&self, key: &str, value: &Value) -> Result<(), String> {
+        Self::validate_setting(key, value)?;
+        // Normalization rules are validated as a SET (mapping stability and
+        // conflicts depend on the prefix/suffix lists): merge the candidate
+        // over the stored rules and run the same contract the console editor
+        // enforces. Single-key writers (this path) check against the stored
+        // state; multi-key writers validate the final merged set once and use
+        // `set_settings_batch`, which never re-validates intermediate states.
+        if crate::normalize::is_normalize_key(key) {
+            let mut merged = self.settings().await?;
+            merged.insert(key.to_string(), value.clone());
+            let rules = crate::normalize::rules_from_settings(&merged)?;
+            crate::normalize::validate(&rules)?;
+        }
+        sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Replaces a batch of settings in ONE transaction after validating each
+    /// key's own contract. Unlike repeated `set_setting`, no intermediate
+    /// stored state is ever re-validated — the caller (admin settings POST,
+    /// MCP set_normalize_rules) validates the FINAL merged normalize rule set
+    /// once before calling, so a legal whole-set replacement whose single-key
+    /// intermediate states are invalid still succeeds in any key order.
+    pub async fn set_settings_batch(
+        &self,
+        entries: &std::collections::HashMap<String, Value>,
+    ) -> Result<(), String> {
+        for (key, value) in entries {
+            Self::validate_setting(key, value)?;
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        for (key, value) in entries {
+            sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+                .bind(key)
+                .bind(value.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Per-key value contract shared by `set_setting` and `set_settings_batch`.
+    /// The cross-key normalize SET check is NOT here: it needs the whole
+    /// merged candidate and runs once at the caller, before any write.
+    fn validate_setting(key: &str, value: &Value) -> Result<(), String> {
         if ![
             "connect_timeout_seconds",
             "first_byte_timeout_seconds",
@@ -332,17 +377,6 @@ impl Store {
         {
             return Err("unsupported workspace setting".into());
         }
-        // Normalization rules are validated as a SET (mapping stability and
-        // conflicts depend on the prefix/suffix lists): merge the candidate
-        // over the stored rules and run the same contract the console editor
-        // enforces, so neither the settings API nor MCP can persist a rule
-        // set that would corrupt plaza grouping.
-        if crate::normalize::is_normalize_key(key) {
-            let mut merged = self.settings().await?;
-            merged.insert(key.to_string(), value.clone());
-            let rules = crate::normalize::rules_from_settings(&merged)?;
-            crate::normalize::validate(&rules)?;
-        }
         // Range contract shared with snapshot::bounded_seconds so a persisted
         // value can never disagree with what the runtime would accept.
         if let Some((_, max)) = NUMERIC_SETTINGS.iter().find(|(name, _)| *name == key) {
@@ -367,9 +401,7 @@ impl Store {
         if key == "body_retention_days" {
             match value.as_u64() {
                 Some(number) if number <= 3650 => {}
-                _ => {
-                    return Err("body_retention_days must be an integer between 0 and 3650".into());
-                }
+                _ => return Err("body_retention_days must be an integer between 0 and 3650".into()),
             }
         }
         // The MCP switch is a plain boolean: a string like "false" must never be
@@ -386,7 +418,6 @@ impl Store {
         if key == "sing_box_path" && !value.is_string() {
             return Err("sing_box_path must be a string".into());
         }
-        sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn settings(&self) -> Result<std::collections::HashMap<String, Value>, String> {

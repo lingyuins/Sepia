@@ -2,7 +2,7 @@
 //!
 //! Process memory only, never the database: `requests` rows keep their
 //! terminal accounting semantics (usage/analytics/quota read them), while an
-//! open stream publishes throttled progress snapshots here. `output_chars`
+//! open stream records its latest progress snapshot here. `output_chars`
 //! counts the accumulated delta TEXT (Unicode code points), not tokens —
 //! OpenAI/Responses upstreams emit usage only in the final frame, so a live
 //! token counter would sit at zero for the whole stream. The console renders
@@ -13,13 +13,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
-
-/// Minimum gap between two publication timestamps of one stream. The stored
-/// snapshot is ALWAYS the latest update; only the publish clock is throttled,
-/// so a burst inside the window is coalesced, never dropped.
-const PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveRequest {
@@ -38,12 +32,7 @@ pub struct LiveRequest {
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<String, Entry>,
-}
-
-struct Entry {
-    snapshot: LiveRequest,
-    last_publish: Option<Instant>,
+    entries: HashMap<String, LiveRequest>,
 }
 
 /// Process-wide live progress store shared by every relay stream.
@@ -58,27 +47,16 @@ impl LiveRequests {
     }
 
     /// Records a progress snapshot. The LATEST state always replaces the
-    /// stored one — a burst of deltas inside the throttle window must never
-    /// be lost, only its publication is rate-limited: the next read after the
-    /// window (or the next update once it elapsed) carries the accumulated
-    /// count, and an early usage frame can never freeze later real counts.
+    /// stored one — a burst of deltas is coalesced, never dropped, and an
+    /// early usage frame can never freeze later real counts. There is no
+    /// server-side publish throttle: the console's 1 s progress poll is the
+    /// rate limit, and every read sees the newest accumulated state.
     pub fn update(&self, snapshot: LiveRequest) {
-        let mut inner = self.inner.lock().unwrap();
-        let now = Instant::now();
-        let entry = inner
+        self.inner
+            .lock()
+            .unwrap()
             .entries
-            .entry(snapshot.request_id.clone())
-            .or_insert_with(|| Entry {
-                snapshot: snapshot.clone(),
-                last_publish: None,
-            });
-        entry.snapshot = snapshot;
-        let publish_due = entry
-            .last_publish
-            .is_none_or(|last| now.duration_since(last) >= PUBLISH_INTERVAL);
-        if publish_due {
-            entry.last_publish = Some(now);
-        }
+            .insert(snapshot.request_id.clone(), snapshot);
     }
 
     /// Drops the stream's snapshot; called on every terminal path AND on
@@ -94,7 +72,7 @@ impl LiveRequests {
             .unwrap()
             .entries
             .values()
-            .map(|entry| entry.snapshot.clone())
+            .cloned()
             .collect()
     }
 }
@@ -139,9 +117,8 @@ mod tests {
         let live = LiveRequests::new();
         live.update(sample("r1", 5));
         assert_eq!(live.snapshot()[0].output_chars, 5);
-        // Two deltas inside the throttle window: publication is rate-limited,
-        // but the stored state must already carry BOTH — the next read never
-        // loses the burst.
+        // Two deltas in a burst: the stored state must already carry BOTH —
+        // the next read never loses the burst.
         live.update(sample("r1", 20));
         live.update(sample("r1", 50));
         assert_eq!(live.snapshot()[0].output_chars, 50);

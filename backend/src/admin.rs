@@ -1942,13 +1942,35 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(input): Json<std::collections::HashMap<String, serde_json::Value>>,
 ) -> Response {
-    let mut retention_changed = false;
-    for (key, value) in input {
-        if let Err(message) = state.store.set_setting(&key, &value).await {
+    // The console posts all three normalize keys in ONE request: validate the
+    // whole merged candidate set BEFORE the first write, so a rejected set can
+    // never leave half-applied rules (per-key validation alone depends on the
+    // HashMap's random iteration order).
+    if input
+        .keys()
+        .any(|key| crate::normalize::is_normalize_key(key))
+    {
+        let merged = match state.store.settings().await {
+            Ok(mut stored) => {
+                for (key, value) in &input {
+                    if crate::normalize::is_normalize_key(key) {
+                        stored.insert(key.clone(), value.clone());
+                    }
+                }
+                stored
+            }
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+        let validated = crate::normalize::rules_from_settings(&merged)
+            .and_then(|rules| crate::normalize::validate(&rules));
+        if let Err(message) = validated {
             return error(StatusCode::BAD_REQUEST, message);
         }
-        retention_changed |= key == "body_retention_days";
     }
+    if let Err(message) = state.store.set_settings_batch(&input).await {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
+    let retention_changed = input.contains_key("body_retention_days");
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }

@@ -533,6 +533,210 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
     assert_eq!(rejected.status(), 400);
 }
 
+/// A multi-key settings POST carries the whole normalize rule set: it must be
+/// validated as ONE merged candidate before any write. A request whose new
+/// suffix list is fine alone but conflicts with the NEW mappings must be
+/// rejected without persisting any of its keys — never a half-applied set.
+#[tokio::test]
+async fn multi_key_normalize_settings_validate_the_whole_set_before_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("normalize-set.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{base}{path}");
+    let password = "normalize set password";
+    assert_eq!(
+        client
+            .post(url("/api/v1/auth/bootstrap"))
+            .json(&json!({"username":"admin","password":password,"token":"test"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":password}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Stored baseline: -cc suffixes, no mappings.
+    let saved = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model_normalize_router_prefixes": [],
+            "model_normalize_functional_suffixes": ["-cc"],
+            "model_normalize_explicit_mappings": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    // Whole-set replacement: -zz alone is valid, but the new mapping's
+    // canonical b-zz is unstable under it. Whichever key the HashMap yields
+    // first, the request must fail with NOTHING written.
+    let rejected = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model_normalize_functional_suffixes": ["-zz"],
+            "model_normalize_explicit_mappings": [{"variant":"a","canonical":"b-zz"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let loaded: Value = client
+        .get(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded["model_normalize_functional_suffixes"],
+        json!(["-cc"]),
+        "a rejected multi-key write must not persist any of its keys"
+    );
+    assert_eq!(loaded["model_normalize_explicit_mappings"], json!([]));
+    // The valid whole-set replacement of the same shape succeeds.
+    let saved = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model_normalize_functional_suffixes": ["-zz"],
+            "model_normalize_explicit_mappings": [{"variant":"a-zz","canonical":"b"}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+}
+
+/// A legal whole-set replacement whose INTERMEDIATE states are invalid must
+/// still succeed: stored suffix -old with no mappings → new suffix -new plus
+/// canonical foo-old. Writing suffixes first leaves canonical foo-old
+/// unstable under the OLD stored state check; writing mappings first leaves
+/// foo-old unstable under -old. Only validating the FINAL merged set once and
+/// writing it in one transaction accepts this in any key order.
+#[tokio::test]
+async fn legal_normalize_replacement_with_invalid_intermediate_states_succeeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("normalize-swap.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{base}{path}");
+    let password = "normalize swap password";
+    assert_eq!(
+        client
+            .post(url("/api/v1/auth/bootstrap"))
+            .json(&json!({"username":"admin","password":password,"token":"test"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":password}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let saved = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model_normalize_router_prefixes": [],
+            "model_normalize_functional_suffixes": ["-old"],
+            "model_normalize_explicit_mappings": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    // Repeat: HashMap iteration order is randomized per process, and both
+    // single-key intermediate states are invalid — every attempt must pass.
+    for attempt in 0..8 {
+        let saved = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({
+                "model_normalize_functional_suffixes": ["-new"],
+                "model_normalize_explicit_mappings": [{"variant":"foo","canonical":"foo-old"}],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.status(),
+            200,
+            "attempt {attempt}: {}",
+            saved.text().await.unwrap()
+        );
+        // Restore the baseline for the next attempt (also a cross-invalid swap).
+        let restored = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({
+                "model_normalize_functional_suffixes": ["-old"],
+                "model_normalize_explicit_mappings": [],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    }
+}
+
 #[tokio::test]
 async fn workspace_and_gateway_address_settings_round_trip() {
     let directory = tempfile::tempdir().unwrap();

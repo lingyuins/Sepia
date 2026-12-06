@@ -1122,6 +1122,12 @@ pub async fn relay(
                                 .store
                                 .set_request_first_byte(&request_id, first_byte_ms)
                                 .await;
+                            // The start hint fired before route selection, so a
+                            // console read it triggered saw no provider/TTFT yet.
+                            // Re-announce now that the serving attempt and the
+                            // measured first byte are persisted — this is the
+                            // in-flight card's only mid-stream re-read trigger.
+                            state.announce_request();
                             let stream = stream_response(
                                 inbound,
                                 *protocol,

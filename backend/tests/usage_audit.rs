@@ -868,8 +868,25 @@ async fn calendar_and_custom_windows_share_bounds_across_the_period_endpoints() 
         let window = &analytics["window"];
         assert!(window["from"].is_string(), "{period}: {window:?}");
         assert!(window["to"].is_string(), "{period}: {window:?}");
-        assert_eq!(usage["window"], *window, "{period} usage window");
-        assert_eq!(series["window"], *window, "{period} series window");
+        // Open calendar periods echo `to = ceil(now)` per request: a whole
+        // second may elapse between the three reads, so only the stable
+        // fields compare exactly; closed segments compare the whole echo.
+        let open = period == "today" || period == "this week" || period == "this month";
+        for (label, other) in [("usage", &usage["window"]), ("series", &series["window"])] {
+            assert_eq!(
+                other["from"], window["from"],
+                "{period} {label} window from"
+            );
+            assert_eq!(
+                other["bucket_seconds"], window["bucket_seconds"],
+                "{period} {label} bucket width"
+            );
+            if open {
+                assert!(other["to"].is_string(), "{period} {label}: {other:?}");
+            } else {
+                assert_eq!(other, window, "{period} {label} window");
+            }
+        }
         // `today` holds the fresh row; closed past segments do not.
         if period == "today" {
             assert_eq!(analytics["requests"], 1);

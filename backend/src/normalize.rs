@@ -84,6 +84,52 @@ const PROTECTED_MODEL_TOKENS: &[&str] = &[
     "512k",
 ];
 
+/// Builtin router prefixes — keep in sync with `BUILTIN_ROUTER_PREFIXES` in
+/// model-normalize.ts. Empty rule lists fall back to these at display time,
+/// so mapping stability/conflict checks must evaluate against them too.
+const BUILTIN_ROUTER_PREFIXES: &[&str] = &[
+    "dmxapi-",
+    "dmxapl-",
+    "agent-",
+    "openai-",
+    "anthropic-",
+    "aihub-",
+    "aihubmix-",
+    "ahm-",
+    "bai-",
+    "auto-",
+    "group-",
+    "copilot-",
+    "kilo-auto-",
+    "cc-",
+    "cloudflare-",
+    "deepinfra-",
+    "siliconflow-",
+    "nvidia-",
+    "zai-",
+    "xiaomi-",
+    "mm-",
+    "\\[[^\\]]+\\]-?",
+];
+
+/// Builtin functional suffixes — keep in sync with
+/// `BUILTIN_FUNCTIONAL_SUFFIXES` in model-normalize.ts.
+const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
+    "-cc",
+    "-free",
+    "-:free",
+    "-(free)",
+    "-vip",
+    "-ssvip",
+    "-latest",
+    "-guan",
+    "-all",
+    "-:batch",
+    "-\\d+off",
+    "-\\d{8}",
+    "-\\d{4}-\\d{2}-\\d{2}",
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct NormalizeRules {
     pub router_prefixes: Vec<String>,
@@ -205,11 +251,30 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
                 "mapping canonical '{canonical}' must be a bare model id (no path, brackets or whitespace)"
             ));
         }
+        // Stability/conflict checks evaluate the rules the DISPLAY path will
+        // use: empty lists fall back to the builtins (compileNormalizeRules),
+        // so a canonical stable only against an empty list is still unstable.
+        let prefixes: Vec<String> = if rules.router_prefixes.is_empty() {
+            BUILTIN_ROUTER_PREFIXES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            rules.router_prefixes.clone()
+        };
+        let suffixes: Vec<String> = if rules.functional_suffixes.is_empty() {
+            BUILTIN_FUNCTIONAL_SUFFIXES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            rules.functional_suffixes.clone()
+        };
         // Stability: normalizing the canonical name with the candidate rules
         // must be a fixed point, or the mapping would never be reachable.
         let without_explicit = strip_functional_suffixes(
-            &strip_path_and_router_prefix(&canonical, &rules.router_prefixes),
-            &rules.functional_suffixes,
+            &strip_path_and_router_prefix(&canonical, &prefixes),
+            &suffixes,
         )
         .trim()
         .to_lowercase();
@@ -218,13 +283,10 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
                 "mapping canonical '{canonical}' is unstable: the rules would rewrite it to '{without_explicit}'"
             ));
         }
-        let router_base = strip_path_and_router_prefix(variant, &rules.router_prefixes);
+        let router_base = strip_path_and_router_prefix(variant, &prefixes);
         for key in [
             dot_dash_key(&router_base),
-            dot_dash_key(&strip_functional_suffixes(
-                &router_base,
-                &rules.functional_suffixes,
-            )),
+            dot_dash_key(&strip_functional_suffixes(&router_base, &suffixes)),
         ] {
             if key.is_empty() {
                 return Err(format!("explicit mapping {} must not be empty", index + 1));
@@ -356,8 +418,9 @@ fn strip_functional_suffixes(name: &str, suffixes: &[String]) -> String {
 
 fn match_suffix_candidate(lower: &str, suffix: &str) -> usize {
     let mut literals = vec![suffix.to_lowercase()];
-    if let Some(rest) = suffix.strip_prefix("-:") {
-        literals.push(rest.to_lowercase());
+    if suffix.starts_with("-:") {
+        // '-:free' also matches ':free' — slice(1) keeps the colon.
+        literals.push(suffix[1..].to_lowercase());
     }
     if suffix.starts_with("-(") && suffix.ends_with(')') {
         literals.push(suffix[1..].to_lowercase());
@@ -372,8 +435,9 @@ fn match_suffix_candidate(lower: &str, suffix: &str) -> usize {
     }
     if is_regex_rule(suffix) {
         let mut patterns = vec![suffix.to_string()];
-        if let Some(rest) = suffix.strip_prefix("-@") {
-            patterns.push(rest.to_string());
+        if suffix.starts_with("-@") {
+            // '-@…' also matches '@…' — slice(1) keeps the at-sign.
+            patterns.push(suffix[1..].to_string());
         }
         for pattern in patterns {
             if let Some(re) = compile_regex(&pattern, false)
@@ -518,5 +582,28 @@ mod tests {
             serde_json::json!([{"variant": 3}]),
         );
         assert!(rules_from_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn empty_lists_fall_back_to_builtins_for_mapping_checks() {
+        // The advertised default mode: empty lists mean the builtin rules.
+        // A canonical the builtin -latest suffix would rewrite is unstable.
+        assert!(validate(&rules(&[], &[], &[("v", "gpt-4o-latest")])).is_err());
+        // Two variants the builtin dmxapi- prefix folds onto one key conflict.
+        assert!(validate(&rules(&[], &[], &[("dmxapi-a", "a"), ("a", "b")])).is_err());
+        // A canonical stable under the builtins passes with empty lists.
+        validate(&rules(&[], &[], &[("v-cc", "gpt-4o")])).unwrap();
+    }
+
+    #[test]
+    fn colon_and_at_alternates_keep_their_leading_character() {
+        // '-:free' also matches ':free' (frontend suffix.slice(1)), NOT 'free'.
+        // Canonical 'modelfree' does not end in ':free', so the mapping is stable.
+        validate(&rules(&[], &["-:free"], &[("x", "modelfree")])).unwrap();
+        // The ':free' alternate really strips: canonical 'model:free' is unstable.
+        assert!(validate(&rules(&[], &["-:free"], &[("x", "model:free")])).is_err());
+        // '-@\\d+' also matches '@\\d+' — not bare digits.
+        validate(&rules(&[], &["-@\\d+"], &[("x", "model123")])).unwrap();
+        assert!(validate(&rules(&[], &["-@\\d+"], &[("x", "model@123")])).is_err());
     }
 }
