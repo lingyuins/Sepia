@@ -326,8 +326,11 @@ impl Store {
         Ok(())
     }
     /// Deletes request history older than `days` (attempts and bodies cascade).
-    /// Batches keep each write short so console reads and inference writes are
-    /// never starved by one giant DELETE; `days == 0` keeps history forever.
+    /// Batches keep each write short, and the pause between batches hands the
+    /// write lock to inference: with multi-GiB captured bodies a back-to-back
+    /// loop outlasts sqlx's 5 s busy_timeout and every concurrent
+    /// `begin_request` fails with `database is locked` (production incident
+    /// 2026-12-06). `days == 0` keeps history forever.
     pub async fn prune_requests(&self, days: u64) -> Result<u64, String> {
         if days == 0 {
             return Ok(0);
@@ -336,7 +339,7 @@ impl Store {
         let mut deleted = 0;
         loop {
             let affected = sqlx::query(
-                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 500)",
+                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 100)",
             )
             .bind(&cutoff)
             .execute(&self.pool)
@@ -344,9 +347,10 @@ impl Store {
             .map_err(|e| e.to_string())?
             .rows_affected();
             deleted += affected;
-            if affected < 500 {
+            if affected < 100 {
                 return Ok(deleted);
             }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
     pub async fn record_mcp_call(&self, call: McpCall<'_>) -> Result<(), String> {
@@ -389,7 +393,8 @@ impl Store {
             })
             .collect())
     }
-    /// Same window and batching contract as `prune_requests`; 0 keeps forever.
+    /// Same window, batching and inter-batch pause contract as `prune_requests`;
+    /// 0 keeps forever.
     pub async fn prune_mcp_audit(&self, days: u64) -> Result<u64, String> {
         if days == 0 {
             return Ok(0);
@@ -398,7 +403,7 @@ impl Store {
         let mut deleted = 0;
         loop {
             let affected = sqlx::query(
-                "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 500)",
+                "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 100)",
             )
             .bind(&cutoff)
             .execute(&self.pool)
@@ -406,9 +411,10 @@ impl Store {
             .map_err(|e| e.to_string())?
             .rows_affected();
             deleted += affected;
-            if affected < 500 {
+            if affected < 100 {
                 return Ok(deleted);
             }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
     /// Background retention sweep: reads `body_retention_days` (0/unset keeps
