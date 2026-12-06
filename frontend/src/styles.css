@@ -1871,12 +1871,11 @@ kbd { font-family: var(--font-mono); }
 
 /* System information */
 .system-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
-/* Both cards stretch to the taller grid row. Auto margins above the facts and
-   below the card's last child split the leftover height evenly, centring the
-   facts + notes block under the divider while the title stays at the top. */
+/* Both cards stretch to the taller grid row. Auto margins above AND below the
+   facts grid centre the 2×2 block itself in the leftover height; the trailing
+   status note stays at the card bottom instead of riding with the grid. */
 .system-grid > .settings-card { display: flex; flex-direction: column; }
-.system-grid .system-facts { margin-top: auto; }
-.system-grid > .settings-card > :last-child { margin-bottom: auto; }
+.system-grid .system-facts { margin: auto 0; }
 .system-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; margin: 0; }
 .system-facts dt { color: var(--text-muted); font-size: 12px; }
 .system-facts dd { margin: 2px 0 0; font-size: 13px; }
