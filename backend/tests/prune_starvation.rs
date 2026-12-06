@@ -3,13 +3,13 @@
 //! concurrent `begin_request` inserts failed with `database is locked` (500
 //! "observability unavailable"). Run with:
 //!   cargo test --manifest-path backend/Cargo.toml --test prune_starvation -- --ignored --nocapture
-//! It seeds ~600 MiB of aged bodies, runs `prune_requests(30)` concurrently
+//! It seeds ~4 GiB of aged bodies, runs `prune_requests(30)` concurrently
 //! with small inference-style inserts, and reports how many inserts starved.
 use sepia_gateway::{ProviderProtocol, Store, UpsertClientKey};
 use std::time::{Duration, Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "manual reproduction: seeds ~600 MiB, takes ~1 min"]
+#[ignore = "manual reproduction: seeds ~4 GiB, takes ~1 min"]
 async fn prune_starves_concurrent_inserts() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("starve.db"))
