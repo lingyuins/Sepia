@@ -544,6 +544,121 @@ async fn metadata_sync_fetches_source_and_matches_variants() {
 }
 
 #[tokio::test]
+async fn metadata_sync_fills_input_only_embedding_prices_over_http() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("embed-sync.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    // OpenAI-style source: an embedding entry carries only a prompt price.
+    let mock_body = json!({"data": [
+        {"id": "openai/text-embedding-3-small", "name": "Embedding", "context_length": 8191,
+         "pricing": {"prompt": "0.00000002"}}
+    ]});
+    let mock = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = mock_body.clone();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/models",
+                    axum::routing::get(move || {
+                        let body = body.clone();
+                        async move { axum::Json(body) }
+                    }),
+                ),
+            )
+            .into_future(),
+        );
+        address
+    };
+    state.metadata_source = format!("http://{mock}/models");
+    state.openrouter_source = String::new();
+    state.litellm_source = String::new();
+    // The channel exists BEFORE the sync — the original user scenario.
+    store
+        .create_provider(
+            NewProvider {
+                name: "embed".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://embed.example/v1".into(),
+                models: vec!["text-embedding-3-small".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "embed-key",
+            &[],
+            &state.keys,
+        )
+        .await
+        .unwrap();
+    let address = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                sepia_gateway::server::app(state.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .into_future(),
+        );
+        address
+    };
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":state.bootstrap_token}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let sync = client
+        .post(url("/api/v1/models/metadata/sync"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status(), 200);
+    let sync_body: Value = sync.json().await.unwrap();
+    // The input-only reference fills the existing channel's input price.
+    assert_eq!(sync_body["prices_filled"], 1);
+    let catalog: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel = &catalog["models"][0]["channels"][0];
+    assert_eq!(channel["input_price_micros"], 20_000);
+    assert!(channel["output_price_micros"].is_null());
+    // Billing keeps the dual-price gate.
+    assert!(store.model_prices().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn metadata_sync_reports_unreachable_source() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("metadata-fail.db"))
