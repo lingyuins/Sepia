@@ -1,4 +1,5 @@
 use super::model::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
 fn content_block(value: &Value) -> Result<ContentBlock, String> {
@@ -66,7 +67,14 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 ),
                 Some("text") => (
                     None,
-                    Some(text(source.get("data"))?),
+                    Some(
+                        STANDARD.encode(
+                            source
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .ok_or("text content is required")?,
+                        ),
+                    ),
                     None,
                     Some("text/plain".into()),
                 ),

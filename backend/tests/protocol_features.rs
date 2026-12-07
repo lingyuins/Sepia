@@ -409,3 +409,39 @@ fn file_data_urls_normalize_payload_and_roundtrip_across_protocols() {
         }
     }
 }
+
+#[test]
+fn anthropic_text_documents_encode_real_base64_without_changing_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for original in ["Plain text document", "aGVsbG8=", "文档📝", ""] {
+        let request = decode_request(
+            Protocol::Anthropic,
+            json!({"model":"alias","max_tokens":32,"messages":[{"role":"user","content":[
+                {"type":"document","title":"notes.txt","source":{"type":"text","media_type":"text/plain","data":original}}
+            ]}]}),
+            None,
+        ).unwrap();
+        let native = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+        let source = &native["messages"][0]["content"][0]["source"];
+        assert_eq!(source["type"], "base64");
+        assert_eq!(source["media_type"], "text/plain");
+        let payload = source["data"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(payload).unwrap(), original.as_bytes());
+        let gemini = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+        assert_eq!(
+            gemini["contents"][0]["parts"][0]["inlineData"]["data"],
+            payload
+        );
+        assert_eq!(
+            gemini["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+            "text/plain"
+        );
+        let responses = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+        assert_eq!(
+            responses["input"][0]["content"][0]["file_data"],
+            format!("data:text/plain;base64,{payload}")
+        );
+        let reparsed = decode_request(Protocol::Anthropic, native, None).unwrap();
+        assert_eq!(reparsed.messages[0].content, request.messages[0].content);
+    }
+}
