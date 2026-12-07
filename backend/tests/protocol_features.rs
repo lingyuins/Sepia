@@ -345,3 +345,67 @@ fn gemini_remote_audio_keeps_uri_and_mime_in_requests_and_replies() {
         }
     }
 }
+
+#[test]
+fn file_data_urls_normalize_payload_and_roundtrip_across_protocols() {
+    const PAYLOAD: &str = "JVBERg==";
+    for media_type in ["application/pdf", "text/plain;charset=utf-8"] {
+        let data_url = format!("data:{media_type};base64,{PAYLOAD}");
+        for inbound in [Protocol::OpenAI, Protocol::OpenAIResponses] {
+            let request = if inbound == Protocol::OpenAIResponses {
+                sepia_gateway::responses::decode_request_with_context(json!({
+                    "model":"alias", "input":[{"role":"user","content":[
+                        {"type":"input_file","file_data":data_url,"filename":"notes.pdf"}
+                    ]}]
+                }))
+                .unwrap()
+                .0
+            } else {
+                decode_request(inbound, json!({"model":"alias","messages":[{"role":"user","content":[
+                    {"type":"file","file":{"file_data":data_url,"media_type":"application/octet-stream","filename":"notes.pdf"}}
+                ]}]}), None).unwrap()
+            };
+            assert_eq!(
+                request.messages[0].content,
+                vec![ContentBlock::File {
+                    url: None,
+                    data: Some(PAYLOAD.into()),
+                    media_type: Some(media_type.into()),
+                    filename: Some("notes.pdf".into()),
+                    file_id: None,
+                }]
+            );
+            let anthropic = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+            assert_eq!(
+                anthropic["messages"][0]["content"][0]["source"]["data"],
+                PAYLOAD
+            );
+            assert_eq!(
+                anthropic["messages"][0]["content"][0]["source"]["media_type"],
+                media_type
+            );
+            let gemini = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+            assert_eq!(
+                gemini["contents"][0]["parts"][0]["inlineData"]["data"],
+                PAYLOAD
+            );
+            assert_eq!(
+                gemini["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+                media_type
+            );
+            let openai = encode_request(Protocol::OpenAI, &request, "upstream").unwrap();
+            assert_eq!(
+                openai["messages"][0]["content"][0]["file"]["file_data"],
+                data_url
+            );
+            let reparsed = decode_request(Protocol::OpenAI, openai, None).unwrap();
+            assert_eq!(reparsed.messages[0].content, request.messages[0].content);
+            let responses =
+                encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+            assert_eq!(responses["input"][0]["content"][0]["file_data"], data_url);
+            let (reparsed, _) =
+                sepia_gateway::responses::decode_request_with_context(responses).unwrap();
+            assert_eq!(reparsed.messages[0].content, request.messages[0].content);
+        }
+    }
+}

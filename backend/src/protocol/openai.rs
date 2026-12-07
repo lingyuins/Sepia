@@ -95,15 +95,38 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 file.and_then(|file| file.get(name))
                     .or_else(|| part.get(name))
             };
-            let url = get("file_url").and_then(Value::as_str).map(str::to_owned);
-            let data = get("file_data")
+            let url = get("file_url").and_then(Value::as_str);
+            let inline = get("file_data")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| url.as_deref().and_then(data_url).map(|(_, data)| data));
+                .or_else(|| url.filter(|url| url.starts_with("data:")));
+            let (data, media_type) = match inline {
+                Some(value) if value.starts_with("data:") => {
+                    let (metadata, payload) =
+                        value[5..].split_once(',').ok_or("invalid file data URL")?;
+                    let (media_type, encoding) = metadata
+                        .rsplit_once(';')
+                        .ok_or("unsupported_feature: non-base64 file data URL")?;
+                    if !encoding.eq_ignore_ascii_case("base64") {
+                        return Err("unsupported_feature: non-base64 file data URL".into());
+                    }
+                    let media_type = if media_type.is_empty() {
+                        "text/plain"
+                    } else {
+                        media_type
+                    };
+                    (Some(payload.to_owned()), Some(media_type.to_owned()))
+                }
+                value => (
+                    value.map(str::to_owned),
+                    get("media_type").and_then(Value::as_str).map(str::to_owned),
+                ),
+            };
             Ok(ContentBlock::File {
-                url,
+                url: url
+                    .filter(|url| !url.starts_with("data:"))
+                    .map(str::to_owned),
                 data,
-                media_type: get("media_type").and_then(Value::as_str).map(str::to_owned),
+                media_type,
                 filename: get("filename").and_then(Value::as_str).map(str::to_owned),
                 file_id: get("file_id").and_then(Value::as_str).map(str::to_owned),
             })
@@ -314,7 +337,11 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             filename,
             file_id,
         } => {
-            json!({"type":"file","file":{"file_url":url,"file_data":data,"media_type":media_type,"filename":filename,"file_id":file_id}})
+            let encoded = data.as_ref().map(|data| match media_type {
+                Some(media_type) => format!("data:{media_type};base64,{data}"),
+                None => data.clone(),
+            });
+            json!({"type":"file","file":{"file_url":url,"file_data":encoded,"media_type":media_type,"filename":filename,"file_id":file_id}})
         }
         ContentBlock::ToolCall {
             id,
