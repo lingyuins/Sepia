@@ -2174,6 +2174,9 @@ async fn install_plugin(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+    if let Err(message) = state.plugins.read().await.validate_module(&parsed.wasm) {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let existing = match state.store.plugin(&parsed.manifest.id).await {
         Ok(existing) => existing,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),

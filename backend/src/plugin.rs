@@ -366,16 +366,29 @@ impl PluginRuntime {
             modules: HashMap::new(),
         })
     }
+    pub fn validate_module(&self, wasm: &[u8]) -> Result<(), String> {
+        Module::new(&self.engine, wasm)
+            .map(|_| ())
+            .map_err(|e| format!("invalid plugin module: {e}"))
+    }
+
     pub async fn reload(&mut self, store: &Store) -> Result<(), String> {
-        self.modules.clear();
+        let mut modules = HashMap::new();
         for record in store.plugin_records().await? {
             if record.status == "uninstalling" {
                 continue;
             }
-            let module = Module::new(&self.engine, &record.wasm)
-                .map_err(|e| format!("plugin {}: {e}", record.id))?;
-            self.modules.insert(record.id, module);
+            match Module::new(&self.engine, &record.wasm) {
+                Ok(module) => {
+                    modules.insert(record.id, module);
+                }
+                Err(error) => {
+                    eprintln!("plugin {} quarantined: {error}", record.id);
+                    store.set_plugin_enabled(&record.id, false, "error").await?;
+                }
+            }
         }
+        self.modules = modules;
         Ok(())
     }
     pub fn spawn_epoch_ticker(&self) -> tokio::task::JoinHandle<()> {

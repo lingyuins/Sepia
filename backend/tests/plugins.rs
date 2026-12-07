@@ -184,6 +184,69 @@ async fn rpc_rejects_encoded_paths_outside_the_plugin_namespace() {
 }
 
 #[tokio::test]
+async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("invalid-wasm.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let installed = install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes(&manifest_json(), Some("ok")),
+    )
+    .await;
+    assert_eq!(installed.status(), 200);
+    let mut manifest = manifest_json();
+    manifest["id"] = json!("bad-module");
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options: zip::write::FileOptions<'_, ()> = Default::default();
+    zip.start_file("manifest.json", options).unwrap();
+    zip.write_all(manifest.to_string().as_bytes()).unwrap();
+    zip.start_file("plugin.wasm", options).unwrap();
+    zip.write_all(b"\0asmINVALID").unwrap();
+    zip.start_file("ui/index.html", options).unwrap();
+    zip.write_all(b"ok").unwrap();
+    let rejected = install(&client, &base, &cookie, zip.finish().unwrap().into_inner()).await;
+    assert_eq!(rejected.status(), 400);
+    assert!(store.plugin("bad-module").await.unwrap().is_none());
+    let mut bad_record = store.plugin("echo").await.unwrap().unwrap();
+    bad_record.id = "bad-module".into();
+    bad_record.manifest.id = "bad-module".into();
+    bad_record.wasm = b"\0asmINVALID".to_vec();
+    store.insert_plugin(&bad_record, false).await.unwrap();
+    state.plugins.write().await.reload(&store).await.unwrap();
+    let bad = store.plugin("bad-module").await.unwrap().unwrap();
+    assert_eq!(bad.status, "error");
+    assert!(!bad.enabled);
+    let record = store.plugin("echo").await.unwrap().unwrap();
+    let result = state
+        .plugins
+        .read()
+        .await
+        .invoke_tracked(
+            &store,
+            &state.keys,
+            &reqwest::Client::new(),
+            &record,
+            "http.rpc",
+            json!({"path":"echo", "body":{"value":7}}),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "valid module was lost during reload: {result:?}"
+    );
+}
+
+#[tokio::test]
 async fn plugin_install_enable_hooks_and_lifecycle() {
     let (upstream, hits) = chat_upstream().await;
     let directory = tempfile::tempdir().unwrap();
