@@ -825,34 +825,23 @@ fn definitions() -> Vec<McpTool> {
                 if models.is_empty() {
                     return Err("models must not be empty".into());
                 }
+                let enabled = args.optional_bool("enabled")?.unwrap_or(true);
                 let provider = state
                     .store
-                    .create_provider_without_keys(crate::NewProvider {
-                        name: args.str("name")?.to_string(),
-                        protocol: parse_protocol(args.str("protocol")?)?,
-                        endpoint: args.str("endpoint")?.to_string(),
-                        models,
-                        plugin_id: None,
-                        mode: "single".into(),
-                        rewrite: Default::default(),
-                    })
+                    .create_provider_without_keys_with_options(
+                        crate::NewProvider {
+                            name: args.str("name")?.to_string(),
+                            protocol: parse_protocol(args.str("protocol")?)?,
+                            endpoint: args.str("endpoint")?.to_string(),
+                            models,
+                            plugin_id: None,
+                            mode: "single".into(),
+                            rewrite: Default::default(),
+                        },
+                        enabled,
+                        args.optional_str("group_id").unwrap_or("official"),
+                    )
                     .await?;
-                let enabled = args.optional_bool("enabled")?.unwrap_or(true);
-                if !enabled {
-                    state.store.set_provider_enabled(provider.id, false).await?;
-                }
-                if let Some(group) = args.optional_str("group_id") {
-                    state
-                        .store
-                        .patch_provider(
-                            provider.id,
-                            crate::updates::ProviderPatch {
-                                group: Some(group),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                }
                 publish(&state, &["providers", "routes"]).await;
                 let provider = state.store.provider(provider.id).await?;
                 Ok(provider_json(&provider, "single"))
@@ -939,41 +928,33 @@ fn definitions() -> Vec<McpTool> {
                     .optional_strings("patterns")?
                     .filter(|patterns| !patterns.is_empty())
                     .unwrap_or_else(|| vec![slug.clone()]);
-                let (provider_id, model) = candidates[0].clone();
-                let route = state
-                    .store
-                    .create_route(crate::NewRoute {
-                        slug: slug.clone(),
-                        name: args.optional_str("name").unwrap_or(&slug).to_string(),
-                        description: args.optional_str("description").unwrap_or("").to_string(),
-                        patterns,
-                        provider_id,
-                        model,
-                        is_default: false,
-                        list_members: args.optional_bool("list_members")?.unwrap_or(false),
-                        candidates,
-                        rewrite: Default::default(),
-                    })
-                    .await?;
                 let enabled = args.optional_bool("enabled")?.unwrap_or(true);
-                state.store.set_route_enabled(route.id, enabled).await?;
-                state
+                let (provider_id, model) = candidates[0].clone();
+                let (route, updated_keys) = state
                     .store
-                    .set_route_strategy(route.id, strategy, &weights)
+                    .create_route_with_options(
+                        crate::NewRoute {
+                            slug: slug.clone(),
+                            name: args.optional_str("name").unwrap_or(&slug).to_string(),
+                            description: args.optional_str("description").unwrap_or("").to_string(),
+                            patterns,
+                            provider_id,
+                            model,
+                            is_default: false,
+                            list_members: args.optional_bool("list_members")?.unwrap_or(false),
+                            candidates,
+                            rewrite: Default::default(),
+                        },
+                        crate::store::RouteCreateOptions {
+                            enabled,
+                            strategy,
+                            weights: &weights,
+                            max_attempts,
+                        },
+                    )
                     .await?;
-                if let Some(max_attempts) = max_attempts {
-                    state
-                        .store
-                        .set_route_max_attempts(route.id, Some(max_attempts))
-                        .await?;
-                }
                 publish(&state, &["routes"]).await;
-                if state
-                    .store
-                    .auto_grant_route_slug(route.id, &route.slug)
-                    .await?
-                    > 0
-                {
+                if updated_keys > 0 {
                     state.events.publish(&["keys"]);
                 }
                 let route = state

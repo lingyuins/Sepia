@@ -11,6 +11,13 @@ use sqlx::{
 };
 use std::{path::Path, str::FromStr};
 
+pub struct RouteCreateOptions<'a> {
+    pub enabled: bool,
+    pub strategy: &'a str,
+    pub weights: &'a [i64],
+    pub max_attempts: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderProtocol {
@@ -746,8 +753,14 @@ impl Store {
         key_scopes: &[(String, Vec<String>)],
         key_store: &KeyStore,
     ) -> Result<Provider, String> {
-        self.insert_provider(input, Some((secret, key_scopes)), Some(key_store))
-            .await
+        self.insert_provider(
+            input,
+            Some((secret, key_scopes)),
+            Some(key_store),
+            true,
+            "official",
+        )
+        .await
     }
     /// Creates a provider with no upstream key at all. MCP-managed channels use
     /// this: an empty secret must never become an encrypted phantom key, and a
@@ -757,10 +770,20 @@ impl Store {
         &self,
         input: NewProvider,
     ) -> Result<Provider, String> {
+        self.create_provider_without_keys_with_options(input, true, "official")
+            .await
+    }
+    pub async fn create_provider_without_keys_with_options(
+        &self,
+        input: NewProvider,
+        enabled: bool,
+        group: &str,
+    ) -> Result<Provider, String> {
         if input.mode != "single" {
             return Err("only single-address providers can be created without keys".into());
         }
-        self.insert_provider(input, None, None).await
+        self.insert_provider(input, None, None, enabled, group)
+            .await
     }
     /// Shared provider insertion. `keys`/`key_store` are `None` for the keyless
     /// path, so no encryption happens and no provider_keys row is written.
@@ -769,6 +792,8 @@ impl Store {
         input: NewProvider,
         keys: Option<ProviderKeys<'_>>,
         key_store: Option<&KeyStore>,
+        enabled: bool,
+        group: &str,
     ) -> Result<Provider, String> {
         if input.name.trim().is_empty() || input.models.is_empty() {
             return Err("provider name and models required".into());
@@ -794,7 +819,7 @@ impl Store {
         let param_defaults =
             serde_json::to_string(&input.rewrite.param_defaults).map_err(|e| e.to_string())?;
         let id = sqlx::query(
-            "INSERT INTO providers (name, protocol, endpoint, plugin_id, mode, headers, param_replace, prompt_replace, param_defaults) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO providers (name, protocol, endpoint, plugin_id, mode, headers, param_replace, prompt_replace, param_defaults, enabled, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(input.name)
         .bind(input.protocol.as_str())
@@ -805,6 +830,8 @@ impl Store {
         .bind(param_replace)
         .bind(prompt_replace)
         .bind(param_defaults)
+        .bind(enabled)
+        .bind(group)
         .execute(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?
@@ -1212,8 +1239,36 @@ impl Store {
             .to_string())
     }
     pub async fn create_route(&self, input: NewRoute) -> Result<Route, String> {
+        self.insert_route(input, None).await.map(|(route, _)| route)
+    }
+    pub async fn create_route_with_options(
+        &self,
+        input: NewRoute,
+        options: RouteCreateOptions<'_>,
+    ) -> Result<(Route, u64), String> {
+        self.insert_route(input, Some(options)).await
+    }
+    async fn insert_route(
+        &self,
+        input: NewRoute,
+        options: Option<RouteCreateOptions<'_>>,
+    ) -> Result<(Route, u64), String> {
         if input.slug.is_empty() || input.patterns.is_empty() {
             return Err("route slug and patterns required".into());
+        }
+        if let Some(options) = &options {
+            if crate::strategy::Strategy::parse(options.strategy).is_none() {
+                return Err(format!("unknown route strategy: {}", options.strategy));
+            }
+            if options
+                .max_attempts
+                .is_some_and(|value| !(0..=16).contains(&value))
+            {
+                return Err("max_attempts must be between 0 and 16".into());
+            }
+            if !options.weights.is_empty() && options.weights.len() != input.candidates.len() {
+                return Err("weights must match candidates".into());
+            }
         }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let position = sqlx::query("SELECT COALESCE(MAX(position), -1) + 1 FROM routes")
@@ -1224,7 +1279,7 @@ impl Store {
         let id = sqlx::query(
             "INSERT INTO routes (slug, name, description, patterns, is_default, list_members, position, headers, param_replace, prompt_replace, param_defaults) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(input.slug)
+        .bind(&input.slug)
         .bind(input.name)
         .bind(input.description)
         .bind(serde_json::to_string(&input.patterns).map_err(|e| e.to_string())?)
@@ -1245,14 +1300,37 @@ impl Store {
             input.candidates
         };
         for (position, (provider_id, model)) in candidates.into_iter().enumerate() {
-            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position) VALUES (?, ?, ?, ?)").bind(id).bind(provider_id).bind(model).bind(position as i64).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+            let weight = options
+                .as_ref()
+                .and_then(|options| options.weights.get(position))
+                .copied()
+                .unwrap_or(1)
+                .clamp(1, 100);
+            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider_id).bind(model).bind(position as i64).bind(weight).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         }
+        let updated_keys = if let Some(options) = options {
+            sqlx::query(
+                "UPDATE routes SET enabled = ?, strategy = ?, max_attempts = ? WHERE id = ?",
+            )
+            .bind(options.enabled)
+            .bind(options.strategy)
+            .bind(options.max_attempts)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+            Self::auto_grant_route_slug_tx(&mut transaction, id, &input.slug).await?
+        } else {
+            0
+        };
         transaction.commit().await.map_err(|e| e.to_string())?;
-        self.routes()
+        let route = self
+            .routes()
             .await?
             .into_iter()
             .find(|route| route.id == id)
-            .ok_or("route not saved".into())
+            .ok_or("route not saved")?;
+        Ok((route, updated_keys))
     }
     /// Sets the route's ordering strategy and per-candidate weights.
     /// `weights` must be parallel to the stored candidates; values clamp to 1..=100.
@@ -1463,10 +1541,20 @@ impl Store {
     /// first route never extends any key (an empty list cannot be told apart
     /// from "all routes selected"). Returns the number of keys updated.
     pub async fn auto_grant_route_slug(&self, route_id: i64, slug: &str) -> Result<u64, String> {
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let updated = Self::auto_grant_route_slug_tx(&mut transaction, route_id, slug).await?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+    async fn auto_grant_route_slug_tx(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        route_id: i64,
+        slug: &str,
+    ) -> Result<u64, String> {
         let existing: Vec<String> =
             sqlx::query("SELECT slug FROM routes WHERE enabled = 1 AND id != ?")
                 .bind(route_id)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **transaction)
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -1476,7 +1564,7 @@ impl Store {
             return Ok(0);
         }
         let keys = sqlx::query("SELECT id, models FROM client_keys WHERE enabled = 1")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **transaction)
             .await
             .map_err(|e| e.to_string())?;
         let mut updated = 0;
@@ -1496,7 +1584,7 @@ impl Store {
             sqlx::query("UPDATE client_keys SET models = ? WHERE id = ?")
                 .bind(serde_json::to_string(&models).map_err(|e| e.to_string())?)
                 .bind(row.get::<i64, _>("id"))
-                .execute(&self.pool)
+                .execute(&mut **transaction)
                 .await
                 .map_err(|e| e.to_string())?;
             updated += 1;

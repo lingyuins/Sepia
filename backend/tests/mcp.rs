@@ -1238,6 +1238,63 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
 }
 
 #[tokio::test]
+async fn mcp_invalid_create_flags_leave_no_configuration() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({"name":"rejected","protocol":"openai","endpoint":"http://127.0.0.1:9","models":["m"],"enabled":"false"}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(gateway.store.providers().await.unwrap().is_empty());
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({"name":"valid","protocol":"openai","endpoint":"http://127.0.0.1:9","models":["m"]}),
+        )
+        .await;
+    let provider = tool_payload(&created)["id"].as_i64().unwrap();
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug":"rejected","candidates":[[provider,"m"]],"enabled":"false"}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(gateway.store.routes().await.unwrap().is_empty());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            gateway._directory.path().join("mcp-http.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER reject_route_options BEFORE UPDATE ON routes WHEN NEW.slug = 'atomic' BEGIN SELECT RAISE(ABORT, 'rejected options'); END")
+        .execute(&pool).await.unwrap();
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug":"atomic","candidates":[[provider,"m"]],"enabled":false}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(gateway.store.routes().await.unwrap().is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn mcp_read_tools_expose_the_console_surfaces() {
     let mut gateway = McpGateway::start().await;
     let reader = gateway
