@@ -424,8 +424,11 @@ async fn quota_test_server(
 struct QuotaGateway {
     _directory: tempfile::TempDir,
     store: Store,
+    state: sepia_gateway::server::AppState,
+    provider_id: i64,
     address: std::net::SocketAddr,
     hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fail_a: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -440,13 +443,19 @@ impl Drop for QuotaGateway {
 async fn quota_gateway() -> QuotaGateway {
     use axum::response::IntoResponse;
     let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let fail_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler_fail_a = fail_a.clone();
     let handler_hits = hits.clone();
     let upstream = axum::Router::new().fallback(axum::routing::any(
         move |axum::Json(body): axum::Json<serde_json::Value>| {
             let hits = handler_hits.clone();
+            let fail_a = handler_fail_a.clone();
             async move {
                 let model = body["model"].as_str().unwrap().to_string();
                 hits.lock().unwrap().push(model.clone());
+                if model == "candidate-a" && fail_a.load(std::sync::atomic::Ordering::SeqCst) {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
                 axum::Json(serde_json::json!({
                     "id":"quota-response", "object":"chat.completion", "model":model,
                     "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
@@ -466,7 +475,7 @@ async fn quota_gateway() -> QuotaGateway {
                 name: "quota-upstream".into(),
                 protocol: ProviderProtocol::OpenAI,
                 endpoint: format!("http://{upstream}/v1"),
-                models: vec!["candidate-a".into()],
+                models: vec!["candidate-a".into(), "candidate-b".into()],
                 plugin_id: None,
                 mode: "single".into(),
                 rewrite: Default::default(),
@@ -479,6 +488,10 @@ async fn quota_gateway() -> QuotaGateway {
         .unwrap();
     store
         .set_model_price(provider.id, "candidate-a", 1_000_000, 4_000_000, 0, 0)
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "candidate-b", 1_000_000, 1_000_000, 0, 0)
         .await
         .unwrap();
     store
@@ -497,12 +510,16 @@ async fn quota_gateway() -> QuotaGateway {
         .await
         .unwrap();
     let state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
-    let (address, gateway_task) = quota_test_server(sepia_gateway::server::app(state)).await;
+    let (address, gateway_task) =
+        quota_test_server(sepia_gateway::server::app(state.clone())).await;
     QuotaGateway {
         _directory: directory,
         store,
+        state,
+        provider_id: provider.id,
         address,
         hits,
+        fail_a,
         tasks: vec![upstream_task, gateway_task],
     }
 }
@@ -657,4 +674,400 @@ async fn split_estimates_price_input_and_output_separately_and_reject_overflow()
         .json(&serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"x".repeat(4_000)}]}))
         .send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+}
+
+impl QuotaGateway {
+    async fn candidates(&self, models: &[&str], strategy: &str) {
+        let route = self.store.routes().await.unwrap().remove(0);
+        let candidates: Vec<_> = models
+            .iter()
+            .map(|model| (self.provider_id, (*model).to_string()))
+            .collect();
+        self.store
+            .update_route(
+                route.id,
+                sepia_gateway::updates::RouteUpdate {
+                    slug: "smart",
+                    name: "smart",
+                    description: "",
+                    patterns: &["*".into()],
+                    is_default: true,
+                    list_members: false,
+                    enabled: true,
+                    candidates: &candidates,
+                    strategy: Some(strategy),
+                    weights: Some(&[]),
+                    rewrite: &Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        self.state.snapshots.refresh(&self.store).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn routed_model_quota_follows_strategy_and_falls_back_without_double_global_rpm() {
+    let gateway = quota_gateway().await;
+    gateway
+        .candidates(&["candidate-a", "candidate-b"], "cost-optimized")
+        .await;
+    let http = reqwest::Client::new();
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"abcd"}]}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model":"smart","input":"abcd"}),
+        ),
+    ] {
+        gateway.hits.lock().unwrap().clear();
+        let key = gateway
+            .store
+            .create_client_key(UpsertClientKey {
+                rpm: 2,
+                ..quota_key(path)
+            })
+            .await
+            .unwrap();
+        gateway
+            .store
+            .set_client_policy(
+                key.id,
+                &sepia_gateway::policy::ClientPolicy {
+                    model_quotas: [(
+                        "candidate-b".into(),
+                        sepia_gateway::policy::ModelQuota { rpm: 1, tpm: 0 },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for expected in [
+            reqwest::StatusCode::OK,
+            reqwest::StatusCode::OK,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let response = http
+                .post(format!("http://{}{path}", gateway.address))
+                .bearer_auth(&key.plaintext)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+        let mut served: Vec<_> = gateway
+            .store
+            .requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.key.as_deref() == Some(path) && record.status == "success")
+            .map(|record| record.model)
+            .collect();
+        served.sort();
+        assert_eq!(served, ["candidate-a", "candidate-b"], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unpriced_first_candidate_does_not_block_priced_fallback_or_consume_its_model_bucket() {
+    let gateway = quota_gateway().await;
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        gateway._directory.path().join("http-quota.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE provider_models SET input_price_micros = 0, output_price_micros = 0 WHERE provider_id = ? AND model = 'candidate-a'")
+        .bind(gateway.provider_id).execute(&pool).await.unwrap();
+    gateway
+        .candidates(&["candidate-a", "candidate-b"], "priority")
+        .await;
+    for path in ["/v1/chat/completions", "/v1/embeddings"] {
+        let key = gateway
+            .store
+            .create_client_key(UpsertClientKey {
+                rpm: 1,
+                max_amount_micros: 10_000,
+                ..quota_key(path)
+            })
+            .await
+            .unwrap();
+        let response = reqwest::Client::new().post(format!("http://{}{path}", gateway.address))
+            .bearer_auth(&key.plaintext)
+            .json(&serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"abcd"}],"input":"abcd"}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+        assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 3);
+        let wrong_requests: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(requests), 0) FROM quota_model_usage WHERE client_key_id = ? AND model = 'candidate-a'")
+            .bind(key.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(wrong_requests, 0);
+    }
+    pool.close().await;
+    let served: Vec<_> = gateway
+        .store
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.status == "success")
+        .map(|record| record.model)
+        .collect();
+    assert_eq!(served, ["candidate-b", "candidate-b"]);
+}
+
+#[tokio::test]
+async fn model_reassignment_is_atomic_and_checks_split_budget_without_recharging_global_rpm() {
+    let gateway = quota_gateway().await;
+    let key = gateway
+        .store
+        .create_client_key(UpsertClientKey {
+            rpm: 2,
+            max_amount_micros: 10,
+            ..quota_key("rebind")
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [(
+                    "candidate-b".into(),
+                    sepia_gateway::policy::ModelQuota { rpm: 1, tpm: 2 },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a1 = gateway
+        .store
+        .reserve_quota_estimate(key.id, "candidate-a", 1, 1)
+        .await
+        .unwrap();
+    let a2 = gateway
+        .store
+        .reserve_quota_estimate(key.id, "candidate-a", 1, 1)
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_model_price(
+            gateway.provider_id,
+            "candidate-b",
+            2_000_000,
+            9_000_000,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway
+            .store
+            .reassign_quota_model(&a1, "candidate-b")
+            .await
+            .unwrap_err(),
+        "amount quota exceeded"
+    );
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 10);
+    gateway
+        .store
+        .set_model_price(
+            gateway.provider_id,
+            "candidate-b",
+            1_000_000,
+            1_000_000,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        gateway.store.reassign_quota_model(&a1, "candidate-b"),
+        gateway.store.reassign_quota_model(&a2, "candidate-b")
+    );
+    assert_eq!((one.is_ok() as u8) + (two.is_ok() as u8), 1);
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 7);
+    let bound = if one.is_ok() { &a1 } else { &a2 };
+    gateway
+        .store
+        .reassign_quota_model(bound, "candidate-b")
+        .await
+        .unwrap();
+    assert!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", 0, 0)
+            .await
+            .is_err()
+    );
+    gateway.store.settle_quota_amount(&a1, 0, 0).await.unwrap();
+    gateway.store.settle_quota_amount(&a2, 0, 0).await.unwrap();
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn failed_upstream_candidate_rebinds_to_the_serving_models_quota() {
+    let gateway = quota_gateway().await;
+    gateway
+        .fail_a
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    gateway
+        .candidates(&["candidate-a", "candidate-b"], "priority")
+        .await;
+    let key = gateway
+        .store
+        .create_client_key(UpsertClientKey {
+            rpm: 2,
+            ..quota_key("failover")
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [(
+                    "candidate-b".into(),
+                    sepia_gateway::policy::ModelQuota { rpm: 1, tpm: 0 },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for expected in [
+        reqwest::StatusCode::OK,
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let response = reqwest::Client::new().post(format!("http://{}/v1/chat/completions", gateway.address))
+            .bearer_auth(&key.plaintext)
+            .json(&serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"abcd"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(
+        *gateway.hits.lock().unwrap(),
+        [
+            "candidate-a",
+            "candidate-a",
+            "candidate-b",
+            "candidate-a",
+            "candidate-a"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn model_limits_do_not_replace_key_wide_rpm_or_tpm() {
+    let gateway = quota_gateway().await;
+    for (rpm, tpm, extra) in [(1, 0, 0), (0, 4, 2)] {
+        let key = gateway
+            .store
+            .create_client_key(UpsertClientKey {
+                rpm,
+                tpm,
+                ..quota_key("global")
+            })
+            .await
+            .unwrap();
+        gateway
+            .store
+            .set_client_policy(
+                key.id,
+                &sepia_gateway::policy::ClientPolicy {
+                    model_quotas: [(
+                        "candidate-b".into(),
+                        sepia_gateway::policy::ModelQuota { rpm: 10, tpm: 100 },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let first = gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-b", 2, 1)
+            .await
+            .unwrap();
+        gateway
+            .store
+            .settle_quota_amount(&first, 3, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway
+                .store
+                .reserve_quota_estimate(key.id, "candidate-b", extra, 0)
+                .await
+                .unwrap_err(),
+            "quota exceeded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_reassignment_checks_target_tpm_and_preserves_budget_on_denial() {
+    let gateway = quota_gateway().await;
+    let key = gateway
+        .store
+        .create_client_key(UpsertClientKey {
+            max_amount_micros: 10,
+            ..quota_key("target-tpm")
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [(
+                    "candidate-b".into(),
+                    sepia_gateway::policy::ModelQuota { rpm: 0, tpm: 1 },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let reservation = gateway
+        .store
+        .reserve_quota_estimate(key.id, "candidate-a", 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway
+            .store
+            .reassign_quota_model(&reservation, "candidate-b")
+            .await
+            .unwrap_err(),
+        "model quota exceeded"
+    );
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 5);
+    gateway
+        .store
+        .reassign_quota_model(&reservation, "candidate-a")
+        .await
+        .unwrap();
+    gateway
+        .store
+        .settle_quota_amount(&reservation, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 0);
 }

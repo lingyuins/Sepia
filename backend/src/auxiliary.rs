@@ -800,10 +800,6 @@ async fn forward(
                 .collect()
         }
     };
-    let quota_model = targets
-        .first()
-        .map(|(_, model, _)| model.as_str())
-        .unwrap_or(&model);
     // Route attribution is observability metadata: losing it must not fail
     // an otherwise servable request (same semantics as the streaming path).
     if let Err(cause) = state
@@ -815,7 +811,7 @@ async fn forward(
     }
     let reservation = match state
         .store
-        .reserve_quota_estimate(client.id, quota_model, input_estimate, 1024)
+        .reserve_route_quota(client.id, input_estimate, 1024)
         .await
     {
         Ok(id) => id,
@@ -836,6 +832,7 @@ async fn forward(
     );
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
+    let mut quota_error = None;
     // 0 = unlimited: walk every candidate in rounds until one succeeds. Pinned
     // async polls always stay on one bounded pass over the submitting provider
     // (gateway 0 falls back to 3); the per-route override wins otherwise.
@@ -951,6 +948,18 @@ async fn forward(
                         }
                     };
                     attempted_keys.push(key_id);
+                    if let Err(message) = state
+                        .store
+                        .reassign_quota_model(guard.reservation(), model)
+                        .await
+                    {
+                        if message.contains("quota") || message.contains("pricing") {
+                            quota_error = Some(message);
+                            continue 'candidates;
+                        }
+                        let _ = guard.complete("failed", 0, 0, 0).await;
+                        return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
+                    }
                     attempts_used += 1;
                     let attempt_started = Instant::now();
                     let _inflight = state.routing_stats.inflight_slot(provider.id);
@@ -1259,6 +1268,9 @@ async fn forward(
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             continue;
         }
+        if quota_error.is_some() {
+            break;
+        }
         // No attempt ran: every key is cooling down. Wait for the earliest
         // cooldown to expire; without any cooldown the candidates are
         // permanently unavailable (no key / all excluded).
@@ -1284,6 +1296,10 @@ async fn forward(
             }
             None => break,
         }
+    }
+    if let Some(message) = quota_error {
+        let _ = guard.complete("quota_denied", 0, 0, 0).await;
+        return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
     let _ = guard.complete("failed", 0, 0, 0).await;
     error(

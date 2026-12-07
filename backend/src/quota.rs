@@ -14,6 +14,69 @@ pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_mi
 /// before the terminal outcome bills them.
 pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE r.status NOT IN ('pending','routing') AND pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
 
+async fn check_model_quota(
+    connection: &mut sqlx::SqliteConnection,
+    key_id: i64,
+    model: &str,
+    period: &str,
+    tokens: i64,
+    own_tokens: Option<i64>,
+) -> Result<(), String> {
+    let policy = sqlx::query_scalar::<_, String>(
+        "SELECT model_quotas FROM client_key_policies WHERE client_key_id = ?",
+    )
+    .bind(key_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    let quotas: std::collections::HashMap<String, crate::policy::ModelQuota> = policy
+        .map(|value| serde_json::from_str(&value).map_err(|e| e.to_string()))
+        .transpose()?
+        .unwrap_or_default();
+    let usage: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT requests, tokens FROM quota_model_usage WHERE client_key_id = ? AND model = ? AND period = ?",
+    )
+    .bind(key_id)
+    .bind(model)
+    .bind(period)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    let (requests, used) = usage.unwrap_or_default();
+    let requests = requests - i64::from(own_tokens.is_some());
+    let used = used - own_tokens.unwrap_or(0);
+    if requests.checked_add(1).is_none()
+        || used.checked_add(tokens).is_none()
+        || quotas.get(model).is_some_and(|quota| {
+            quota.rpm > 0 && requests >= quota.rpm
+                || quota.tpm > 0 && used as i128 + tokens as i128 > quota.tpm as i128
+        })
+    {
+        return Err("model quota exceeded".into());
+    }
+    Ok(())
+}
+
+async fn estimate_model_cost(
+    connection: &mut sqlx::SqliteConnection,
+    model: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> Result<i64, String> {
+    // Keep the billing gate and highest combined channel price. Presence is
+    // separate from rounding: even sub-micro estimates reserve one micro.
+    let price = sqlx::query(&format!("SELECT input_price_micros, output_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} ORDER BY (CAST(input_price_micros AS REAL) + output_price_micros) DESC LIMIT 1"))
+        .bind(model)
+        .fetch_optional(connection)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("amount quota requires model pricing")?;
+    let numerator = price.get::<i64, _>("input_price_micros") as i128 * input_tokens as i128
+        + price.get::<i64, _>("output_price_micros") as i128 * output_tokens as i128;
+    i64::try_from((numerator + 999_999) / 1_000_000)
+        .map_err(|_| "invalid amount reservation".into())
+}
+
 impl Store {
     /// Only called during startup, before this process accepts requests. All
     /// durable reservations then belong to guards lost with the old process,
@@ -67,14 +130,26 @@ impl Store {
         input_tokens: i64,
         output_tokens: i64,
     ) -> Result<String, String> {
-        self.reserve_quota_at(key_id, model, input_tokens, output_tokens, Utc::now())
+        self.reserve_quota_at(key_id, Some(model), input_tokens, output_tokens, Utc::now())
+            .await
+    }
+
+    /// Reserve key-wide limits once. A route has no billing model until an
+    /// actual candidate is ready to send; binding below checks that model.
+    pub(crate) async fn reserve_route_quota(
+        &self,
+        key_id: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> Result<String, String> {
+        self.reserve_quota_at(key_id, None, input_tokens, output_tokens, Utc::now())
             .await
     }
 
     async fn reserve_quota_at(
         &self,
         key_id: i64,
-        model: &str,
+        model: Option<&str>,
         input_tokens: i64,
         output_tokens: i64,
         now: chrono::DateTime<Utc>,
@@ -108,39 +183,10 @@ impl Store {
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        let policy =
-            sqlx::query("SELECT model_quotas FROM client_key_policies WHERE client_key_id = ?")
-                .bind(key_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-        let quotas: std::collections::HashMap<String, crate::policy::ModelQuota> = policy
-            .map(|row| serde_json::from_str(row.get("model_quotas")).map_err(|e| e.to_string()))
-            .transpose()?
-            .unwrap_or_default();
-        let model_quota = quotas.get(model).copied();
-        let model_usage = sqlx::query(
-            "SELECT requests, tokens FROM quota_model_usage WHERE client_key_id = ? AND model = ? AND period = ?",
-        )
-        .bind(key_id)
-        .bind(model)
-        .bind(&period)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        let (requests, minute_tokens): (i64, i64) = if model_quota.is_some() {
-            model_usage
-                .map(|usage| (usage.get("requests"), usage.get("tokens")))
-                .unwrap_or((0, 0))
-        } else {
-            (usage.get("requests"), usage.get("tokens"))
-        };
-        let rpm = model_quota
-            .map(|quota| quota.rpm)
-            .unwrap_or_else(|| row.get("rpm"));
-        let tpm = model_quota
-            .map(|quota| quota.tpm)
-            .unwrap_or_else(|| row.get("tpm"));
+        let requests: i64 = usage.get("requests");
+        let minute_tokens: i64 = usage.get("tokens");
+        let rpm: i64 = row.get("rpm");
+        let tpm: i64 = row.get("tpm");
         let used: i64 =
             sqlx::query("SELECT COALESCE(SUM(tokens), 0) FROM quota_usage WHERE client_key_id = ?")
                 .bind(key_id)
@@ -148,7 +194,8 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?
                 .get(0);
-        if rpm > 0 && requests >= rpm
+        if requests.checked_add(1).is_none()
+            || rpm > 0 && requests >= rpm
             || minute_tokens.checked_add(tokens).is_none()
             || tpm > 0 && minute_tokens as i128 + tokens as i128 > tpm as i128
             || used.checked_add(tokens).is_none()
@@ -156,6 +203,9 @@ impl Store {
                 && used as i128 + tokens as i128 > row.get::<i64, _>("token_limit") as i128
         {
             return Err("quota exceeded".into());
+        }
+        if let Some(model) = model {
+            check_model_quota(&mut tx, key_id, model, &period, tokens, None).await?;
         }
         let day = now.format("%Y%m%d").to_string();
         sqlx::query(
@@ -167,29 +217,10 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?;
         let mut reserved_cost = 0;
-        if row.get::<i64, _>("max_amount_micros") > 0 {
+        if let Some(model) = model.filter(|_| row.get::<i64, _>("max_amount_micros") > 0) {
             let spent: i64 = sqlx::query("SELECT COALESCE(SUM(amount_micros), 0) FROM quota_usage WHERE client_key_id = ? AND period = ?").bind(key_id).bind(&day).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?.get(0);
-            // Same dual-price gate as billing: an input-only reference fill
-            // (embedding/rerank display price) is NOT a priced channel, so it
-            // must not slip past the "amount quota requires model pricing"
-            // check and then settle at zero cost forever.
-            let price = sqlx::query(&format!("SELECT input_price_micros, output_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} ORDER BY (CAST(input_price_micros AS REAL) + output_price_micros) DESC LIMIT 1"))
-                .bind(model)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Pricing presence is independent of integer rounding. Round the
-            // admission estimate up so concurrent sub-micro requests still
-            // reserve budget; final billing retains its existing precision.
-            if let Some(price) = price {
-                let numerator = price.get::<i64, _>("input_price_micros") as i128
-                    * input_tokens as i128
-                    + price.get::<i64, _>("output_price_micros") as i128 * output_tokens as i128;
-                reserved_cost = i64::try_from((numerator + 999_999) / 1_000_000)
-                    .map_err(|_| "invalid amount reservation")?;
-            } else {
-                return Err("amount quota requires model pricing".into());
-            }
+            reserved_cost =
+                estimate_model_cost(&mut tx, model, input_tokens, output_tokens).await?;
             if spent as i128 + reserved_cost as i128
                 > row.get::<i64, _>("max_amount_micros") as i128
             {
@@ -197,19 +228,87 @@ impl Store {
             }
         }
         sqlx::query("UPDATE quota_usage SET requests = requests + 1, tokens = tokens + ? WHERE client_key_id = ? AND period = ?").bind(tokens).bind(key_id).bind(&period).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-        sqlx::query("INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, ?, ?, 1, ?) ON CONFLICT(client_key_id, model, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens")
-            .bind(key_id)
-            .bind(model)
-            .bind(&period)
-            .bind(tokens)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some(model) = model {
+            sqlx::query("INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, ?, ?, 1, ?) ON CONFLICT(client_key_id, model, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens")
+                .bind(key_id)
+                .bind(model)
+                .bind(&period)
+                .bind(tokens)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         sqlx::query("UPDATE quota_usage SET amount_micros = amount_micros + ? WHERE client_key_id = ? AND period = ?").bind(reserved_cost).bind(key_id).bind(&day).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO quota_reservations (id, client_key_id, model, token_estimate, amount_micros, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(&id).bind(key_id).bind(model).bind(tokens).bind(reserved_cost).bind(now.to_rfc3339()).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO quota_reservations (id, client_key_id, model, token_estimate, amount_micros, created_at, input_estimate, output_estimate, model_bound) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(&id).bind(key_id).bind(model.unwrap_or("")).bind(tokens).bind(reserved_cost).bind(now.to_rfc3339()).bind(input_tokens).bind(output_tokens).bind(model.is_some()).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    /// Move the outstanding model bucket atomically, leaving key-wide RPM
+    /// and tokens untouched. A rejected candidate changes no reservation.
+    pub async fn reassign_quota_model(&self, reservation: &str, model: &str) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT r.client_key_id, r.model, r.model_bound, r.token_estimate, r.input_estimate, r.output_estimate, r.amount_micros, r.created_at, k.max_amount_micros FROM quota_reservations r JOIN client_keys k ON k.id = r.client_key_id WHERE r.id = ? AND k.enabled = 1")
+            .bind(reservation).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+        let key_id: i64 = row.get("client_key_id");
+        let old_model: String = row.get("model");
+        let bound: bool = row.get("model_bound");
+        let same_model = bound && old_model == model;
+        let tokens: i64 = row.get("token_estimate");
+        let created = chrono::DateTime::parse_from_rfc3339(&row.get::<String, _>("created_at"))
+            .map_err(|e| e.to_string())?;
+        let period = created.format("%Y%m%d%H%M").to_string();
+        check_model_quota(
+            &mut tx,
+            key_id,
+            model,
+            &period,
+            tokens,
+            same_model.then_some(tokens),
+        )
+        .await?;
+        let day = created.format("%Y%m%d").to_string();
+        let old_cost: i64 = row.get("amount_micros");
+        let mut cost = 0;
+        let limit: i64 = row.get("max_amount_micros");
+        if limit > 0 {
+            cost = estimate_model_cost(
+                &mut tx,
+                model,
+                row.get("input_estimate"),
+                row.get("output_estimate"),
+            )
+            .await?;
+            let spent: i64 = sqlx::query_scalar(
+                "SELECT amount_micros FROM quota_usage WHERE client_key_id = ? AND period = ?",
+            )
+            .bind(key_id)
+            .bind(&day)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if spent as i128 - old_cost as i128 + cost as i128 > limit as i128 {
+                return Err("amount quota exceeded".into());
+            }
+        }
+        if !same_model {
+            if bound {
+                sqlx::query("UPDATE quota_model_usage SET requests = requests - 1, tokens = tokens - ? WHERE client_key_id = ? AND model = ? AND period = ?")
+                    .bind(tokens).bind(key_id).bind(&old_model).bind(&period).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            }
+            sqlx::query("INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, ?, ?, 1, ?) ON CONFLICT(client_key_id, model, period) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens")
+                .bind(key_id).bind(model).bind(&period).bind(tokens).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        }
+        sqlx::query("UPDATE quota_usage SET amount_micros = amount_micros + ? WHERE client_key_id = ? AND period = ?")
+            .bind(cost - old_cost).bind(key_id).bind(&day).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE quota_reservations SET model = ?, model_bound = 1, amount_micros = ? WHERE id = ?")
+            .bind(model).bind(cost).bind(reservation).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
     }
     async fn settle_quota_inner(
         &self,
@@ -416,7 +515,7 @@ mod tests {
             .unwrap();
         let now = "2026-01-01T23:59:59.999999+00:00".parse().unwrap();
         let reservation = store
-            .reserve_quota_at(key.id, "m", 5, 5, now)
+            .reserve_quota_at(key.id, Some("m"), 5, 5, now)
             .await
             .unwrap();
         store.settle_quota_amount(&reservation, 4, 4).await.unwrap();

@@ -663,11 +663,6 @@ pub async fn relay(
             estimated_tokens: input_estimate,
         },
     );
-    let quota_model = route
-        .candidates
-        .first()
-        .map(|candidate| candidate.1.as_str())
-        .unwrap_or(&request.model);
     // Route attribution is observability metadata: losing it must not fail
     // an otherwise servable request (same semantics as the streaming path).
     if let Err(cause) = state
@@ -679,9 +674,8 @@ pub async fn relay(
     }
     let reservation = match state
         .store
-        .reserve_quota_estimate(
+        .reserve_route_quota(
             client.id,
-            quota_model,
             input_estimate,
             i64::from(request.max_tokens.unwrap_or(1024)),
         )
@@ -705,6 +699,7 @@ pub async fn relay(
     );
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
+    let mut quota_error = None;
     // 0 = unlimited: walk every candidate in rounds until one succeeds. A
     // per-route override (if set) wins over the gateway setting.
     let max_attempts = route
@@ -797,6 +792,18 @@ pub async fn relay(
                             }
                         };
                         attempted_keys.push(key_id);
+                        if let Err(message) = state
+                            .store
+                            .reassign_quota_model(guard.reservation(), model)
+                            .await
+                        {
+                            if message.contains("quota") || message.contains("pricing") {
+                                quota_error = Some(message);
+                                continue 'candidates;
+                            }
+                            let _ = guard.complete("failed", 0, 0, 0).await;
+                            return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
+                        }
                         attempts_used += 1;
                         let attempt_started = Instant::now();
                         let inflight = state.routing_stats.inflight_slot(provider.id);
@@ -1302,6 +1309,9 @@ pub async fn relay(
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             continue;
         }
+        if quota_error.is_some() {
+            break;
+        }
         // No attempt ran: every key is cooling down (429/transport errors). Wait
         // for the earliest cooldown to expire and try again; without any cooldown
         // the candidates are permanently unavailable (no key / all excluded).
@@ -1327,6 +1337,10 @@ pub async fn relay(
             }
             None => break,
         }
+    }
+    if let Some(message) = quota_error {
+        let _ = guard.complete("quota_denied", 0, 0, 0).await;
+        return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
     let _ = guard.complete("failed", 0, 0, 0).await;
     error(
