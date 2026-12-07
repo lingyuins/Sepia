@@ -238,3 +238,40 @@ fn gemini_stream_buffers_interleaved_tools_until_each_call_ends() {
     assert!(second.contains("call_9"));
     assert!(!second.contains("call_3"));
 }
+
+#[test]
+fn mixed_tool_results_preserve_intervening_user_content_in_order() {
+    let request = decode_request(
+        Protocol::Anthropic,
+        json!({
+            "model":"alias","max_tokens":64,"messages":[{"role":"user","content":[
+                {"type":"text","text":"Before"},
+                {"type":"tool_result","tool_use_id":"a","content":"sunny"},
+                {"type":"text","text":"Use Celsius"},
+                {"type":"image","source":{"type":"url","url":"https://example.test/image.png"}},
+                {"type":"tool_result","tool_use_id":"b","content":"windy"},
+                {"type":"text","text":"After"}
+            ]}]
+        }),
+        None,
+    )
+    .unwrap();
+    let wire = encode_request(Protocol::OpenAI, &request, "model").unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|v| v["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["user", "tool", "user", "tool", "user"]
+    );
+    assert_eq!(messages[0]["content"], "Before");
+    assert_eq!(messages[1]["tool_call_id"], "a");
+    assert_eq!(messages[2]["content"][0]["text"], "Use Celsius");
+    assert_eq!(
+        messages[2]["content"][1]["image_url"]["url"],
+        "https://example.test/image.png"
+    );
+    assert_eq!(messages[3]["tool_call_id"], "b");
+    assert_eq!(messages[4]["content"], "After");
+}
