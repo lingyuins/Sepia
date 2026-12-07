@@ -316,28 +316,15 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
 }
 impl Store {
     pub async fn set_setting(&self, key: &str, value: &Value) -> Result<(), String> {
-        Self::validate_setting(key, value)?;
-        // Normalization rules are validated as a SET (mapping stability and
-        // conflicts depend on the prefix/suffix lists): merge the candidate
-        // over the stored rules and run the same contract the console editor
-        // enforces. Single-key writers (this path) check against the stored
-        // state; multi-key writers validate the final merged set once and use
-        // `set_settings_batch`, which never re-validates intermediate states.
-        if crate::normalize::is_normalize_key(key) {
-            let mut merged = self.settings().await?;
-            merged.insert(key.to_string(), value.clone());
-            let rules = crate::normalize::rules_from_settings(&merged)?;
-            crate::normalize::validate(&rules)?;
-        }
-        sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key).bind(value.to_string()).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
+        self.set_settings_batch(&std::collections::HashMap::from([(
+            key.to_string(),
+            value.clone(),
+        )]))
+        .await
     }
-    /// Replaces a batch of settings in ONE transaction after validating each
-    /// key's own contract. Unlike repeated `set_setting`, no intermediate
-    /// stored state is ever re-validated — the caller (admin settings POST,
-    /// MCP set_normalize_rules) validates the FINAL merged normalize rule set
-    /// once before calling, so a legal whole-set replacement whose single-key
-    /// intermediate states are invalid still succeeds in any key order.
+    /// Validates and writes a whole settings PATCH under one write lock.
+    /// Cross-key normalization rules use the latest committed values, merged
+    /// with the entire batch; intermediate single-key states never escape.
     pub async fn set_settings_batch(
         &self,
         entries: &std::collections::HashMap<String, Value>,
@@ -345,7 +332,37 @@ impl Store {
         for (key, value) in entries {
             Self::validate_setting(key, value)?;
         }
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if entries
+            .keys()
+            .any(|key| crate::normalize::is_normalize_key(key))
+        {
+            let rows =
+                sqlx::query("SELECT key, value FROM workspace_settings WHERE key IN (?, ?, ?)")
+                    .bind(crate::normalize::PREFIXES_KEY)
+                    .bind(crate::normalize::SUFFIXES_KEY)
+                    .bind(crate::normalize::MAPPINGS_KEY)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut merged = std::collections::HashMap::new();
+            for row in rows {
+                merged.insert(
+                    row.get::<String, _>("key"),
+                    serde_json::from_str::<Value>(row.get("value")).map_err(|e| e.to_string())?,
+                );
+            }
+            for (key, value) in entries {
+                if crate::normalize::is_normalize_key(key) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            crate::normalize::validate(&crate::normalize::rules_from_settings(&merged)?)?;
+        }
         for (key, value) in entries {
             sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
                 .bind(key)
@@ -358,8 +375,8 @@ impl Store {
         Ok(())
     }
     /// Per-key value contract shared by `set_setting` and `set_settings_batch`.
-    /// The cross-key normalize SET check is NOT here: it needs the whole
-    /// merged candidate and runs once at the caller, before any write.
+    /// Cross-key normalization is checked by `set_settings_batch` after taking
+    /// the transaction's write lock and merging the final candidate set.
     fn validate_setting(key: &str, value: &Value) -> Result<(), String> {
         if ![
             "connect_timeout_seconds",

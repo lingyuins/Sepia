@@ -803,3 +803,66 @@ async fn analytics_previous_window_matches_the_preceding_span() {
     assert!(all["previous_totals"].is_null());
     assert_eq!(all["requests"], 3);
 }
+
+#[tokio::test]
+async fn normalize_batches_validate_the_committed_rule_set_and_roll_back_together() {
+    use sepia_gateway::normalize::{MAPPINGS_KEY, SUFFIXES_KEY};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("normalize-batch.db"))
+        .await
+        .unwrap();
+    store
+        .set_setting(SUFFIXES_KEY, &json!(["-old"]))
+        .await
+        .unwrap();
+    let bad = HashMap::from([
+        (SUFFIXES_KEY.into(), json!(["-new"])),
+        (
+            MAPPINGS_KEY.into(),
+            json!([{"variant":"x", "canonical":"foo-new"}]),
+        ),
+        ("workspace_name".into(), json!("must-not-save")),
+    ]);
+    assert!(store.set_settings_batch(&bad).await.is_err());
+    let settings = store.settings().await.unwrap();
+    assert_eq!(settings[SUFFIXES_KEY], json!(["-old"]));
+    assert!(!settings.contains_key(MAPPINGS_KEY));
+    assert!(!settings.contains_key("workspace_name"));
+
+    store
+        .set_setting(
+            MAPPINGS_KEY,
+            &json!([{"variant":"x", "canonical":"foo-new"}]),
+        )
+        .await
+        .unwrap();
+    // A legal whole-set replacement must not validate the intermediate
+    // combination of the new suffix and the old explicit mapping.
+    store
+        .set_settings_batch(&HashMap::from([
+            (SUFFIXES_KEY.into(), json!(["-new"])),
+            (
+                MAPPINGS_KEY.into(),
+                json!([{"variant":"x", "canonical":"foo-old"}]),
+            ),
+        ]))
+        .await
+        .unwrap();
+    let settings = store.settings().await.unwrap();
+    assert_eq!(settings[SUFFIXES_KEY], json!(["-new"]));
+    assert_eq!(settings[MAPPINGS_KEY][0]["canonical"], "foo-old");
+    // A separately validated PATCH cannot install a mapping against stale
+    // suffixes: the storage boundary checks the latest committed state.
+    assert!(
+        store
+            .set_settings_batch(&HashMap::from([(
+                MAPPINGS_KEY.into(),
+                json!([{"variant":"x", "canonical":"foo-new"}]),
+            )]))
+            .await
+            .is_err()
+    );
+}
