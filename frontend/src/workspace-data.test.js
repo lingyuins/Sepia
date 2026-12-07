@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { defaultSettings } from './settings.ts'
-import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue } from './workspace-data.ts'
+import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue, completeWorkspaceMutation } from './workspace-data.ts'
 
 const provider = {
   id: 7,
@@ -166,4 +166,22 @@ test('a failed refresh does not prevent the next queued domain from loading', as
   const next = queue.run(() => loadWorkspaceSnapshot(fixtureFetch([]), current, ['providers'], '30 days', false))
   await assert.rejects(failed, /temporary failure/)
   assert.equal((await next).providers[0].name, 'Alpha')
+})
+
+test('successful mutation keeps its one-time result when the refresh fails', async () => {
+  const created = { id: 12, plaintext: 'one-time-client-key' }
+  const errors = []
+  const result = await completeWorkspaceMutation(async () => created, async () => { throw new Error('refresh unavailable') }, (cause) => errors.push(cause.message))
+  assert.equal(result, created)
+  assert.deepEqual(errors, ['refresh unavailable'])
+  assert.equal(result.id, 12)
+  assert.equal(result.plaintext, 'one-time-client-key')
+})
+
+test('mutation rejection is not misreported as a refresh failure', async () => {
+  let refreshed = false
+  let notified = false
+  await assert.rejects(completeWorkspaceMutation(async () => { throw new Error('create rejected') }, async () => { refreshed = true }, () => { notified = true }), /create rejected/)
+  assert.equal(refreshed, false)
+  assert.equal(notified, false)
 })

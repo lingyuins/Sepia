@@ -4,10 +4,12 @@ import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from '.
 import { defaultSettings } from './settings'
 import { applyTheme } from './theme'
 import type { Settings } from './workspace'
+import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
   loadWorkspaceSnapshot,
   workspaceDomains,
+  completeWorkspaceMutation,
   WorkspaceRefreshQueue,
   type WorkspaceData,
   type WorkspaceDomain,
@@ -29,6 +31,7 @@ export function readSettings(): Settings {
 }
 
 export function useGatewayWorkspace(): GatewayWorkspace {
+  const { notify } = useWorkspaceToast()
   const [status, setStatus] = useState<ConnectionState>('loading')
   const [initialization, setInitialization] = useState<boolean | null>(null)
   const [error, setError] = useState('')
@@ -132,10 +135,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
   ) => {
-    const result = await operation()
-    await live.schedule(domains ?? 'all', false)
-    return result
-  }, [live])
+    return completeWorkspaceMutation(
+      operation,
+      () => live.schedule(domains ?? 'all', true),
+      (cause) => notify(cause instanceof Error ? cause.message : String(cause)),
+    )
+  }, [live, notify])
   const login = useCallback(async (username: string, password: string) => {
     ++sequence.current
     const info = await api<ConsoleSession>('/api/v1/auth/login', {

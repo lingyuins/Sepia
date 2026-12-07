@@ -93,6 +93,17 @@ function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provid
   })
 }
 
+/** A committed mutation cannot be rolled back by a failed read-after-write. */
+export async function completeWorkspaceMutation<Value>(
+  operation: () => Promise<Value>,
+  refresh: () => Promise<void>,
+  onRefreshError: (cause: unknown) => void,
+): Promise<Value> {
+  const result = await operation()
+  try { await refresh() } catch (cause) { onRefreshError(cause) }
+  return result
+}
+
 /** Reads share one queue; a traffic hint must never invalidate a configuration read. */
 export class WorkspaceRefreshQueue {
   private tail: Promise<unknown> = Promise.resolve()
