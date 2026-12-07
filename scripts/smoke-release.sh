@@ -13,8 +13,8 @@ executable=sepia-gateway
 if [[ -f "$package/bin/sepia-gateway.exe" ]]; then
   executable=sepia-gateway.exe
 fi
-if [[ ! -f "$package/LICENSE" || ! -f "$package/frontend/dist/index.html" ]]; then
-  echo "package is missing LICENSE or console assets" >&2
+if [[ ! -f "$package/LICENSE" || ! -f "$package/frontend/THIRD_PARTY_NOTICES.md" || ! -f "$package/frontend/dist/index.html" ]]; then
+  echo "package is missing LICENSE, third-party notices or console assets" >&2
   exit 1
 fi
 

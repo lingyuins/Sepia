@@ -19,7 +19,7 @@ if [[ ! -f "$executable" ]]; then
   echo "executable not found: $executable" >&2
   exit 1
 fi
-for source in README.md LICENSE frontend/dist/index.html; do
+for source in README.md LICENSE frontend/THIRD_PARTY_NOTICES.md frontend/dist/index.html; do
   if [[ ! -f "$source" ]]; then
     echo "release input not found: $source" >&2
     exit 1
@@ -37,5 +37,6 @@ fi
 cp "$executable" "$staging/$package/bin/$executable_name"
 cp README.md LICENSE "$staging/$package/"
 cp -R frontend/dist "$staging/$package/frontend/"
+cp frontend/THIRD_PARTY_NOTICES.md "$staging/$package/frontend/"
 mkdir -p "$(dirname "$archive")"
 tar -czf "$archive" -C "$staging" "$package"

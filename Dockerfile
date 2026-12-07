@@ -33,6 +33,7 @@ RUN apt-get update \
 COPY --from=backend /out/sepia-gateway /usr/local/bin/sepia-gateway
 COPY --from=frontend /build/frontend/dist/ /opt/sepia/frontend/dist/
 COPY LICENSE /opt/sepia/LICENSE
+COPY frontend/THIRD_PARTY_NOTICES.md /opt/sepia/frontend/THIRD_PARTY_NOTICES.md
 ENV SEPIA_DATA_DIR=/data \
     SEPIA_LISTEN=0.0.0.0:5000 \
     SEPIA_FRONTEND_DIR=/opt/sepia/frontend/dist \
