@@ -302,12 +302,27 @@ pub struct StreamEncoder {
     finished: bool,
     calls: BTreeMap<usize, Call>,
     context: Option<ResponseContext>,
+    budget: crate::stream_capture::ResponseBudget,
+    retention_exceeded: bool,
 }
 impl StreamEncoder {
     pub fn new(id: String, model: String) -> Self {
         Self::with_context(id, model, None)
     }
     pub fn with_context(id: String, model: String, context: Option<ResponseContext>) -> Self {
+        Self::with_budget(
+            id,
+            model,
+            context,
+            crate::stream_capture::ResponseBudget::new(),
+        )
+    }
+    pub(crate) fn with_budget(
+        id: String,
+        model: String,
+        context: Option<ResponseContext>,
+        budget: crate::stream_capture::ResponseBudget,
+    ) -> Self {
         Self {
             id,
             model,
@@ -325,7 +340,23 @@ impl StreamEncoder {
             finished: false,
             calls: BTreeMap::new(),
             context,
+            budget,
+            retention_exceeded: false,
         }
+    }
+    pub fn retention_exceeded(&self) -> bool {
+        self.retention_exceeded
+    }
+    /// Failure must fit even after the replay budget is exhausted. Previous
+    /// deltas remain a partial prefix, never an apparently complete output.
+    pub(crate) fn failure(&mut self, message: &str) -> String {
+        self.finished = true;
+        self.frame("response.failed", json!({"response":{
+            "id":format!("resp_{}", self.id.strip_prefix("resp_").unwrap_or(&self.id)),
+            "object":"response", "model":self.model, "status":"failed", "output":[],
+            "error":{"code":"server_error","message":message},
+            "usage":{"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"total_tokens":self.input_tokens + self.output_tokens}
+        }}))
     }
     fn frame(&mut self, name: &str, mut data: Value) -> String {
         data["type"] = name.into();
@@ -445,6 +476,23 @@ impl StreamEncoder {
     pub fn encode(&mut self, events: &[StreamEvent]) -> String {
         let mut output = String::new();
         for event in events {
+            if self.finished {
+                break;
+            }
+            if matches!(
+                event,
+                StreamEvent::Delta(_)
+                    | StreamEvent::Content(_)
+                    | StreamEvent::ToolCallStart { .. }
+                    | StreamEvent::ToolCallDelta { .. }
+            ) && !self
+                .budget
+                .charge(crate::stream_capture::event_bytes(event).saturating_mul(8))
+            {
+                self.retention_exceeded = true;
+                output.push_str(&self.failure(crate::stream_capture::RETENTION_ERROR));
+                break;
+            }
             match event {
                 StreamEvent::Start { .. } => self.start(&mut output),
                 StreamEvent::Delta(delta) | StreamEvent::Content(ContentBlock::Text(delta)) => {

@@ -361,6 +361,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
 - 请求页的搜索、分页和 CSV/JSON 导出只覆盖网关返回的最近 200 条记录，界面和导出文件均注明范围；这不是完整审计导出。
 - 变更操作按受影响的数据域刷新，图表按需加载，界面字体随构建产物自托管，不依赖 Google Fonts CDN。
+- 流式资源上限：单个上游 SSE 帧最多 1 MiB（与网络分块大小无关），超限会终止为失败并返回流错误。关闭正文日志的普通流不保留完整回复；开启时只采集最多 1 MiB 正文前缀并显式标记截断。Responses 为完整输出、编码器状态与事件重放共用 16 MiB 保留预算（含结构开销），超限保存有界的已接收前缀并以 `failed` 结束，读取和重放不会报告完整成功。
 
 ### 目录结构
 
@@ -768,6 +769,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
 - Request search, pagination, and CSV/JSON exports cover only the latest 200 records returned by the gateway. The UI and exported files disclose this scope; this is not a complete audit export.
 - Mutations refresh only affected data domains, charts load on demand, and interface fonts are bundled locally without a Google Fonts CDN dependency.
+- Streaming limits: each upstream SSE frame is limited to 1 MiB, independently of network chunk size; exceeding it fails the stream with an explicit error. Ordinary streams retain no full reply when body logging is off; logging captures only a bounded 1 MiB prefix with an explicit truncation marker. Responses shares a 16 MiB retention budget across complete output, encoder state and replay events (including structural overhead). Exhaustion preserves a bounded received prefix and terminates as `failed`; retrieval and replay never claim a complete success.
 
 ### Project layout
 

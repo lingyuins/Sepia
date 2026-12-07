@@ -32,6 +32,7 @@ pub mod settings;
 pub mod snapshot;
 pub mod store;
 pub mod strategy;
+pub(crate) mod stream_capture;
 pub mod tunnel;
 pub mod updates;
 pub mod webauthn;

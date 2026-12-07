@@ -188,7 +188,7 @@ pub async fn call_with_overrides(
 /// Bodies are stored verbatim up to a hard cap so one huge multimodal payload
 /// cannot bloat the log database; truncation is explicit, never silent.
 pub fn capped_body(body: &str) -> String {
-    const LIMIT: usize = 1024 * 1024;
+    const LIMIT: usize = crate::stream_capture::BODY_LIMIT;
     if body.len() <= LIMIT {
         return body.to_string();
     }
@@ -308,21 +308,6 @@ pub struct StreamContext {
     pub response_context: Option<crate::responses::ResponseContext>,
     pub response_state: Option<(i64, String)>,
 }
-fn sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    let lf = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    match (lf, crlf) {
-        (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
-        (Some(boundary), None) | (None, Some(boundary)) => Some(boundary),
-        (None, None) => None,
-    }
-}
 fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) {
     for frame in encoded.split("\n\n") {
         let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {
@@ -332,6 +317,22 @@ fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) 
             recorded.push(event);
         }
     }
+}
+fn record_bounded_response_events(
+    recorded: &mut Vec<serde_json::Value>,
+    encoded: &str,
+    budget: &crate::stream_capture::ResponseBudget,
+) -> bool {
+    // Account for parsed JSON nodes as well as bytes; tiny events are not free.
+    let cost = encoded
+        .len()
+        .saturating_mul(4)
+        .saturating_add(encoded.matches("\n\n").count().saturating_mul(512));
+    if !budget.charge(cost) {
+        return false;
+    }
+    record_response_events(recorded, encoded);
+    true
 }
 
 struct ResponseGuard {
@@ -377,10 +378,12 @@ pub fn stream_response(
         // Dropped at stream end AND on client disconnect: the live snapshot
         // must never outlive the stream it describes.
         let _live_guard = crate::live::LiveGuard::new(context.live.clone(), context.request_id.clone());
-        let mut buffer = Vec::new();
+        let mut buffer = crate::stream_capture::FrameBuffer::default();
+        let is_responses = inbound == crate::server::InboundProtocol::OpenAIResponses;
+        let response_budget = is_responses.then(crate::stream_capture::ResponseBudget::new);
         let mut responses = match inbound {
             crate::server::InboundProtocol::OpenAIResponses => match &start {
-                StreamEvent::Start { id, model } => Some(crate::responses::StreamEncoder::with_context(id.clone(), model.clone(), context.response_context.clone())),
+                StreamEvent::Start { id, model } => Some(crate::responses::StreamEncoder::with_budget(id.clone(), model.clone(), context.response_context.clone(), response_budget.as_ref().unwrap().clone())),
                 _ => None,
             },
             _ => None,
@@ -398,12 +401,9 @@ pub fn stream_response(
         };
         let initial = encode(&inbound, std::slice::from_ref(&start), &mut responses);
         let mut recorded_events = Vec::new();
-        if inbound == crate::server::InboundProtocol::OpenAIResponses {
-            record_response_events(&mut recorded_events, &initial);
-        }
-        yield Ok::<_, Infallible>(initial);
-        let mut recorded_content = Vec::new();
-        let mut recorded_calls = std::collections::HashMap::new();
+        let initial_retained = response_budget.as_ref().is_none_or(|budget| record_bounded_response_events(&mut recorded_events, &initial, budget));
+        if initial_retained { yield Ok::<_, Infallible>(initial); }
+        let mut capture = crate::stream_capture::ContentCapture::new(context.log_bodies);
         let mut terminal_reason = None;
         let mut bytes = response.bytes_stream();
         let mut stopped = false;
@@ -413,10 +413,11 @@ pub fn stream_response(
         // Responses upstreams report usage only in the final frame.
         let mut output_chars: u64 = 0;
         let mut live_dirty = false;
-        let mut failed = false;
-        let mut failure_reason: Option<String> = None;
+        let mut failed = !initial_retained;
+        let mut failure_reason: Option<String> = (!initial_retained).then(|| crate::stream_capture::RETENTION_ERROR.into());
         let mut decoder = SseDecoder::new(outbound);
         loop {
+            if failed { break; }
             let chunk = match tokio::time::timeout(std::time::Duration::from_secs(context.stream_idle_seconds), bytes.next()).await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
@@ -426,12 +427,13 @@ pub fn stream_response(
                 Ok(chunk) => chunk,
                 Err(error) => { failed = true; failure_reason = Some(format!("upstream stream error: {error}")); break; },
             };
-            buffer.extend_from_slice(&chunk);
-            let mut start = 0;
-            while let Some((index, separator_length)) = sse_boundary(&buffer[start..]) {
-                let end = start + index;
-                let frame = String::from_utf8_lossy(&buffer[start..end]).replace("\r\n", "\n");
-                start = end + separator_length;
+            let mut remaining = chunk.as_ref();
+            loop {
+                let frame = match buffer.next(&mut remaining) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => { failed = true; failure_reason = Some(error.into()); break; }
+                };
                 match decoder.decode(&frame) {
                     Ok(decoded) => {
                         let events: Vec<_> = decoded.into_iter().filter(|event| !matches!(event, StreamEvent::Start { .. })).collect();
@@ -444,15 +446,7 @@ pub fn stream_response(
                         for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); live_dirty = true; } }
                         for event in &events {
                             match event {
-                                StreamEvent::Delta(text) => { output_chars += text.chars().count() as u64; live_dirty = true; recorded_content.push(crate::protocol::ContentBlock::Text(text.clone())); },
-                                StreamEvent::Content(block) => { if let crate::protocol::ContentBlock::Text(text) = &block { output_chars += text.chars().count() as u64; live_dirty = true; } recorded_content.push(block.clone()); },
-                                StreamEvent::ToolCallStart { index, id, name } => {
-                                    recorded_calls.insert(*index, recorded_content.len());
-                                    recorded_content.push(crate::protocol::ContentBlock::ToolCall { id:id.clone(), name:name.clone(), arguments:String::new() });
-                                },
-                                StreamEvent::ToolCallDelta { index, arguments } => {
-                                    if let Some(crate::protocol::ContentBlock::ToolCall { arguments: existing, .. }) = recorded_calls.get(index).and_then(|position| recorded_content.get_mut(*position)) { existing.push_str(arguments); }
-                                },
+                                StreamEvent::Delta(text) | StreamEvent::Content(crate::protocol::ContentBlock::Text(text)) => { output_chars += text.chars().count() as u64; live_dirty = true; },
                                 _ => {}
                             }
                         }
@@ -471,40 +465,41 @@ pub fn stream_response(
                             });
                         }
                         let encoded = encode(&inbound, &events, &mut responses);
-                        if inbound == crate::server::InboundProtocol::OpenAIResponses {
-                            record_response_events(&mut recorded_events, &encoded);
+                        if let Some(budget) = &response_budget
+                            && (responses.as_ref().is_some_and(|encoder| encoder.retention_exceeded()) || !record_bounded_response_events(&mut recorded_events, &encoded, budget)) {
+                            failed = true;
+                            failure_reason = Some(crate::stream_capture::RETENTION_ERROR.into());
+                            break;
                         }
+                        for event in &events { capture.record(event); }
                         yield Ok(encoded);
                     },
                     Err(error) => { failed = true; failure_reason = Some(format!("upstream stream decode error: {error}")); break; },
                 }
             }
-            buffer.drain(..start);
             if failed { break; }
         }
         let mut terminal_output = String::new();
-        if failed {
-            match inbound {
-                crate::server::InboundProtocol::Provider(Protocol::Anthropic) => terminal_output = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream failed\"}}\n\n".into(),
-                crate::server::InboundProtocol::OpenAIResponses => {
-                    let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
-                    record_response_events(&mut recorded_events, &encoded);
-                    terminal_output = encoded;
-                }
-                crate::server::InboundProtocol::Provider(_) | crate::server::InboundProtocol::Gemini { .. } => {}
-            }
-        } else if let Some(stop) = terminal {
+        if !failed {
+            let stop = terminal.unwrap_or(StreamEvent::Stop(crate::protocol::FinishReason::Other));
             let encoded = encode(&inbound, &[stop], &mut responses);
-            if inbound == crate::server::InboundProtocol::OpenAIResponses {
-                record_response_events(&mut recorded_events, &encoded);
-            }
-            terminal_output = encoded;
-        } else if !stopped {
-            let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
-            if inbound == crate::server::InboundProtocol::OpenAIResponses {
-                record_response_events(&mut recorded_events, &encoded);
-            }
-            terminal_output = encoded;
+            if let Some(budget) = &response_budget
+                && !record_bounded_response_events(&mut recorded_events, &encoded, budget) {
+                failed = true;
+                failure_reason = Some(crate::stream_capture::RETENTION_ERROR.into());
+            } else { terminal_output = encoded; }
+        }
+        if failed {
+            let message = failure_reason.as_deref().unwrap_or("Upstream stream failed");
+            terminal_output = match inbound {
+                crate::server::InboundProtocol::OpenAIResponses => {
+                    let encoded = responses.as_mut().map(|encoder| encoder.failure(message)).unwrap_or_default();
+                    record_response_events(&mut recorded_events, &encoded);
+                    encoded
+                }
+                crate::server::InboundProtocol::Provider(Protocol::Anthropic) => format!("event: error\ndata: {}\n\n", json!({"type":"error","error":{"type":"api_error","message":message}})),
+                _ => format!("data: {}\n\n", json!({"error":{"type":"server_error","message":message}})),
+            };
         }
         let mut status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
         let mut attempt_error = if status == "failed" {
@@ -515,10 +510,14 @@ pub fn stream_response(
         // Sticky/latency telemetry only once the stream actually finished;
         // headers alone never marked this candidate successful.
         routing_stats.record(route_id, provider_id, &model, status == "success", first_byte_ms);
-        let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), recorded_content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);
-        response.cached_tokens = usage.2;
-        response.cache_write_tokens = usage.3;
-        response.reasoning_tokens = usage.4;
+        let capture_truncation = capture.truncation();
+        let response = capture.into_content().map(|content| {
+            let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);
+            response.cached_tokens = usage.2;
+            response.cache_write_tokens = usage.3;
+            response.reasoning_tokens = usage.4;
+            response
+        });
         let mut logged_value = None;
         if let (Some((client_key, id)), Some(response_context)) = (&context.response_state, &context.response_context)
             && (response_context.store || response_context.background)
@@ -554,11 +553,15 @@ pub fn stream_response(
         }
         let _ = context.store.set_request_details(&context.request_id, context.first_byte_ms, usage.2, usage.3, usage.4).await;
         if context.log_bodies {
+            let response = response.as_ref().expect("body logging enables capture");
             let value = logged_value.unwrap_or_else(|| match context.inbound_protocol {
-                Protocol::OpenAIResponses => crate::responses::encode_response(&response),
-                protocol => encode_response(protocol, &response),
+                Protocol::OpenAIResponses => crate::responses::encode_response(response),
+                protocol => encode_response(protocol, response),
             });
-            let _ = context.store.save_response_body(&context.request_id, &capped_body(&value.to_string())).await;
+            let mut body = capped_body(&value.to_string());
+            if let Some(total) = capture_truncation
+                && !body.contains("…[truncated,") { body.push_str(&format!("\n…[truncated, {total} bytes total]")); }
+            let _ = context.store.save_response_body(&context.request_id, &body).await;
         }
         let attempt_latency = context.started.elapsed().as_millis() as i64;
         match context.attempt_id {
