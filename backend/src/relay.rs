@@ -381,7 +381,10 @@ pub fn stream_response(
                     Ok(decoded) => {
                         let events: Vec<_> = decoded.into_iter().filter(|event| !matches!(event, StreamEvent::Start { .. })).collect();
                         let (stops, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| matches!(event, StreamEvent::Stop(_)));
-                        if let Some(stop) = stops.into_iter().next() { terminal = Some(stop); }
+                        if let Some(stop) = stops.into_iter().next() {
+                            terminal_reason = match stop { StreamEvent::Stop(reason) => Some(reason), _ => None };
+                            terminal = Some(stop);
+                        }
                         stopped |= terminal.is_some();
                         for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); live_dirty = true; } }
                         for event in &events {
@@ -395,7 +398,6 @@ pub fn stream_response(
                                 StreamEvent::ToolCallDelta { index, arguments } => {
                                     if let Some(crate::protocol::ContentBlock::ToolCall { arguments: existing, .. }) = recorded_calls.get(index).and_then(|position| recorded_content.get_mut(*position)) { existing.push_str(arguments); }
                                 },
-                                StreamEvent::Stop(reason) => terminal_reason = Some(*reason),
                                 _ => {}
                             }
                         }
@@ -432,15 +434,15 @@ pub fn stream_response(
         } else if !stopped {
             yield Ok(encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses));
         }
-        let status = if stopped && !failed { "success" } else { "failed" };
+        let status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
         let attempt_error = if status == "failed" {
-            Some(failure_reason.unwrap_or_else(|| "upstream stream ended without a stop frame".into()))
+            Some(failure_reason.unwrap_or_else(|| if terminal_reason == Some(crate::protocol::FinishReason::Other) { "upstream stream reported failure".into() } else { "upstream stream ended without a stop frame".into() }))
         } else {
             None
         };
         // Sticky/latency telemetry only once the stream actually finished;
         // headers alone never marked this candidate successful.
-        routing_stats.record(route_id, provider_id, &model, stopped && !failed, first_byte_ms);
+        routing_stats.record(route_id, provider_id, &model, status == "success", first_byte_ms);
         let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), recorded_content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);
         response.cached_tokens = usage.2;
         response.cache_write_tokens = usage.3;

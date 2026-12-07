@@ -257,3 +257,64 @@ async fn parallel_streamed_tools_persist_arguments_by_source_index() {
     assert_eq!(stored.output_items[0]["arguments"], "{\"a\":1}");
     assert_eq!(stored.output_items[1]["arguments"], "{\"b\":2}");
 }
+
+#[tokio::test]
+async fn streamed_terminal_reason_matches_saved_response_and_request_outcome() {
+    let upstream = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let reason = body["messages"][0]["content"].as_str().unwrap();
+        let stream = format!("data: {}\n\ndata: {}\n\n", json!({"id":"up","model":"upstream-model","choices":[{"delta":{"content":"partial"},"finish_reason":null}]}), json!({"id":"up","model":"upstream-model","choices":[{"delta":{},"finish_reason":reason}]}));
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from(stream)).unwrap()
+    }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    for (reason, expected) in [
+        ("length", "incomplete"),
+        ("content_filter", "incomplete"),
+        ("unknown", "failed"),
+    ] {
+        let body = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":reason,"stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let terminal: Value = body
+            .split("\n\n")
+            .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|event| event["response"]["status"] == expected)
+            .expect("real terminal event");
+        let id = terminal["response"]["id"].as_str().unwrap();
+        let saved: Value = client
+            .get(format!("http://{address}/v1/responses/{id}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["status"], expected, "reason={reason}");
+        assert_eq!(
+            saved["incomplete_details"],
+            terminal["response"]["incomplete_details"]
+        );
+        let requests = store.requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .find(|request| request.id == id.strip_prefix("resp_").unwrap())
+                .unwrap()
+                .status,
+            if expected == "failed" {
+                "failed"
+            } else {
+                "success"
+            }
+        );
+    }
+}
