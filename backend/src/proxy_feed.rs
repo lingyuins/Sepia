@@ -145,10 +145,10 @@ fn parse_uri(line: &str) -> Option<FeedNode> {
         return None;
     }
     let url = url::Url::parse(line).ok()?;
-    let host = url.host_str()?.to_string();
-    if host.is_empty() {
-        return None;
-    }
+    let host = match url.host()? {
+        url::Host::Ipv6(address) => address.to_string(),
+        _ => url.host_str()?.to_string(),
+    };
     let port = url.port().unwrap_or(match scheme.as_str() {
         "http" => 80,
         "https" => 443,
@@ -933,6 +933,14 @@ mod tests {
         assert_eq!(feed.nodes[0].port, 80);
         assert_eq!(feed.nodes[1].port, 1080);
         assert_eq!(feed.nodes[2].port, 443);
+    }
+
+    #[test]
+    fn plain_ipv6_proxy_uri_stores_unbracketed_host() {
+        let feed = parse_feed("raw", "http://[2001:db8::1]:8080\n").unwrap();
+        assert_eq!(feed.nodes.len(), 1);
+        assert_eq!(feed.nodes[0].host, "2001:db8::1");
+        assert_eq!(feed.nodes[0].port, 8080);
     }
 
     #[test]
