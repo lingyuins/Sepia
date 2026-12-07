@@ -4,6 +4,8 @@ import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api, keyEditDraft, keyInput, policyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
+import { LiveRefreshCoalescer } from '../live-refresh'
+import { WorkspaceRefreshQueue } from '../workspace-data'
 import {
   formatCount,
   formatCostMicros,
@@ -20,7 +22,7 @@ type KeyUsage = { requests: number; tokens: number; cost: number }
 // Gateway) and carries the 24-hour traffic the MCP usage projection already
 // computes; the Settings → Security tab keeps only gateway-wide switches.
 export function KeysView() {
-  const { clientKeys, providers, routes, notify, run, session } = useWorkspace()
+  const { clientKeys, providers, routes, requests, analytics, notify, run, session } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
   const isAdmin = session?.role === 'admin'
@@ -73,13 +75,30 @@ export function KeysView() {
     }
   }, [])
 
-  useEffect(() => {
-    void loadUsage()
-  }, [loadUsage, clientKeys.length])
+  const usageRefresh = useMemo(() => {
+    const queue = new WorkspaceRefreshQueue()
+    return new LiveRefreshCoalescer(() => queue.run(async () => {
+      await Promise.all([loadUsage(), loadQuota()])
+    }))
+  }, [loadUsage, loadQuota])
 
   useEffect(() => {
-    void loadQuota()
-  }, [loadQuota, clientKeys.length])
+    if (!document.hidden) void usageRefresh.schedule(['keys'])
+  }, [usageRefresh, clientKeys, requests, analytics])
+
+  useEffect(() => {
+    const refreshVisible = () => {
+      if (!document.hidden) void usageRefresh.schedule(['keys'])
+    }
+    // Counters expire even without traffic: re-read rolling minute/day windows.
+    const timer = window.setInterval(refreshVisible, 15_000)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshVisible)
+      usageRefresh.cancel()
+    }
+  }, [usageRefresh])
 
   const createKey = async (policy: KeyPolicy) => {
     const created = await run(() =>
