@@ -432,6 +432,50 @@ impl Store {
         }
         Ok(deleted)
     }
+    /// Startup recovery: a `pending`/`routing` row can only be finished by the
+    /// in-process `RequestGuard`; a crash, kill or self-update `exec` drops
+    /// the guard without running its terminal write, leaving a row that spins
+    /// forever on the console's live log (and keeps its 1 s progress poll
+    /// alive). One gateway process owns the database, so at startup every
+    /// such row is an orphan: mark it cancelled in batches and conclude any
+    /// open `streaming` attempt placeholder with it.
+    pub async fn recover_orphaned_requests(&self) -> Result<u64, String> {
+        let mut recovered = 0;
+        loop {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM requests WHERE status IN ('pending', 'routing') LIMIT 100",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            if ids.is_empty() {
+                return Ok(recovered);
+            }
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+            let requests_sql =
+                format!("UPDATE requests SET status = 'cancelled' WHERE id IN ({placeholders})");
+            let mut query = sqlx::query(&requests_sql);
+            for id in &ids {
+                query = query.bind(id);
+            }
+            query.execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            let attempts_sql = format!(
+                "UPDATE attempts SET status = 'cancelled' WHERE status = 'streaming' AND request_id IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&attempts_sql);
+            for id in &ids {
+                query = query.bind(id);
+            }
+            query.execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            recovered += ids.len() as u64;
+            if ids.len() < 100 {
+                return Ok(recovered);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
     pub async fn request_bodies(
         &self,
         request_id: &str,

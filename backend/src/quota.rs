@@ -105,7 +105,11 @@ impl Store {
         let mut reserved_cost = 0;
         if row.get::<i64, _>("max_amount_micros") > 0 {
             let spent: i64 = sqlx::query("SELECT COALESCE(SUM(amount_micros), 0) FROM quota_usage WHERE client_key_id = ? AND period = ?").bind(key_id).bind(&day).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?.get(0);
-            reserved_cost = sqlx::query("SELECT COALESCE(MAX((pm.input_price_micros + pm.output_price_micros) * ? / 2000000), 0) FROM provider_models pm WHERE pm.model = ?").bind(tokens).bind(model).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?.get(0);
+            // Same dual-price gate as billing: an input-only reference fill
+            // (embedding/rerank display price) is NOT a priced channel, so it
+            // must not slip past the "amount quota requires model pricing"
+            // check and then settle at zero cost forever.
+            reserved_cost = sqlx::query(&format!("SELECT COALESCE(MAX((pm.input_price_micros + pm.output_price_micros) * ? / 2000000), 0) FROM provider_models pm WHERE pm.model = ? AND {PRICED_GATE}")).bind(tokens).bind(model).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?.get(0);
             if reserved_cost == 0 {
                 return Err("amount quota requires model pricing".into());
             }

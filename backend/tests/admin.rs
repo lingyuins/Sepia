@@ -1986,7 +1986,7 @@ async fn short_custom_secret_hint_never_reveals_the_full_plaintext() {
     // User-supplied secrets of any length are accepted; the hint is readable
     // by EVERY authenticated role (GET /keys), so a short secret must never
     // collapse to its full plaintext.
-    for secret in ["short-key", "ab", "十五字符以内的密钥"] {
+    for secret in ["short-key", "ab", "a", "十五字符以内的密钥"] {
         let created = store
             .create_client_key(UpsertClientKey {
                 name: format!("short-{secret}"),
@@ -2004,10 +2004,19 @@ async fn short_custom_secret_hint_never_reveals_the_full_plaintext() {
         let stored = store.client_keys().await.unwrap();
         let stored = stored.iter().find(|key| key.id == created.id).unwrap();
         let hint = stored.token_hint.as_deref().unwrap();
-        assert_ne!(hint, secret, "hint leaked the full secret: {secret}");
         assert!(hint.ends_with('…'));
-        let head: String = secret.chars().take(4).collect();
-        assert_eq!(hint, format!("{head}…"));
+        // The visible head must be a STRICT prefix of the secret: a 1–4
+        // character secret may never collapse to its full plaintext (the
+        // trailing ellipsis alone does not hide anything).
+        let head = hint.trim_end_matches('…');
+        assert!(secret.starts_with(head));
+        assert!(
+            head.chars().count() < secret.chars().count(),
+            "hint leaked the full secret: {secret}"
+        );
+        let keep = (secret.chars().count() / 2).min(4);
+        let expected: String = secret.chars().take(keep).collect();
+        assert_eq!(hint, format!("{expected}…"));
     }
 }
 

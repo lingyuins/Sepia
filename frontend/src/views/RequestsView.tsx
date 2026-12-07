@@ -164,8 +164,9 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           seen = new Set(next.keys())
           setLive(next)
           if (vanished) {
-            refresh(undefined, ['requests']).catch(() => {
-              // The next event or visibility flush retries the read.
+            refresh(undefined, ['requests'], { background: true }).catch(() => {
+              // A background read keeps the ready state on failure; the next
+              // event or visibility flush retries it.
             })
           }
         })

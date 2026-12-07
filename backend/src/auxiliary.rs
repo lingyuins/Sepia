@@ -520,17 +520,28 @@ fn usage_tokens(value: &Value) -> (u64, u64, u64, u64) {
             .find_map(|key| usage.get(key).and_then(Value::as_u64))
             .unwrap_or(0)
     };
-    let input = token(&["prompt_tokens", "input_tokens"]);
+    let mut input = token(&["prompt_tokens", "input_tokens"]);
     let output = token(&["completion_tokens", "output_tokens"]);
     let cached = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| usage.get("cache_read_input_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_write = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // A relay may pass Anthropic-native usage through verbatim: `input_tokens`
+    // EXCLUDES cache reads/writes there. Normalize to the shared inclusive
+    // convention (same as `anthropic::normalized_input`) so billing's
+    // `cached_included: true` never clamps the bare input away.
+    if usage.get("prompt_tokens").is_none()
+        && (usage.get("cache_read_input_tokens").is_some()
+            || usage.get("cache_creation_input_tokens").is_some())
+    {
+        input += cached + cache_write;
+    }
     if input == 0 && output == 0 {
         (token(&["total_tokens"]), 0, cached, cache_write)
     } else {
@@ -1318,5 +1329,38 @@ mod tests {
             },
         ]);
         assert_eq!(parts.size(), 108);
+    }
+}
+
+#[cfg(test)]
+mod usage_tokens_tests {
+    use super::usage_tokens;
+    use serde_json::json;
+
+    #[test]
+    fn openai_usage_stays_inclusive() {
+        let value = json!({"usage": {
+            "prompt_tokens": 100, "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 40}
+        }});
+        assert_eq!(usage_tokens(&value), (100, 20, 40, 0));
+    }
+
+    #[test]
+    fn anthropic_native_usage_normalizes_to_inclusive_input() {
+        // A relay passing Anthropic usage through verbatim: input EXCLUDES
+        // cache reads/writes; billing passes cached_included=true, so the
+        // bare input must be folded in here or it would be clamped away.
+        let value = json!({"usage": {
+            "input_tokens": 100, "output_tokens": 20,
+            "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10
+        }});
+        assert_eq!(usage_tokens(&value), (140, 20, 30, 10));
+    }
+
+    #[test]
+    fn total_only_usage_falls_back_without_cache_parts() {
+        let value = json!({"usage": {"total_tokens": 55}});
+        assert_eq!(usage_tokens(&value), (55, 0, 0, 0));
     }
 }

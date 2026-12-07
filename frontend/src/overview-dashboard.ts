@@ -82,6 +82,8 @@ export type TrendPoint = {
   time: string
   requests: number
   tokens: number
+  /** Input tokens alone: the cache-rate sparkline divides by input, not total. */
+  input: number
   cacheRead: number
   costMicros: number
 }
@@ -101,7 +103,7 @@ export function trendPoints(args: {
   window?: WindowEcho | null
 }): TrendPoint[] {
   const grid = heatmapBuckets(args.period, args.analyticsSeries, args.now, undefined, args.window)
-  const sums = new Map<string, { requests: number; tokens: number; cacheRead: number; costMicros: number }>()
+  const sums = new Map<string, { requests: number; tokens: number; input: number; cacheRead: number; costMicros: number }>()
   for (const row of args.usageSeries ?? []) {
     if (args.keyId !== null && row.client_key_id !== args.keyId) continue
     const tokens = row.input_tokens + row.output_tokens
@@ -109,10 +111,11 @@ export function trendPoints(args: {
     if (bucket) {
       bucket.requests += row.requests
       bucket.tokens += tokens
+      bucket.input += row.input_tokens
       bucket.cacheRead += row.cached_tokens
       bucket.costMicros += row.cost_micros
     } else {
-      sums.set(row.time, { requests: row.requests, tokens, cacheRead: row.cached_tokens, costMicros: row.cost_micros })
+      sums.set(row.time, { requests: row.requests, tokens, input: row.input_tokens, cacheRead: row.cached_tokens, costMicros: row.cost_micros })
     }
   }
   return grid.map((bucket) => {
@@ -121,6 +124,7 @@ export function trendPoints(args: {
       time: bucket.time,
       requests: args.keyId === null ? bucket.requests : sum?.requests ?? 0,
       tokens: sum?.tokens ?? 0,
+      input: sum?.input ?? 0,
       cacheRead: sum?.cacheRead ?? 0,
       costMicros: sum?.costMicros ?? 0,
     }
@@ -404,7 +408,10 @@ export function quotaBoard(
     const expiresMs = key.expires_at ? Date.parse(key.expires_at) : Number.NaN
     const state: QuotaRow['state'] = !Number.isNaN(expiresMs) && expiresMs <= now
       ? 'expired'
-      : slots.some((slot) => slot.kind !== 'unlimited' && slot.remaining !== null && slot.remaining <= 0)
+      // Blocked compares the RAW counters: the displayed percent is rounded,
+      // and 99.6% used would round remaining to 0 while the gateway still
+      // serves requests that fit under the limit.
+      : slots.some((slot) => slot.kind !== 'unlimited' && slot.used !== null && slot.used >= slot.limit)
         ? 'blocked'
         : slots.some((slot) => slot.kind !== 'unlimited' && slot.remaining === null)
           ? 'unread'

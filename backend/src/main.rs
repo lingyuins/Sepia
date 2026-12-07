@@ -53,6 +53,13 @@ async fn main() -> Result<(), String> {
         .await
         .map_err(|error| format!("database {}: {error}", directory.display()))?;
     store.verify_keystore(&keys).await?;
+    // A previous process may have died mid-request (crash, kill, self-update
+    // exec): its pending/routing rows would spin forever on the live log.
+    match store.recover_orphaned_requests().await {
+        Ok(0) => {}
+        Ok(recovered) => println!("Recovered {recovered} interrupted request(s) as cancelled"),
+        Err(message) => eprintln!("orphaned request recovery failed: {message}"),
+    }
     let address = std::env::var("SEPIA_LISTEN").unwrap_or_else(|_| "127.0.0.1:5000".into());
     let non_loopback = !address.starts_with("127.0.0.1:") && !address.starts_with("[::1]:");
     let trusted_proxy = std::env::var("SEPIA_TRUSTED_PROXY").ok().as_deref() == Some("true");

@@ -56,6 +56,7 @@ export function TrendsView() {
   const [trendMetric, setTrendMetric] = useState<TrendMetric>('requests')
   const [seriesState, setSeriesState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [seriesRows, setSeriesRows] = useState<UsageSeriesResponse['series']>([])
+  const [seriesWindow, setSeriesWindow] = useState<UsageSeriesResponse['window']>(undefined)
   const [seriesAttempt, setSeriesAttempt] = useState(0)
   const periodLabel = t(analyticsPeriodLabelKey(period))
 
@@ -80,11 +81,13 @@ export function TrendsView() {
       .then((response) => {
         if (cancelled) return
         setSeriesRows(response.series ?? [])
+        setSeriesWindow(response.window)
         setSeriesState('ready')
       })
       .catch(() => {
         if (cancelled) return
         setSeriesRows([])
+        setSeriesWindow(undefined)
         setSeriesState('error')
       })
     return () => {
@@ -197,6 +200,8 @@ export function TrendsView() {
     period as AnalyticsPeriod,
     seriesRows.map((row) => ({ time: row.time, requests: row.requests })),
     new Date(),
+    undefined,
+    seriesWindow,
   )
   const trendTotals = new Map<string, number>()
   for (const row of seriesRows) {

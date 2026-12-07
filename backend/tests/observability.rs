@@ -325,3 +325,132 @@ async fn saving_retention_setting_prunes_immediately() {
         .unwrap();
     assert_eq!(rejected.status(), 400);
 }
+
+#[tokio::test]
+async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("clear-batch.db"))
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "clear".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // 250 rows span three batches (100 + 100 + 50), so the inter-batch pause
+    // runs at least twice; bodies cascade with each deleted row.
+    let mut ids = Vec::new();
+    for _ in 0..250 {
+        let id = store
+            .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        store.save_response_body(&id, "{}").await.unwrap();
+        ids.push(id);
+    }
+    let clearer = store.clone();
+    let sweep = tokio::spawn(async move { clearer.clear_requests().await.unwrap() });
+    // Inference-style inserts while the clear runs must never starve.
+    let mut inserted = Vec::new();
+    while !sweep.is_finished() {
+        let id = store
+            .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        inserted.push(id);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    sweep.await.unwrap();
+    let remaining = store.requests().await.unwrap();
+    // Every pre-existing row is gone; rows created during the clear may
+    // survive (the clear is a point-in-time sweep, not a table lock).
+    for id in &ids {
+        assert!(store.request_bodies(id).await.unwrap().is_none());
+        assert!(remaining.iter().all(|record| &record.id != id));
+    }
+    assert!(remaining.iter().all(|record| inserted.contains(&record.id)));
+}
+
+#[tokio::test]
+async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("orphan.db");
+    let store = Store::connect(&path).await.unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "orphan".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let pending = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    let routing = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&routing, "routing", 0, 0, 0)
+        .await
+        .unwrap();
+    store
+        .begin_streaming_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &routing,
+            provider_id: None,
+            provider_key_id: None,
+            model: "m",
+            status: "streaming",
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 12,
+        })
+        .await
+        .unwrap();
+    let done = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&done, "success", 1, 1, 0, 5)
+        .await
+        .unwrap();
+    // A fresh process opens the same database: the orphaned rows are
+    // cancelled, the streaming placeholder concludes with them, and terminal
+    // rows are untouched.
+    let restarted = Store::connect(&path).await.unwrap();
+    assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 2);
+    let records = restarted.requests().await.unwrap();
+    let status_of = |id: &str| {
+        records
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(status_of(&pending), "cancelled");
+    assert_eq!(status_of(&routing), "cancelled");
+    assert_eq!(status_of(&done), "success");
+    let attempts = restarted.attempts(&routing).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "cancelled");
+    // Idempotent: a second startup finds nothing to recover.
+    assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
+}

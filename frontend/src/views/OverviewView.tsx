@@ -139,7 +139,7 @@ export function OverviewView({
   const [rankings, setRankings] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageGroup[]>>>({})
   const [rankSeries, setRankSeries] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageSeriesRow[]>>>({})
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
-  const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[]>([])
+  const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
   const [keyUsage, setKeyUsage] = useState<Record<number, KeyUsageRow> | null>(null)
   const [keyUsageFailed, setKeyUsageFailed] = useState(false)
@@ -161,6 +161,9 @@ export function OverviewView({
       setKeySeries([])
       setRankings({})
       setRankSeries({})
+      // The previous window's failures belong to that window: a new read in
+      // flight is loading, not the old error panel.
+      setFailures({ stats: false, usage: false, ranking: false, dimension: null })
     }
     const timer = window.setTimeout(() => {
       const scope = keyFilter === null ? '' : `&key_id=${keyFilter}`
@@ -321,6 +324,9 @@ export function OverviewView({
   const panelStale = rankingFailed && ranking !== undefined
 
   const heatDays = useMemo<TokenHeatDay[]>(() => {
+    // Before the first all-time read lands the grid shows its loading state,
+    // not a fabricated year of zero days.
+    if (activity === null) return []
     const tokens = new Map(activity.map((day) => [day.time, day.tokens]))
     return heatmapCalendarBuckets(activity, new Date(), ACTIVITY_WEEKS).map((bucket) => ({
       time: bucket.time,
@@ -395,7 +401,7 @@ export function OverviewView({
     }
   }, [totals, stats, usage, clientKeys, keyFilter, selectedKey, period, now, measures, tileData.deltas, windowEcho, t])
 
-  const hasEverTraffic = stats?.coverage ? stats.coverage.has_usage : activity.some((day) => day.requests > 0)
+  const hasEverTraffic = stats?.coverage ? stats.coverage.has_usage : (activity ?? []).some((day) => day.requests > 0)
   const quiet = stats !== null && stats.requests === 0 && hasEverTraffic && keyFilter === null
   const emptyEver = stats !== null && stats.requests === 0 && !hasEverTraffic && keyFilter === null
 

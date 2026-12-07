@@ -147,7 +147,7 @@ export function RankingView() {
           <ol className="ranking-list">
             {visible.map((group, index) => {
               const value = usageMetricValue(group, metric)
-              const share = shareOf(value, total) ?? 0
+              const share = shareOf(value, total)
               return (
                 <li key={`${usageLabel(group, dimension)}-${index}`} className="ranking-row">
                   <span className="ranking-rank tabular">{index + 1}</span>
@@ -166,7 +166,7 @@ export function RankingView() {
                       <span className="tabular">{metricText(group, metric, locale)}</span>
                     </div>
                     <div className="ranking-bar">
-                      <i style={{ width: `${Math.max(share * 100, share > 0 ? 2 : 0)}%` }} />
+                      <i style={{ width: `${Math.max((share ?? 0) * 100, (share ?? 0) > 0 ? 2 : 0)}%` }} />
                     </div>
                   </div>
                   <span className="ranking-share tabular">{formatShare(share)}</span>

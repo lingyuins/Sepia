@@ -1377,3 +1377,101 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
         assert_eq!(response.status(), 400, "window={bad}");
     }
 }
+
+#[tokio::test]
+async fn subsecond_custom_bounds_keep_their_span_and_fractional_rows() {
+    let (base, client, store, directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store
+        .create_client_key(key_input("subsecond"))
+        .await
+        .unwrap();
+    let provider = seed_provider(&store, "subsecond", &["m"]).await;
+    let request = seed_success(
+        &store,
+        key.id,
+        provider,
+        "m",
+        "m",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 42,
+        },
+    )
+    .await;
+    // A fractional RFC3339 row inside a sub-second span: the floored lower
+    // bound keeps it, the ceil'd upper bound keeps it, and the window never
+    // collapses to from == to.
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("usage-audit.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE requests SET created_at = '2020-01-01T00:00:00.500+00:00' WHERE id = ?")
+        .bind(&request)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = get_as(
+        &client,
+        format!(
+            "{base}/api/v1/analytics?period=custom&from=2020-01-01T00:00:00.200Z&to=2020-01-01T00:00:00.800Z"
+        ),
+        &admin,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let analytics: Value = response.json().await.unwrap();
+    assert_eq!(analytics["window"]["from"], "2020-01-01T00:00:00+00:00");
+    assert_eq!(analytics["window"]["to"], "2020-01-01T00:00:01+00:00");
+    assert_eq!(analytics["requests"], 1);
+}
+
+#[tokio::test]
+async fn inflight_zero_latency_never_drags_the_terminal_mean() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("latency")).await.unwrap();
+    let provider = seed_provider(&store, "latency", &["m"]).await;
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "m",
+        "m",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 42,
+        },
+    )
+    .await;
+    // An in-flight row: `mark_routing` writes latency 0. It counts as an
+    // arrival but its placeholder zero must not enter any latency mean.
+    let inflight = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store.set_request_route(&inflight, "m").await.unwrap();
+    store
+        .finish_request(&inflight, "routing", 0, 0, 0)
+        .await
+        .unwrap();
+    let analytics: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(analytics["requests"], 2);
+    assert_eq!(analytics["latency_ms"], 20.0);
+    assert_eq!(analytics["successful_latency_ms"], 20.0);
+    assert_eq!(analytics["series"][0]["latency_ms"], 20.0);
+}

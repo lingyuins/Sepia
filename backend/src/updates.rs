@@ -249,11 +249,23 @@ impl Store {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Deletes the whole request history (attempts and bodies cascade) under
+    /// the SAME batched write-lock contract as `Store::prune_requests`: a
+    /// single `DELETE FROM requests` over multi-GiB captured bodies holds the
+    /// write lock past sqlx's 5 s busy_timeout and starves every concurrent
+    /// `begin_request` (the 2026-12-06 production incident shape).
     pub async fn clear_requests(&self) -> Result<(), String> {
-        sqlx::query("DELETE FROM requests")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        loop {
+            let affected =
+                sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .rows_affected();
+            if affected < 100 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }

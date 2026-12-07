@@ -164,3 +164,77 @@ async fn guard_settles_real_outcome_after_key_delete_but_fails_lost_reservations
     );
     assert_eq!(store.requests().await.unwrap().remove(0).status, "pending");
 }
+
+#[tokio::test]
+async fn amount_quota_reservation_requires_the_dual_price_gate() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("amount-gate.db"))
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "budget".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 1_000_000,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "embed".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["embed-m".into(), "priced-m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    // Input-only reference fill (embedding display price): NOT a priced
+    // channel under the dual-price gate, so an amount-limited key must be
+    // rejected exactly like a fully unpriced model — never admitted and then
+    // settled at zero cost forever.
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("amount-gate.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE provider_models SET input_price_micros = 20000 WHERE provider_id = ? AND model = 'embed-m'")
+        .bind(provider.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .reserve_quota(key.id, "embed-m", 1024)
+            .await
+            .unwrap_err(),
+        "amount quota requires model pricing"
+    );
+    assert_eq!(
+        store
+            .reserve_quota(key.id, "unpriced-m", 1024)
+            .await
+            .unwrap_err(),
+        "amount quota requires model pricing"
+    );
+    // A fully priced channel still reserves normally.
+    store
+        .set_model_price(provider.id, "priced-m", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    let reservation = store.reserve_quota(key.id, "priced-m", 1024).await.unwrap();
+    store.settle_quota(&reservation, 1024).await.unwrap();
+}

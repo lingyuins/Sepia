@@ -111,6 +111,9 @@ export function OverviewRouting(props: {
   const [recordsFailed, setRecordsFailed] = useState(false)
   const [cooldowns, setCooldowns] = useState<Map<number, number>>(new Map())
   const providerNames = useMemo(() => new Map(providers.map((provider) => [provider.id, provider.name])), [providers])
+  // One retry nonce for BOTH reads: the shared alert's Retry must re-read a
+  // failed records lane too, not only the pulse figures.
+  const [retryNonce, setRetryNonce] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -140,7 +143,7 @@ export function OverviewRouting(props: {
     }
     // The gateway's event stream bumps analytics on every finished request: a
     // burst refreshes the map at once instead of waiting for the next poll.
-  }, [providerNames, analytics.requests, analytics.successful])
+  }, [providerNames, analytics.requests, analytics.successful, retryNonce])
 
   /* ---- The rolling minute: an exact-expiry clock, nothing while hidden ---- */
 
@@ -198,7 +201,6 @@ export function OverviewRouting(props: {
 
   const [pulse, setPulse] = useState<LivePulse | null>(null)
   const [pulseFailed, setPulseFailed] = useState(false)
-  const [pulseNonce, setPulseNonce] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -221,7 +223,7 @@ export function OverviewRouting(props: {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [pulseNonce])
+  }, [retryNonce])
 
   const figures = pulse
     ? [
@@ -547,7 +549,7 @@ export function OverviewRouting(props: {
           <button
             type="button"
             className="button secondary ov-route-retry"
-            onClick={() => setPulseNonce((value) => value + 1)}
+            onClick={() => setRetryNonce((value) => value + 1)}
           >
             {t('retry')}
           </button>

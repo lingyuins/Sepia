@@ -86,8 +86,8 @@ test('the trend grid is zero-filled and sums every key into its bucket', () => {
   ]
   const points = trendPoints({ period: '24 hours', now, analyticsSeries, usageSeries, keyId: null })
   assert.equal(points.length, 25)
-  assert.deepEqual(points[0], { time: '2026-12-04T10:00:00Z', requests: 0, tokens: 0, cacheRead: 0, costMicros: 0 })
-  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 4, tokens: 170, cacheRead: 50, costMicros: 400 })
+  assert.deepEqual(points[0], { time: '2026-12-04T10:00:00Z', requests: 0, tokens: 0, input: 0, cacheRead: 0, costMicros: 0 })
+  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 4, tokens: 170, input: 140, cacheRead: 50, costMicros: 400 })
   // Unfiltered request counts are the analytics counts (cancelled included), not the usage rows.
   assert.equal(points[23].requests, analyticsSeries[0].requests)
 })
@@ -98,9 +98,9 @@ test('a key filter reads only that key out of the same rows', () => {
     at('2026-12-05T09:00:00Z', { client_key_id: 2, requests: 5, input_tokens: 40, cost_micros: 7 }),
   ]
   const points = trendPoints({ period: '24 hours', now, analyticsSeries: usageSeries.map((row) => ({ time: row.time, requests: 8 })), usageSeries, keyId: 2 })
-  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 5, tokens: 40, cacheRead: 0, costMicros: 7 })
+  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 5, tokens: 40, input: 40, cacheRead: 0, costMicros: 7 })
   const none = trendPoints({ period: '24 hours', now, analyticsSeries: usageSeries.map((row) => ({ time: row.time, requests: 8 })), usageSeries, keyId: 9 })
-  assert.deepEqual(none[23], { time: '2026-12-05T09:00:00Z', requests: 0, tokens: 0, cacheRead: 0, costMicros: 0 })
+  assert.deepEqual(none[23], { time: '2026-12-05T09:00:00Z', requests: 0, tokens: 0, input: 0, cacheRead: 0, costMicros: 0 })
 })
 
 test('token detail totals input and output', () => {
@@ -238,6 +238,17 @@ test('a key whose usage read has not arrived is unread, never shown as full', ()
   assert.equal(board.rows[0].state, 'unread')
   assert.deepEqual(board.rows[0].slots, [{ kind: 'tokens', remaining: null, used: null, limit: 1000 }])
   assert.equal(board.serving, 0)
+})
+
+test('a nearly spent quota stays serving until the raw counter reaches the limit', () => {
+  // 99.6% used rounds the displayed remaining to 0, but the gateway still
+  // serves requests that fit: blocked must compare the raw counters.
+  const keys = [{ id: 1, name: 'alpha', enabled: true, token_limit: 1000, max_amount_micros: 0, expires_at: null }]
+  const near = quotaBoard(keys, { 1: { token_limit_used: 996, amount_used_today_micros: 0 } }, 0)
+  assert.equal(near.rows[0].state, 'serving')
+  assert.equal(near.rows[0].slots[0].remaining, 0)
+  const spent = quotaBoard(keys, { 1: { token_limit_used: 1000, amount_used_today_micros: 0 } }, 0)
+  assert.equal(spent.rows[0].state, 'blocked')
 })
 
 test('a provider strip scales each bucket against the row own peak and carries its own verdict', () => {

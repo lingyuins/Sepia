@@ -430,7 +430,15 @@ export default function SettingsView() {
     } else {
       const header =
         'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
-      const escape = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`
+      // Quote-doubling alone does not stop Excel/LibreOffice evaluating a
+      // cell that starts with =, +, -, @ or a tab as a formula; client-sent
+      // fields (user_agent, model) are attacker-controlled, so neutralize the
+      // prefix with an apostrophe before quoting.
+      const escape = (value: string | number) => {
+        const text = String(value)
+        const safe = /^[=+\-@\t]/.test(text) ? `'${text}` : text
+        return `"${safe.replace(/"/g, '""')}"`
+      }
       downloadFile(
         'sepia-requests.csv',
         `# ${t('requestExportScope')}\n` + header +
@@ -1207,7 +1215,7 @@ export default function SettingsView() {
         >
           <DialogActions
             onClose={() => setClearHistoryOpen(false)}
-            label={t('clearHistoryConfirmAction', { count: requests.length })}
+            label={t('clearHistoryConfirmAction')}
             danger
           />
         </form>

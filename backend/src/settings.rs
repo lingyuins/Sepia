@@ -39,6 +39,13 @@ fn cutoff(time: DateTime<Utc>) -> String {
     };
     rounded.format(CUTOFF_FORMAT).to_string()
 }
+/// Lower (`>=`) bounds truncate to the whole second instead: flooring keeps
+/// every fractional row of the bound's own second inside the window, and a
+/// sub-second custom span never collapses to `from == to` (an empty window).
+/// Adjacent windows share the same floored instant, so no gap or overlap.
+fn cutoff_floor(time: DateTime<Utc>) -> String {
+    time.format(CUTOFF_FORMAT).to_string()
+}
 /// UTC midnight of `time`'s day.
 fn day_start(time: DateTime<Utc>) -> DateTime<Utc> {
     Utc.from_utc_datetime(&time.date_naive().and_hms_opt(0, 0, 0).unwrap())
@@ -67,9 +74,9 @@ fn sliding(
 ) -> PeriodWindow {
     let from = now - span;
     PeriodWindow {
-        from: Some(cutoff(from)),
+        from: Some(cutoff_floor(from)),
         to: Some(cutoff(now)),
-        previous: Some((cutoff(from - span), cutoff(from))),
+        previous: Some((cutoff_floor(from - span), cutoff_floor(from))),
         bucket,
         bucket_seconds,
     }
@@ -82,9 +89,9 @@ fn bounded(
 ) -> PeriodWindow {
     let hourly = to - from <= Duration::hours(24);
     PeriodWindow {
-        from: Some(cutoff(from)),
+        from: Some(cutoff_floor(from)),
         to: Some(cutoff(to)),
-        previous: previous.map(|(a, b)| (cutoff(a), cutoff(b))),
+        previous: previous.map(|(a, b)| (cutoff_floor(a), cutoff_floor(b))),
         bucket: if hourly { HOUR_BUCKET } else { DAY_BUCKET },
         bucket_seconds: if hourly { 3600 } else { 86400 },
     }
@@ -250,8 +257,10 @@ fn window_json(window: &PeriodWindow) -> serde_json::Value {
 pub(crate) const SERVED_PROVIDER: &str = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 pub(crate) const SERVED_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 /// In-flight requests (`pending`/`routing`) carry zero accounting and a
-/// `streaming` attempt placeholder; every aggregate that counts requests must
-/// exclude them so a live card never inflates usage, rates or provider health.
+/// `streaming` attempt placeholder. Usage, provider health and the live lanes
+/// exclude them entirely (`NOT_IN_FLIGHT`); analytics totals keep counting
+/// them as arrivals (a live card is a real request), but their zero latency
+/// never enters a mean and they stay unpriced until the terminal outcome.
 pub(crate) const NOT_IN_FLIGHT: &str = "r.status NOT IN ('pending', 'routing')";
 /// `requests.created_at` is stored as chrono RFC3339 (`…T…+00:00`). Window
 /// cutoffs must use the SAME shape: `datetime('now', ?)` yields a
@@ -463,13 +472,15 @@ impl Store {
             predicates.push("r.client_key_id = ?".to_string());
             binds.push(key_id.to_string());
         }
-        // `latency_ms` averages every request (including failed/cancelled);
-        // `successful_latency_ms` is the success-only mean. Pricing coverage
-        // uses the SAME price-row lookup as billing (`quota.rs` `PRICED_ROW`:
-        // the serving attempt's provider + upstream model, both prices > 0),
-        // so a zero-cost request on a priced channel still counts as priced.
+        // `latency_ms` averages every TERMINAL request (failed/cancelled
+        // included; in-flight rows carry a placeholder 0 that would drag the
+        // mean down); `successful_latency_ms` is the success-only mean.
+        // Pricing coverage shares billing's dual-price GATE (`quota.rs`
+        // `PRICED_GATE`) but resolves the row by the serving attempt's
+        // provider + upstream model, while `model_cost` bills by model name
+        // across channels — same gate, different row selection.
         let totals_measures = format!(
-            "COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(AVG(r.latency_ms), 0.0) latency_ms, COALESCE(AVG(CASE WHEN r.status = 'success' THEN r.latency_ms END), 0.0) successful_latency_ms, COALESCE(SUM({PRICED_EXISTS}), 0) priced_requests, COALESCE(SUM(NOT {PRICED_EXISTS}), 0) unpriced_requests",
+            "COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms, COALESCE(AVG(CASE WHEN r.status = 'success' THEN r.latency_ms END), 0.0) successful_latency_ms, COALESCE(SUM({PRICED_EXISTS}), 0) priced_requests, COALESCE(SUM(NOT {PRICED_EXISTS}), 0) unpriced_requests",
             PRICED_EXISTS = crate::quota::PRICED_EXISTS
         );
         let totals_sql = format!(
@@ -477,7 +488,7 @@ impl Store {
             where_clause(&predicates)
         );
         let series_sql = format!(
-            "SELECT strftime(?, r.created_at) time, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(r.latency_ms), 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
+            "SELECT strftime(?, r.created_at) time, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
             where_clause(&predicates)
         );
         // Non-Gemini inbound requests store an empty `requests.model`; resolve it to
@@ -519,7 +530,7 @@ impl Store {
         let route_predicates =
             concat_predicates(&["r.route IS NOT NULL", "r.route != ''"], &predicates);
         let by_route_sql = format!(
-            "SELECT r.route, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(r.latency_ms), 0.0) latency_ms FROM requests r{} GROUP BY r.route ORDER BY requests DESC",
+            "SELECT r.route, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms FROM requests r{} GROUP BY r.route ORDER BY requests DESC",
             where_clause(&route_predicates)
         );
         let read_totals = |row: &sqlx::sqlite::SqliteRow| {

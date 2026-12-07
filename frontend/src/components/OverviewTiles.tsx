@@ -64,8 +64,8 @@ function Delta({ change, previous, format, tip }: { change: Change; previous: nu
         <span className="ov-delta-new">{t('dashChangeNew')}</span>
       ) : change.kind === 'change' && text !== null ? (
         <>
-          {change.change > 0 && <ArrowUp size={11} aria-hidden="true" />}
-          {change.change < 0 && <ArrowDown size={11} aria-hidden="true" />}
+          {trend === 'up' && <ArrowUp size={11} aria-hidden="true" />}
+          {trend === 'down' && <ArrowDown size={11} aria-hidden="true" />}
           {change.change === 0 ? (
             <span>{text}</span>
           ) : (
@@ -249,7 +249,7 @@ export function OverviewTile({
           </div>
           <Sparkline
             ariaLabel={t('dashCacheRate')}
-            samples={data.points.map((point) => ({ t: at(point), value: point.tokens > 0 ? (point.cacheRead / point.tokens) * 100 : null, weight: point.tokens }))}
+            samples={data.points.map((point) => ({ t: at(point), value: point.input > 0 ? (point.cacheRead / point.input) * 100 : null, weight: point.input }))}
             tone="neutral"
             height={44}
             fit={CACHE_RATE_FIT}
