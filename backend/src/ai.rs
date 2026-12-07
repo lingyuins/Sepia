@@ -934,20 +934,23 @@ pub async fn generate_routes(
     // Pack batches without ever splitting a family: a family that does not fit
     // in the current batch starts a new one, and a family larger than
     // batch_size gets an oversize batch of its own.
-    let mut batch_groups: Vec<Vec<&CatalogEntry>> = Vec::new();
-    for entry in &catalog {
-        let starts_family = batch_groups
-            .last()
-            .and_then(|group| group.first())
-            .is_none_or(|first| first.family != entry.family);
-        let full = batch_groups
-            .last()
-            .is_some_and(|group| group.len() >= batch_size);
-        if batch_groups.is_empty() || (starts_family && full) {
-            batch_groups.push(Vec::new());
+    let mut batch_groups: Vec<&[CatalogEntry]> = Vec::new();
+    let mut batch_start = 0;
+    let mut family_start = 0;
+    while family_start < catalog.len() {
+        let mut family_end = family_start + 1;
+        while family_end < catalog.len()
+            && catalog[family_end].family == catalog[family_start].family
+        {
+            family_end += 1;
         }
-        batch_groups.last_mut().unwrap().push(entry);
+        if family_start > batch_start && family_end - batch_start > batch_size {
+            batch_groups.push(&catalog[batch_start..family_start]);
+            batch_start = family_start;
+        }
+        family_start = family_end;
     }
+    batch_groups.push(&catalog[batch_start..]);
     let batch_count_hint = batch_groups.len();
     let batches: Vec<String> = batch_groups
         .iter()

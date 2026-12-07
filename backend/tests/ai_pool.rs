@@ -1037,3 +1037,42 @@ async fn unrelated_families_sharing_a_slug_are_disambiguated() {
     assert_eq!(routes[0]["patterns"], json!(["m-alpha"]));
     assert_eq!(routes[1]["patterns"], json!(["m-beta"]));
 }
+
+#[tokio::test]
+async fn generation_keeps_whole_families_when_packing_mixed_batches() {
+    let (address, state, _directory) =
+        gateway_with(&[("alpha", &["a", "b", "c"]), ("beta", &["b"])]).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    let (upstream, hits) = ai_upstream_family().await;
+    client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_body(&format!("http://{upstream}"), "planner-x", 1))
+        .send()
+        .await
+        .unwrap();
+    for (batch_size, expected_batches) in [(1, 3), (2, 3), (3, 2)] {
+        hits.lock().unwrap().clear();
+        let result: Value = client
+            .post(format!("{base}/api/v1/ai/routes/generate"))
+            .header("cookie", &cookie)
+            .json(&json!({"instruction":"group","batch_size":batch_size}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["batches"], expected_batches);
+        let hits = hits.lock().unwrap();
+        let b_batches: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.content.contains("family=b"))
+            .collect();
+        assert_eq!(b_batches.len(), 1, "family b must occur in one request");
+        assert_eq!(b_batches[0].content.matches("family=b").count(), 2);
+    }
+}
