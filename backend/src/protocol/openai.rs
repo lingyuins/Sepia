@@ -340,11 +340,11 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             if ordinary.is_empty() {
                 return;
             }
-            let mut value = json!({"role":openai_role(message.role),"content":if ordinary.iter().all(|block| matches!(block, ContentBlock::Text(_))) { ordinary.iter().filter_map(ContentBlock::as_text).collect::<String>().into() } else { Value::Array(ordinary.iter().filter(|block| !matches!(block, ContentBlock::ToolCall{..}|ContentBlock::ToolResult{..})).map(content_block_value).collect()) }});
-            let calls: Vec<_> = ordinary.iter().filter_map(|block| if let ContentBlock::ToolCall { .. } = block { Some(content_block_value(block)) } else { None }).collect();
+            let mut value = json!({"role":openai_role(message.role),"content":if ordinary.iter().all(|block| matches!(**block, ContentBlock::Text(_))) { ordinary.iter().filter_map(|block| block.as_text()).collect::<String>().into() } else { Value::Array(ordinary.iter().filter(|block| !matches!(**block, ContentBlock::ToolCall{..}|ContentBlock::ToolResult{..})).map(|block| content_block_value(block)).collect()) }});
+            let calls: Vec<_> = ordinary.iter().filter_map(|block| if let ContentBlock::ToolCall { .. } = **block { Some(content_block_value(block)) } else { None }).collect();
             if !calls.is_empty() {
                 value["tool_calls"] = Value::Array(calls);
-                if ordinary.iter().filter_map(ContentBlock::as_text).next().is_none() {
+                if ordinary.iter().filter_map(|block| block.as_text()).next().is_none() {
                     value["content"] = Value::Null;
                 }
             }
