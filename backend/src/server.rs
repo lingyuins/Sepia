@@ -1203,7 +1203,7 @@ pub async fn relay(
                             };
                         let decoded: ChatResponse = match decode_response(*protocol, value) {
                             Ok(response) => response,
-                            Err(_) => {
+                            Err(message) => {
                                 retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
@@ -1212,6 +1212,23 @@ pub async fn relay(
                                     false,
                                     first_byte_ms,
                                 );
+                                record_attempt(
+                                    &state,
+                                    crate::observability::NewAttempt {
+                                        request_id: &request_id,
+                                        provider_id: Some(provider.id),
+                                        provider_key_id: Some(key_id),
+                                        model,
+                                        status: "retry",
+                                        error: Some(&format!(
+                                            "invalid upstream response ({endpoint}): {message}"
+                                        )),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    },
+                                )
+                                .await;
                                 if !last_leg {
                                     continue 'legs;
                                 }

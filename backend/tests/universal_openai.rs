@@ -591,3 +591,50 @@ async fn cooled_key_does_not_repeat_the_unauthorized_key_before_fallback() {
         ]
     );
 }
+
+#[tokio::test]
+async fn invalid_protocol_shapes_record_each_attempt_and_retain_failover() {
+    for recover in [false, true] {
+        let upstream = serve(Router::new().fallback(post(
+            move |request: axum::extract::Request| async move {
+                axum::Json(if recover && request.uri().path().ends_with("/responses") {
+                    json!({"id":"recovered","model":"upstream-model","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"recovered"}]}]})
+                } else { json!({}) })
+            },
+        ))).await;
+        let (store, key, _directory) =
+            store_with_route("shape.db", ProviderProtocol::OpenAI, upstream).await;
+        let address = gateway(&store).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(key)
+            .json(&json!({"model":"chat","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), if recover { 200 } else { 503 });
+        let requests = store.requests().await.unwrap();
+        let attempts = store.attempts(&requests[0].id).await.unwrap();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "every HTTP 200 decode failure must be visible"
+        );
+        assert_eq!(attempts[0].status, "retry");
+        assert_eq!(attempts[0].model, "upstream-model");
+        assert!(attempts[0].provider_id.is_some());
+        let error = attempts[0].error.as_deref().unwrap();
+        assert!(error.contains("missing completion choice"), "{error}");
+        assert!(error.contains("chat/completions"), "{error}");
+        if recover {
+            assert_eq!(attempts[1].status, "success");
+            assert_eq!(requests[0].status, "success");
+        } else {
+            let error = attempts[1].error.as_deref().unwrap();
+            assert!(error.contains("missing response output"), "{error}");
+            assert!(error.contains("responses"), "{error}");
+            assert_eq!(requests[0].status, "failed");
+            assert!(!requests[0].errors.is_empty());
+        }
+    }
+}
