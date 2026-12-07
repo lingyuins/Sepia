@@ -175,8 +175,18 @@ export function keyScopeChanges(
     return [{ id: scope.id, models: draft.models }]
   })
 }
-export function keyInput(policy: KeyPolicy) {
-  const expiresAt = policy.expiresAt ? policy.expiresAt.slice(0, 16) : null
+function expirationDraft(value: string | null): string {
+  if (!value) return ''
+  const date = new Date(value)
+  const part = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${part(date.getMonth() + 1)}-${part(date.getDate())}T${part(date.getHours())}:${part(date.getMinutes())}`
+}
+export function keyInput(policy: KeyPolicy, original?: ApiClientKey) {
+  // Unchanged minute-precision UI values must retain the original seconds and
+  // offset, especially for expired keys whose metadata is still editable.
+  const expiresAt = original && policy.expiresAt === (expirationDraft(original.expires_at) || null)
+    ? original.expires_at
+    : policy.expiresAt ? new Date(policy.expiresAt).toISOString() : null
   return { name: policy.name, models: policy.models, token_limit: policy.tokenLimit || 0, max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000), rpm: policy.rpm, tpm: policy.tpm, expires_at: expiresAt, mcp_enabled: policy.mcpEnabled === true, mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true }
 }
 // Prefills the edit dialog from a stored key. Scope entries are split back
@@ -194,7 +204,7 @@ export function keyEditDraft(key: ApiClientKey, routeSlugs: string[], providerNa
     tpm: String(key.tpm),
     modelQuotas: Object.keys(key.model_quotas ?? {}).length ? JSON.stringify(key.model_quotas) : '',
     ipWhitelist: (key.ip_whitelist ?? []).join(', '),
-    expiresAt: key.expires_at ? key.expires_at.slice(0, 16) : '',
+    expiresAt: expirationDraft(key.expires_at),
     routeModels: key.models.filter((model) => routeSet.has(model)),
     providerModels: key.models.filter((model) => !routeSet.has(model)),
     allowedGroups: key.allowed_groups ?? [],

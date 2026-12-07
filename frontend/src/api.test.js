@@ -154,13 +154,13 @@ test('maps unified channel addresses and serializes per-address keys', () => {
 
 test('serializes key creation and policy without accepting a client-generated secret', () => {
   const policy = { name: 'CI', customValue: 'sk-client-value', maxAmount: 12.5, tokenLimit: 5000, rpm: 60, tpm: 10000, modelQuotas: { chat: { rpm: 10, tpm: 500 } }, ipWhitelist: ['127.0.0.1'], expiresAt: '2026-12-01', models: ['chat'], allowedGroups: ['official'], modelGroups: [3], excludedProviders: ['7'], enabled: true, mcpEnabled: false, mcpWrite: false }
-  assert.deepEqual(keyInput(policy), { name: 'CI', models: ['chat'], token_limit: 5000, max_amount_micros: 12500000, rpm: 60, tpm: 10000, expires_at: '2026-12-01', mcp_enabled: false, mcp_write: false })
+  assert.deepEqual(keyInput(policy), { name: 'CI', models: ['chat'], token_limit: 5000, max_amount_micros: 12500000, rpm: 60, tpm: 10000, expires_at: '2026-12-01T00:00:00.000Z', mcp_enabled: false, mcp_write: false })
   assert.deepEqual(policyInput(policy, [mapProvider(remoteProvider)]), { ip_whitelist: ['127.0.0.1'], model_quotas: { chat: { rpm: 10, tpm: 500 } }, allowed_groups: ['official'], model_groups: [3], excluded_providers: [7] })
 })
 
 test('preserves the selected client key expiration for the gateway', () => {
   const policy = { name: 'timed', customValue: '', maxAmount: null, tokenLimit: null, rpm: 0, tpm: 0, modelQuotas: {}, ipWhitelist: [], expiresAt: '2027-12-31T18:30', models: ['chat'], allowedGroups: [], excludedProviders: [], enabled: true }
-  assert.equal(keyInput(policy).expires_at, '2027-12-31T18:30')
+  assert.equal(keyInput(policy).expires_at, new Date('2027-12-31T18:30').toISOString())
 })
 
 test('loads workspace only through real API and surfaces failures', async () => {

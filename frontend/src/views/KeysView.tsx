@@ -119,7 +119,7 @@ export function KeysView() {
     await run(() =>
       api(`/api/v1/keys/${id}`, {
         method: 'PUT',
-        body: JSON.stringify(keyInput(policy)),
+        body: JSON.stringify(keyInput(policy, clientKeys.find((key) => key.id === id))),
       }), ['keys'],
     )
     await run(() =>

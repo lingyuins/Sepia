@@ -4,6 +4,8 @@ import test from 'node:test'
 import { keyEditDraft, keyInput, policyInput } from './api.ts'
 import { parseKeyPolicy } from './key-policy.ts'
 
+process.env.TZ = 'UTC'
+
 const stored = {
   id: 7,
   name: 'prod-bot',
@@ -52,14 +54,14 @@ test('restores limits, quotas, whitelist and minute-precision expiry', () => {
 test('an edited key round-trips to the same wire metadata', () => {
   const draft = keyEditDraft(stored, ['smart-route'], new Map([[2, 'Upstream B']]))
   const policy = parseKeyPolicy(draft)
-  const wire = keyInput(policy)
+  const wire = keyInput(policy, stored)
   assert.equal(wire.name, stored.name)
   assert.deepEqual(wire.models, stored.models)
   assert.equal(wire.token_limit, stored.token_limit)
   assert.equal(wire.max_amount_micros, stored.max_amount_micros)
   assert.equal(wire.rpm, stored.rpm)
   assert.equal(wire.tpm, stored.tpm)
-  assert.equal(wire.expires_at, '2099-01-01T00:00')
+  assert.equal(wire.expires_at, '2099-01-01T00:00:00.000Z')
   assert.equal(wire.mcp_enabled, stored.mcp_enabled)
   assert.equal(wire.mcp_write, stored.mcp_write)
   const policyWire = policyInput(policy, providers)
@@ -106,4 +108,26 @@ test('zero budgets and missing policy fields prefill as unlimited/empty', () => 
   assert.equal(wire.token_limit, 0)
   assert.equal(wire.max_amount_micros, 0)
   assert.equal(wire.expires_at, null)
+})
+
+test('unrelated edits preserve the exact expired wire timestamp', () => {
+  const expired = { ...stored, expires_at: '2020-01-01T09:12:37.123Z' }
+  const draft = keyEditDraft(expired, ['smart-route'], new Map())
+  const policy = parseKeyPolicy({ ...draft, name: 'renamed expired key' })
+  assert.equal(keyInput(policy, expired).expires_at, '2020-01-01T09:12:37.123Z')
+  assert.equal(keyInput({ ...policy, expiresAt: null }, expired).expires_at, null)
+})
+
+test('datetime-local expiration round-trips in the local timezone', () => {
+  const previous = process.env.TZ
+  process.env.TZ = 'Asia/Tokyo'
+  try {
+    const draft = keyEditDraft(stored, [], new Map())
+    assert.equal(draft.expiresAt, '2099-01-01T09:00')
+    const changed = parseKeyPolicy({ ...draft, expiresAt: '2099-01-01T10:30' })
+    assert.equal(keyInput(changed, stored).expires_at, '2099-01-01T01:30:00.000Z')
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
 })
