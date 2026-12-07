@@ -1,0 +1,35 @@
+name: 使用疑问
+description: 部署、配置或客户端接入方面的疑问（不是缺陷报告）
+title: "[Question] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提问前建议先查阅 README 的「快速开始」「部署」「客户端接入」章节，以及控制台内的帮助对话框。
+  - type: input
+    id: version
+    attributes:
+      label: Sepia 版本（如相关）
+      description: 控制台「系统」页显示的版本，或 GET /api/v1/version 的返回值。
+      placeholder: "0.2.7"
+  - type: textarea
+    id: question
+    attributes:
+      label: 问题描述
+      description: 想达成什么？卡在哪一步？
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已尝试的做法
+      description: 相关配置、命令与报错信息（请脱敏，勿粘贴密钥或 Token）。
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已查阅 README 与控制台帮助，仍未找到答案
+          required: true

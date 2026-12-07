@@ -1,0 +1,55 @@
+name: 功能建议
+description: 为网关或控制台提议新能力或改进
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢建议！先描述要解决的问题，再描述期望的方案，有助于评估。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 相关领域
+      options:
+        - 网关推理链路（协议 / 路由 / 故障转移）
+        - 控制台界面（Web UI）
+        - MCP 服务器（/mcp）
+        - 代理池 / 隧道节点
+        - 插件系统（WASM）
+        - 请求观测 / 用量与费用
+        - 密钥与访问控制
+        - 部署 / Docker / 打包
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 当前遇到什么不便或缺口？为什么现有能力不够用？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的方案
+      description: 希望的行为、界面或 API 形态；可附示例。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 目前如何绕过？考虑过哪些其他做法？
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息
+      description: 使用场景、参考实现、相关 issue 或截图。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未发现相同或相近的建议
+          required: true

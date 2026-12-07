@@ -1,0 +1,86 @@
+name: Bug 报告
+description: 报告网关或控制台的缺陷
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请提供可复现的最小步骤，便于定位。
+        **切勿粘贴任何上游密钥、客户端密钥、Token 或其他敏感凭据。**
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题所在
+      options:
+        - 网关推理链路（/v1、/v1beta、/suno）
+        - 控制台界面（Web UI）
+        - MCP 服务器（/mcp）
+        - 代理池 / 隧道节点
+        - 插件系统（WASM）
+        - 应用内自更新
+        - 部署 / Docker / 打包
+        - 其他 / 不确定
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sepia 版本
+      description: 控制台「系统」页显示的版本，或 GET /api/v1/version 的返回值。
+      placeholder: "0.2.7"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式
+      options:
+        - Docker 镜像（GHCR / Docker Hub）
+        - 原生发布包 — Windows x64
+        - 原生发布包 — macOS（Intel）
+        - 原生发布包 — macOS（Apple Silicon）
+        - 原生发布包 — Linux x64
+        - 原生发布包 — Linux arm64
+        - 源码构建
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 实际行为与完整错误信息（脱敏后）。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 最小复现路径；涉及推理请求时说明协议、端点、模型与是否流式（无需提供真实密钥）。
+      placeholder: |
+        1. …
+        2. …
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 网关 stderr / docker logs / 浏览器控制台中与该问题相关的片段（请脱敏）。
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未发现重复报告
+          required: true
+        - label: 我已移除日志与截图中的密钥、Token 等敏感信息
+          required: true
