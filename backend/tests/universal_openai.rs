@@ -498,3 +498,96 @@ async fn failing_both_endpoints_advances_to_next_candidate() {
     assert!(attempts[1].error.as_deref().unwrap().contains("responses"));
     assert_eq!(attempts[2].status, "success");
 }
+
+#[tokio::test]
+async fn cooled_key_does_not_repeat_the_unauthorized_key_before_fallback() {
+    let hits = Hits::default();
+    let upstream = serve(Router::new().fallback(post(
+        |State(hits): State<Hits>, request: axum::extract::Request| async move {
+            let path = request.uri().path().to_string();
+            let secret = request.headers()["authorization"].to_str().unwrap().to_string();
+            hits.0.lock().unwrap().push((path, secret.clone()));
+            if secret == "Bearer healthy" {
+                axum::Json(json!({"id":"ok","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"fallback"},"finish_reason":"stop"}]})).into_response()
+            } else {
+                axum::http::StatusCode::UNAUTHORIZED.into_response()
+            }
+        },
+    )).with_state(hits.clone())).await;
+    let (store, key, _directory) =
+        store_with_route("cooled-auth.db", ProviderProtocol::OpenAI, upstream).await;
+    let first = store.providers().await.unwrap().remove(0);
+    store
+        .add_provider_key(first.id, "unauthorized", None, None, &KeyStore::testing())
+        .await
+        .unwrap();
+    let healthy = store
+        .create_provider(
+            NewProvider {
+                name: "healthy".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "healthy",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let route = store.routes().await.unwrap().remove(0);
+    store
+        .update_route(
+            route.id,
+            sepia_gateway::updates::RouteUpdate {
+                slug: &route.slug,
+                name: &route.name,
+                description: &route.description,
+                patterns: &route.patterns,
+                is_default: true,
+                list_members: true,
+                enabled: true,
+                candidates: &[
+                    (first.id, "upstream-model".into()),
+                    (healthy.id, "upstream-model".into()),
+                ],
+                strategy: None,
+                weights: None,
+                rewrite: &Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let cooled = store.provider_keys(first.id).await.unwrap()[0].id;
+    state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .insert(cooled, chrono::Utc::now() + chrono::Duration::minutes(1));
+    let address = serve(app(state)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "fallback"
+    );
+    assert_eq!(
+        *hits.0.lock().unwrap(),
+        vec![
+            ("/v1/chat/completions".into(), "Bearer unauthorized".into()),
+            ("/v1/responses".into(), "Bearer unauthorized".into()),
+            ("/v1/chat/completions".into(), "Bearer healthy".into()),
+        ]
+    );
+}

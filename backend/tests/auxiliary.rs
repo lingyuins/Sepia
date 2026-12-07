@@ -356,6 +356,11 @@ async fn auxiliary_failover_rotates_keys_and_skips_non_openai() {
         )
         .await
         .unwrap();
+    let cooled = store.provider_keys(bad.id).await.unwrap()[0].id;
+    store
+        .add_provider_key(bad.id, "bad-auth", None, None, &keys)
+        .await
+        .unwrap();
     let good = store
         .create_provider(
             NewProvider {
@@ -383,7 +388,15 @@ async fn auxiliary_failover_rotates_keys_and_skips_non_openai() {
     )
     .await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
-    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    store.set_setting("max_attempts", &json!(2)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .insert(cooled, chrono::Utc::now() + chrono::Duration::seconds(60));
+    let address = serve(app(state)).await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -400,7 +413,7 @@ async fn auxiliary_failover_rotates_keys_and_skips_non_openai() {
     // Anthropic candidate is skipped without a call; the bad key gets one
     // real 401 before failover reaches the good provider.
     assert_eq!(paths.len(), 2);
-    assert_eq!(paths[0], ("/v1/rerank".into(), "Bearer bad-key".into()));
+    assert_eq!(paths[0], ("/v1/rerank".into(), "Bearer bad-auth".into()));
     assert_eq!(paths[1], ("/v1/rerank".into(), "Bearer good-key".into()));
 }
 

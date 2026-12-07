@@ -753,26 +753,9 @@ pub async fn relay(
                 'legs: for (leg, protocol) in protocols.iter().enumerate() {
                     let last_leg = leg + 1 == protocols.len();
                     let endpoint = crate::relay::endpoint_label(*protocol);
-                    // Auth failures rotate keys within this leg only, bounded by the
-                    // number of keys so a fully unauthorized provider still reaches
-                    // the other endpoint and later candidates. Each leg restarts at
-                    // the provider's first key.
-                    let mut key_attempts = 0usize;
-                    let key_count = state
-                        .store
-                        .provider_keys(provider.id)
-                        .await
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|key| {
-                            key.endpoint_id
-                                .is_none_or(|endpoint_id| endpoint_id == address.id)
-                                && key
-                                    .models
-                                    .as_ref()
-                                    .is_none_or(|models| models.iter().any(|item| item == model))
-                        })
-                        .count();
+                    // Each leg tries each eligible key ID at most once. Counting
+                    // positions would repeat a key when earlier rows are cooling.
+                    let mut attempted_keys = Vec::new();
                     loop {
                         if let Some(lifecycle) = &response_state
                             && state
@@ -793,11 +776,12 @@ pub async fn relay(
                             let health = state.key_health.lock().await;
                             match state
                                 .store
-                                .upstream_key_for_attempt(
+                                .upstream_key_for_attempt_excluding(
                                     provider.id,
                                     Some(address.id),
                                     model,
-                                    key_attempts,
+                                    0,
+                                    &attempted_keys,
                                     &health.cooldowns,
                                     &state.keys,
                                 )
@@ -812,6 +796,7 @@ pub async fn relay(
                                 }
                             }
                         };
+                        attempted_keys.push(key_id);
                         attempts_used += 1;
                         let attempt_started = Instant::now();
                         let inflight = state.routing_stats.inflight_slot(provider.id);
@@ -1063,14 +1048,7 @@ pub async fn relay(
                                 if status == StatusCode::UNAUTHORIZED
                                     || status == StatusCode::FORBIDDEN
                                 {
-                                    key_attempts += 1;
-                                    if key_count > 0 && key_attempts < key_count {
-                                        continue;
-                                    }
-                                    if !last_leg {
-                                        continue 'legs;
-                                    }
-                                    continue 'addresses;
+                                    continue;
                                 }
                                 if !last_leg {
                                     continue 'legs;

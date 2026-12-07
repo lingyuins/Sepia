@@ -1349,6 +1349,29 @@ impl Store {
         cooldowns: &std::collections::HashMap<i64, chrono::DateTime<Utc>>,
         key_store: &KeyStore,
     ) -> Result<Option<(i64, String)>, String> {
+        self.upstream_key_for_attempt_excluding(
+            provider_id,
+            endpoint_id,
+            model,
+            start_index,
+            &[],
+            cooldowns,
+            key_store,
+        )
+        .await
+    }
+    /// Select an eligible key not yet attempted in this endpoint leg.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upstream_key_for_attempt_excluding(
+        &self,
+        provider_id: i64,
+        endpoint_id: Option<i64>,
+        model: &str,
+        start_index: usize,
+        excluded: &[i64],
+        cooldowns: &std::collections::HashMap<i64, chrono::DateTime<Utc>>,
+        key_store: &KeyStore,
+    ) -> Result<Option<(i64, String)>, String> {
         let rows = match endpoint_id {
             Some(endpoint_id) => sqlx::query("SELECT id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND endpoint_id = ? AND disabled = 0 ORDER BY id").bind(provider_id).bind(endpoint_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?,
             None => sqlx::query("SELECT id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id").bind(provider_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?,
@@ -1372,7 +1395,8 @@ impl Store {
         for offset in 0..rows.len() {
             let row = &rows[(start_index + offset) % rows.len()];
             let id = row.get("id");
-            if cooldowns.get(&id).is_some_and(|until| *until > Utc::now()) {
+            if excluded.contains(&id) || cooldowns.get(&id).is_some_and(|until| *until > Utc::now())
+            {
                 continue;
             }
             return Ok(Some((
