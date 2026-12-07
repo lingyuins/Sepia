@@ -361,8 +361,8 @@ pub fn decode_sse(
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
                 let added =
                     root.get("type").and_then(Value::as_str) == Some("response.output_item.added");
-                let index = call_index(state, output_index);
                 if added {
+                    let index = call_index(state, output_index);
                     output.push(StreamEvent::ToolCallStart {
                         index,
                         id: item
@@ -384,9 +384,9 @@ pub fn decode_sse(
                 } else {
                     // Minimal upstreams may only emit the final item; recover the
                     // full call unless argument deltas already delivered it.
-                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    if !state.calls.contains_key(&output_index) && !arguments.is_empty() {
-                        let index = call_index(state, output_index);
+                    let existing_index = state.calls.get(&output_index).copied();
+                    let index = existing_index.unwrap_or_else(|| call_index(state, output_index));
+                    if existing_index.is_none() {
                         output.push(StreamEvent::ToolCallStart {
                             index,
                             id: item
@@ -400,10 +400,23 @@ pub fn decode_sse(
                                 .unwrap_or("")
                                 .into(),
                         });
-                        output.push(StreamEvent::ToolCallDelta {
-                            index,
-                            arguments: arguments.into(),
-                        });
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .filter(|arguments| !arguments.is_empty())
+                            .or_else(|| {
+                                state
+                                    .pending_arguments
+                                    .get(&output_index)
+                                    .map(String::as_str)
+                            })
+                            .unwrap_or("");
+                        if !arguments.is_empty() {
+                            output.push(StreamEvent::ToolCallDelta {
+                                index,
+                                arguments: arguments.into(),
+                            });
+                        }
                     }
                     state.pending_arguments.remove(&output_index);
                     output.push(StreamEvent::ToolCallEnd { index });

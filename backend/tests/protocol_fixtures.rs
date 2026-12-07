@@ -627,6 +627,29 @@ fn anthropic_stream_retains_tool_blocks_and_usage_across_frames() {
         arguments: "{\"x\":1}".into()
     }));
 }
+#[test]
+fn responses_done_only_function_call_recovers_complete_call() {
+    let wire = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_weather\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}]}}\n\n"
+    );
+    assert_eq!(
+        decode_sse(Protocol::OpenAIResponses, wire).unwrap(),
+        vec![
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call_weather".into(),
+                name: "weather".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                arguments: "{\"city\":\"Paris\"}".into(),
+            },
+            StreamEvent::ToolCallEnd { index: 0 },
+            StreamEvent::Stop(FinishReason::ToolUse),
+        ]
+    );
+}
 
 #[test]
 fn sse_data_fields_accept_optional_space_and_multiline_json() {
