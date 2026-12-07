@@ -31,6 +31,186 @@ async fn serve(router: Router) -> SocketAddr {
     );
     address
 }
+#[derive(Clone)]
+struct PausedFeed {
+    started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    release: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    body: &'static str,
+}
+
+async fn paused_feed(
+    body: &'static str,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let state = PausedFeed {
+        started: Arc::new(Mutex::new(Some(started_tx))),
+        release: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+        body,
+    };
+    let handler = any(move |State(state): State<PausedFeed>| async move {
+        if let Some(started) = state.started.lock().unwrap().take() {
+            let _ = started.send(());
+        }
+        if let Some(release) = state.release.lock().await.take() {
+            let _ = release.await;
+        }
+        state.body
+    });
+    (
+        serve(Router::new().fallback(handler).with_state(state)).await,
+        started_rx,
+        release_tx,
+    )
+}
+
+#[tokio::test]
+async fn stale_subscription_download_cannot_replace_updated_url_or_status() {
+    let (old_feed, started, release) = paused_feed("http://127.0.0.1:8080\n").await;
+    let new_feed = serve(Router::new().fallback(any(|| async { "http://127.0.0.2:8081\n" }))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("updated-subscription.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let sub = store
+        .create_proxy_subscription(
+            pool.id,
+            &format!("http://{old_feed}/feed"),
+            "raw",
+            3600,
+            true,
+        )
+        .await
+        .unwrap();
+    let refresh_store = store.clone();
+    let refresh_keys = keys.clone();
+    let sub_id = sub.id;
+    let old_refresh = tokio::spawn(async move {
+        refresh_store
+            .refresh_proxy_subscription(sub_id, &reqwest::Client::new(), &refresh_keys)
+            .await
+    });
+    started.await.unwrap();
+
+    store
+        .update_proxy_subscription(
+            pool.id,
+            sub.id,
+            Some(&format!("http://{new_feed}/feed")),
+            "raw",
+            3600,
+            true,
+        )
+        .await
+        .unwrap();
+    store
+        .refresh_proxy_subscription(sub.id, &reqwest::Client::new(), &keys)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(old_refresh.await.unwrap().is_err());
+
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].host, "127.0.0.2");
+    assert_eq!(entries[0].subscription_id, Some(sub.id));
+    let current = store.proxy_subscription(pool.id, sub.id).await.unwrap();
+    assert!(current.last_error.is_empty());
+    assert_eq!(current.last_imported, 1);
+    assert!(current.last_refreshed_at.is_some());
+}
+
+#[tokio::test]
+async fn stale_subscription_download_cannot_cross_reused_id_or_pool_ownership() {
+    let (old_feed, started, release) = paused_feed("http://127.0.0.1:8080\n").await;
+    let replacement_feed =
+        serve(Router::new().fallback(any(|| async { "http://127.0.0.2:8081\n" }))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("reused-subscription.db");
+    let store = Store::connect(&db_path).await.unwrap();
+    let keys = KeyStore::testing();
+    let old_pool = store.create_proxy_pool("old", 3, 60).await.unwrap();
+    let new_pool = store.create_proxy_pool("new", 3, 60).await.unwrap();
+    let old = store
+        .create_proxy_subscription(
+            old_pool.id,
+            &format!("http://{old_feed}/feed"),
+            "raw",
+            3600,
+            true,
+        )
+        .await
+        .unwrap();
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let old_generation: String =
+        sqlx::query_scalar("SELECT generation FROM proxy_subscriptions WHERE id = ?")
+            .bind(old.id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+
+    let refresh_store = store.clone();
+    let refresh_keys = keys.clone();
+    let old_id = old.id;
+    let old_refresh = tokio::spawn(async move {
+        refresh_store
+            .refresh_proxy_subscription(old_id, &reqwest::Client::new(), &refresh_keys)
+            .await
+    });
+    started.await.unwrap();
+    store
+        .delete_proxy_subscription(old_pool.id, old.id)
+        .await
+        .unwrap();
+    let replacement = store
+        .create_proxy_subscription(
+            new_pool.id,
+            &format!("http://{replacement_feed}/feed"),
+            "raw",
+            3600,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replacement.id, old.id,
+        "SQLite reused the deleted subscription id"
+    );
+    let new_generation: String =
+        sqlx::query_scalar("SELECT generation FROM proxy_subscriptions WHERE id = ?")
+            .bind(replacement.id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_ne!(new_generation, old_generation);
+    store
+        .refresh_proxy_subscription(replacement.id, &reqwest::Client::new(), &keys)
+        .await
+        .unwrap();
+
+    release.send(()).unwrap();
+    assert!(old_refresh.await.unwrap().is_err());
+    assert!(store.proxy_entries(old_pool.id).await.unwrap().is_empty());
+    let entries = store.proxy_entries(new_pool.id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].host, "127.0.0.2");
+    assert_eq!(entries[0].subscription_id, Some(replacement.id));
+    let current = store
+        .proxy_subscription(new_pool.id, replacement.id)
+        .await
+        .unwrap();
+    assert!(current.last_error.is_empty());
+    assert_eq!(current.last_imported, 1);
+    assert!(current.last_refreshed_at.is_some());
+}
 
 #[derive(Clone, Default)]
 struct Hits(Arc<Mutex<Vec<String>>>);

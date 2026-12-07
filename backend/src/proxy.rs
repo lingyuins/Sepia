@@ -148,6 +148,8 @@ pub struct ProxySubscription {
     pub last_skipped: i64,
     #[serde(skip)]
     url: String,
+    #[serde(skip)]
+    generation: String,
 }
 
 /// A decrypted entry plus the pool's health policy, ready for selection.
@@ -894,7 +896,7 @@ impl Store {
     ) -> Result<Vec<ProxySubscription>, String> {
         let rows = sqlx::query(
             "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
-             last_error, last_imported, last_skipped FROM proxy_subscriptions \
+             last_error, last_imported, last_skipped, generation FROM proxy_subscriptions \
              WHERE pool_id = ? ORDER BY id",
         )
         .bind(pool_id)
@@ -930,14 +932,15 @@ impl Store {
         crate::proxy_feed::validate_format(format)?;
         validate_refresh_seconds(refresh_seconds)?;
         let id = sqlx::query(
-            "INSERT INTO proxy_subscriptions (pool_id, url, format, refresh_seconds, enabled) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO proxy_subscriptions (pool_id, url, format, refresh_seconds, enabled, generation) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(pool_id)
         .bind(url)
         .bind(format)
         .bind(refresh_seconds)
         .bind(enabled)
+        .bind(uuid::Uuid::new_v4().to_string())
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?
@@ -968,12 +971,13 @@ impl Store {
         validate_refresh_seconds(refresh_seconds)?;
         sqlx::query(
             "UPDATE proxy_subscriptions SET url = ?, format = ?, refresh_seconds = ?, \
-             enabled = ? WHERE id = ? AND pool_id = ?",
+             enabled = ?, generation = ? WHERE id = ? AND pool_id = ?",
         )
         .bind(url)
         .bind(format)
         .bind(refresh_seconds)
         .bind(enabled)
+        .bind(uuid::Uuid::new_v4().to_string())
         .bind(subscription_id)
         .bind(pool_id)
         .execute(&self.pool)
@@ -1013,7 +1017,7 @@ impl Store {
     pub async fn due_proxy_subscriptions(&self) -> Result<Vec<ProxySubscription>, String> {
         let rows = sqlx::query(
             "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
-             last_error, last_imported, last_skipped FROM proxy_subscriptions \
+             last_error, last_imported, last_skipped, generation FROM proxy_subscriptions \
              WHERE enabled = 1 ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -1111,29 +1115,14 @@ impl Store {
         };
         match feed {
             Ok(feed) => {
-                // The subscription may have been deleted while the feed was
-                // downloading: never resurrect its entries as orphans.
-                if self.subscription_by_id(subscription_id).await?.is_none() {
-                    return Err("proxy subscription not found".into());
-                }
-                let imported = match self
-                    .merge_subscription_nodes(&subscription, &feed.nodes, keys)
+                if let Err(message) = self
+                    .merge_subscription_nodes(&subscription, &feed.nodes, feed.skipped as i64, keys)
                     .await
                 {
-                    Ok(imported) => imported,
-                    Err(message) => {
-                        self.finish_subscription_refresh(subscription_id, &message, 0, 0)
-                            .await?;
-                        return Err(message);
-                    }
-                };
-                self.finish_subscription_refresh(
-                    subscription_id,
-                    "",
-                    imported as i64,
-                    feed.skipped as i64,
-                )
-                .await?;
+                    self.finish_subscription_refresh(&subscription, &message, 0, 0)
+                        .await?;
+                    return Err(message);
+                }
                 self.subscription_by_id(subscription_id)
                     .await?
                     .ok_or_else(|| "proxy subscription not found".into())
@@ -1144,7 +1133,7 @@ impl Store {
                     subscription_id,
                     crate::proxy_feed::mask_url(&subscription.url)
                 );
-                self.finish_subscription_refresh(subscription_id, &message, 0, 0)
+                self.finish_subscription_refresh(&subscription, &message, 0, 0)
                     .await?;
                 Err(message)
             }
@@ -1154,7 +1143,7 @@ impl Store {
     async fn subscription_by_id(&self, id: i64) -> Result<Option<ProxySubscription>, String> {
         let row = sqlx::query(
             "SELECT id, pool_id, url, format, refresh_seconds, enabled, last_refreshed_at, \
-             last_error, last_imported, last_skipped FROM proxy_subscriptions WHERE id = ?",
+             last_error, last_imported, last_skipped, generation FROM proxy_subscriptions WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1165,20 +1154,21 @@ impl Store {
 
     async fn finish_subscription_refresh(
         &self,
-        id: i64,
+        subscription: &ProxySubscription,
         error: &str,
         imported: i64,
         skipped: i64,
     ) -> Result<(), String> {
         sqlx::query(
             "UPDATE proxy_subscriptions SET last_refreshed_at = ?, last_error = ?, \
-             last_imported = ?, last_skipped = ? WHERE id = ?",
+             last_imported = ?, last_skipped = ? WHERE id = ? AND generation = ?",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(error)
         .bind(imported)
         .bind(skipped)
-        .bind(id)
+        .bind(subscription.id)
+        .bind(&subscription.generation)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -1189,6 +1179,7 @@ impl Store {
         &self,
         subscription: &ProxySubscription,
         nodes: &[crate::proxy_feed::FeedNode],
+        skipped: i64,
         keys: &crate::KeyStore,
     ) -> Result<usize, String> {
         use std::collections::HashMap;
@@ -1202,12 +1193,14 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM proxy_subscriptions WHERE id = ?")
-                .bind(subscription.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM proxy_subscriptions WHERE id = ? AND generation = ?",
+        )
+        .bind(subscription.id)
+        .bind(&subscription.generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         if exists.is_none() {
             return Err("proxy subscription not found".into());
         }
@@ -1334,6 +1327,18 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        sqlx::query(
+            "UPDATE proxy_subscriptions SET last_refreshed_at = ?, last_error = '', \
+             last_imported = ?, last_skipped = ? WHERE id = ? AND generation = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(imported as i64)
+        .bind(skipped)
+        .bind(subscription.id)
+        .bind(&subscription.generation)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(imported)
     }
@@ -1627,6 +1632,7 @@ fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> ProxySubscription {
         last_imported: row.get("last_imported"),
         last_skipped: row.get("last_skipped"),
         url,
+        generation: row.get("generation"),
     }
 }
 
