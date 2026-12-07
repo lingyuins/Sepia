@@ -21,6 +21,7 @@ import {
   parseOverviewLayout,
   previousWindow,
   providerActivity,
+  providerGroupMetrics,
   quotaBoard,
   rankGroups,
   rankReceiptLines,
@@ -316,4 +317,15 @@ test('board preferences round-trip and fall back when the browser hands back jun
   store.set('sepia.overview.v1', JSON.stringify({ period: 'custom', range: { from: 'nope', to: 'later' } }))
   assert.equal(readOverviewPrefs(storage).period, '30 days')
   assert.equal(readOverviewPrefs(storage).range, null)
+})
+
+test('provider group health weights raw request counts and attempt latency samples', () => {
+  const rows = [
+    { provider_id: 1, requests: 999, successful_requests: 999, attempts: 1998, successful_attempts: 1998, latency_ms: 100 },
+    { provider_id: 2, requests: 1, successful_requests: 0, attempts: 1, successful_attempts: 0, latency_ms: 1000 },
+    { provider_id: 3, requests: 1000, successful_requests: 0, attempts: 1000, successful_attempts: 0, latency_ms: 10000 },
+  ]
+  assert.deepEqual(providerGroupMetrics([1, 2], rows), { requests: 1000, success: 0.999, latency: 100.45022511255628 })
+  assert.deepEqual(providerGroupMetrics([9], rows), { requests: 0, success: null, latency: null })
+  assert.deepEqual(providerGroupMetrics([1], undefined), { requests: 0, success: null, latency: null })
 })

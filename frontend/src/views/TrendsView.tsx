@@ -4,6 +4,7 @@ import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import { api } from '../api'
 import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
 import { analyticsTrendBuckets, heatmapBuckets } from '../overview-heatmap'
+import { providerGroupMetrics } from '../overview-dashboard'
 import type { TranslationKey } from '../i18n'
 import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
@@ -133,27 +134,16 @@ export function TrendsView() {
 
   const groupTotals = channelGroups.map((group, index) => {
     const members = providers.filter((provider) => provider.group === group.id)
-    const dailyRequests = members.reduce(
-      (sum, provider) => sum + requestCount(provider.requests),
-      0,
-    )
-    const latencies = members.map((provider) => provider.latency).filter((latency) => latency > 0)
-    const successRates = members
-      .map((provider) => Number.parseFloat(provider.success))
-      .filter((rate) => Number.isFinite(rate))
+    const metrics = providerGroupMetrics(members.map((provider) => provider.id), analytics.by_provider)
     return {
       id: group.id,
       name: groupLabel(group.id),
       color: colors[index % colors.length],
-      requests: Math.round(dailyRequests),
+      requests: metrics.requests,
       providerCount: members.length,
       models: members.reduce((sum, provider) => sum + provider.models, 0),
-      latency: latencies.length
-        ? Math.round(latencies.reduce((sum, latency) => sum + latency, 0) / latencies.length)
-        : 0,
-      success: successRates.length
-        ? `${(successRates.reduce((sum, rate) => sum + rate, 0) / successRates.length).toFixed(2)}%`
-        : '—',
+      latency: metrics.latency === null ? '—' : Math.round(metrics.latency),
+      success: metrics.success === null ? '—' : `${(metrics.success * 100).toFixed(2)}%`,
     }
   })
 
@@ -463,7 +453,7 @@ export function TrendsView() {
                     <span>
                       {group.success} {t('successShort')}
                     </span>
-                    <span>{group.latency ? `${group.latency} ${t('avgShort')}` : '—'}</span>
+                    <span>{group.latency === '—' ? '—' : `${group.latency} ${t('avgShort')}`}</span>
                   </div>
                 </div>
               ))}

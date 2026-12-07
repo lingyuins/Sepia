@@ -6,10 +6,31 @@
 import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
-import type { ApiClientKey, ApiProviderSeriesPoint } from './api.ts'
+import type { ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
 import type { TranslationKey } from './i18n'
 
 export const NO_READING = '—'
+
+/** Provider-attributed request success and attempt latency, before display rounding. */
+export function providerGroupMetrics(ids: readonly number[], rows: readonly ApiProviderAggregate[] | undefined) {
+  const members = new Set(ids)
+  let requests = 0
+  let successful = 0
+  let attempts = 0
+  let latencyTotal = 0
+  for (const row of rows ?? []) {
+    if (!members.has(row.provider_id)) continue
+    requests += row.requests
+    successful += row.successful_requests
+    attempts += row.attempts
+    latencyTotal += row.latency_ms * row.attempts
+  }
+  return {
+    requests,
+    success: requests > 0 ? successful / requests : null,
+    latency: attempts > 0 ? latencyTotal / attempts : null,
+  }
+}
 
 /**
  * Window length in whole minutes, read from the response's `window` echo.
