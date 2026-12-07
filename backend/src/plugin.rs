@@ -661,7 +661,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let proxy_health = state.proxy_health.clone();
     let outcome = if capability == "admin.request" {
         let admin = state.admin.clone();
-        handle.block_on(host_admin(admin, &manifest, &http, payload))
+        handle.block_on(host_admin(admin, &manifest, payload))
     } else {
         handle.block_on(dispatch_capability(
             &store,
@@ -871,13 +871,21 @@ pub struct AdminContext {
 async fn host_admin(
     admin: Option<AdminContext>,
     manifest: &Manifest,
-    http: &reqwest::Client,
     payload: Value,
 ) -> Result<Value, String> {
     if !manifest.has_permission("admin") {
         return Err("permission admin not granted".into());
     }
     let admin = admin.ok_or("admin.request requires an admin session")?;
+    static ADMIN_HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())
+        });
+    let http = ADMIN_HTTP.as_ref().map_err(Clone::clone)?;
     let path = payload
         .get("path")
         .and_then(Value::as_str)
@@ -1682,7 +1690,6 @@ mod tests {
                             cookie: "session=test".into(),
                         }),
                         &manifest,
-                        &http,
                         json!({"path":"/large","method":"GET"}),
                     )
                     .await
@@ -1707,6 +1714,47 @@ mod tests {
                     "http response exceeds 1 MiB"
                 }
             );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_transport_never_uses_the_host_http_proxy() {
+        use axum::{Router, routing::any};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(|| async { "direct" })))
+                .await
+                .unwrap();
+        });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let proxied = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_address}")).unwrap())
+            .build()
+            .unwrap();
+        let external = tokio::spawn(async move {
+            let _ = proxied.get("http://external.test/ping").send().await;
+        });
+        let (connection, _) = proxy.accept().await.unwrap();
+        drop(connection);
+        external.await.unwrap();
+        let manifest: Manifest = serde_json::from_value(json!({
+            "id":"test", "name":"Test", "version":"1.0.0", "permissions":["admin"],
+        }))
+        .unwrap();
+        let call = host_admin(
+            Some(AdminContext {
+                base_url: base,
+                cookie: "private-session".into(),
+            }),
+            &manifest,
+            json!({"method":"GET", "path":"/status"}),
+        );
+        tokio::select! {
+            result = call => assert_eq!(result.unwrap()["body"], "direct"),
+            _ = proxy.accept() => panic!("admin session was sent through the outbound proxy"),
         }
         server.abort();
     }
