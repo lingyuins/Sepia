@@ -376,6 +376,21 @@ impl Store {
         let role = UserRole::parse(&row.get::<String, _>("role"))?;
         Ok((self.login_token(username).await?, role))
     }
+    async fn login_token_for_password(&self, username: &str, hash: &str) -> Result<String, String> {
+        let token = random_token("sepia_session_");
+        let result = sqlx::query("INSERT INTO sessions (token_hash, username, expires_at) SELECT ?, username, ? FROM users WHERE username = ? AND password_hash = ?")
+            .bind(token_hash(&token))
+            .bind((Utc::now() + chrono::Duration::hours(12)).to_rfc3339())
+            .bind(username)
+            .bind(hash)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("invalid credentials".into());
+        }
+        Ok(token)
+    }
     pub async fn session(&self, token: &str) -> Result<Option<AdminSession>, String> {
         let Some(row) = sqlx::query(
             "SELECT sessions.username, sessions.expires_at, users.role FROM sessions JOIN users ON users.username = sessions.username WHERE sessions.token_hash = ?",
