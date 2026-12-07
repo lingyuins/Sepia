@@ -109,8 +109,19 @@ impl Store {
             // (embedding/rerank display price) is NOT a priced channel, so it
             // must not slip past the "amount quota requires model pricing"
             // check and then settle at zero cost forever.
-            reserved_cost = sqlx::query(&format!("SELECT COALESCE(MAX((pm.input_price_micros + pm.output_price_micros) * ? / 2000000), 0) FROM provider_models pm WHERE pm.model = ? AND {PRICED_GATE}")).bind(tokens).bind(model).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?.get(0);
-            if reserved_cost == 0 {
+            let price: Option<i64> = sqlx::query_scalar(&format!("SELECT MAX(pm.input_price_micros + pm.output_price_micros) FROM provider_models pm WHERE pm.model = ? AND {PRICED_GATE}"))
+                .bind(model)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            // Pricing presence is independent of integer rounding. Round the
+            // admission estimate up so concurrent sub-micro requests still
+            // reserve budget; final billing retains its existing precision.
+            if let Some(price) = price {
+                reserved_cost =
+                    i64::try_from((price as i128 * tokens as i128 + 1_999_999) / 2_000_000)
+                        .map_err(|_| "invalid amount reservation")?;
+            } else {
                 return Err("amount quota requires model pricing".into());
             }
             if spent + reserved_cost > row.get::<i64, _>("max_amount_micros") {

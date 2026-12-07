@@ -238,3 +238,59 @@ async fn amount_quota_reservation_requires_the_dual_price_gate() {
     let reservation = store.reserve_quota(key.id, "priced-m", 1024).await.unwrap();
     store.settle_quota(&reservation, 1024).await.unwrap();
 }
+
+#[tokio::test]
+async fn sub_micro_priced_reservations_round_up_instead_of_appearing_unpriced() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("small-price.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "low-price".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["small".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "small", 100_000, 200_000, 0, 0)
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "one-micro".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 1,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let reservation = store.reserve_quota(key.id, "small", 1).await.unwrap();
+    assert_eq!(store.amount_used(key.id).await.unwrap(), 1);
+    assert_eq!(
+        store.reserve_quota(key.id, "small", 1).await.unwrap_err(),
+        "amount quota exceeded"
+    );
+    let cost = store.model_cost("small", 1, 0, 0, 0, true).await.unwrap();
+    assert_eq!(cost, 0);
+    store
+        .settle_quota_amount(&reservation, 1, cost)
+        .await
+        .unwrap();
+    assert_eq!(store.amount_used(key.id).await.unwrap(), 0);
+    assert!(store.reserve_quota(key.id, "small", 1).await.is_ok());
+}
