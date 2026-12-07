@@ -315,6 +315,68 @@ async fn embeddings_passthrough_records_usage_and_bodies() {
 }
 
 #[tokio::test]
+async fn auxiliary_json_routes_use_the_selected_model_before_rewriting() {
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_upstream = captured.clone();
+    let handler = any(move |axum::Json(body): axum::Json<Value>| {
+        let captured = captured_upstream.clone();
+        async move {
+            captured.lock().unwrap().push(body);
+            axum::Json(json!({"data":[],"usage":{"prompt_tokens":1,"total_tokens":1}}))
+        }
+    });
+    let upstream = serve(Router::new().fallback(handler)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("aux-model.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "selected".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["embed-selected".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: sepia_gateway::rewrite::RewriteConfig {
+                    param_replace: vec![sepia_gateway::rewrite::ParamReplaceRule {
+                        field: "model".into(),
+                        pattern: "^embed-selected$".into(),
+                        replacement: "embed-wire".into(),
+                    }],
+                    ..Default::default()
+                },
+            },
+            "upstream",
+            &[("upstream".into(), vec!["embed-selected".into()])],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "embed-selected".into())]).await;
+    let key = client_key(&store, vec!["embed-selected".into()]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    for model in ["aux-route", "another-model"] {
+        let response = client
+            .post(format!("http://{address}/v1/embeddings"))
+            .bearer_auth(&key)
+            .json(&json!({"model":model,"input":["kept"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for body in captured.iter() {
+        assert_eq!(body["model"], "embed-wire");
+        assert_eq!(body["input"], json!(["kept"]));
+    }
+}
+
+#[tokio::test]
 async fn auxiliary_failover_rotates_keys_and_skips_non_openai() {
     let (upstream, hits) = upstream().await;
     let directory = tempfile::tempdir().unwrap();
@@ -500,7 +562,7 @@ async fn multipart_transcription_forwards_model_and_file() {
     let client = reqwest::Client::new();
 
     let form = reqwest::multipart::Form::new()
-        .text("model", "whisper-1")
+        .text("model", "aux-route")
         .part(
             "file",
             reqwest::multipart::Part::bytes(b"FAKEAUDIO".to_vec())

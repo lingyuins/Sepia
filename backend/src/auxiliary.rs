@@ -586,6 +586,7 @@ fn build_request(
     secret: &str,
     prepared: &Prepared,
     rewrite: &crate::rewrite::RewriteConfig,
+    model: &str,
 ) -> reqwest::RequestBuilder {
     let url = upstream_url(provider, prepared);
     let http = client.clone();
@@ -609,15 +610,18 @@ fn build_request(
                     .trim()
                     .eq_ignore_ascii_case("application/json");
                 if is_json
-                    && (!rewrite.param_replace.is_empty() || !rewrite.param_defaults.is_empty())
+                    && ((!prepared.suno && prepared.model.as_deref() != Some(model))
+                        || !rewrite.param_replace.is_empty()
+                        || !rewrite.param_defaults.is_empty())
                 {
-                    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-                        let rewritten = crate::rewrite::apply_raw_params(value, rewrite);
-                        if let Ok(serialized) = serde_json::to_vec(&rewritten) {
-                            builder.body(serialized)
-                        } else {
-                            builder.body(bytes.clone())
+                    if let Ok(mut value) = serde_json::from_slice::<Value>(bytes) {
+                        if !prepared.suno
+                            && let Some(object) = value.as_object_mut()
+                        {
+                            object.insert("model".into(), json!(model));
                         }
+                        let rewritten = crate::rewrite::apply_raw_params(value, rewrite);
+                        builder.json(&rewritten)
                     } else {
                         builder.body(bytes.clone())
                     }
@@ -627,14 +631,20 @@ fn build_request(
             }
             Payload::Parts(parts) => {
                 let mut form = reqwest::multipart::Form::new();
+                let upstream_model = crate::rewrite::effective_model_for(model, rewrite);
                 for part in parts {
-                    let mut piece = reqwest::multipart::Part::bytes(part.bytes.clone());
+                    let bytes: &[u8] = if part.name == "model" {
+                        upstream_model.as_bytes()
+                    } else {
+                        &part.bytes
+                    };
+                    let mut piece = reqwest::multipart::Part::bytes(bytes.to_vec());
                     if let Some(file_name) = &part.file_name {
                         piece = piece.file_name(file_name.clone());
                     }
                     if let Some(content_type) = &part.content_type {
                         piece = piece.mime_str(content_type).unwrap_or_else(|_| {
-                            let mut fallback = reqwest::multipart::Part::bytes(part.bytes.clone());
+                            let mut fallback = reqwest::multipart::Part::bytes(bytes.to_vec());
                             if let Some(file_name) = &part.file_name {
                                 fallback = fallback.file_name(file_name.clone());
                             }
@@ -976,10 +986,16 @@ async fn forward(
                             state.http(),
                         )
                         .await;
-                    let upstream =
-                        build_request(&selection.client, &target, &secret, &prepared, &rewrite)
-                            .send()
-                            .await;
+                    let upstream = build_request(
+                        &selection.client,
+                        &target,
+                        &secret,
+                        &prepared,
+                        &rewrite,
+                        model,
+                    )
+                    .send()
+                    .await;
                     let proxy_latency = attempt_started.elapsed().as_millis() as i64;
                     match &upstream {
                         Ok(response) => {
