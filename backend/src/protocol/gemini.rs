@@ -147,6 +147,9 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
 }
 pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
     let part = object(value)?;
+    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+        return Err("unsupported_feature: thinking".into());
+    }
     if let Some(text) = part.get("text") {
         return Ok(ContentBlock::Text(
             text.as_str().ok_or("text must be a string")?.into(),
@@ -258,9 +261,6 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
             content,
             is_error: false,
         });
-    }
-    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-        return Err("unsupported_feature: thinking".into());
     }
     Err("unsupported_feature: non-text content".into())
 }

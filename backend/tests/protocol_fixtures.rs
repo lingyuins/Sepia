@@ -679,3 +679,24 @@ fn sse_data_fields_accept_optional_space_and_multiline_json() {
         ]
     );
 }
+
+#[test]
+fn gemini_thought_text_is_rejected_in_requests_json_and_streams() {
+    let thought = json!({"thought":true,"text":"thinking summary"});
+    let parts = json!([thought, {"text":"final answer"}]);
+    let request = json!({"contents":[{"role":"model","parts":parts}]});
+    assert_eq!(
+        decode_request(Protocol::Gemini, request, Some("gemini-test")).unwrap_err(),
+        "unsupported_feature: thinking"
+    );
+    let response =
+        json!({"candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]});
+    assert_eq!(
+        decode_response(Protocol::Gemini, response.clone()).unwrap_err(),
+        "unsupported_feature: thinking"
+    );
+    assert_eq!(
+        decode_sse(Protocol::Gemini, &format!("data: {response}\n\n")).unwrap_err(),
+        "unsupported_feature: thinking"
+    );
+}
