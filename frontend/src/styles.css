@@ -416,12 +416,23 @@ kbd { font-family: var(--font-mono); }
 .top-avatar:hover { border-color: var(--accent); }
 .icon-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-width: 34px; min-height: 34px; padding: 6px; border-radius: 7px; background: transparent; color: var(--text-secondary); transition: background .15s var(--ease-out), color .15s var(--ease-out); }
 .icon-button:hover { color: var(--text); background: var(--hover); }
-.page-content { max-width: 1360px; margin: 0 auto; padding: 28px 32px 0; }
+.page-content { container: page-content / inline-size; max-width: 1360px; margin: 0 auto; padding: 28px 32px 0; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
 .page-heading-copy { min-width: 0; }
 .page-heading h1 { font-size: 28px; font-weight: 600; letter-spacing: -.03em; line-height: 1.18; }
 .page-heading p { max-width: 660px; color: var(--text-secondary); font-size: 14px; line-height: 1.55; margin-top: 6px; }
 .page-heading-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+/* Stack the heading once the content column can no longer seat the copy beside
+   its actions. Viewport media queries miss the band where the fixed sidebar is
+   still visible (701–900px viewport ⇒ ~440–650px column) and zoomed desktops;
+   the container query measures the column itself. The shrinkable copy next to
+   a flex-shrink:0 action block otherwise collapses to one character per line
+   (Issue #12). */
+@container page-content (max-width: 664px) {
+  .page-heading { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .page-heading-actions { width: 100%; flex-wrap: wrap; justify-content: flex-start; }
+  .page-heading-actions .button { flex: 1; }
+}
 .eyebrow { color: var(--accent); font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; margin-bottom: 8px; }
 .page-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 32px; padding: 20px 0 28px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 12px; }
 .page-footer > span { display: flex; align-items: center; gap: 10px; }
@@ -1609,10 +1620,8 @@ kbd { font-family: var(--font-mono); }
   .top-search { padding: 0; min-width: 36px; justify-content: center; }
   .top-search span, .top-search kbd { display: none; }
   .page-content { padding: 24px 18px 0; }
-  .page-heading { align-items: flex-start; }
   .page-heading h1 { font-size: 26px; }
   .page-heading p { font-size: 13px; }
-  .page-heading-actions { flex-wrap: wrap; justify-content: flex-end; }
   .route-group-grid { grid-template-columns: 1fr; }
   .route-group-column > .form-field:nth-child(1), .route-group-column > .route-group-field:nth-child(2) { grid-column: 1; grid-row: auto; }
   .route-group-column + .route-group-column > .form-field:nth-child(1), .route-group-column + .route-group-column > .route-group-field:nth-child(2) { grid-column: 1; grid-row: auto; }
@@ -1640,9 +1649,6 @@ kbd { font-family: var(--font-mono); }
   .topbar { padding: 0 14px; }
   .breadcrumb { font-size: 12px; gap: 7px; }
   .topbar-actions { gap: 10px; }
-  .page-heading { flex-direction: column; gap: 16px; }
-  .page-heading-actions { width: 100%; justify-content: flex-start; }
-  .page-heading-actions .button { flex: 1; }
   .chart-panel, .health-panel, .requests-full, .route-detail { padding: 17px 15px; }
   .panel-heading { flex-wrap: wrap; }
   .panel-heading .segmented { margin-left: auto; }
