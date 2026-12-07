@@ -163,7 +163,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(openai))
         .route("/v1/responses", post(openai_responses))
-        .merge(crate::response_api::router())
+        .merge(crate::response_api::router(state.clone()))
         .merge(crate::auxiliary::router())
         .route("/v1beta/models", get(gemini_models))
         .route("/v1/messages", post(anthropic))

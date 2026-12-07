@@ -3,14 +3,18 @@ use crate::{
     server::{AppState, ProtocolCredential, error, extract_credential},
 };
 use axum::{
-    Json,
-    extract::{Path, Query, State},
+    Extension, Json,
+    extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+};
 
 fn response_id(id: &str) -> String {
     id.strip_prefix("resp_").unwrap_or(id).to_string()
@@ -33,13 +37,9 @@ pub async fn create_response(
     peer: IpAddr,
     body: Value,
 ) -> Response {
-    let token = match extract_credential(&headers, ProtocolCredential::OpenAI, None) {
-        Ok(token) => token,
-        Err(status) => return error(status, "invalid or missing API credentials"),
-    };
-    let client = match state.store.authenticate_client(&token).await {
-        Ok(Some(client)) => client,
-        _ => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
+    let client = match authenticate(&state, &headers, peer).await {
+        Ok(client) => client,
+        Err(response) => return response,
     };
     let root = match body.as_object() {
         Some(root) => root.clone(),
@@ -256,13 +256,10 @@ pub async fn create_response(
 
 pub async fn get_response(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let stored = match state.store.response(client.id, &response_id(&id)).await {
         Ok(Some(stored)) => stored,
         Ok(None) => return error(StatusCode::NOT_FOUND, "response not found"),
@@ -314,12 +311,9 @@ pub async fn get_response(
 }
 pub async fn cancel_response(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let stored = match state.store.response(client.id, &response_id(&id)).await {
         Ok(Some(stored)) => stored,
         Ok(None) => return error(StatusCode::NOT_FOUND, "response not found"),
@@ -389,13 +383,10 @@ pub async fn cancel_response(
 }
 pub async fn input_items(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let stored = match state.store.response(client.id, &response_id(&id)).await {
         Ok(Some(stored)) => stored,
         Ok(None) => return error(StatusCode::NOT_FOUND, "response not found"),
@@ -432,12 +423,9 @@ pub async fn input_items(
 }
 pub async fn create_conversation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let items = body
         .get("items")
         .and_then(Value::as_array)
@@ -467,12 +455,9 @@ pub async fn create_conversation(
 }
 pub async fn get_conversation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     match state.store.conversation(client.id, &id).await {
         Ok(Some(value)) => Json(value).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "conversation not found"),
@@ -484,19 +469,16 @@ pub async fn get_conversation(
 }
 pub async fn update_conversation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     match state
         .store
         .update_conversation(client.id, &id, body.get("metadata").unwrap_or(&json!({})))
         .await
     {
-        Ok(true) => get_conversation(State(state), headers, Path(id)).await,
+        Ok(true) => get_conversation(State(state), Extension(client), Path(id)).await,
         Ok(false) => error(StatusCode::NOT_FOUND, "conversation not found"),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -506,12 +488,9 @@ pub async fn update_conversation(
 }
 pub async fn delete_conversation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     match state.store.delete_conversation(client.id, &id).await {
         Ok(true) => {
             Json(json!({"id":id,"object":"conversation.deleted","deleted":true})).into_response()
@@ -525,13 +504,10 @@ pub async fn delete_conversation(
 }
 pub async fn add_conversation_items(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let items = body
         .get("items")
         .and_then(Value::as_array)
@@ -554,13 +530,10 @@ pub async fn add_conversation_items(
 }
 pub async fn list_conversation_items(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     let limit = query
         .get("limit")
         .and_then(|value| value.parse::<i64>().ok())
@@ -592,12 +565,9 @@ pub async fn list_conversation_items(
 }
 pub async fn delete_conversation_item(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(client): Extension<crate::ClientKey>,
     Path((id, item)): Path<(String, String)>,
 ) -> Response {
-    let Some(client) = authenticate(&state, &headers).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
-    };
     match state
         .store
         .delete_conversation_item(client.id, &id, &item)
@@ -611,14 +581,51 @@ pub async fn delete_conversation_item(
         ),
     }
 }
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<crate::ClientKey> {
-    let token = extract_credential(headers, ProtocolCredential::OpenAI, None).ok()?;
-    state.store.authenticate_client(&token).await.ok().flatten()
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: IpAddr,
+) -> Result<crate::ClientKey, Response> {
+    let token = extract_credential(headers, ProtocolCredential::OpenAI, None)
+        .map_err(|status| error(status, "invalid or missing API credentials"))?;
+    let client = state
+        .store
+        .authenticate_client(&token)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid API key"))?;
+    let policy = state.store.client_policy(client.id).await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "client policy unavailable",
+        )
+    })?;
+    let ip = crate::client_ip::client_ip(headers, peer, state.trusted_proxy);
+    if !crate::Store::ip_allowed(&policy, ip) {
+        return Err(error(StatusCode::FORBIDDEN, "client IP is not allowed"));
+    }
+    Ok(client)
+}
+
+async fn authorize(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match authenticate(&state, request.headers(), peer.ip()).await {
+        Ok(client) => {
+            request.extensions_mut().insert(client);
+            next.run(request).await
+        }
+        Err(response) => response,
+    }
 }
 fn placeholder(stored: &StoredResponse) -> Value {
     json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":0,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":true,"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
 }
-pub fn router() -> axum::Router<AppState> {
+pub fn router(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/responses/{id}", get(get_response))
         .route("/v1/responses/{id}/cancel", post(cancel_response))
@@ -638,4 +645,5 @@ pub fn router() -> axum::Router<AppState> {
             "/v1/conversations/{id}/items/{item}",
             delete(delete_conversation_item),
         )
+        .route_layer(middleware::from_fn_with_state(state, authorize))
 }

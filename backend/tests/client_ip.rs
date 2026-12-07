@@ -249,3 +249,116 @@ async fn auxiliary_and_response_routes_use_the_forwarded_address() {
         assert_eq!(record.client_ip.as_deref(), Some("203.0.113.7"));
     }
 }
+
+#[tokio::test]
+async fn response_lifecycle_and_conversations_enforce_ip_whitelists() {
+    for trusted_proxy in [false, true] {
+        let upstream = upstream().await;
+        let (store, key_id, key, _directory) = seeded("response-ip.db", upstream).await;
+        let mut state = AppState::for_testing(store.clone()).await;
+        state.trusted_proxy = trusted_proxy;
+        let address = serve(app(state)).await;
+        let client = reqwest::Client::new();
+        let allowed_ip = if trusted_proxy {
+            "203.0.113.7"
+        } else {
+            "127.0.0.1"
+        };
+        whitelist(&store, key_id, &[allowed_ip]).await;
+        let send = |method, path: String, body: Value, ip: &str| {
+            client
+                .request(method, format!("http://{address}{path}"))
+                .bearer_auth(&key)
+                .header("x-forwarded-for", ip)
+                .json(&body)
+                .send()
+        };
+        let response = send(
+            reqwest::Method::POST,
+            "/v1/responses".into(),
+            json!({"model":"gpt-test","input":"hi"}),
+            allowed_ip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        let response: Value = response.json().await.unwrap();
+        let response_id = response["id"].as_str().unwrap();
+        let conversation = send(
+            reqwest::Method::POST,
+            "/v1/conversations".into(),
+            json!({"items":[{"id":"item-1","type":"message","role":"user","content":"hi"}]}),
+            allowed_ip,
+        )
+        .await
+        .unwrap();
+        assert_eq!(conversation.status(), 200);
+        let conversation: Value = conversation.json().await.unwrap();
+        let id = conversation["id"].as_str().unwrap();
+        let paths = [
+            (reqwest::Method::GET, format!("/v1/responses/{response_id}")),
+            (
+                reqwest::Method::GET,
+                format!("/v1/responses/{response_id}?stream=true"),
+            ),
+            (
+                reqwest::Method::GET,
+                format!("/v1/responses/{response_id}/input_items"),
+            ),
+            (
+                reqwest::Method::POST,
+                format!("/v1/responses/{response_id}/cancel"),
+            ),
+            (reqwest::Method::POST, "/v1/conversations".into()),
+            (reqwest::Method::GET, format!("/v1/conversations/{id}")),
+            (reqwest::Method::POST, format!("/v1/conversations/{id}")),
+            (reqwest::Method::DELETE, format!("/v1/conversations/{id}")),
+            (
+                reqwest::Method::GET,
+                format!("/v1/conversations/{id}/items"),
+            ),
+            (
+                reqwest::Method::POST,
+                format!("/v1/conversations/{id}/items"),
+            ),
+            (
+                reqwest::Method::DELETE,
+                format!("/v1/conversations/{id}/items/item-1"),
+            ),
+        ];
+        if !trusted_proxy {
+            whitelist(&store, key_id, &["203.0.113.7"]).await;
+        }
+        for (method, path) in paths {
+            let response = send(method, path.clone(), json!({}), "198.51.100.9")
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403, "trusted={trusted_proxy} {path}");
+        }
+        whitelist(&store, key_id, &[allowed_ip]).await;
+        assert_eq!(
+            send(
+                reqwest::Method::GET,
+                format!("/v1/conversations/{id}"),
+                json!({}),
+                allowed_ip
+            )
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+        assert_eq!(
+            send(
+                reqwest::Method::GET,
+                format!("/v1/responses/{response_id}"),
+                json!({}),
+                allowed_ip
+            )
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+    }
+}
