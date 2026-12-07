@@ -334,14 +334,33 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         .map(|text| json!({"role":"system","content":text}))
         .collect::<Vec<_>>();
     messages.extend(request.messages.iter().flat_map(|message| {
-        if message.role == Role::Tool || message.content.iter().any(|block| matches!(block, ContentBlock::ToolResult { .. })) {
-            message.content.iter().filter_map(|block| if let ContentBlock::ToolResult { call_id, content, .. } = block { Some(json!({"role":"tool","tool_call_id":call_id,"content":content})) } else { None }).collect::<Vec<_>>()
-        } else {
-        let mut value = json!({"role":openai_role(message.role),"content":if message.content.iter().all(|block| matches!(block, ContentBlock::Text(_))) { Value::String(message.text.clone()) } else { Value::Array(message.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall{..}|ContentBlock::ToolResult{..})).map(content_block_value).collect()) }});
-        let calls: Vec<_> = message.content.iter().filter_map(|block| if let ContentBlock::ToolCall { .. } = block { Some(content_block_value(block)) } else { None }).collect();
-        if !calls.is_empty() { value["tool_calls"] = Value::Array(calls); if message.text.is_empty() { value["content"] = Value::Null; } }
-        vec![value]
+        let mut output = Vec::new();
+        let mut ordinary = Vec::new();
+        let flush_ordinary = |ordinary: &mut Vec<&ContentBlock>, output: &mut Vec<Value>| {
+            if ordinary.is_empty() {
+                return;
+            }
+            let mut value = json!({"role":openai_role(message.role),"content":if ordinary.iter().all(|block| matches!(block, ContentBlock::Text(_))) { ordinary.iter().filter_map(ContentBlock::as_text).collect::<String>().into() } else { Value::Array(ordinary.iter().filter(|block| !matches!(block, ContentBlock::ToolCall{..}|ContentBlock::ToolResult{..})).map(content_block_value).collect()) }});
+            let calls: Vec<_> = ordinary.iter().filter_map(|block| if let ContentBlock::ToolCall { .. } = block { Some(content_block_value(block)) } else { None }).collect();
+            if !calls.is_empty() {
+                value["tool_calls"] = Value::Array(calls);
+                if ordinary.iter().filter_map(ContentBlock::as_text).next().is_none() {
+                    value["content"] = Value::Null;
+                }
+            }
+            output.push(value);
+            ordinary.clear();
+        };
+        for block in &message.content {
+            if let ContentBlock::ToolResult { call_id, content, .. } = block {
+                flush_ordinary(&mut ordinary, &mut output);
+                output.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
+            } else {
+                ordinary.push(block);
+            }
         }
+        flush_ordinary(&mut ordinary, &mut output);
+        output
     }));
     let mut value = json!({"model":model,"messages":messages,"stream":request.stream});
     let map = value.as_object_mut().unwrap();
