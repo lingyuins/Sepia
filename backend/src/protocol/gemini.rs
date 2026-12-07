@@ -200,11 +200,6 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 media_type,
                 file_id: None,
             }
-        } else if media_type.starts_with("audio/") {
-            ContentBlock::Audio {
-                data: String::new(),
-                media_type,
-            }
         } else {
             ContentBlock::File {
                 url,

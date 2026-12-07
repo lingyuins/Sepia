@@ -292,3 +292,56 @@ fn mixed_response_text_media_and_tools_keep_order_in_openai_json() {
         assert_eq!(reparsed.content, response.content);
     }
 }
+
+#[test]
+fn gemini_remote_audio_keeps_uri_and_mime_in_requests_and_replies() {
+    for part in [
+        json!({"fileData":{"mimeType":"audio/mpeg","fileUri":"gs://bucket/clip.mp3"}}),
+        json!({"file_data":{"mime_type":"audio/mpeg","file_uri":"https://example.test/clip.mp3"}}),
+    ] {
+        let uri = part
+            .pointer("/fileData/fileUri")
+            .or_else(|| part.pointer("/file_data/file_uri"))
+            .unwrap();
+        let request = decode_request(
+            Protocol::Gemini,
+            json!({"contents":[{"role":"user","parts":[part]}]}),
+            Some("alias"),
+        )
+        .unwrap();
+        let native = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+        assert_eq!(
+            native["contents"][0]["parts"][0]["fileData"]["fileUri"],
+            *uri
+        );
+        assert_eq!(
+            native["contents"][0]["parts"][0]["fileData"]["mimeType"],
+            "audio/mpeg"
+        );
+        let response = decode_response(
+            Protocol::Gemini,
+            json!({"candidates":[{"content":{"parts":[part]},"finishReason":"STOP"}]}),
+        )
+        .unwrap();
+        let encoded = encode_response(Protocol::Gemini, &response);
+        assert_eq!(
+            encoded["candidates"][0]["content"]["parts"][0]["fileData"]["fileUri"],
+            *uri
+        );
+        let events = decode_sse(Protocol::Gemini, &format!("data: {}\n\n", encoded)).unwrap();
+        assert!(events.iter().any(
+            |event| matches!(event, StreamEvent::Content(block) if response.content.contains(block))
+        ));
+        for target in [
+            Protocol::OpenAI,
+            Protocol::Anthropic,
+            Protocol::OpenAIResponses,
+        ] {
+            let wire = encode_request(target, &request, "upstream").unwrap();
+            assert!(
+                wire.to_string().contains(uri.as_str().unwrap()),
+                "{target:?}: {wire}"
+            );
+        }
+    }
+}
