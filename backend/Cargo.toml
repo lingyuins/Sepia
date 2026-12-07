@@ -45,3 +45,4 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
 serde_cbor_2 = "0.13"
+wat = "1"

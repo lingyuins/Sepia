@@ -414,6 +414,24 @@ impl PluginRuntime {
     /// never from the plugin's return value (a plugin that makes no HTTP call
     /// contributes nothing; a guest error after reached headers stays true).
     #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_module(
+        &self,
+        store: &Store,
+        keys: &KeyStore,
+        http: &reqwest::Client,
+        record: &PluginRecord,
+        wasm: &[u8],
+        event: &str,
+        payload: Value,
+        admin: Option<AdminContext>,
+    ) -> Result<Value, String> {
+        let module = Module::new(&self.engine, wasm).map_err(|e| e.to_string())?;
+        self.invoke_using_module(
+            store, keys, http, record, module, event, payload, admin, None, None,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
     pub async fn invoke_tracked(
         &self,
         store: &Store,
@@ -429,7 +447,37 @@ impl PluginRuntime {
         let module = self
             .modules
             .get(&record.id)
-            .ok_or_else(|| format!("plugin {} not loaded", record.id))?;
+            .ok_or_else(|| format!("plugin {} not loaded", record.id))?
+            .clone();
+        self.invoke_using_module(
+            store,
+            keys,
+            http,
+            record,
+            module,
+            event,
+            payload,
+            admin,
+            connect_fault,
+            proxy_health,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_using_module(
+        &self,
+        store: &Store,
+        keys: &KeyStore,
+        http: &reqwest::Client,
+        record: &PluginRecord,
+        module: Module,
+        event: &str,
+        payload: Value,
+        admin: Option<AdminContext>,
+        connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+    ) -> Result<Value, String> {
         let manifest = record.manifest.clone();
         let config = record.config.clone();
         let plugin_id = record.id.clone();
@@ -456,7 +504,6 @@ impl PluginRuntime {
             proxy_health,
         };
         let engine = self.engine.clone();
-        let module = module.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let mut wasm_store = WasmStore::new(&engine, host);
             wasm_store.limiter(|state| &mut state.limits);

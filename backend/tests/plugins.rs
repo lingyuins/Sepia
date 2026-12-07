@@ -247,6 +247,75 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
 }
 
 #[tokio::test]
+async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
+    fn migration_package(version: &str, output: &str) -> Vec<u8> {
+        let mut manifest = manifest_json();
+        manifest["version"] = json!(version);
+        manifest.as_object_mut().unwrap().remove("ui");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::FileOptions<'_, ()> = Default::default();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", options).unwrap();
+        let wat = format!(
+            "(module (memory (export \"memory\") 1) (data (i32.const 0) {output:?}) (func (export \"handle\") (param i32 i32) (result i64) i64.const {}))",
+            output.len(),
+        );
+        zip.write_all(&wat::parse_str(wat).unwrap()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("migration.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let old = migration_package("1.0.0", "old-not-json");
+    assert_eq!(install(&client, &base, &cookie, old).await.status(), 200);
+    store
+        .set_plugin_enabled("echo", true, "enabled")
+        .await
+        .unwrap();
+    state.plugins.write().await.reload(&store).await.unwrap();
+    let upgraded = install(&client, &base, &cookie, migration_package("2.0.0", "{}")).await;
+    assert_eq!(upgraded.status(), 200, "{}", upgraded.text().await.unwrap());
+    assert_eq!(
+        store.plugin("echo").await.unwrap().unwrap().version,
+        "2.0.0"
+    );
+    let failed = install(
+        &client,
+        &base,
+        &cookie,
+        migration_package("3.0.0", "invalid-json"),
+    )
+    .await;
+    assert_eq!(failed.status(), 400);
+    let retained = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(retained.version, "2.0.0");
+    let output = state
+        .plugins
+        .read()
+        .await
+        .invoke_tracked(
+            &store,
+            &state.keys,
+            &reqwest::Client::new(),
+            &retained,
+            "http.rpc",
+            json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(output, json!({}));
+}
+
+#[tokio::test]
 async fn plugin_install_enable_hooks_and_lifecycle() {
     let (upstream, hits) = chat_upstream().await;
     let directory = tempfile::tempdir().unwrap();

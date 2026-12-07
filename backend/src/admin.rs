@@ -2234,22 +2234,30 @@ async fn install_plugin(
             false,
         ),
     };
-    if let Err(message) = state.store.insert_plugin(&record, replace).await {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
     if replace && record.enabled {
         let runtime = state.plugins.read().await;
         let selection = crate::plugin::host_http_client(&state).await;
-        let _ = crate::plugin::invoke_with_selection(
-            &state,
-            &runtime,
-            &selection,
-            &record,
-            "plugin.migrate",
-            json!({"from_version": previous_version.clone().unwrap_or_default()}),
-            None,
-        )
-        .await;
+        if let Err(message) = runtime
+            .invoke_module(
+                &state.store,
+                &state.keys,
+                &selection.client,
+                &record,
+                &record.wasm,
+                "plugin.migrate",
+                json!({"from_version": previous_version.unwrap_or_default()}),
+                None,
+            )
+            .await
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("plugin migration failed: {message}"),
+            );
+        }
+    }
+    if let Err(message) = state.store.insert_plugin(&record, replace).await {
+        return error(StatusCode::BAD_REQUEST, message);
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);
