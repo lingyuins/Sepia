@@ -484,6 +484,10 @@ async fn test_pool_service(
     let Some(service) = services.into_iter().find(|service| service.id == id) else {
         return error(StatusCode::NOT_FOUND, "service not found");
     };
+    if body.provider_id.is_some() {
+        // Explicit draft source wins over saved endpoint and credentials.
+        return test_pool_draft(State(state), Json(body)).await;
+    }
     let endpoint = if body.endpoint.trim().is_empty() {
         match state.store.ai_pool_endpoint(&service).await {
             Ok(endpoint) => endpoint,

@@ -782,6 +782,41 @@ async fn provider_backed_pool_service_borrows_provider_credentials() {
         .send()
         .await
         .unwrap();
+    let alternate_upstream = serve(Router::new().fallback(any(
+        |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer alternate-key");
+            axum::Json(json!({"data":[{"id":"alternate-model"}]}))
+        },
+    )))
+    .await;
+    let alternate = state
+        .store
+        .create_provider(
+            NewProvider {
+                name: "alternate".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{alternate_upstream}"),
+                models: vec!["m-a".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "alternate-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let changed_source = client
+        .post(format!("{base}/api/v1/ai/pool/{id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"provider_id":alternate.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed_source.status(), 200);
+    let changed_source: Value = changed_source.json().await.unwrap();
+    assert_eq!(changed_source["models"], json!(["alternate-model"]));
     assert_eq!(detect.status(), 200);
     let detect: Value = detect.json().await.unwrap();
     assert_eq!(detect["models"], json!(["planner-x", "planner-y"]));
