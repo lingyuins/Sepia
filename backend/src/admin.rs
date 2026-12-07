@@ -125,8 +125,7 @@ pub struct ProviderInput {
     proxy_pool_id: Option<Option<i64>>,
     #[serde(default = "default_mode")]
     mode: String,
-    /// Unified-channel providers: ordered addresses, each with its own keys.
-    /// Ignored when `mode` is `single`.
+    /// Ordered addresses with optional stable identities, also used for single mode.
     #[serde(default)]
     endpoints: Vec<ProviderEndpointInput>,
     /// Built-in outbound request rewriting (headers/params/prompt/defaults).
@@ -160,6 +159,8 @@ pub struct KeyModelsInput {
 }
 #[derive(Deserialize, Clone)]
 pub struct ProviderEndpointInput {
+    #[serde(default, deserialize_with = "double_option")]
+    id: Option<Option<i64>>,
     endpoint: String,
     #[serde(default)]
     secrets: Vec<String>,
@@ -822,8 +823,27 @@ async fn create_provider(
     if mode != "single" && mode != "unified" {
         return error(StatusCode::BAD_REQUEST, "mode must be single or unified");
     }
+    if endpoints.iter().any(|entry| entry.id.flatten().is_some()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "new provider endpoints cannot supply an id",
+        );
+    }
+    if endpoints.iter().any(|entry| entry.id.is_some())
+        && endpoints.iter().any(|entry| entry.id.is_none())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "endpoint ids must be supplied for every address or omitted for all",
+        );
+    }
+    if mode == "single" && endpoints.len() > 1 {
+        return error(StatusCode::BAD_REQUEST, "single mode requires one endpoint");
+    }
     let unified = mode == "unified";
-    let (endpoint, secret, secrets, key_models, extra_endpoints) = if unified {
+    let (endpoint, secret, secrets, key_models, extra_endpoints) = if unified
+        || !endpoints.is_empty()
+    {
         let mut entries = endpoints;
         for entry in &mut entries {
             entry.secrets = entry
@@ -835,7 +855,7 @@ async fn create_provider(
         }
         let entries: Vec<_> = entries
             .into_iter()
-            .filter(|entry| !entry.endpoint.trim().is_empty())
+            .filter(|entry| !entry.endpoint.trim().is_empty() || (!unified && plugin_id.is_some()))
             .collect();
         if entries.is_empty() {
             return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
@@ -1164,12 +1184,14 @@ async fn update_provider(
         return error(StatusCode::BAD_REQUEST, "proxy pool not found");
     }
     let mut endpoint = input.endpoint.trim().to_string();
-    let endpoint_saves = if input.mode == "unified" {
+    let endpoint_saves = if input.mode == "unified" || !input.endpoints.is_empty() {
+        if input.mode == "single" && input.endpoints.len() != 1 {
+            return error(StatusCode::BAD_REQUEST, "single mode requires one endpoint");
+        }
         if input.endpoints.is_empty()
-            || input
-                .endpoints
-                .iter()
-                .any(|entry| entry.endpoint.trim().is_empty())
+            || input.endpoints.iter().any(|entry| {
+                entry.endpoint.trim().is_empty() && (input.mode == "unified" || plugin_id.is_none())
+            })
         {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -1182,6 +1204,7 @@ async fn update_provider(
                 .endpoints
                 .iter()
                 .map(|entry| crate::store::ProviderEndpointSave {
+                    id: entry.id,
                     endpoint: entry.endpoint.trim().to_string(),
                     keys: entry
                         .secrets
@@ -1208,6 +1231,7 @@ async fn update_provider(
             return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
         }
         Some(vec![crate::store::ProviderEndpointSave {
+            id: None,
             endpoint: endpoint.clone(),
             keys: Vec::new(),
         }])

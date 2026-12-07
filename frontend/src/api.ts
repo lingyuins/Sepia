@@ -152,11 +152,12 @@ function rewriteWire(source: RewriteSource): WireRewrite {
 export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = []) {
   const entered = keyDrafts.filter((key) => key.value.trim())
   const base = { name: provider.name, protocol: provider.type, endpoint: provider.endpoint, models: provider.modelsList, secret: entered[0]?.value.trim() || '', secrets: entered.map((key) => key.value.trim()), key_models: entered.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })), group_id: provider.group, enabled: provider.enabled, mode: provider.mode, proxy_pool_id: provider.proxyPoolId ?? null, ...(provider.pluginId ? { plugin_id: provider.pluginId } : {}), ...rewriteWire(provider) }
-  if (provider.mode !== 'unified') return base
-  const endpoints = provider.endpoints.map((entry) => {
+  if (!provider.endpoints.length) return base
+  const active = provider.mode === 'unified' ? provider.endpoints : provider.endpoints.slice(0, 1)
+  const endpoints = active.map((entry) => {
     const keys = keyDrafts.filter((key) => key.endpointId === entry.id)
     const enteredKeys = keys.filter((key) => key.value.trim())
-    return { endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
+    return { id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
   })
   return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: endpoints[0]?.key_models || [], endpoints }
 }

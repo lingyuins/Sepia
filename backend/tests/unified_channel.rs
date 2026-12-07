@@ -924,3 +924,351 @@ async fn rejected_provider_save_rolls_back_addresses_keys_and_metadata() {
         "second-secret"
     );
 }
+
+#[tokio::test]
+async fn explicit_endpoint_identity_preserves_credentials_across_edits() {
+    let (first, _) = failing_upstream().await;
+    let (second, _) = healthy_upstream().await;
+    let (store, _, _directory) = unified_store("endpoint-identity.db", first, second).await;
+    let keys = KeyStore::testing();
+    let provider = store.providers().await.unwrap()[0].clone();
+    let third = store
+        .append_provider_endpoint(provider.id, "http://c.test/v1")
+        .await
+        .unwrap();
+    let third_key = store
+        .add_provider_key(
+            provider.id,
+            "third-secret",
+            Some(&["upstream-model".into()]),
+            Some(third),
+            &keys,
+        )
+        .await
+        .unwrap();
+    let before = store.provider_endpoints(provider.id).await.unwrap();
+    let original_keys = store.provider_keys(provider.id).await.unwrap();
+    let foreign = store
+        .create_provider(
+            NewProvider {
+                name: "foreign identity".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://foreign.test/v1".into(),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "foreign-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let foreign_endpoint = store.provider_endpoints(foreign.id).await.unwrap()[0].id;
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"root","password":"EndpointTest-4835!","token":"test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"root","password":"EndpointTest-4835!"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let save = |mode: &str, entries: Value| {
+        json!({
+            "name":"identity saved", "protocol":"openai", "endpoint":"http://unused.test",
+            "models":["upstream-model"], "secret":"", "mode":mode, "endpoints":entries
+        })
+    };
+    let provider_url = url(&format!("/api/v1/providers/{}", provider.id));
+    // Supplied ids never transfer ownership or silently fall back to position.
+    for entries in [
+        json!([{"id":before[0].id,"endpoint":"http://changed.test"},{"id":before[0].id,"endpoint":"http://duplicate.test"}]),
+        json!([{"id":foreign_endpoint,"endpoint":"http://foreign.test"}]),
+        json!([{"id":before[0].id,"endpoint":"http://changed.test"},{"endpoint":"http://missing-id.test"}]),
+        json!([{"id":null,"endpoint":"http://new.test"},{"endpoint":"http://missing-id.test"}]),
+        json!([{"id":0,"endpoint":"http://zero.test"}]),
+        json!([{"id":-1,"endpoint":"http://draft.test"}]),
+    ] {
+        let response = client
+            .put(&provider_url)
+            .header("cookie", &cookie)
+            .json(&save("unified", entries))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            400,
+            "invalid endpoint identities must be rejected"
+        );
+        assert_eq!(
+            store.provider(provider.id).await.unwrap().name,
+            provider.name
+        );
+        assert_eq!(
+            store
+                .provider_endpoints(provider.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| (entry.id, entry.endpoint.clone()))
+                .collect::<Vec<_>>(),
+            before
+                .iter()
+                .map(|entry| (entry.id, entry.endpoint.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            store
+                .provider_keys(provider.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|key| key.id)
+                .collect::<Vec<_>>(),
+            original_keys.iter().map(|key| key.id).collect::<Vec<_>>()
+        );
+    }
+    let mut invalid_create = save(
+        "single",
+        json!([{"id":foreign_endpoint,"endpoint":"http://new.test","secrets":["new-secret"]}]),
+    );
+    invalid_create["name"] = json!("must not be created");
+    invalid_create["secret"] = json!("new-secret");
+    let response = client
+        .post(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&invalid_create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(store.providers().await.unwrap().len(), 2);
+
+    // Remove the middle address and edit C without sending its stored secret.
+    let response = client
+        .put(&provider_url)
+        .header("cookie", &cookie)
+        .json(&save(
+            "unified",
+            json!([
+                {"id":before[0].id,"endpoint":before[0].endpoint,"secrets":[]},
+                {"id":third,"endpoint":"http://c-edited.test/v1","secrets":[]}
+            ]),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let saved = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(
+        saved.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        vec![before[0].id, third]
+    );
+    assert_eq!(saved[1].endpoint, "http://c-edited.test/v1");
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, third_key, &keys)
+            .await
+            .unwrap()
+            .as_str(),
+        "third-secret"
+    );
+    assert!(
+        store
+            .provider_keys(provider.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|key| key.endpoint_id != Some(before[1].id))
+    );
+
+    // Reorder C first and add a new address with an explicit null identity.
+    let response = client.put(&provider_url).header("cookie", &cookie)
+        .json(&save("unified", json!([
+            {"id":third,"endpoint":"http://c-edited.test/v1","secrets":[]},
+            {"id":null,"endpoint":"http://new.test/v1","secrets":["new-secret"],"key_models":[{"secret":"new-secret","models":["upstream-model"]}]},
+            {"id":before[0].id,"endpoint":before[0].endpoint,"secrets":[]}
+        ]))).send().await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let reordered = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(reordered[0].id, third);
+    assert!(!before.iter().any(|entry| entry.id == reordered[1].id));
+    assert_eq!(reordered[2].id, before[0].id);
+    let new_key = store
+        .provider_keys(provider.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.endpoint_id == Some(reordered[1].id))
+        .unwrap();
+    assert_eq!(new_key.models, Some(vec!["upstream-model".into()]));
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, new_key.id, &keys)
+            .await
+            .unwrap()
+            .as_str(),
+        "new-secret"
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().endpoint,
+        "http://c-edited.test/v1"
+    );
+
+    // Single mode can retain a non-first original id, not the old position 0.
+    let response = client
+        .put(&provider_url)
+        .header("cookie", &cookie)
+        .json(&save(
+            "single",
+            json!([{"id":before[0].id,"endpoint":"http://a-retained.test/v1","secrets":[]}]),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let single = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, before[0].id);
+    let single_keys = store.provider_keys(provider.id).await.unwrap();
+    assert_eq!(single_keys.len(), 1);
+    assert_eq!(single_keys[0].id, original_keys[0].id);
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, single_keys[0].id, &keys)
+            .await
+            .unwrap()
+            .as_str(),
+        "first-secret"
+    );
+}
+
+#[tokio::test]
+async fn explicit_null_creates_fresh_addresses_without_inheriting_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("new-endpoint-identity.db"))
+        .await
+        .unwrap();
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{address}/api/v1");
+    client
+        .post(format!("{base}/auth/bootstrap"))
+        .json(
+            &json!({"username":"root","password":"endpoint-identity-test-password","token":"test"}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login = client
+        .post(format!("{base}/auth/login"))
+        .json(&json!({"username":"root","password":"endpoint-identity-test-password"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut input = json!({"name":"new identity","protocol":"openai","endpoint":"http://same.test/v1",
+        "models":["upstream-model"],"secret":"old-secret","mode":"unified",
+        "endpoints":[{"id":null,"endpoint":"http://same.test/v1","secrets":["old-secret"]},
+            {"endpoint":"http://second.test/v1","secrets":["second-secret"]}]});
+    let invalid = client
+        .post(format!("{base}/providers"))
+        .header("cookie", &cookie)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid.status(),
+        400,
+        "null and omitted identities cannot be mixed on create"
+    );
+    assert!(store.providers().await.unwrap().is_empty());
+    input["endpoints"][1]["id"] = Value::Null;
+    let created = client
+        .post(format!("{base}/providers"))
+        .header("cookie", &cookie)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    let old_endpoints = store.provider_endpoints(id).await.unwrap();
+    let old_keys = store.provider_keys(id).await.unwrap();
+    input["mode"] = json!("single");
+    input["endpoints"] =
+        json!([{"id":null,"endpoint":"http://same.test/v1","secrets":["fresh-secret"]}]);
+    let provider_url = format!("{base}/providers/{id}");
+    client
+        .put(&provider_url)
+        .header("cookie", &cookie)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let endpoints = store.provider_endpoints(id).await.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert!(old_endpoints.iter().all(|old| old.id != endpoints[0].id));
+    let keys = store.provider_keys(id).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(old_keys.iter().all(|old| old.id != keys[0].id));
+    assert_eq!(keys[0].endpoint_id, Some(endpoints[0].id));
+    assert_eq!(
+        store
+            .upstream_key_by_id(id, keys[0].id, &KeyStore::testing())
+            .await
+            .unwrap()
+            .as_str(),
+        "fresh-secret"
+    );
+    // Re-saving an entered key in single mode must not duplicate it.
+    input["endpoints"][0]["id"] = json!(endpoints[0].id);
+    client
+        .put(&provider_url)
+        .header("cookie", &cookie)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(store.provider_keys(id).await.unwrap()[0].id, keys[0].id);
+    assert_eq!(store.provider_keys(id).await.unwrap().len(), 1);
+}

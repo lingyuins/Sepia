@@ -255,9 +255,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           if (!activeIds.has(key.endpointId) && key.storedId !== null && !removed.includes(key.storedId)) removed.push(key.storedId)
         }
       }
-      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? entry.id })) }))
+      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
       const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: provider?.pluginId, proxyPoolId, ...rewrite }
-      await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? endpointDrafts.find((entry) => entry.id === key.endpointId)?.id })), removed)
+      await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? -key.endpointId })), removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const createGroup = async (event: React.FormEvent) => {

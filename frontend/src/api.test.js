@@ -147,9 +147,25 @@ test('maps unified channel addresses and serializes per-address keys', () => {
   assert.equal(input.endpoint, 'http://a.test/v1')
   assert.equal(input.secret, 'new-a')
   assert.deepEqual(input.endpoints, [
-    { endpoint: 'http://a.test/v1', secrets: ['new-a'], key_models: [] },
-    { endpoint: 'http://b.test/v1', secrets: ['new-b'], key_models: [{ secret: 'new-b', models: ['m-b'] }] },
+    { id: 21, endpoint: 'http://a.test/v1', secrets: ['new-a'], key_models: [] },
+    { id: 22, endpoint: 'http://b.test/v1', secrets: ['new-b'], key_models: [{ secret: 'new-b', models: ['m-b'] }] },
   ])
+})
+
+test('address identity survives removal and single conversion; new draft ids stay off the wire', () => {
+  const provider = mapProvider({ ...remoteProvider, mode: 'unified', endpoints: [
+    { id: 21, endpoint: 'http://a.test/v1' },
+    { id: 23, endpoint: 'http://c.test/v1' },
+  ] })
+  assert.deepEqual(providerInput(provider).endpoints.map((entry) => entry.id), [21, 23])
+  provider.mode = 'single'
+  provider.endpoints = [provider.endpoints[1]]
+  assert.deepEqual(providerInput(provider).endpoints.map((entry) => entry.id), [23])
+  provider.mode = 'unified'
+  provider.endpoints.push({ id: -123, endpoint: 'http://new.test/v1', keys: [] })
+  const wire = providerInput(provider, [{ endpointId: -123, value: 'new-key', models: ['local-model'] }])
+  assert.deepEqual(wire.endpoints.map((entry) => entry.id), [23, null])
+  assert.deepEqual(wire.endpoints[1].key_models, [{ secret: 'new-key', models: ['local-model'] }])
 })
 
 test('serializes key creation and policy without accepting a client-generated secret', () => {

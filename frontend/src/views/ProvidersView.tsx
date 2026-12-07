@@ -65,26 +65,8 @@ export function ProvidersView() {
           if (!(cause instanceof ApiError && cause.status === 404)) throw cause
         }
       }
-      // Single-address channels persist new entered keys here; unified PUTs
-      // already persist every address's keys via endpoints[].secrets, so
-      // posting them again would duplicate. Stored keys only update scope.
-      if (provider.mode !== 'unified') {
-        for (const key of keys) {
-          if (key.value.trim()) {
-            await run(() =>
-              api(`/api/v1/providers/${provider.id}/keys`, {
-                method: 'POST',
-                // Single-mode saves only submit first-address keys, and the
-                // PUT above already reconciled the address rows: null lets
-                // the backend resolve the stored first row. Dialog-local
-                // draft ids must never reach the wire (FK failure or, worse,
-                // a collision with another channel's endpoint row).
-                body: JSON.stringify({ secret: key.value.trim(), models: key.models, endpoint_id: null }),
-              }), ['providers'],
-            )
-          }
-        }
-      }
+      // Both modes persist new keys atomically with their address identities.
+      // Stored keys only need a separate model-scope update.
       for (const change of keyScopeChanges(provider.keyScopes || [], keys)) {
         await run(() =>
           api(`/api/v1/providers/${provider.id}/keys/${change.id}/models`, {

@@ -12,6 +12,8 @@ use sqlx::{
 use std::{path::Path, str::FromStr};
 
 pub struct ProviderEndpointSave {
+    /// Missing: legacy positional reconciliation; null: new row; value: retain id.
+    pub id: Option<Option<i64>>,
     pub endpoint: String,
     pub keys: Vec<(String, Option<Vec<String>>)>,
 }
@@ -1021,12 +1023,9 @@ impl Store {
             })
             .collect())
     }
-    /// Reconcile a provider's address list by position: existing rows keep
-    /// their id (and therefore their keys), new addresses are appended,
-    /// removed addresses cascade-delete their keys. The first address stays
-    /// mirrored in `providers.endpoint` for discovery and plugin descriptors.
-    /// Single-address providers pass a one-element list so an address edit
-    /// updates the row inference actually reads, not just `providers.endpoint`.
+    /// Legacy callers omit identities and retain positional reconciliation.
+    /// Management saves carry explicit identities, so reordering or removal
+    /// never moves a stored credential to another address.
     pub async fn sync_provider_endpoints(
         &self,
         provider_id: i64,
@@ -1035,9 +1034,13 @@ impl Store {
         if endpoints.is_empty() {
             return Err("at least one endpoint required".into());
         }
+        let addresses: Vec<_> = endpoints
+            .iter()
+            .map(|endpoint| (None, endpoint.as_str()))
+            .collect();
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let synced =
-            Self::sync_provider_endpoints_tx(&mut transaction, provider_id, endpoints).await?;
+            Self::sync_provider_endpoints_tx(&mut transaction, provider_id, &addresses).await?;
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(synced)
     }
@@ -1045,7 +1048,7 @@ impl Store {
     async fn sync_provider_endpoints_tx(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         provider_id: i64,
-        endpoints: &[String],
+        endpoints: &[(Option<Option<i64>>, &str)],
     ) -> Result<Vec<ProviderEndpoint>, String> {
         if endpoints.is_empty() {
             return Err("at least one endpoint required".into());
@@ -1057,15 +1060,38 @@ impl Store {
         .fetch_all(&mut **transaction)
         .await
         .map_err(|e| e.to_string())?;
-        for (index, endpoint) in endpoints.iter().enumerate() {
+        let explicit = endpoints.iter().any(|(id, _)| id.is_some());
+        if explicit && endpoints.iter().any(|(id, _)| id.is_none()) {
+            return Err(
+                "endpoint ids must be supplied for every address or omitted for all".into(),
+            );
+        }
+        let mut retained = Vec::with_capacity(endpoints.len());
+        for (index, (id, _)) in endpoints.iter().enumerate() {
+            let id = if explicit {
+                id.flatten()
+            } else {
+                existing.get(index).map(|row| row.get::<i64, _>("id"))
+            };
+            if let Some(id) = id {
+                if !existing.iter().any(|row| row.get::<i64, _>("id") == id) {
+                    return Err("endpoint does not belong to this provider".into());
+                }
+                if retained.contains(&Some(id)) {
+                    return Err("duplicate endpoint id".into());
+                }
+            }
+            retained.push(id);
+        }
+        for (index, ((_, endpoint), id)) in endpoints.iter().zip(&retained).enumerate() {
             let endpoint = endpoint.trim_end_matches('/');
-            if let Some(row) = existing.get(index) {
+            if let Some(id) = id {
                 sqlx::query(
                     "UPDATE provider_endpoints SET endpoint = ?, position = ? WHERE id = ?",
                 )
                 .bind(endpoint)
                 .bind(index as i64)
-                .bind(row.get::<i64, _>("id"))
+                .bind(id)
                 .execute(&mut **transaction)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1079,7 +1105,10 @@ impl Store {
                     .map_err(|e| e.to_string())?;
             }
         }
-        for row in existing.iter().skip(endpoints.len()) {
+        for row in &existing {
+            if retained.contains(&Some(row.get::<i64, _>("id"))) {
+                continue;
+            }
             sqlx::query("DELETE FROM provider_endpoints WHERE id = ?")
                 .bind(row.get::<i64, _>("id"))
                 .execute(&mut **transaction)
@@ -1087,7 +1116,7 @@ impl Store {
                 .map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE providers SET endpoint = ? WHERE id = ?")
-            .bind(endpoints[0].trim_end_matches('/'))
+            .bind(endpoints[0].1.trim_end_matches('/'))
             .bind(provider_id)
             .execute(&mut **transaction)
             .await
@@ -1118,7 +1147,7 @@ impl Store {
         if let Some(endpoints) = endpoints {
             let addresses: Vec<_> = endpoints
                 .iter()
-                .map(|entry| entry.endpoint.clone())
+                .map(|entry| (entry.id, entry.endpoint.as_str()))
                 .collect();
             let stored = Self::sync_provider_endpoints_tx(&mut tx, id, &addresses).await?;
             for (entry, endpoint) in endpoints.iter().zip(stored) {
