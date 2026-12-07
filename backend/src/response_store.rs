@@ -17,6 +17,23 @@ pub struct StoredResponse {
     pub cancel_requested: bool,
 }
 
+fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Result<Value, String> {
+    let object = item
+        .as_object_mut()
+        .ok_or("conversation items must be objects")?;
+    if object
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        object.insert(
+            "id".into(),
+            format!("item_{conversation}_{position}").into(),
+        );
+    }
+    Ok(item)
+}
+
 impl super::Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn create_response(
@@ -157,6 +174,7 @@ impl super::Store {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         for (position, item) in items.iter().enumerate() {
+            let item = conversation_item(item.clone(), &id, position as i64)?;
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
@@ -222,6 +240,7 @@ impl super::Store {
         .map_err(|e| e.to_string())?
         .get(0);
         for (offset, item) in items.iter().enumerate() {
+            let item = conversation_item(item.clone(), id, next + offset as i64)?;
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE conversations SET updated_at=? WHERE id=?")
@@ -245,7 +264,7 @@ impl super::Store {
         }
         let after_position = if let Some(after) = after {
             sqlx::query(
-                "SELECT position FROM conversation_items WHERE conversation_id=? AND item_id=?",
+                "SELECT position FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?",
             )
             .bind(id)
             .bind(after)
@@ -259,7 +278,7 @@ impl super::Store {
         let order = if descending { "DESC" } else { "ASC" };
         let comparison = if descending { "<" } else { ">" };
         let query = format!(
-            "SELECT item_json FROM conversation_items WHERE conversation_id=? AND (? IS NULL OR position {comparison} ?) ORDER BY position {order} LIMIT ?"
+            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND (? IS NULL OR position {comparison} ?) ORDER BY position {order} LIMIT ?"
         );
         let rows = sqlx::query(&query)
             .bind(id)
@@ -271,7 +290,9 @@ impl super::Store {
             .map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
-                serde_json::from_str(row.get::<&str, _>("item_json")).map_err(|e| e.to_string())
+                let item = serde_json::from_str(row.get::<&str, _>("item_json"))
+                    .map_err(|e| e.to_string())?;
+                conversation_item(item, id, row.get("position"))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
@@ -286,7 +307,7 @@ impl super::Store {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT item_json FROM conversation_items WHERE conversation_id=? AND item_id=?",
+            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?",
         )
         .bind(id)
         .bind(item_id)
@@ -296,9 +317,12 @@ impl super::Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let value =
-            serde_json::from_str(row.get::<&str, _>("item_json")).map_err(|e| e.to_string())?;
-        sqlx::query("DELETE FROM conversation_items WHERE conversation_id=? AND item_id=?")
+        let value = conversation_item(
+            serde_json::from_str(row.get::<&str, _>("item_json")).map_err(|e| e.to_string())?,
+            id,
+            row.get("position"),
+        )?;
+        sqlx::query("DELETE FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?")
             .bind(id)
             .bind(item_id)
             .execute(&self.pool)

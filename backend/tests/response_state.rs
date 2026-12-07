@@ -670,3 +670,49 @@ async fn conversation_only_appends_the_current_turn_for_json_and_streams() {
         assert_eq!(items.len(), 5, "stream={stream}");
     }
 }
+
+#[tokio::test]
+async fn idless_conversation_items_have_stable_cursors_and_generation_finishes() {
+    let (address, store, key, _directory) =
+        gateway(Router::new().route("/v1/chat/completions", post(|| async { reply("ok") }))).await;
+    let inputs = (0..101)
+        .map(|index| json!({"role":"user","content":index.to_string()}))
+        .collect::<Vec<_>>();
+    let conversation = store
+        .create_conversation(1, &json!({}), &inputs[..20])
+        .await
+        .unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    store
+        .append_conversation_items(1, id, &inputs[20..])
+        .await
+        .unwrap();
+    let first = store
+        .conversation_items(1, id, 100, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let cursor = first[99]["id"]
+        .as_str()
+        .expect("server assigns stable item IDs");
+    let tail = store
+        .conversation_items(1, id, 100, false, Some(cursor))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0]["content"], "100");
+    let client = reqwest::Client::new();
+    let request = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","conversation":id,"input":"next"}))
+        .send();
+    let response = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("conversation pagination must advance")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "completed");
+}
