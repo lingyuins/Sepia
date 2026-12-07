@@ -270,6 +270,7 @@ async fn strategy_and_weights_round_trip_through_management_api() {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let address = serve(app(state)).await;
     let client = reqwest::Client::new();

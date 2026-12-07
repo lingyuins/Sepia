@@ -364,13 +364,36 @@ impl Store {
         username: &str,
         password: &str,
     ) -> Result<(String, UserRole), String> {
+        static VERIFICATIONS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+        let permit = VERIFICATIONS
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
+        self.login_bounded(username, password, permit).await
+    }
+    pub(crate) async fn login_bounded(
+        &self,
+        username: &str,
+        password: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(String, UserRole), String> {
         let row = sqlx::query("SELECT password_hash, role FROM users WHERE username = ?")
             .bind(username)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("invalid credentials")?;
-        if !verify_password(row.get("password_hash"), password) {
+        let hash: String = row.get("password_hash");
+        let password = password.to_owned();
+        let verified = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(&hash, &password)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !verified {
             return Err("invalid credentials".into());
         }
         let role = UserRole::parse(&row.get::<String, _>("role"))?;

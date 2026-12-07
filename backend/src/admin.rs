@@ -15,6 +15,61 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
+pub struct PasswordLoginLimiter {
+    attempts: std::sync::Mutex<
+        std::collections::HashMap<(std::net::IpAddr, String), (u32, std::time::Instant)>,
+    >,
+    by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+    verifications: std::sync::Arc<tokio::sync::Semaphore>,
+}
+impl Default for PasswordLoginLimiter {
+    fn default() -> Self {
+        Self {
+            attempts: Default::default(),
+            by_ip: Default::default(),
+            verifications: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
+}
+impl PasswordLoginLimiter {
+    fn acquire(
+        &self,
+        ip: std::net::IpAddr,
+        username: &str,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(60);
+        let mut attempts = self.attempts.lock().unwrap();
+        let mut by_ip = self.by_ip.lock().unwrap();
+        attempts.retain(|_, (_, started)| now.duration_since(*started) < window);
+        by_ip.retain(|_, (_, started)| now.duration_since(*started) < window);
+        if by_ip.len() >= 4096 && !by_ip.contains_key(&ip) {
+            return None;
+        }
+        let account = (ip, crate::crypto::token_hash(username));
+        if attempts
+            .get(&account)
+            .is_some_and(|(count, _)| *count >= 10)
+            || by_ip.get(&ip).is_some_and(|(count, _)| *count >= 30)
+        {
+            return None;
+        }
+        if attempts.len() >= 4096 && !attempts.contains_key(&account) {
+            if let Some(oldest) = attempts
+                .iter()
+                .min_by_key(|(_, (_, started))| *started)
+                .map(|(key, _)| key.clone())
+            {
+                attempts.remove(&oldest);
+            }
+        }
+        let entry = attempts.entry(account).or_insert((0, now));
+        entry.0 += 1;
+        let entry = by_ip.entry(ip).or_insert((0, now));
+        entry.0 += 1;
+        self.verifications.clone().try_acquire_owned().ok()
+    }
+}
 #[derive(Deserialize)]
 struct UserInput {
     username: String,
@@ -251,8 +306,21 @@ async fn bootstrap(State(state): State<AppState>, Json(input): Json<Bootstrap>) 
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn login(State(state): State<AppState>, Json(input): Json<Credentials>) -> Response {
-    match state.store.login(&input.username, &input.password).await {
+async fn login(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<Credentials>,
+) -> Response {
+    let ip = crate::client_ip::client_ip(&headers, peer.ip(), state.trusted_proxy);
+    let Some(permit) = state.password_login_limiter.acquire(ip, &input.username) else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts");
+    };
+    match state
+        .store
+        .login_bounded(&input.username, &input.password, permit)
+        .await
+    {
         Ok((token, role)) => Response::builder()
             .header(
                 header::SET_COOKIE,
@@ -2884,5 +2952,50 @@ async fn refresh_proxy_subscription(
             Json(json!(subscription)).into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+#[cfg(test)]
+mod login_limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn login_rejects_when_all_verification_workers_are_reserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("login-busy.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let held: Vec<_> = (1..=4)
+            .map(|index| {
+                state
+                    .password_login_limiter
+                    .acquire(format!("192.0.2.{index}").parse().unwrap(), "admin")
+                    .unwrap()
+            })
+            .collect();
+        let busy = login(
+            State(state.clone()),
+            axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+            HeaderMap::new(),
+            Json(Credentials {
+                username: "admin".into(),
+                password: "incorrect-pass".into(),
+            }),
+        )
+        .await;
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
+        let available = login(
+            State(state),
+            axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+            HeaderMap::new(),
+            Json(Credentials {
+                username: "admin".into(),
+                password: "incorrect-pass".into(),
+            }),
+        )
+        .await;
+        assert_eq!(available.status(), StatusCode::UNAUTHORIZED);
     }
 }

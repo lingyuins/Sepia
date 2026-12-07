@@ -39,6 +39,7 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -305,6 +306,7 @@ async fn provider_creation_discovers_models_before_persisting() {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -412,6 +414,7 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -774,6 +777,7 @@ async fn workspace_and_gateway_address_settings_round_trip() {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

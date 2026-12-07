@@ -165,6 +165,7 @@ async fn gateway(directory: &std::path::Path) -> (SocketAddr, String) {
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let address = serve(app(state)).await;
     let client = reqwest::Client::new();

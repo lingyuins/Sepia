@@ -201,6 +201,7 @@ async fn harness() -> (
         plugins: sepia_gateway::plugin::shared(
             sepia_gateway::plugin::PluginRuntime::new().unwrap(),
         ),
+        ..AppState::for_testing(store.clone()).await
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -770,4 +771,74 @@ async fn password_reset_revokes_sessions_and_pending_registration_only() {
     assert_eq!(store.passkeys(user.id).await.unwrap().len(), 1);
     assert!(store.login("admin", "original-pass").await.is_err());
     login_cookie(&client, &base, "admin", "replacement-pass").await;
+}
+
+#[tokio::test]
+async fn password_login_limits_accounts_and_resolved_ips_without_global_lockout() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("login-limits.db"))
+        .await
+        .unwrap();
+    store
+        .bootstrap("admin", "original-pass", "test", "test")
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store).await;
+    state.trusted_proxy = true;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let client = reqwest::Client::new();
+    for _ in 0..10 {
+        let response = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header("x-forwarded-for", "192.0.2.1")
+            .json(&json!({"username":"admin","password":"incorrect-pass"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+    let blocked = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .header("x-forwarded-for", "192.0.2.1")
+        .json(&json!({"username":"admin","password":"original-pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+    let independent = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .header("x-forwarded-for", "192.0.2.2")
+        .json(&json!({"username":"admin","password":"original-pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(independent.status(), 200);
+    for index in 0..30 {
+        let response = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header("x-forwarded-for", "192.0.2.3")
+            .json(&json!({"username":format!("missing-{index}"),"password":"incorrect-pass"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+    let rotated_account = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .header("x-forwarded-for", "192.0.2.3")
+        .json(&json!({"username":"new-missing","password":"incorrect-pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated_account.status(), 429);
+    server.abort();
 }
