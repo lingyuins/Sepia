@@ -333,10 +333,15 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
 /// the PID (required for container PID 1); on Windows the child is spawned and
 /// the parent exits, so the child waits for the parent to release the listen
 /// port before it binds. Only returns on failure.
-pub fn restart_process(binary: &Path, frontend_directory: &Path) -> Result<(), String> {
+pub fn restart_process(
+    binary: &Path,
+    frontend_directory: &Path,
+    data_directory: &Path,
+) -> Result<(), String> {
     let mut command = std::process::Command::new(binary);
     command
         .args(std::env::args_os().skip(1))
+        .env("SEPIA_DATA_DIR", data_directory)
         .env("SEPIA_FRONTEND_DIR", frontend_directory);
     #[cfg(unix)]
     {
@@ -369,7 +374,7 @@ pub fn schedule_restart(
             // gateway's supervisor needs.
             tunnels.shutdown().await;
             proxies.set_ready(std::collections::HashSet::new());
-            if let Err(message) = restart_process(&binary, &frontend) {
+            if let Err(message) = restart_process(&binary, &frontend, &data_directory) {
                 eprintln!("self-update restart failed: {message}");
             }
         }

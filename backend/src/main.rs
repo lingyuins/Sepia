@@ -8,6 +8,10 @@ async fn main() -> Result<(), String> {
     let directory = std::env::var_os("SEPIA_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(default_data_directory);
+    // Resolve once against the launch directory, before handoff or chdir.
+    // Every database, key and staged-update path must retain this anchor.
+    let directory = std::path::absolute(&directory)
+        .map_err(|error| format!("data directory {}: {error}", directory.display()))?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("data directory {}: {error}", directory.display()))?;
     // An in-app update restart on Windows spawns this process while the parent
@@ -18,7 +22,7 @@ async fn main() -> Result<(), String> {
     // effect after container restarts where the image binary is read-only.
     if let Some((binary, frontend)) = sepia_gateway::self_update::handoff_target(&directory) {
         println!("Handing off to staged update {}", binary.display());
-        return sepia_gateway::self_update::restart_process(&binary, &frontend);
+        return sepia_gateway::self_update::restart_process(&binary, &frontend, &directory);
     }
     let frontend_directory = if let Some(directory) = std::env::var_os("SEPIA_FRONTEND_DIR") {
         std::path::PathBuf::from(directory)
