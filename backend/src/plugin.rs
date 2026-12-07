@@ -1504,7 +1504,7 @@ pub async fn provider_fetch(
     protocol: crate::protocol::Protocol,
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
-    client: &reqwest::Client,
+    selection: &crate::proxy::Selection,
 ) -> Result<reqwest::Response, crate::relay::RelayError> {
     // The guest surfaces host HTTP failures as strings; this flag carries the
     // typed connection-level attribution back so the caller can charge the
@@ -1533,23 +1533,38 @@ pub async fn provider_fetch(
         )));
     }
     let runtime = state.plugins.read().await;
-    // The caller selects the provider's proxy ONCE (its attempt loop owns the
-    // selection and its health attribution); a second select here would rotate
-    // the cursor and send through a different entry than the one recorded.
-    let output = runtime
+    // Reuse the caller's selection; only actual host sends may change health.
+    let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started = std::time::Instant::now();
+    let result = runtime
         .invoke_tracked(
             &state.store,
             &state.keys,
-            client,
+            &selection.client,
             &record,
             "provider.fetch",
             provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),
             None,
             Some(connect_fault.clone()),
-            None,
+            Some(verdicts.clone()),
         )
-        .await
-        .map_err(|error| plugin_error(format!("plugin {}: {error}", record.id)))?;
+        .await;
+    if selection.entry_id.is_some() {
+        let outcomes = verdicts.lock().unwrap().clone();
+        for healthy in outcomes {
+            state
+                .proxies
+                .record(
+                    &state.store,
+                    selection,
+                    healthy,
+                    started.elapsed().as_millis() as i64,
+                    "plugin host http connection failed",
+                )
+                .await;
+        }
+    }
+    let output = result.map_err(|error| plugin_error(format!("plugin {}: {error}", record.id)))?;
     let status = output.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
     let body = match output.get("body") {
         Some(Value::String(text)) => text.clone(),

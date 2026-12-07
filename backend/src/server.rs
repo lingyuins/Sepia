@@ -889,7 +889,7 @@ pub async fn relay(
                                 *protocol,
                                 &rewrite,
                                 &out_headers,
-                                &selection.client,
+                                &selection,
                             )
                             .await
                         } else {
@@ -918,34 +918,36 @@ pub async fn relay(
                         // clears the streak. A first-byte timeout means the proxy
                         // already forwarded and the upstream was slow — it must
                         // never damage a healthy proxy.
-                        let proxy_latency = attempt_started.elapsed().as_millis() as i64;
-                        match &upstream {
-                            Ok(response) => {
-                                let proxy_ok =
-                                    response.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED;
-                                state
-                                    .proxies
-                                    .record(
-                                        &state.store,
-                                        &selection,
-                                        proxy_ok,
-                                        proxy_latency,
-                                        "proxy authentication required",
-                                    )
-                                    .await;
-                            }
-                            Err(error) => {
-                                if error.proxy_fault {
+                        if provider.plugin_id.is_none() {
+                            let proxy_latency = attempt_started.elapsed().as_millis() as i64;
+                            match &upstream {
+                                Ok(response) => {
+                                    let proxy_ok = response.status()
+                                        != StatusCode::PROXY_AUTHENTICATION_REQUIRED;
                                     state
                                         .proxies
                                         .record(
                                             &state.store,
                                             &selection,
-                                            false,
+                                            proxy_ok,
                                             proxy_latency,
-                                            &error.message,
+                                            "proxy authentication required",
                                         )
                                         .await;
+                                }
+                                Err(error) => {
+                                    if error.proxy_fault {
+                                        state
+                                            .proxies
+                                            .record(
+                                                &state.store,
+                                                &selection,
+                                                false,
+                                                proxy_latency,
+                                                &error.message,
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
                         }

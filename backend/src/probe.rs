@@ -216,18 +216,13 @@ pub async fn probe_model_for(
             *protocol,
             &rewrite,
             &crate::rewrite::header_pairs(&rewrite),
-            &selection.client,
+            &selection,
         )
         .await
         {
             Ok(response) => response,
             Err(error) => {
-                let mut failed = failure(started, endpoint, error.message);
-                // A connection-level fault reached us typed from the plugin's
-                // host HTTP capability: charge it to the selected entry. Other
-                // plugin errors (guest traps, decode) stay neutral.
-                failed.proxy_health = error.proxy_fault.then_some(false);
-                outcome = Some(failed);
+                outcome = Some(failure(started, endpoint, error.message));
                 continue;
             }
         };
@@ -243,10 +238,10 @@ pub async fn probe_model_for(
                 reply: None,
                 effective_model: effective_model.clone(),
                 headers: headers.clone(),
-                proxy_health: Some(status.as_u16() != 407),
+                proxy_health: None,
             });
-            // A reached response is a final outcome for this probe; record it
-            // below instead of returning early (which would skip attribution).
+            // A synthetic plugin response is final, but says nothing about
+            // proxy health; provider_fetch records only its actual host sends.
             break 'legs;
         }
         let value = match response.json::<serde_json::Value>().await {
@@ -270,7 +265,7 @@ pub async fn probe_model_for(
                     reply: Some(decoded.text.chars().take(200).collect()),
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
-                    proxy_health: Some(true),
+                    proxy_health: None,
                 });
                 break 'legs;
             }
@@ -281,21 +276,6 @@ pub async fn probe_model_for(
     }
     let outcome =
         outcome.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()));
-    // EVERY plugin-probe outcome passes through here: a reached response (even
-    // an upstream 5xx) clears the entry's streak, success clears it too, a 407
-    // or a typed connection fault charges it. Neutral failures record nothing.
-    if let Some(proxy_ok) = outcome.proxy_health {
-        state
-            .proxies
-            .record(
-                &state.store,
-                &selection,
-                proxy_ok,
-                outcome.latency_ms,
-                &outcome.error.clone().unwrap_or_default(),
-            )
-            .await;
-    }
     outcome
 }
 

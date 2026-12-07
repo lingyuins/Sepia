@@ -1207,6 +1207,262 @@ async fn probe_plugin_gateway(
     (provider.id, key.plaintext)
 }
 
+fn fetch_verdict_wasm(url: &str, sends: usize, status: u16, trap: bool) -> Vec<u8> {
+    let call = json!({"capability":"http.request","payload":{"url":url}}).to_string();
+    let body = json!({"id":"chat_1","model":"plugin-chat","choices":[{"index":0,"message":{"role":"assistant","content":"cached"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}});
+    let output = json!({"status":status,"body":body.to_string()}).to_string();
+    let calls = format!("i32.const 8192 i32.const {} call $http drop ", call.len()).repeat(sends);
+    let finish = if trap {
+        "unreachable".into()
+    } else {
+        format!("i64.const {}", output.len())
+    };
+    wat::parse_str(format!(
+        "(module (import \"env\" \"host_call\" (func $http (param i32 i32) (result i64))) (memory (export \"memory\") 1) (data (i32.const 0) {output:?}) (data (i32.const 8192) {call:?}) (func (export \"handle\") (param i32 i32) (result i64) {calls} {finish}))"
+    )).unwrap()
+}
+
+#[tokio::test]
+async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or_traps() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("fetch-verdicts.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let target = "http://fetch-verdicts.test";
+    let (provider_id, plaintext) =
+        probe_plugin_gateway(&store, &state, &client, &base, &cookie, target, "").await;
+    let mode = Arc::new(Mutex::new(200u16));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proxy_mode = mode.clone();
+    let proxy_hits = hits.clone();
+    let proxy = serve(Router::new().fallback(any(move || {
+        let mode = proxy_mode.clone();
+        let hits = proxy_hits.clone();
+        async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                axum::http::StatusCode::from_u16(*mode.lock().unwrap()).unwrap(),
+                "{}",
+            )
+        }
+    })))
+    .await;
+    let pool = store.create_proxy_pool("fetch", 100, 60).await.unwrap();
+    let entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            proxy.port() as i64,
+            "",
+            None,
+            &state.keys,
+        )
+        .await
+        .unwrap();
+    let mut provider = store.provider(provider_id).await.unwrap();
+    provider.proxy_pool_id = Some(pool.id);
+    let selection = state
+        .proxies
+        .select(&store, &state.keys, Some(pool.id), true, 5, state.http())
+        .await;
+    assert_eq!(selection.entry_id, Some(entry.id));
+    let request = sepia_gateway::protocol::ChatRequest::default();
+    for (sends, synthetic_status, trap, wire_status, expected, cooldown) in [
+        (0, 200, false, 200, 2, true),
+        (0, 407, false, 200, 2, true),
+        (2, 200, false, 407, 4, false),
+        (1, 200, true, 200, 0, false),
+    ] {
+        let mut record = store.plugin("probe").await.unwrap().unwrap();
+        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, synthetic_status, trap);
+        store.insert_plugin(&record, true).await.unwrap();
+        state.plugins.write().await.reload(&store).await.unwrap();
+        *mode.lock().unwrap() = wire_status;
+        store
+            .record_proxy_outcome(entry.id, true, 0, "reset", 100, 60)
+            .await
+            .unwrap();
+        store
+            .record_proxy_outcome(
+                entry.id,
+                false,
+                0,
+                "seed",
+                if cooldown { 1 } else { 100 },
+                60,
+            )
+            .await
+            .unwrap();
+        store
+            .record_proxy_outcome(
+                entry.id,
+                false,
+                0,
+                "seed",
+                if cooldown { 1 } else { 100 },
+                60,
+            )
+            .await
+            .unwrap();
+        let before_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let result = sepia_gateway::plugin::provider_fetch(
+            &state,
+            &provider,
+            "secret",
+            &request,
+            "plugin-chat",
+            sepia_gateway::protocol::Protocol::OpenAI,
+            &Default::default(),
+            &[],
+            &selection,
+        )
+        .await;
+        assert_eq!(result.is_err(), trap);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) - before_hits,
+            sends
+        );
+        let health = store.proxy_health(pool.id).await.unwrap();
+        assert_eq!(
+            health[&entry.id].consecutive_failures, expected,
+            "sends={sends}, synthetic={synthetic_status}, trap={trap}"
+        );
+        assert_eq!(health[&entry.id].cooldown_until.is_some(), cooldown);
+    }
+
+    // The two real consumers must not add verdicts from a synthetic response.
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    store
+        .update_provider(sepia_gateway::updates::ProviderUpdate {
+            id: provider.id,
+            name: &provider.name,
+            protocol: provider.protocol,
+            endpoint: &provider.endpoint,
+            models: &provider.models,
+            group: &provider.group_id,
+            enabled: true,
+            plugin_id: provider.plugin_id.as_deref(),
+            mode: "single",
+            proxy_pool_id: Some(pool.id),
+            rewrite: &provider.rewrite,
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let route = store.routes().await.unwrap().into_iter().next().unwrap();
+    for (status, sends, trap, wire_status, expected) in [
+        (200, 0, false, 200, 2),
+        (407, 0, false, 200, 2),
+        (200, 2, false, 407, 4),
+        (200, 1, true, 200, 0),
+    ] {
+        *mode.lock().unwrap() = wire_status;
+        let mut record = store.plugin("probe").await.unwrap().unwrap();
+        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, status, trap);
+        store.insert_plugin(&record, true).await.unwrap();
+        state.plugins.write().await.reload(&store).await.unwrap();
+        for probe in [false, true] {
+            store
+                .record_proxy_outcome(entry.id, true, 0, "reset", 100, 60)
+                .await
+                .unwrap();
+            seed_failure(&store, pool.id, entry.id).await;
+            let before_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+            let response = if probe {
+                client
+                    .post(format!("{base}/api/v1/routes/{}/test", route.id))
+                    .header("cookie", &cookie)
+                    .send()
+                    .await
+                    .unwrap()
+            } else {
+                client
+                    .post(format!("{base}/v1/chat/completions"))
+                    .bearer_auth(&plaintext)
+                    .json(
+                        &json!({"model":"plugin-chat","messages":[{"role":"user","content":"hi"}]}),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+            };
+            if probe {
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(
+                    body["candidates"][0]["result"]["ok"],
+                    json!(status == 200 && !trap),
+                    "{body}"
+                );
+            } else {
+                assert_eq!(response.status().is_success(), status == 200 && !trap);
+                let _ = response.bytes().await.unwrap();
+            }
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) - before_hits,
+                sends
+            );
+            assert_eq!(
+                store.proxy_health(pool.id).await.unwrap()[&entry.id].consecutive_failures,
+                expected,
+                "probe={probe}, synthetic={status}, sends={sends}, trap={trap}"
+            );
+        }
+    }
+
+    // Two refused connects swallowed by the guest must still charge twice.
+    let dead_pool = store
+        .create_proxy_pool("dead-fetch", 100, 60)
+        .await
+        .unwrap();
+    let dead = store
+        .add_proxy_entry(dead_pool.id, "http", "127.0.0.1", 1, "", None, &state.keys)
+        .await
+        .unwrap();
+    let dead_selection = state
+        .proxies
+        .select(
+            &store,
+            &state.keys,
+            Some(dead_pool.id),
+            true,
+            5,
+            state.http(),
+        )
+        .await;
+    assert_eq!(dead_selection.entry_id, Some(dead.id));
+    let mut record = store.plugin("probe").await.unwrap().unwrap();
+    record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), 2, 200, false);
+    store.insert_plugin(&record, true).await.unwrap();
+    state.plugins.write().await.reload(&store).await.unwrap();
+    seed_failure(&store, dead_pool.id, dead.id).await;
+    let result = sepia_gateway::plugin::provider_fetch(
+        &state,
+        &provider,
+        "secret",
+        &request,
+        "plugin-chat",
+        sepia_gateway::protocol::Protocol::OpenAI,
+        &Default::default(),
+        &[],
+        &dead_selection,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status(), 200);
+    assert_eq!(
+        store.proxy_health(dead_pool.id).await.unwrap()[&dead.id].consecutive_failures,
+        4
+    );
+}
+
 /// A plugin provider.fetch whose host HTTP hits a DEAD proxy entry: the typed
 /// is_connect() fault must survive the guest string boundary, charge the entry
 /// (not the upstream key), and the request must fail without cooling the key.
