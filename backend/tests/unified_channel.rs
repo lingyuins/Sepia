@@ -773,3 +773,154 @@ async fn add_provider_key_rejects_endpoint_ids_from_other_providers() {
     assert_eq!(stored.len(), 2);
     assert!(stored.iter().all(|key| key.endpoint_id == Some(own)));
 }
+
+#[tokio::test]
+async fn rejected_provider_save_rolls_back_addresses_keys_and_metadata() {
+    let (first, _) = failing_upstream().await;
+    let (second, _) = healthy_upstream().await;
+    let (store, _, _directory) = unified_store("atomic-provider.db", first, second).await;
+    let keys = KeyStore::testing();
+    let provider = store.providers().await.unwrap()[0].clone();
+    store
+        .create_provider(
+            NewProvider {
+                name: "taken".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://unused.test".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "other-secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let before_endpoints = store.provider_endpoints(provider.id).await.unwrap();
+    let before_keys = store.provider_keys(provider.id).await.unwrap();
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    client
+        .post(format!("http://{address}/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"root","password":"atomic-test-password","token":"test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login = client
+        .post(format!("http://{address}/api/v1/auth/login"))
+        .json(&json!({"username":"root","password":"atomic-test-password"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let url = format!("http://{address}/api/v1/providers/{}", provider.id);
+    let failed = client
+        .put(&url)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"taken","protocol":"openai","endpoint":"http://changed.test",
+            "models":["changed-model"],"mode":"single","secret":""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().name,
+        provider.name
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        provider.models
+    );
+    let after = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .map(|entry| (entry.id, &entry.endpoint))
+            .collect::<Vec<_>>(),
+        before_endpoints
+            .iter()
+            .map(|entry| (entry.id, &entry.endpoint))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .provider_keys(provider.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|key| key.id)
+            .collect::<Vec<_>>(),
+        before_keys.iter().map(|key| key.id).collect::<Vec<_>>()
+    );
+    let connection = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        _directory.path().join("atomic-provider.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER reject_provider_key BEFORE INSERT ON provider_keys BEGIN SELECT RAISE(FAIL, 'key rejected'); END")
+        .execute(&connection).await.unwrap();
+    let failed = client
+        .put(&url)
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"changed","protocol":"openai","endpoint":"http://changed.test",
+            "models":["changed-model"],"mode":"unified","secret":"",
+            "endpoints":[{"endpoint":"http://changed.test","secrets":["new-secret"]}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().name,
+        provider.name
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        provider.models
+    );
+    let after = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .map(|entry| (entry.id, &entry.endpoint))
+            .collect::<Vec<_>>(),
+        before_endpoints
+            .iter()
+            .map(|entry| (entry.id, &entry.endpoint))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .provider_keys(provider.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|key| key.id)
+            .collect::<Vec<_>>(),
+        before_keys.iter().map(|key| key.id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, before_keys[1].id, &keys)
+            .await
+            .unwrap()
+            .as_str(),
+        "second-secret"
+    );
+}

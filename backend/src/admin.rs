@@ -1095,103 +1095,83 @@ async fn update_provider(
     {
         return error(StatusCode::BAD_REQUEST, "proxy pool not found");
     }
-    let mut endpoint = input.endpoint.clone();
-    if input.mode == "unified" {
-        let addresses: Vec<String> = input
-            .endpoints
-            .iter()
-            .map(|entry| entry.endpoint.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .collect();
-        if addresses.is_empty() {
-            return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
-        }
-        endpoint = addresses[0].clone();
-        let synced_endpoints = match state.store.sync_provider_endpoints(id, &addresses).await {
-            Ok(endpoints) => endpoints,
-            Err(message) => return error(StatusCode::BAD_REQUEST, message),
-        };
-        for (entry, stored) in input.endpoints.iter().zip(&synced_endpoints) {
-            for entry_secret in entry
-                .secrets
+    let mut endpoint = input.endpoint.trim().to_string();
+    let endpoint_saves = if input.mode == "unified" {
+        if input.endpoints.is_empty()
+            || input
+                .endpoints
                 .iter()
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
-            {
-                let scope = entry
-                    .key_models
-                    .iter()
-                    .find(|scoped| scoped.secret == entry_secret)
-                    .map(|scoped| scoped.models.as_slice());
-                if let Err(message) = state
-                    .store
-                    .add_provider_key(id, entry_secret, scope, Some(stored.id), &state.keys)
-                    .await
-                {
-                    return error(StatusCode::BAD_REQUEST, message);
-                }
-            }
+                .any(|entry| entry.endpoint.trim().is_empty())
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "at least one nonempty endpoint required",
+            );
         }
-    } else if plugin_id.is_some() && endpoint.trim().is_empty() {
-        // Plugin-backed providers relay through provider.fetch and need no
-        // HTTP address; keep the stored endpoint row (and its keys) as-is.
+        endpoint = input.endpoints[0].endpoint.trim().to_string();
+        Some(
+            input
+                .endpoints
+                .iter()
+                .map(|entry| crate::store::ProviderEndpointSave {
+                    endpoint: entry.endpoint.trim().to_string(),
+                    keys: entry
+                        .secrets
+                        .iter()
+                        .map(|secret| secret.trim())
+                        .filter(|secret| !secret.is_empty())
+                        .map(|secret| {
+                            let models = entry
+                                .key_models
+                                .iter()
+                                .find(|scope| scope.secret == secret)
+                                .map(|scope| scope.models.clone());
+                            (secret.to_string(), models)
+                        })
+                        .collect(),
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else if plugin_id.is_some() && endpoint.is_empty() {
         endpoint = existing.endpoint.clone();
+        None
     } else {
-        // Single-address saves must reconcile the endpoint row too: inference
-        // and auxiliary forwarding read `provider_endpoints`, so updating only
-        // `providers.endpoint` would keep relaying to the old address.
-        let address = endpoint.trim().to_string();
-        if address.is_empty() {
+        if endpoint.is_empty() {
             return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
         }
-        endpoint = address.clone();
-        if let Err(message) = state.store.sync_provider_endpoints(id, &[address]).await {
-            return error(StatusCode::BAD_REQUEST, message);
-        }
-    }
+        Some(vec![crate::store::ProviderEndpointSave {
+            endpoint: endpoint.clone(),
+            keys: Vec::new(),
+        }])
+    };
+    let key_scopes: Vec<_> = input
+        .key_models
+        .iter()
+        .map(|entry| (entry.secret.clone(), entry.models.clone()))
+        .collect();
     match state
         .store
-        .update_provider(ProviderUpdate {
-            id,
-            name: &input.name,
-            protocol: input.protocol,
-            endpoint: &endpoint,
-            models: &input.models,
-            group: &input.group_id,
-            enabled: input.enabled,
-            plugin_id: plugin_id.as_deref(),
-            mode: &input.mode,
-            proxy_pool_id,
-            rewrite: &rewrite,
-        })
+        .save_provider_configuration(
+            ProviderUpdate {
+                id,
+                name: &input.name,
+                protocol: input.protocol,
+                endpoint: &endpoint,
+                models: &input.models,
+                group: &input.group_id,
+                enabled: input.enabled,
+                plugin_id: plugin_id.as_deref(),
+                mode: &input.mode,
+                proxy_pool_id,
+                rewrite: &rewrite,
+            },
+            endpoint_saves.as_deref(),
+            &key_scopes,
+            &state.keys,
+        )
         .await
     {
         Ok(()) => {
-            if !input.key_models.is_empty() {
-                let keys = match state.store.provider_keys(id).await {
-                    Ok(keys) => keys,
-                    Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-                };
-                for entry in &input.key_models {
-                    for key in &keys {
-                        let Ok(secret) = state
-                            .store
-                            .upstream_key_by_id(id, key.id, &state.keys)
-                            .await
-                        else {
-                            continue;
-                        };
-                        if secret == entry.secret
-                            && let Err(message) = state
-                                .store
-                                .set_provider_key_models(id, key.id, Some(&entry.models))
-                                .await
-                        {
-                            return error(StatusCode::BAD_REQUEST, message);
-                        }
-                    }
-                }
-            }
             let _ = state.snapshots.refresh(&state.store).await;
             StatusCode::OK.into_response()
         }

@@ -11,6 +11,11 @@ use sqlx::{
 };
 use std::{path::Path, str::FromStr};
 
+pub struct ProviderEndpointSave {
+    pub endpoint: String,
+    pub keys: Vec<(String, Option<Vec<String>>)>,
+}
+
 pub struct RouteCreateOptions<'a> {
     pub enabled: bool,
     pub strategy: &'a str,
@@ -963,11 +968,25 @@ impl Store {
             return Err("at least one endpoint required".into());
         }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let synced =
+            Self::sync_provider_endpoints_tx(&mut transaction, provider_id, endpoints).await?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(synced)
+    }
+
+    async fn sync_provider_endpoints_tx(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        provider_id: i64,
+        endpoints: &[String],
+    ) -> Result<Vec<ProviderEndpoint>, String> {
+        if endpoints.is_empty() {
+            return Err("at least one endpoint required".into());
+        }
         let existing = sqlx::query(
             "SELECT id FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id",
         )
         .bind(provider_id)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&mut **transaction)
         .await
         .map_err(|e| e.to_string())?;
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -979,7 +998,7 @@ impl Store {
                 .bind(endpoint)
                 .bind(index as i64)
                 .bind(row.get::<i64, _>("id"))
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
                 .map_err(|e| e.to_string())?;
             } else {
@@ -987,7 +1006,7 @@ impl Store {
                     .bind(provider_id)
                     .bind(endpoint)
                     .bind(index as i64)
-                    .execute(&mut *transaction)
+                    .execute(&mut **transaction)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -995,18 +1014,98 @@ impl Store {
         for row in existing.iter().skip(endpoints.len()) {
             sqlx::query("DELETE FROM provider_endpoints WHERE id = ?")
                 .bind(row.get::<i64, _>("id"))
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE providers SET endpoint = ? WHERE id = ?")
             .bind(endpoints[0].trim_end_matches('/'))
             .bind(provider_id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await
             .map_err(|e| e.to_string())?;
-        transaction.commit().await.map_err(|e| e.to_string())?;
-        self.provider_endpoints(provider_id).await
+        let rows = sqlx::query("SELECT id, endpoint FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id")
+            .bind(provider_id).fetch_all(&mut **transaction).await.map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ProviderEndpoint {
+                id: row.get("id"),
+                endpoint: row.get("endpoint"),
+            })
+            .collect())
+    }
+
+    /// Metadata, address reconciliation and key changes form one save. A
+    /// rejected save must never change the address or remove stored secrets.
+    pub async fn save_provider_configuration(
+        &self,
+        input: crate::updates::ProviderUpdate<'_>,
+        endpoints: Option<&[ProviderEndpointSave]>,
+        key_scopes: &[(String, Vec<String>)],
+        key_store: &KeyStore,
+    ) -> Result<(), String> {
+        let id = input.id;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        Self::update_provider_tx(&mut tx, input).await?;
+        if let Some(endpoints) = endpoints {
+            let addresses: Vec<_> = endpoints
+                .iter()
+                .map(|entry| entry.endpoint.clone())
+                .collect();
+            let stored = Self::sync_provider_endpoints_tx(&mut tx, id, &addresses).await?;
+            for (entry, endpoint) in endpoints.iter().zip(stored) {
+                let existing = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND endpoint_id = ?")
+                    .bind(id).bind(endpoint.id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+                let mut secrets = Vec::with_capacity(existing.len());
+                for row in existing {
+                    secrets.push(key_store.decrypt(
+                        &row.get::<String, _>("nonce"),
+                        &row.get::<String, _>("ciphertext"),
+                    )?);
+                }
+                for (secret, models) in &entry.keys {
+                    if secrets
+                        .iter()
+                        .any(|existing| existing.as_str() == secret.as_str())
+                    {
+                        continue;
+                    }
+                    let (nonce, ciphertext) = key_store.encrypt(secret)?;
+                    sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
+                        .bind(id).bind(nonce).bind(ciphertext)
+                        .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
+                        .bind(endpoint.id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+                    secrets.push(zeroize::Zeroizing::new(secret.clone()));
+                }
+            }
+        }
+        if !key_scopes.is_empty() {
+            let keys = sqlx::query(
+                "SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            for row in keys {
+                let secret = key_store.decrypt(
+                    &row.get::<String, _>("nonce"),
+                    &row.get::<String, _>("ciphertext"),
+                )?;
+                if let Some((_, models)) = key_scopes
+                    .iter()
+                    .find(|(key, _)| key.as_str() == secret.as_str())
+                {
+                    sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ?")
+                        .bind(serde_json::to_string(models).map_err(|e| e.to_string())?)
+                        .bind(row.get::<i64, _>("id"))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().await.map_err(|e| e.to_string())
     }
     pub async fn append_provider_endpoint(
         &self,
