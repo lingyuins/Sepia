@@ -54,6 +54,17 @@ impl Store {
         model: &str,
         tokens: i64,
     ) -> Result<String, String> {
+        self.reserve_quota_at(key_id, model, tokens, Utc::now())
+            .await
+    }
+
+    async fn reserve_quota_at(
+        &self,
+        key_id: i64,
+        model: &str,
+        tokens: i64,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<String, String> {
         if tokens < 0 {
             return Err("invalid token reservation".into());
         }
@@ -63,7 +74,7 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         let row = sqlx::query("SELECT token_limit, max_amount_micros, rpm, tpm FROM client_keys WHERE id = ? AND enabled = 1").bind(key_id).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
-        let period = Utc::now().format("%Y%m%d%H%M").to_string();
+        let period = now.format("%Y%m%d%H%M").to_string();
         sqlx::query(
             "INSERT INTO quota_usage (client_key_id, period) VALUES (?, ?) ON CONFLICT DO NOTHING",
         )
@@ -127,7 +138,7 @@ impl Store {
         {
             return Err("quota exceeded".into());
         }
-        let day = Utc::now().format("%Y%m%d").to_string();
+        let day = now.format("%Y%m%d").to_string();
         sqlx::query(
             "INSERT INTO quota_usage (client_key_id, period) VALUES (?, ?) ON CONFLICT DO NOTHING",
         )
@@ -173,7 +184,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE quota_usage SET amount_micros = amount_micros + ? WHERE client_key_id = ? AND period = ?").bind(reserved_cost).bind(key_id).bind(&day).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO quota_reservations (id, client_key_id, model, token_estimate, amount_micros, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(&id).bind(key_id).bind(model).bind(tokens).bind(reserved_cost).bind(Utc::now().to_rfc3339()).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO quota_reservations (id, client_key_id, model, token_estimate, amount_micros, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(&id).bind(key_id).bind(model).bind(tokens).bind(reserved_cost).bind(now.to_rfc3339()).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(id)
     }
@@ -333,5 +344,72 @@ impl Store {
     }
     pub async fn amount_used(&self, key_id: i64) -> Result<i64, String> {
         Ok(sqlx::query("SELECT COALESCE(SUM(amount_micros), 0) FROM quota_usage WHERE client_key_id = ? AND period = ?").bind(key_id).bind(Utc::now().format("%Y%m%d").to_string()).fetch_one(&self.pool).await.map_err(|e| e.to_string())?.get(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reservation_uses_one_instant_for_minute_day_and_settlement() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("boundary.db"))
+            .await
+            .unwrap();
+        let provider = store
+            .create_provider(
+                crate::NewProvider {
+                    name: "priced".into(),
+                    protocol: crate::ProviderProtocol::OpenAI,
+                    endpoint: "http://localhost/v1".into(),
+                    models: vec!["m".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                "secret",
+                &[],
+                &crate::KeyStore::testing(),
+            )
+            .await
+            .unwrap();
+        store
+            .set_model_price(provider.id, "m", 1_000_000, 1_000_000, 0, 0)
+            .await
+            .unwrap();
+        let key = store
+            .create_client_key(crate::UpsertClientKey {
+                name: "boundary".into(),
+                models: vec!["*".into()],
+                token_limit: 10,
+                max_amount_micros: 10,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap();
+        let now = "2026-01-01T23:59:59.999999+00:00".parse().unwrap();
+        let reservation = store.reserve_quota_at(key.id, "m", 10, now).await.unwrap();
+        store.settle_quota_amount(&reservation, 4, 4).await.unwrap();
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT period, tokens, amount_micros FROM quota_usage WHERE client_key_id = ? ORDER BY period",
+        )
+        .bind(key.id)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![("20260101".into(), 0, 4), ("202601012359".into(), 4, 0)]
+        );
+        let model_tokens: i64 = sqlx::query_scalar("SELECT tokens FROM quota_model_usage WHERE client_key_id = ? AND model = 'm' AND period = '202601012359'")
+            .bind(key.id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(model_tokens, 4);
     }
 }
