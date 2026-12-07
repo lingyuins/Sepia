@@ -17,6 +17,63 @@ use sqlx::Row;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+#[derive(Default)]
+pub struct PoolConcurrency {
+    services: std::sync::Mutex<std::collections::HashMap<i64, Arc<ServiceConcurrency>>>,
+}
+
+struct ServiceConcurrency {
+    counts: std::sync::Mutex<(usize, usize)>, // (active, limit)
+    changed: tokio::sync::Notify,
+}
+
+struct PoolConcurrencyPermit(Arc<ServiceConcurrency>);
+
+impl Drop for PoolConcurrencyPermit {
+    fn drop(&mut self) {
+        self.0.counts.lock().unwrap().0 -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+impl PoolConcurrency {
+    fn service(&self, service_id: i64, limit: usize) -> Arc<ServiceConcurrency> {
+        self.services
+            .lock()
+            .unwrap()
+            .entry(service_id)
+            .or_insert_with(|| {
+                Arc::new(ServiceConcurrency {
+                    counts: std::sync::Mutex::new((0, limit)),
+                    changed: tokio::sync::Notify::new(),
+                })
+            })
+            .clone()
+    }
+
+    fn set_limit(&self, service_id: i64, limit: usize) {
+        let service = self.service(service_id, limit);
+        service.counts.lock().unwrap().1 = limit;
+        service.changed.notify_waiters();
+    }
+
+    async fn acquire(&self, service_id: i64, limit: usize) -> PoolConcurrencyPermit {
+        let service = self.service(service_id, limit);
+        loop {
+            // notify_waiters also wakes futures created but not yet polled.
+            let notified = service.changed.notified();
+            {
+                let mut counts = service.counts.lock().unwrap();
+                if counts.0 < counts.1 {
+                    counts.0 += 1;
+                    return PoolConcurrencyPermit(service.clone());
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
@@ -355,7 +412,12 @@ async fn update_pool_service(
         .update_ai_pool_service(id, body.into_input(), &state.keys)
         .await
     {
-        Ok(service) => Json(service).into_response(),
+        Ok(service) => {
+            state
+                .ai_concurrency
+                .set_limit(service.id, service.concurrency as usize);
+            Json(service).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -1039,6 +1101,9 @@ pub async fn generate_routes(
             assignment_txs.push(assign_tx);
             worker_services.push(service_index);
             let events = event_tx.clone();
+            let concurrency = state.ai_concurrency.clone();
+            let service_id = service.id;
+            let service_limit = service.concurrency as usize;
             let client = state.http();
             let endpoint = endpoint.clone();
             let model = service.model.clone();
@@ -1049,10 +1114,12 @@ pub async fn generate_routes(
                     let Some(Assignment { batch }) = assign_rx.recv().await else {
                         break;
                     };
+                    let permit = concurrency.acquire(service_id, service_limit).await;
                     let result =
                         pool_chat(&client, &endpoint, &secret, &model, timeout, &batch.content)
                             .await
                             .and_then(|text| parse_proposals(&text));
+                    drop(permit);
                     let sent = events.send(WorkerEvent::Outcome {
                         service: service_index,
                         index: batch.index,
@@ -1215,4 +1282,39 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/ai/pool/{id}/test", post(test_pool_service))
         .route("/ai/routes/generate", post(generate_routes))
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn service_permits_are_shared_and_follow_live_limit_changes() {
+        let pool = PoolConcurrency::default();
+        let first = pool.acquire(7, 1).await;
+        let second_request = pool.acquire(7, 1);
+        tokio::pin!(second_request);
+        assert!(futures_util::poll!(&mut second_request).is_pending());
+        // A different service is independent of the saturated service.
+        let other_service = pool.acquire(8, 1).await;
+        pool.set_limit(7, 2);
+        let second = second_request.await;
+        pool.set_limit(7, 1);
+        let next = pool.acquire(7, 2); // an old request cannot restore an old limit
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(second);
+        let next = next.await;
+        drop(next);
+        drop(other_service);
+        // A cancelled waiter owns no slot and cannot strand the next attempt.
+        let held = pool.acquire(7, 1).await;
+        let mut cancelled = Box::pin(pool.acquire(7, 1));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        drop(held);
+        let _replacement = pool.acquire(7, 1).await;
+    }
 }

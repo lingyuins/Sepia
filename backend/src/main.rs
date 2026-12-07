@@ -165,6 +165,7 @@ async fn main() -> Result<(), String> {
         data_directory: directory,
         frontend_directory,
         snapshots,
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         secure_cookie,
         trusted_proxy,
