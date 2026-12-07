@@ -218,6 +218,7 @@ pub async fn create_response(
                 Some(crate::server::ResponseLifecycle {
                     client_key: task_client.id,
                     id: id_for_task.clone(),
+                    input_items: input,
                 }),
             )
             .await;
@@ -250,6 +251,7 @@ pub async fn create_response(
         Some(crate::server::ResponseLifecycle {
             client_key: client.id,
             id,
+            input_items: input,
         }),
     )
     .await

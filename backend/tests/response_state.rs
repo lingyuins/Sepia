@@ -625,3 +625,48 @@ async fn history_keeps_the_current_string_input() {
         .unwrap();
     assert_eq!(next["output"][0]["content"][0]["text"], "new");
 }
+
+#[tokio::test]
+async fn conversation_only_appends_the_current_turn_for_json_and_streams() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["stream"] == true {
+                axum::response::Response::builder().header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")).unwrap()
+            } else {
+                axum::response::IntoResponse::into_response(reply("ok"))
+            }
+        }),
+    );
+    let (address, store, key, _directory) = gateway(upstream).await;
+    for stream in [false, true] {
+        let conversation = store
+            .create_conversation(1, &json!({}), &[json!({"role":"user","content":"seed"})])
+            .await
+            .unwrap();
+        for input in ["first", "second"] {
+            let result = reqwest::Client::new()
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({"model":"chat","conversation":conversation["id"],"input":[{"role":"user","content":input}],"stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(result.status(), 200);
+            result.text().await.unwrap();
+        }
+        let items = store
+            .conversation_items(1, conversation["id"].as_str().unwrap(), 100, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let users = items
+            .iter()
+            .filter(|item| item["role"] == "user")
+            .map(|item| item["content"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(users, ["seed", "first", "second"], "stream={stream}");
+        assert_eq!(items.len(), 5, "stream={stream}");
+    }
+}

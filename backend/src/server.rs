@@ -456,6 +456,7 @@ async fn gemini(
 pub struct ResponseLifecycle {
     pub client_key: i64,
     pub id: String,
+    pub input_items: Vec<Value>,
 }
 pub async fn relay(
     state: AppState,
@@ -575,7 +576,10 @@ pub async fn relay(
     }
     let decoded_request = match &inbound {
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
-            .map(|(request, context)| {
+            .map(|(request, mut context)| {
+                if let Some(lifecycle) = &response_state {
+                    context.input_items.clone_from(&lifecycle.input_items);
+                }
                 response_context = Some(context);
                 request
             }),
