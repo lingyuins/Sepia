@@ -1179,43 +1179,20 @@ fn definitions() -> Vec<McpTool> {
                         results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": false, "result": {"ok": false, "error": "provider disabled"}}));
                         continue;
                     }
-                    let secret = match state
-                        .store
-                        .upstream_key_for_attempt(
-                            provider.id,
-                            None,
-                            model,
-                            0,
-                            &Default::default(),
-                            &state.keys,
-                        )
-                        .await
+                    let outcome = match crate::probe::probe_route_candidate(
+                        &state,
+                        provider,
+                        model,
+                        &route.rewrite,
+                    )
+                    .await
                     {
-                        Ok(Some((_, secret))) => secret,
-                        Ok(None) => {
-                            results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": {"ok": false, "error": "no key serves this model"}}));
-                            continue;
-                        }
+                        Ok(outcome) => outcome,
                         Err(message) => {
                             results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": {"ok": false, "error": message}}));
                             continue;
                         }
                     };
-                    let legs = crate::server::candidate_protocols(
-                        provider,
-                        &crate::server::InboundProtocol::Provider(
-                            crate::protocol::Protocol::OpenAI,
-                        ),
-                    );
-                    let outcome = crate::probe::probe_model_for(
-                        &state,
-                        provider,
-                        &secret,
-                        model,
-                        &legs,
-                        &route.rewrite,
-                    )
-                    .await;
                     results.push(json!({"provider_id": provider.id, "provider": provider.name, "model": model, "enabled": true, "result": outcome.to_json()}));
                 }
                 Ok(json!({"route": route.slug, "candidates": results}))

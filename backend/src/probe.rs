@@ -70,6 +70,47 @@ fn upstream_detail(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
+/// Route probes select an address and an enabled, model-scoped key together.
+/// Both management transports use this entry so a key is never sent to another
+/// address merely because it belongs to the same unified provider.
+pub async fn probe_route_candidate(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    model: &str,
+    route_rewrite: &crate::rewrite::RewriteConfig,
+) -> Result<ProbeOutcome, String> {
+    let addresses = state.store.provider_endpoints(provider.id).await?;
+    let keys = state.store.provider_keys(provider.id).await?;
+    let (address, key) = addresses
+        .iter()
+        .enumerate()
+        .find_map(|(index, address)| {
+            keys.iter()
+                .find(|key| {
+                    key.endpoint_id.map_or(index == 0, |id| id == address.id)
+                        && key
+                            .models
+                            .as_ref()
+                            .is_none_or(|models| models.iter().any(|item| item == model))
+                })
+                .map(|key| (address, key))
+        })
+        .ok_or("no key serves this model")?;
+    let secret = state
+        .store
+        .upstream_key_by_id(provider.id, key.id, &state.keys)
+        .await?;
+    let target = Provider {
+        endpoint: address.endpoint.clone(),
+        ..provider.clone()
+    };
+    let legs = crate::server::candidate_protocols(
+        &target,
+        &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
+    );
+    Ok(probe_model_for(state, &target, &secret, model, &legs, route_rewrite).await)
+}
+
 /// Probe entry that routes plugin-backed providers through the plugin fetch
 /// hook so route tests exercise the same path as inference.
 pub async fn probe_model_for(

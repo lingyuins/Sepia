@@ -1555,34 +1555,23 @@ async fn test_provider(
     Path(id): Path<i64>,
     input: Option<Json<ProviderTestInput>>,
 ) -> Response {
-    let mut provider = match state.store.providers().await {
+    let provider = match state.store.providers().await {
         Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
             Some(provider) => provider,
             None => return error(StatusCode::NOT_FOUND, "provider not found"),
         },
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let input = input.map(|Json(input)| input).unwrap_or_default();
-    if let Some(protocol) = input.protocol {
-        provider.protocol = protocol;
-    }
-    if let Some(endpoint) = input
-        .endpoint
-        .filter(|endpoint| !endpoint.trim().is_empty())
+    let (provider, secret) = match resolve_test_target(
+        &state,
+        provider,
+        input.map(|Json(input)| input).unwrap_or_default(),
+    )
+    .await
     {
-        provider.endpoint = endpoint;
-    }
-    if input.plugin_id.is_some() {
-        provider.plugin_id = input.plugin_id.clone();
-    }
-    if let Some(binding) = input.proxy_pool_id {
-        provider.proxy_pool_id = binding;
-    }
-    let secret =
-        match resolve_test_secret(&state, id, input.secret, input.key_index, input.key_id).await {
-            Ok(secret) => secret,
-            Err(response) => return *response,
-        };
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
     let snapshot = state.snapshots.get();
     let selection = state
         .proxies
@@ -1626,7 +1615,7 @@ async fn probe_provider(
     Path(id): Path<i64>,
     input: Option<Json<ProviderProbeInput>>,
 ) -> Response {
-    let mut provider = match state.store.providers().await {
+    let provider = match state.store.providers().await {
         Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
             Some(provider) => provider,
             None => return error(StatusCode::NOT_FOUND, "provider not found"),
@@ -1647,32 +1636,8 @@ async fn probe_provider(
             );
         }
     };
-    if let Some(protocol) = input.test.protocol {
-        provider.protocol = protocol;
-    }
-    if let Some(endpoint) = input
-        .test
-        .endpoint
-        .filter(|endpoint| !endpoint.trim().is_empty())
-    {
-        provider.endpoint = endpoint;
-    }
-    if input.test.plugin_id.is_some() {
-        provider.plugin_id = input.test.plugin_id.clone();
-    }
-    if let Some(binding) = input.test.proxy_pool_id {
-        provider.proxy_pool_id = binding;
-    }
-    let secret = match resolve_test_secret(
-        &state,
-        id,
-        input.test.secret,
-        input.test.key_index,
-        input.test.key_id,
-    )
-    .await
-    {
-        Ok(secret) => secret,
+    let (provider, secret) = match resolve_test_target(&state, provider, input.test).await {
+        Ok(target) => target,
         Err(response) => return *response,
     };
     let legs = crate::server::candidate_protocols(
@@ -1690,72 +1655,85 @@ async fn probe_provider(
     .await;
     Json(json!({"model":model,"result":outcome.to_json()})).into_response()
 }
-async fn resolve_test_secret(
+async fn resolve_test_target(
     state: &AppState,
-    provider_id: i64,
-    input_secret: Option<String>,
-    key_index: Option<usize>,
-    key_id: Option<i64>,
-) -> Result<String, Box<Response>> {
-    if let Some(secret) = input_secret.filter(|secret| !secret.trim().is_empty()) {
-        return Ok(secret);
+    mut provider: crate::Provider,
+    input: ProviderTestInput,
+) -> Result<(crate::Provider, String), Box<Response>> {
+    if let Some(protocol) = input.protocol {
+        provider.protocol = protocol;
     }
-    // An explicit key id identifies the stored key by (provider_id, key_id),
-    // so detection stays correct after a middle key is removed from the dialog
-    // (a positional index would shift and probe a different key).
-    if let Some(key_id) = key_id {
-        return state
-            .store
-            .upstream_key_by_id(provider_id, key_id, &state.keys)
-            .await
-            .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)));
+    let endpoint_override = input
+        .endpoint
+        .filter(|endpoint| !endpoint.trim().is_empty());
+    let explicit_endpoint = endpoint_override.is_some();
+    if let Some(endpoint) = endpoint_override {
+        provider.endpoint = endpoint;
     }
-    // Detection targets the provider's first address only: unified channels
-    // share one model catalog across addresses, and key_index addresses the
-    // first address's keys (the list the dialog shows for detection).
-    let first_endpoint = state
+    if input.plugin_id.is_some() {
+        provider.plugin_id = input.plugin_id;
+    }
+    if let Some(binding) = input.proxy_pool_id {
+        provider.proxy_pool_id = binding;
+    }
+    if let Some(secret) = input.secret.filter(|secret| !secret.trim().is_empty()) {
+        return Ok((provider, secret));
+    }
+    let addresses = state
         .store
-        .provider_endpoints(provider_id)
-        .await
-        .ok()
-        .and_then(|endpoints| endpoints.first().map(|endpoint| endpoint.id));
-    let keys = state
-        .store
-        .provider_keys(provider_id)
+        .provider_endpoints(provider.id)
         .await
         .map_err(|message| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, message)))?;
-    let keys: Vec<_> = keys
-        .into_iter()
-        .filter(|key| {
-            first_endpoint.is_none_or(|endpoint| key.endpoint_id.is_none_or(|id| id == endpoint))
-        })
-        .collect();
-    match key_index {
-        Some(index) => {
-            let Some(key) = keys.get(index) else {
-                return Err(Box::new(error(
-                    StatusCode::BAD_REQUEST,
-                    "provider key not found",
-                )));
-            };
-            state
-                .store
-                .upstream_key_by_id(provider_id, key.id, &state.keys)
-                .await
-                .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))
-        }
-        None => match keys.first() {
-            Some(key) => state
-                .store
-                .upstream_key_by_id(provider_id, key.id, &state.keys)
-                .await
-                .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message))),
-            None => Err(Box::new(error(
-                StatusCode::BAD_REQUEST,
-                "provider has no enabled key",
-            ))),
-        },
+    let keys = state
+        .store
+        .provider_keys(provider.id)
+        .await
+        .map_err(|message| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, message)))?;
+    let key = if let Some(key_id) = input.key_id {
+        // An id follows its owning address unless the user explicitly tests a
+        // draft endpoint. Positional detection still targets the first address.
+        keys.iter().find(|key| key.id == key_id)
+    } else {
+        let first_endpoint = addresses.first().map(|address| address.id);
+        keys.iter()
+            .filter(|key| key.endpoint_id.is_none() || key.endpoint_id == first_endpoint)
+            .nth(input.key_index.unwrap_or(0))
     }
+    .ok_or_else(|| {
+        Box::new(error(
+            StatusCode::BAD_REQUEST,
+            if input.key_id.is_some() || input.key_index.is_some() {
+                "provider key not found"
+            } else {
+                "provider has no enabled key"
+            },
+        ))
+    })?;
+    if !explicit_endpoint {
+        let address = match key.endpoint_id {
+            Some(id) => Some(
+                addresses
+                    .iter()
+                    .find(|address| address.id == id)
+                    .ok_or_else(|| {
+                        Box::new(error(
+                            StatusCode::BAD_REQUEST,
+                            "provider key address not found",
+                        ))
+                    })?,
+            ),
+            None => addresses.first(),
+        };
+        if let Some(address) = address {
+            provider.endpoint = address.endpoint.clone();
+        }
+    }
+    let secret = state
+        .store
+        .upstream_key_by_id(provider.id, key.id, &state.keys)
+        .await
+        .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))?;
+    Ok((provider, secret))
 }
 async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let route = match state.store.routes().await {
@@ -1782,35 +1760,20 @@ async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Respo
             results.push(json!({"provider_id":provider.id,"provider":provider.name,"model":model,"enabled":false,"result":{"ok":false,"latency_ms":0,"endpoint":null,"error":"provider disabled","reply":null}}));
             continue;
         }
-        let secret = match state
-            .store
-            .upstream_key_for_attempt(
-                provider.id,
-                None,
-                model,
-                0,
-                &Default::default(),
-                &state.keys,
-            )
-            .await
+        let outcome = match crate::probe::probe_route_candidate(
+            &state,
+            provider,
+            model,
+            &route.rewrite,
+        )
+        .await
         {
-            Ok(Some((_, secret))) => secret,
-            Ok(None) => {
-                results.push(json!({"provider_id":provider.id,"provider":provider.name,"model":model,"enabled":true,"result":{"ok":false,"latency_ms":0,"endpoint":null,"error":"no key serves this model","reply":null}}));
-                continue;
-            }
+            Ok(outcome) => outcome,
             Err(message) => {
                 results.push(json!({"provider_id":provider.id,"provider":provider.name,"model":model,"enabled":true,"result":{"ok":false,"latency_ms":0,"endpoint":null,"error":message,"reply":null}}));
                 continue;
             }
         };
-        let legs = crate::server::candidate_protocols(
-            provider,
-            &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
-        );
-        let outcome =
-            crate::probe::probe_model_for(&state, provider, &secret, model, &legs, &route.rewrite)
-                .await;
         results.push(json!({"provider_id":provider.id,"provider":provider.name,"model":model,"enabled":true,"result":outcome.to_json()}));
     }
     Json(json!({"route":route.slug,"candidates":results})).into_response()

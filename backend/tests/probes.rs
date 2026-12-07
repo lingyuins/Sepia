@@ -589,3 +589,175 @@ async fn probe_budget_lets_reasoning_models_emit_visible_content() {
     assert_eq!(body["candidates"][0]["result"]["ok"], true);
     assert_eq!(body["candidates"][0]["result"]["reply"], "probe pong");
 }
+
+#[tokio::test]
+async fn saved_provider_key_uses_its_address_unless_the_draft_overrides_it() {
+    async fn upstream(expected: &'static str) -> (SocketAddr, Hits) {
+        let hits = Hits::default();
+        let recorded = hits.clone();
+        let handler = any(move |request: axum::extract::Request| {
+            let hits = recorded.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                hits.0.lock().unwrap().push(format!("{path} {auth}"));
+                if auth != expected {
+                    return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                }
+                if path.ends_with("/models") {
+                    return axum::Json(json!({"data":[{"id":"m"}]})).into_response();
+                }
+                axum::Json(json!({"id":"paired","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"paired pong"},"finish_reason":"stop"}]})).into_response()
+            }
+        });
+        (serve(Router::new().fallback(handler)).await, hits)
+    }
+    let (first, first_hits) = upstream("Bearer first-key").await;
+    let (second, second_hits) = upstream("Bearer second-key").await;
+    let (draft, draft_hits) = upstream("Bearer second-key").await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("paired.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "paired".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{first}"),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "unified".into(),
+                rewrite: Default::default(),
+            },
+            "first-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let endpoints = store
+        .sync_provider_endpoints(
+            provider.id,
+            &[format!("http://{first}"), format!("http://{second}")],
+        )
+        .await
+        .unwrap();
+    let second_key = store
+        .add_provider_key(
+            provider.id,
+            "second-key",
+            None,
+            Some(endpoints[1].id),
+            &keys,
+        )
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let (client, cookie) = admin(address, &store).await;
+    for (input, expected_hits) in [
+        (json!({"key_id":second_key}), &second_hits),
+        (
+            json!({"key_id":second_key,"endpoint":format!("http://{draft}")}),
+            &draft_hits,
+        ),
+    ] {
+        for action in ["test", "probe"] {
+            let response = client
+                .post(format!(
+                    "http://{address}/api/v1/providers/{}/{action}",
+                    provider.id
+                ))
+                .header("cookie", &cookie)
+                .json(&input)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: Value = response.json().await.unwrap();
+            if action == "test" {
+                assert_eq!(body["models"], json!(["m"]));
+            } else {
+                assert_eq!(body["result"]["ok"], true, "{body}");
+                assert_eq!(body["result"]["reply"], "paired pong");
+            }
+        }
+        assert_eq!(
+            expected_hits.0.lock().unwrap().as_slice(),
+            [
+                "/v1/models Bearer second-key",
+                "/v1/chat/completions Bearer second-key",
+            ]
+        );
+    }
+    assert!(
+        first_hits.0.lock().unwrap().is_empty(),
+        "default first address received another address's credential"
+    );
+    // Positional/default detection still uses the first address's saved key.
+    for action in ["test", "probe"] {
+        let response = client
+            .post(format!(
+                "http://{address}/api/v1/providers/{}/{action}",
+                provider.id
+            ))
+            .header("cookie", &cookie)
+            .json(&json!({"key_index":0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        if action == "test" {
+            assert_eq!(body["models"], json!(["m"]));
+        } else {
+            assert_eq!(body["result"]["ok"], true, "{body}");
+        }
+    }
+    assert_eq!(
+        first_hits.0.lock().unwrap().as_slice(),
+        [
+            "/v1/models Bearer first-key",
+            "/v1/chat/completions Bearer first-key",
+        ]
+    );
+    assert!(store.requests().await.unwrap().is_empty());
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("paired.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE provider_keys SET disabled = 1 WHERE id = ?")
+        .bind(second_key)
+        .execute(&db)
+        .await
+        .unwrap();
+    for action in ["test", "probe"] {
+        let response = client
+            .post(format!(
+                "http://{address}/api/v1/providers/{}/{action}",
+                provider.id
+            ))
+            .header("cookie", &cookie)
+            .json(&json!({"key_id":second_key}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            400,
+            "disabled key must not fall back to a different key"
+        );
+    }
+    assert_eq!(first_hits.0.lock().unwrap().len(), 2);
+    assert_eq!(second_hits.0.lock().unwrap().len(), 2);
+    assert_eq!(draft_hits.0.lock().unwrap().len(), 2);
+    db.close().await;
+}

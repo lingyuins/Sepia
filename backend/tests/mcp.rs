@@ -1804,3 +1804,228 @@ async fn mcp_set_normalize_rules_validates_the_whole_set_before_writing() {
             .any(|row| row.tool == "set_normalize_rules" && row.write && !row.ok)
     );
 }
+
+#[tokio::test]
+async fn http_and_mcp_route_probes_keep_unified_address_keys_together() {
+    use axum::{Router, response::IntoResponse, routing::any};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    async fn upstream(
+        expected: &'static str,
+        responses_only: bool,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hits.clone();
+        let handler = any(move |request: axum::extract::Request| {
+            let hits = recorded.clone();
+            async move {
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let responses = request.uri().path().ends_with("/responses");
+                let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let model = body["model"].as_str().unwrap_or("").to_owned();
+                hits.lock().unwrap().push((auth.clone(), model.clone()));
+                if auth != expected {
+                    return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                }
+                if responses_only {
+                    if !responses {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    return axum::Json(json!({"id":"paired-response","model":model,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"paired pong"}]}]})).into_response();
+                }
+                axum::Json(json!({"id":"chat-probe","model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"paired pong"},"finish_reason":"stop"}]})).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, Router::new().fallback(handler)).into_future());
+        (endpoint, hits)
+    }
+    let (first, first_hits) = upstream("Bearer first-secret", false).await;
+    let (second, second_hits) = upstream("Bearer second-secret", true).await;
+    let mut gateway = McpGateway::start().await;
+    gateway
+        .store
+        .set_setting("mcp_server_enabled", &json!(true))
+        .await
+        .unwrap();
+    let keys = sepia_gateway::KeyStore::testing();
+    let provider = gateway
+        .store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "unified probe".into(),
+                protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                endpoint: first.clone(),
+                models: vec!["m1".into(), "m2".into(), "unserved".into()],
+                plugin_id: None,
+                mode: "unified".into(),
+                rewrite: Default::default(),
+            },
+            "first-secret",
+            &[("first-secret".into(), vec!["m1".into()])],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let endpoints = gateway
+        .store
+        .sync_provider_endpoints(provider.id, &[first, second])
+        .await
+        .unwrap();
+    gateway
+        .store
+        .add_provider_key(
+            provider.id,
+            "second-secret",
+            Some(&["m2".into()]),
+            Some(endpoints[1].id),
+            &keys,
+        )
+        .await
+        .unwrap();
+    let route = gateway
+        .store
+        .create_route(sepia_gateway::NewRoute {
+            slug: "unified-probe".into(),
+            name: "unified probe".into(),
+            description: String::new(),
+            patterns: vec!["unified-probe".into()],
+            provider_id: provider.id,
+            model: "m1".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![
+                (provider.id, "m1".into()),
+                (provider.id, "m2".into()),
+                (provider.id, "unserved".into()),
+            ],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    gateway
+        .store
+        .create_user(
+            "probe-admin",
+            "probe-admin-pass",
+            sepia_gateway::store::UserRole::Admin,
+        )
+        .await
+        .unwrap();
+    let cookie = format!(
+        "sepia_session={}",
+        gateway.store.login_token("probe-admin").await.unwrap()
+    );
+    let http: Value = gateway
+        .client
+        .post(format!(
+            "http://{}/api/v1/routes/{}/test",
+            gateway.address, route.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = gateway
+        .store
+        .create_client_key_with_mcp(key_input("probe ops"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&key.plaintext).await;
+    let mcp = tool_payload(
+        &gateway
+            .call(&key.plaintext, "test_route", json!({"id":route.id}))
+            .await,
+    );
+    {
+        let first_hits = first_hits.lock().unwrap();
+        assert!(
+            first_hits
+                .iter()
+                .all(|(auth, model)| auth == "Bearer first-secret" && model == "m1"),
+            "foreign address credential sent to first address: {first_hits:?}"
+        );
+        assert_eq!(first_hits.len(), 2);
+        let second_hits = second_hits.lock().unwrap();
+        assert_eq!(
+            second_hits.as_slice(),
+            vec![("Bearer second-secret".into(), "m2".into()); 4]
+        );
+    }
+    for result in [http, mcp] {
+        assert_eq!(result["candidates"][0]["result"]["ok"], true);
+        assert_eq!(result["candidates"][1]["result"]["ok"], true);
+        assert_eq!(result["candidates"][1]["result"]["endpoint"], "responses");
+        assert_eq!(result["candidates"][2]["result"]["ok"], false);
+    }
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        gateway._directory.path().join("mcp-http.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE provider_keys SET disabled = 1 WHERE provider_id = ? AND endpoint_id = ?")
+        .bind(provider.id)
+        .bind(endpoints[1].id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE provider_keys SET endpoint_id = NULL WHERE provider_id = ? AND endpoint_id = ?",
+    )
+    .bind(provider.id)
+    .bind(endpoints[0].id)
+    .execute(&db)
+    .await
+    .unwrap();
+    for disabled_provider in [false, true] {
+        gateway
+            .store
+            .set_provider_enabled(provider.id, !disabled_provider)
+            .await
+            .unwrap();
+        let http: Value = gateway
+            .client
+            .post(format!(
+                "http://{}/api/v1/routes/{}/test",
+                gateway.address, route.id
+            ))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mcp = tool_payload(
+            &gateway
+                .call(&key.plaintext, "test_route", json!({"id":route.id}))
+                .await,
+        );
+        for result in [http, mcp] {
+            assert_eq!(result["candidates"][0]["result"]["ok"], !disabled_provider);
+            assert_eq!(result["candidates"][1]["result"]["ok"], false);
+            assert_eq!(result["candidates"][2]["result"]["ok"], false);
+        }
+    }
+    assert_eq!(first_hits.lock().unwrap().len(), 4);
+    assert_eq!(
+        second_hits.lock().unwrap().len(),
+        4,
+        "disabled key/provider must not send a probe"
+    );
+    assert!(gateway.store.requests().await.unwrap().is_empty());
+    db.close().await;
+}
