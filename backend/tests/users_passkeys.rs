@@ -643,3 +643,64 @@ async fn passkey_registration_and_discoverable_login_issue_real_sessions() {
     assert_eq!(orphaned.status(), 401);
     let _ = directory;
 }
+
+#[tokio::test]
+async fn concurrent_admin_removals_preserve_an_administrator() {
+    use sepia_gateway::store::UserRole;
+    for delete in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("admin-race.db"))
+            .await
+            .unwrap();
+        let seed = store
+            .create_user("seed", "admin-pass", UserRole::Admin)
+            .await
+            .unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "sqlite://{}",
+                directory.path().join("admin-race.db").display()
+            ))
+            .await
+            .unwrap();
+        for index in 0..15 {
+            sqlx::query("INSERT INTO users (username, password_hash, role, webauthn_user_id, created_at) SELECT ?, password_hash, role, ?, created_at FROM users WHERE id = ?")
+                .bind(format!("admin-{index}")).bind(format!("handle-{index}")).bind(seed.id)
+                .execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let users = store.users().await.unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(users.len() + 1));
+        let mut jobs = Vec::new();
+        for id in users.iter().map(|user| user.id) {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            jobs.push(tokio::spawn(async move {
+                barrier.wait().await;
+                if delete {
+                    store.delete_user(id).await
+                } else {
+                    store.set_user_role(id, UserRole::Viewer).await
+                }
+            }));
+        }
+        barrier.wait().await;
+        let mut successful = 0;
+        for job in jobs {
+            successful += usize::from(job.await.unwrap().is_ok());
+        }
+        assert_eq!(successful, users.len() - 1);
+        assert_eq!(
+            store
+                .users()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|user| user.role == UserRole::Admin)
+                .count(),
+            1
+        );
+    }
+}
+

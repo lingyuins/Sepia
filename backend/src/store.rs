@@ -461,12 +461,15 @@ impl Store {
             created_at,
         })
     }
-    async fn last_admin_guard(&self, id: i64) -> Result<(), String> {
+    async fn last_admin_guard(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: i64,
+    ) -> Result<(), String> {
         let row = sqlx::query(
             "SELECT role, (SELECT COUNT(*) FROM users WHERE role = 'admin') AS admins FROM users WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **transaction)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("user not found")?;
@@ -476,19 +479,24 @@ impl Store {
         Ok(())
     }
     pub async fn set_user_role(&self, id: i64, role: UserRole) -> Result<(), String> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         if role != UserRole::Admin {
-            self.last_admin_guard(id).await?;
+            Self::last_admin_guard(&mut transaction, id).await?;
         }
         let result = sqlx::query("UPDATE users SET role = ? WHERE id = ?")
             .bind(role.as_str())
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
             return Err("user not found".into());
         }
-        Ok(())
+        transaction.commit().await.map_err(|e| e.to_string())
     }
     pub async fn reset_user_password(&self, id: i64, password: &str) -> Result<(), String> {
         if password.len() < 8 {
@@ -506,15 +514,19 @@ impl Store {
         Ok(())
     }
     pub async fn delete_user(&self, id: i64) -> Result<(), String> {
-        self.last_admin_guard(id).await?;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::last_admin_guard(&mut transaction, id).await?;
         let username: String = sqlx::query("SELECT username FROM users WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("user not found")?
             .get("username");
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM sessions WHERE username = ?")
             .bind(&username)
             .execute(&mut *transaction)
