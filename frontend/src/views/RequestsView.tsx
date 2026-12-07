@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bot,
   ChevronLeft,
@@ -141,6 +141,8 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const active = hasActiveRequests(requests)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [live, setLive] = useState<Map<string, LiveRequestProgress>>(new Map())
+  const requestsRef = useRef(requests)
+  requestsRef.current = requests
 
   useEffect(() => {
     if (!active) {
@@ -148,37 +150,33 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       return
     }
     let cancelled = false
-    // Ids seen in the previous successful live read: when one disappears the
-    // stream has ended server-side, and the terminal row must arrive even if
-    // its SSE-triggered refresh failed once — otherwise the card would spin
-    // forever with its char count reset to 0.
-    let seen = new Set<string>()
-    const tick = () => {
-      if (document.visibilityState !== 'visible') return
+    let reading = false
+    const tick = async () => {
+      if (document.visibilityState !== 'visible' || reading) return
       setNowMs(Date.now())
-      api<ApiLiveRequests>('/api/v1/requests/live')
-        .then((response) => {
-          if (cancelled) return
-          const next = liveProgressMap(response.requests)
-          const vanished = [...seen].some((id) => !next.has(id))
-          seen = new Set(next.keys())
-          setLive(next)
-          if (vanished) {
-            refresh(undefined, ['requests'], { background: true }).catch(() => {
-              // A background read keeps the ready state on failure; the next
-              // event or visibility flush retries it.
-            })
-          }
-        })
-        .catch(() => {
-          // A failed progress read keeps the last snapshot; the terminal row
-          // always arrives through the workspace refresh.
-        })
+      reading = true
+      try {
+        const response = await api<ApiLiveRequests>('/api/v1/requests/live')
+        if (cancelled) return
+        const next = liveProgressMap(response.requests)
+        setLive(next)
+        // The durable list, not the previous live poll, acknowledges terminal
+        // rows. Keep reconciling active ids missing from live progress until a
+        // successful list read actually replaces them with their terminal row.
+        if (requestsRef.current.some((row) => isActiveStatus(row.status) && !next.has(row.id))) {
+          await refresh(undefined, ['requests'], { background: true })
+        }
+      } catch {
+        // Preserve the last durable list on failure. A later visible poll
+        // retries reconciliation while any durable row is still active.
+      } finally {
+        reading = false
+      }
     }
-    tick()
+    void tick()
     const timer = window.setInterval(tick, 1000)
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') tick()
+      if (document.visibilityState === 'visible') void tick()
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
