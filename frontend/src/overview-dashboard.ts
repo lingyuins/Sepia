@@ -111,9 +111,9 @@ export type TrendPoint = {
 
 /**
  * Lays the window's buckets on one zero-filled grid and sums the per-key usage
- * rows into each bucket. Unfiltered, the request counts come from the analytics
- * series (cancelled requests included, the same count the totals report); with a
- * key selected every figure comes from that key's rows only.
+ * rows into each bucket. Request counts always come from the same-scoped
+ * analytics series (cancelled and active arrivals included, as in the totals).
+ * The caller scopes analytics to the selected key before passing it here.
  */
 export function trendPoints(args: {
   period: string
@@ -124,26 +124,25 @@ export function trendPoints(args: {
   window?: WindowEcho | null
 }): TrendPoint[] {
   const grid = heatmapBuckets(args.period, args.analyticsSeries, args.now, undefined, args.window)
-  const sums = new Map<string, { requests: number; tokens: number; input: number; cacheRead: number; costMicros: number }>()
+  const sums = new Map<string, { tokens: number; input: number; cacheRead: number; costMicros: number }>()
   for (const row of args.usageSeries ?? []) {
     if (args.keyId !== null && row.client_key_id !== args.keyId) continue
     const tokens = row.input_tokens + row.output_tokens
     const bucket = sums.get(row.time)
     if (bucket) {
-      bucket.requests += row.requests
       bucket.tokens += tokens
       bucket.input += row.input_tokens
       bucket.cacheRead += row.cached_tokens
       bucket.costMicros += row.cost_micros
     } else {
-      sums.set(row.time, { requests: row.requests, tokens, input: row.input_tokens, cacheRead: row.cached_tokens, costMicros: row.cost_micros })
+      sums.set(row.time, { tokens, input: row.input_tokens, cacheRead: row.cached_tokens, costMicros: row.cost_micros })
     }
   }
   return grid.map((bucket) => {
     const sum = sums.get(bucket.time)
     return {
       time: bucket.time,
-      requests: args.keyId === null ? bucket.requests : sum?.requests ?? 0,
+      requests: bucket.requests,
       tokens: sum?.tokens ?? 0,
       input: sum?.input ?? 0,
       cacheRead: sum?.cacheRead ?? 0,

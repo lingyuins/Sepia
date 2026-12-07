@@ -93,14 +93,17 @@ test('the trend grid is zero-filled and sums every key into its bucket', () => {
   assert.equal(points[23].requests, analyticsSeries[0].requests)
 })
 
-test('a key filter reads only that key out of the same rows', () => {
+test('a key filter keeps cancelled and active analytics arrivals absent from billable usage', () => {
   const usageSeries = [
     at('2026-12-05T09:00:00Z', { client_key_id: 1, requests: 3, input_tokens: 100 }),
     at('2026-12-05T09:00:00Z', { client_key_id: 2, requests: 5, input_tokens: 40, cost_micros: 7 }),
   ]
-  const points = trendPoints({ period: '24 hours', now, analyticsSeries: usageSeries.map((row) => ({ time: row.time, requests: 8 })), usageSeries, keyId: 2 })
-  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 5, tokens: 40, input: 40, cacheRead: 0, costMicros: 7 })
-  const none = trendPoints({ period: '24 hours', now, analyticsSeries: usageSeries.map((row) => ({ time: row.time, requests: 8 })), usageSeries, keyId: 9 })
+  // Analytics is already scoped to key 2: five billable terminal arrivals,
+  // one cancelled and one still routing. Usage excludes the last two.
+  const analyticsSeries = [{ time: '2026-12-05T09:00:00Z', requests: 7 }]
+  const points = trendPoints({ period: '24 hours', now, analyticsSeries, usageSeries, keyId: 2 })
+  assert.deepEqual(points[23], { time: '2026-12-05T09:00:00Z', requests: 7, tokens: 40, input: 40, cacheRead: 0, costMicros: 7 })
+  const none = trendPoints({ period: '24 hours', now, analyticsSeries: [], usageSeries, keyId: 9 })
   assert.deepEqual(none[23], { time: '2026-12-05T09:00:00Z', requests: 0, tokens: 0, input: 0, cacheRead: 0, costMicros: 0 })
 })
 
