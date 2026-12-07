@@ -180,6 +180,22 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
         cancelled.json::<Value>().await.unwrap()["status"],
         "completed"
     );
+    let replay = client
+        .get(format!("http://{address}/v1/responses/{id}?stream=true"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let events = response_events(&replay);
+    assert_eq!(events[0]["response"]["id"], id);
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert_eq!(
+        events.last().unwrap()["response"]["output"][0]["content"][0]["text"],
+        "Background done"
+    );
 }
 
 #[tokio::test]
@@ -747,5 +763,87 @@ async fn third_previous_response_retains_ancestors_but_lists_only_current_input(
             .await
             .unwrap();
         assert_eq!(items["data"].as_array().unwrap().len(), 1);
+    }
+}
+
+fn response_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn response_replay_preserves_complete_stream_and_exclusive_cursor() {
+    for failed in [false, true] {
+        let upstream = Router::new().route("/v1/chat/completions", post(move || async move {
+            let mut frames = String::from("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n");
+            frames.push_str("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"weather\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n");
+            if !failed {
+                frames.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n");
+            }
+            axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from(frames)).unwrap()
+        }));
+        let (address, _store, key, _directory) = gateway(upstream).await;
+        let client = reqwest::Client::new();
+        let body = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":"go","stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = response_events(&body);
+        let id = events[0]["response"]["id"].as_str().unwrap();
+        assert_eq!(events[0]["type"], "response.created");
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "response.output_text.delta")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "response.function_call_arguments.delta")
+        );
+        assert_eq!(
+            events.last().unwrap()["type"],
+            if failed {
+                "response.failed"
+            } else {
+                "response.completed"
+            }
+        );
+        if failed {
+            assert!(events.last().unwrap()["response"]["error"].is_object());
+        }
+        for (sequence, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence_number"], sequence);
+        }
+        let replay = client
+            .get(format!("http://{address}/v1/responses/{id}?stream=true"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(response_events(&replay), events);
+        let replay = client
+            .get(format!(
+                "http://{address}/v1/responses/{id}?stream=true&starting_after=3"
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(response_events(&replay), events[4..]);
     }
 }

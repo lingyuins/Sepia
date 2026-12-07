@@ -241,6 +241,32 @@ pub async fn json_response(
                     .store
                     .update_response(*client_key, id, status, &value, &output)
                     .await;
+                if context.background {
+                    let mut encoder = crate::responses::StreamEncoder::with_context(
+                        response.id.clone(),
+                        response.model.clone(),
+                        Some(context.clone()),
+                    );
+                    let mut events = vec![StreamEvent::Start {
+                        id: response.id.clone(),
+                        model: response.model.clone(),
+                    }];
+                    events.extend(response.content.iter().cloned().map(StreamEvent::Content));
+                    events.push(StreamEvent::Usage {
+                        input_tokens: response.input_tokens,
+                        output_tokens: response.output_tokens,
+                        cached_tokens: response.cached_tokens,
+                        cache_write_tokens: response.cache_write_tokens,
+                        reasoning_tokens: response.reasoning_tokens,
+                    });
+                    events.push(StreamEvent::Stop(response.finish_reason));
+                    let mut recorded = Vec::new();
+                    record_response_events(&mut recorded, &encoder.encode(&events));
+                    let _ = state
+                        .store
+                        .append_response_events(*client_key, id, &recorded)
+                        .await;
+                }
                 if let Some(conversation) = &context.conversation {
                     let mut items = context.input_items.clone();
                     items.extend(output);
@@ -306,6 +332,17 @@ fn sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
         (None, None) => None,
     }
 }
+fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) {
+    for frame in encoded.split("\n\n") {
+        let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {
+            continue;
+        };
+        if let Ok(event) = serde_json::from_str(data) {
+            recorded.push(event);
+        }
+    }
+}
+
 pub fn stream_response(
     inbound: crate::server::InboundProtocol,
     outbound: Protocol,
@@ -342,14 +379,15 @@ pub fn stream_response(
                 _ => String::new(),
             }
         };
-        yield Ok::<_, Infallible>(encode(&inbound, std::slice::from_ref(&start), &mut responses));
+        let initial = encode(&inbound, std::slice::from_ref(&start), &mut responses);
         let mut recorded_events = Vec::new();
+        if inbound == crate::server::InboundProtocol::OpenAIResponses {
+            record_response_events(&mut recorded_events, &initial);
+        }
+        yield Ok::<_, Infallible>(initial);
         let mut recorded_content = Vec::new();
         let mut recorded_calls = std::collections::HashMap::new();
         let mut terminal_reason = None;
-        if inbound == crate::server::InboundProtocol::OpenAIResponses {
-            recorded_events.push(json!({"type":"response.created","sequence_number":0}));
-        }
         let mut bytes = response.bytes_stream();
         let mut stopped = false;
         let mut terminal = None;
@@ -415,7 +453,11 @@ pub fn stream_response(
                                 output_chars,
                             });
                         }
-                        yield Ok(encode(&inbound, &events, &mut responses));
+                        let encoded = encode(&inbound, &events, &mut responses);
+                        if inbound == crate::server::InboundProtocol::OpenAIResponses {
+                            record_response_events(&mut recorded_events, &encoded);
+                        }
+                        yield Ok(encoded);
                     },
                     Err(error) => { failed = true; failure_reason = Some(format!("upstream stream decode error: {error}")); break; },
                 }
@@ -426,13 +468,25 @@ pub fn stream_response(
         if failed {
             match inbound {
                 crate::server::InboundProtocol::Provider(Protocol::Anthropic) => yield Ok("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream failed\"}}\n\n".into()),
-                crate::server::InboundProtocol::OpenAIResponses => yield Ok(encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses)),
+                crate::server::InboundProtocol::OpenAIResponses => {
+                    let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
+                    record_response_events(&mut recorded_events, &encoded);
+                    yield Ok(encoded);
+                }
                 crate::server::InboundProtocol::Provider(_) | crate::server::InboundProtocol::Gemini { .. } => {}
             }
         } else if let Some(stop) = terminal {
-            yield Ok(encode(&inbound, &[stop], &mut responses));
+            let encoded = encode(&inbound, &[stop], &mut responses);
+            if inbound == crate::server::InboundProtocol::OpenAIResponses {
+                record_response_events(&mut recorded_events, &encoded);
+            }
+            yield Ok(encoded);
         } else if !stopped {
-            yield Ok(encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses));
+            let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
+            if inbound == crate::server::InboundProtocol::OpenAIResponses {
+                record_response_events(&mut recorded_events, &encoded);
+            }
+            yield Ok(encoded);
         }
         let status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
         let attempt_error = if status == "failed" {

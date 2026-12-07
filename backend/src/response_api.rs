@@ -291,12 +291,17 @@ pub async fn get_response(
     {
         let after = query
             .get("starting_after")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
+            .and_then(|value| value.parse::<u64>().ok());
         let body = stored
             .stream_events
             .iter()
-            .skip(after)
+            .filter(|event| {
+                after.is_none_or(|after| {
+                    event["sequence_number"]
+                        .as_u64()
+                        .is_some_and(|sequence| sequence > after)
+                })
+            })
             .map(|event| {
                 format!(
                     "event: {}\ndata: {}\n\n",
