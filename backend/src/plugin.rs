@@ -191,6 +191,7 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
     let mut manifest: Option<Manifest> = None;
     let mut wasm: Option<Vec<u8>> = None;
     let mut ui: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut decompressed = 0usize;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
         if file.is_dir() {
@@ -201,17 +202,22 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
             return Err(format!("unsafe package path {name}"));
         }
         if name == "manifest.json" {
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut file, &mut text).map_err(|e| e.to_string())?;
-            manifest = Some(serde_json::from_str(&text).map_err(|e| format!("manifest: {e}"))?);
+            let buffer = read_package_entry(
+                &mut file,
+                1024 * 1024,
+                "manifest.json exceeds 1 MiB",
+                &mut decompressed,
+            )?;
+            manifest = Some(serde_json::from_slice(&buffer).map_err(|e| format!("manifest: {e}"))?);
             continue;
         }
         if name == "plugin.wasm" {
-            let mut buffer = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut buffer).map_err(|e| e.to_string())?;
-            if buffer.len() > MAX_WASM_BYTES {
-                return Err("plugin.wasm exceeds 16 MiB".into());
-            }
+            let buffer = read_package_entry(
+                &mut file,
+                MAX_WASM_BYTES,
+                "plugin.wasm exceeds 16 MiB",
+                &mut decompressed,
+            )?;
             if !buffer.starts_with(b"\0asm") {
                 return Err("plugin.wasm is not a wasm module".into());
             }
@@ -225,11 +231,12 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
             if ui.len() >= MAX_UI_FILES {
                 return Err("ui exceeds 128 files".into());
             }
-            let mut buffer = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut buffer).map_err(|e| e.to_string())?;
-            if buffer.len() > MAX_UI_FILE_BYTES {
-                return Err(format!("ui file {relative} exceeds 2 MiB"));
-            }
+            let buffer = read_package_entry(
+                &mut file,
+                MAX_UI_FILE_BYTES,
+                &format!("ui file {relative} exceeds 2 MiB"),
+                &mut decompressed,
+            )?;
             ui.insert(relative.to_string(), buffer);
             continue;
         }
@@ -249,6 +256,29 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
         ui,
         sha256,
     })
+}
+
+fn read_package_entry(
+    file: &mut impl std::io::Read,
+    limit: usize,
+    error: &str,
+    decompressed: &mut usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let remaining = MAX_PACKAGE_BYTES - *decompressed;
+    let bound = limit.min(remaining);
+    let mut buffer = Vec::new();
+    file.take(bound as u64 + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|e| e.to_string())?;
+    if buffer.len() > remaining {
+        return Err("package decompressed content exceeds 20 MiB".into());
+    }
+    if buffer.len() > limit {
+        return Err(error.into());
+    }
+    *decompressed += buffer.len();
+    Ok(buffer)
 }
 
 /// Build the sandboxed iframe document: assets become data URLs, scripts run
@@ -1544,6 +1574,62 @@ mod tests {
     #[test]
     fn package_requires_wasm_magic_and_manifest() {
         assert!(parse_package(b"not a zip").is_err());
+    }
+    #[test]
+    fn package_reader_stops_at_the_first_excess_byte() {
+        use std::io::Read;
+        let mut source = std::io::repeat(b'x').take(1024 * 1024 * 1024);
+        let mut total = 0;
+        assert!(read_package_entry(&mut source, 32, "too big", &mut total).is_err());
+        assert_eq!(source.limit(), 1024 * 1024 * 1024 - 33);
+        assert_eq!(total, 0);
+    }
+    #[test]
+    fn package_rejects_oversized_decompressed_entries_and_total() {
+        use std::io::Write;
+        fn archive(entries: &[(&str, usize)]) -> Vec<u8> {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (index, (name, size)) in entries.iter().enumerate() {
+                let name = name.replace("duplicate", &index.to_string());
+                zip.start_file(&name, options).unwrap();
+                if name.starts_with("manifest.json") {
+                    let prefix = br#"{"id":"demo"}"#;
+                    zip.write_all(prefix).unwrap();
+                    zip.write_all(&vec![b' '; *size - prefix.len()]).unwrap();
+                } else {
+                    zip.write_all(&vec![b' '; *size]).unwrap();
+                }
+            }
+            zip.finish().unwrap().into_inner()
+        }
+        for (entries, expected) in [
+            (
+                vec![("manifest.json", 1024 * 1024 + 1)],
+                "manifest.json exceeds",
+            ),
+            (
+                vec![("plugin.wasm", MAX_WASM_BYTES + 1)],
+                "plugin.wasm exceeds",
+            ),
+            (
+                vec![("ui/big", MAX_UI_FILE_BYTES + 1)],
+                "ui file big exceeds",
+            ),
+            (
+                (0..11)
+                    .map(|_| ("ui/duplicate", MAX_UI_FILE_BYTES))
+                    .collect(),
+                "package decompressed content exceeds",
+            ),
+        ] {
+            let bytes = archive(&entries);
+            let error = parse_package(&bytes)
+                .err()
+                .expect("oversized entry accepted");
+            assert!(error.contains(expected), "{error}");
+        }
     }
     #[test]
     fn provider_fetch_payload_applies_builtin_rewrite_host_side() {
