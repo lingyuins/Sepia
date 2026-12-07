@@ -1545,7 +1545,16 @@ pub async fn provider_fetch(
             &record,
             "provider.fetch",
             provider_fetch_payload(
-                provider, secret, request, model, protocol, rewrite, headers, final_body,
+                ProviderFetchTarget {
+                    provider,
+                    secret,
+                    model,
+                    protocol,
+                },
+                request,
+                rewrite,
+                headers,
+                final_body,
             )
             .map_err(plugin_error)?,
             None,
@@ -1590,21 +1599,31 @@ pub async fn provider_fetch(
         .map_err(|error| plugin_error(format!("plugin response: {error}")))
 }
 
+struct ProviderFetchTarget<'a> {
+    provider: &'a crate::Provider,
+    secret: &'a str,
+    model: &'a str,
+    protocol: crate::protocol::Protocol,
+}
+
 /// The provider's legacy shared request includes the final upstream hook body,
 /// decoded using the selected wire protocol. Guests need no new body field to
 /// observe rewrites. Probe/direct callers without a final body retain shared
 /// parameter rewriting; neither path re-applies effective model rules.
 /// Headers carry the merged outbound headers for guests that forward them.
 fn provider_fetch_payload(
-    provider: &crate::Provider,
-    secret: &str,
+    target: ProviderFetchTarget<'_>,
     request: &crate::protocol::ChatRequest,
-    model: &str,
-    protocol: crate::protocol::Protocol,
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
     final_body: Option<Value>,
 ) -> Result<Value, String> {
+    let ProviderFetchTarget {
+        provider,
+        secret,
+        model,
+        protocol,
+    } = target;
     let rewritten = if let Some(body) = final_body {
         let mut decoded = if protocol == crate::protocol::Protocol::OpenAIResponses {
             // The Responses frontend decoder separates response lifecycle
@@ -1924,11 +1943,13 @@ mod tests {
             .insert("logprobs".into(), json!("SECRET"));
         let headers = crate::rewrite::header_pairs(&rewrite);
         let payload = provider_fetch_payload(
-            &provider,
-            "sk-secret",
+            ProviderFetchTarget {
+                provider: &provider,
+                secret: "sk-secret",
+                model: "real-model",
+                protocol: crate::protocol::Protocol::OpenAI,
+            },
             &request,
-            "real-model",
-            crate::protocol::Protocol::OpenAI,
             &rewrite,
             &headers,
             None,
@@ -1984,11 +2005,13 @@ mod tests {
         let effective = crate::rewrite::effective_model_for("a-model", &rewrite);
         assert_eq!(effective, "aa-model");
         let payload = provider_fetch_payload(
-            &provider,
-            "sk-secret",
+            ProviderFetchTarget {
+                provider: &provider,
+                secret: "sk-secret",
+                model: &effective,
+                protocol: crate::protocol::Protocol::OpenAI,
+            },
             &request,
-            &effective,
-            crate::protocol::Protocol::OpenAI,
             &rewrite,
             &[],
             None,
@@ -2062,11 +2085,13 @@ mod tests {
             ),
         ] {
             let payload = provider_fetch_payload(
-                &provider,
-                "secret",
+                ProviderFetchTarget {
+                    provider: &provider,
+                    secret: "secret",
+                    model: "aa-model",
+                    protocol,
+                },
                 &request,
-                "aa-model",
-                protocol,
                 &rewrite,
                 &[],
                 Some(body),

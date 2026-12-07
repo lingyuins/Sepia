@@ -52,7 +52,7 @@ pub async fn create_response(
 ) -> Response {
     let client = match authenticate(&state, &headers, peer).await {
         Ok(client) => client,
-        Err(response) => return response,
+        Err((status, message)) => return error(status, message),
     };
     let root = match body.as_object() {
         Some(root) => root.clone(),
@@ -184,8 +184,8 @@ pub async fn create_response(
     let background_body = body.clone();
     let background_peer = peer;
     let task_client = client.clone();
-    if store || background {
-        if state
+    if (store || background)
+        && state
             .store
             .create_response(
                 client.id,
@@ -199,12 +199,11 @@ pub async fn create_response(
             )
             .await
             .is_err()
-        {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response state unavailable",
-            );
-        }
+    {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "response state unavailable",
+        );
     }
     if background {
         {
@@ -646,25 +645,25 @@ async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     peer: IpAddr,
-) -> Result<crate::ClientKey, Response> {
+) -> Result<crate::ClientKey, (StatusCode, &'static str)> {
     let token = extract_credential(headers, ProtocolCredential::OpenAI, None)
-        .map_err(|status| error(status, "invalid or missing API credentials"))?;
+        .map_err(|status| (status, "invalid or missing API credentials"))?;
     let client = state
         .store
         .authenticate_client(&token)
         .await
         .ok()
         .flatten()
-        .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid API key"))?;
+        .ok_or((StatusCode::UNAUTHORIZED, "invalid API key"))?;
     let policy = state.store.client_policy(client.id).await.map_err(|_| {
-        error(
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
             "client policy unavailable",
         )
     })?;
     let ip = crate::client_ip::client_ip(headers, peer, state.trusted_proxy);
     if !crate::Store::ip_allowed(&policy, ip) {
-        return Err(error(StatusCode::FORBIDDEN, "client IP is not allowed"));
+        return Err((StatusCode::FORBIDDEN, "client IP is not allowed"));
     }
     Ok(client)
 }
@@ -680,7 +679,7 @@ async fn authorize(
             request.extensions_mut().insert(client);
             next.run(request).await
         }
-        Err(response) => response,
+        Err((status, message)) => error(status, message),
     }
 }
 fn placeholder(stored: &StoredResponse) -> Value {

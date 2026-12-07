@@ -54,14 +54,14 @@ impl PasswordLoginLimiter {
         {
             return None;
         }
-        if attempts.len() >= 4096 && !attempts.contains_key(&account) {
-            if let Some(oldest) = attempts
+        if attempts.len() >= 4096
+            && !attempts.contains_key(&account)
+            && let Some(oldest) = attempts
                 .iter()
                 .min_by_key(|(_, (_, started))| *started)
                 .map(|(key, _)| key.clone())
-            {
-                attempts.remove(&oldest);
-            }
+        {
+            attempts.remove(&oldest);
         }
         let entry = attempts.entry(account).or_insert((0, now));
         entry.0 += 1;

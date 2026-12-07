@@ -275,9 +275,7 @@ pub async fn probe_model_for(
             }
         }
     }
-    let outcome =
-        outcome.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()));
-    outcome
+    outcome.unwrap_or_else(|| failure(Instant::now(), "plugin", "no probe leg".into()))
 }
 
 pub async fn probe_model(

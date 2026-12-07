@@ -1230,11 +1230,10 @@ async fn forward(
                                         .await;
                                 }
                             }
-                            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+                            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                                && pinned_key.is_none()
                             {
-                                if pinned_key.is_none() {
-                                    continue;
-                                }
+                                continue;
                             }
                             continue 'addresses;
                         }
