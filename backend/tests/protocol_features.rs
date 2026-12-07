@@ -275,3 +275,20 @@ fn mixed_tool_results_preserve_intervening_user_content_in_order() {
     assert_eq!(messages[3]["tool_call_id"], "b");
     assert_eq!(messages[4]["content"], "After");
 }
+
+#[test]
+fn mixed_response_text_media_and_tools_keep_order_in_openai_json() {
+    for parts in [
+        json!([{"text":"Before"},{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}},{"text":"After"}]),
+        json!([{"inlineData":{"mimeType":"audio/wav","data":"aGVsbG8="}},{"functionCall":{"id":"c","name":"go","args":{}}}]),
+    ] {
+        let response = decode_response(
+            Protocol::Gemini,
+            json!({"candidates":[{"content":{"parts":parts},"finishReason":"STOP"}]}),
+        )
+        .unwrap();
+        let encoded = encode_response(Protocol::OpenAI, &response);
+        let reparsed = decode_response(Protocol::OpenAI, encoded).unwrap();
+        assert_eq!(reparsed.content, response.content);
+    }
+}

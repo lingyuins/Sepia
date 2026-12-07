@@ -460,16 +460,14 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             }
         })
         .collect();
-    let media: Vec<_> = response
+    let has_media = response
         .content
         .iter()
-        .filter(|block| !matches!(block, ContentBlock::Text(_) | ContentBlock::ToolCall { .. }))
-        .map(content_block_value)
-        .collect();
-    let mut message = json!({"role":"assistant","content":if media.is_empty() { Value::String(response.text.clone()) } else { Value::Array(media) }});
+        .any(|block| !matches!(block, ContentBlock::Text(_) | ContentBlock::ToolCall { .. }));
+    let mut message = json!({"role":"assistant","content":if has_media { Value::Array(response.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall { .. })).map(content_block_value).collect()) } else { Value::String(response.text.clone()) }});
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
-        if response.text.is_empty() {
+        if response.text.is_empty() && !has_media {
             message["content"] = Value::Null;
         }
     }
