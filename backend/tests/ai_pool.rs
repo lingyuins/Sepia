@@ -842,6 +842,36 @@ async fn provider_backed_pool_service_borrows_provider_credentials() {
         .unwrap();
     assert_eq!(result["routes"].as_array().unwrap().len(), 1);
     assert!(!hits.lock().unwrap().is_empty());
+    // Detaching borrowed credentials requires a real replacement custom key.
+    let mut custom = service_body(&format!("http://{upstream}"), "planner-x", 1);
+    custom["secret"] = json!("");
+    let rejected = client
+        .put(format!("{base}/api/v1/ai/pool/{id}"))
+        .header("cookie", &cookie)
+        .json(&custom)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let persisted = state.store.ai_pool_services().await.unwrap();
+    assert_eq!(persisted[0].provider_id, Some(provider.id));
+    assert_eq!(
+        state.store.ai_pool_secret(id, &state.keys).await.unwrap(),
+        "provider-key"
+    );
+    custom["secret"] = json!("replacement-key");
+    let replaced = client
+        .put(format!("{base}/api/v1/ai/pool/{id}"))
+        .header("cookie", &cookie)
+        .json(&custom)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replaced.status(), 200);
+    assert_eq!(
+        state.store.ai_pool_secret(id, &state.keys).await.unwrap(),
+        "replacement-key"
+    );
 }
 
 #[tokio::test]

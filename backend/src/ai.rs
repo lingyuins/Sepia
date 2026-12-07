@@ -225,12 +225,13 @@ impl Store {
         key_store: &KeyStore,
     ) -> Result<AiPoolService, String> {
         validate(&input)?;
-        let existing = sqlx::query("SELECT nonce, ciphertext FROM ai_pool_services WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("service not found".to_string())?;
+        let existing =
+            sqlx::query("SELECT nonce, ciphertext, provider_id FROM ai_pool_services WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("service not found".to_string())?;
         let (endpoint, nonce, ciphertext) = match input.provider_id {
             Some(provider_id) => {
                 let provider = self
@@ -247,6 +248,9 @@ impl Store {
             }
             None => {
                 let (nonce, ciphertext) = if input.secret.trim().is_empty() {
+                    if existing.get::<Option<i64>, _>("provider_id").is_some() {
+                        return Err("service API key required when switching to custom".into());
+                    }
                     (
                         existing.get::<String, _>("nonce"),
                         existing.get::<String, _>("ciphertext"),
