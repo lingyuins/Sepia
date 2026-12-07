@@ -418,33 +418,7 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let nonce: Option<String> = row.get("secret_nonce");
-                let ciphertext: Option<String> = row.get("secret_ciphertext");
-                ProxyEntry {
-                    id: row.get("id"),
-                    pool_id: row.get("pool_id"),
-                    scheme: row.get("scheme"),
-                    host: row.get("host"),
-                    port: row.get("port"),
-                    username: row.get("username"),
-                    has_secret: nonce.is_some() && ciphertext.is_some(),
-                    enabled: row.get("enabled"),
-                    source: row.get("source"),
-                    subscription_id: row.get("subscription_id"),
-                    position: row.get("position"),
-                    is_tunnel: crate::proxy_feed::TUNNEL_SCHEMES
-                        .contains(&row.get::<String, _>("scheme").as_str()),
-                    local_port: row.get("local_port"),
-                    tunnel_nonce: row.get("tunnel_nonce"),
-                    tunnel_ciphertext: row.get("tunnel_ciphertext"),
-                    secret_nonce: nonce,
-                    secret_ciphertext: ciphertext,
-                }
-            })
-            .collect())
+        Ok(rows.into_iter().map(proxy_entry_from_row).collect())
     }
 
     #[allow(clippy::too_many_arguments)] // One proxy entry: pool, scheme/host/port, credentials, keystore.
@@ -1142,9 +1116,17 @@ impl Store {
                 if self.subscription_by_id(subscription_id).await?.is_none() {
                     return Err("proxy subscription not found".into());
                 }
-                let imported = self
+                let imported = match self
                     .merge_subscription_nodes(&subscription, &feed.nodes, keys)
-                    .await?;
+                    .await
+                {
+                    Ok(imported) => imported,
+                    Err(message) => {
+                        self.finish_subscription_refresh(subscription_id, &message, 0, 0)
+                            .await?;
+                        return Err(message);
+                    }
+                };
                 self.finish_subscription_refresh(
                     subscription_id,
                     "",
@@ -1214,6 +1196,12 @@ impl Store {
         // subscription serialize (SQLite write lock) instead of double-inserting
         // nodes, and a deletion racing the commit can never leave orphans.
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Acquire the writer before establishing any WAL read snapshot.
+        sqlx::query("UPDATE proxy_subscriptions SET enabled = enabled WHERE id = ?")
+            .bind(subscription.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT id FROM proxy_subscriptions WHERE id = ?")
                 .bind(subscription.id)
@@ -1223,9 +1211,17 @@ impl Store {
         if exists.is_none() {
             return Err("proxy subscription not found".into());
         }
-        let existing = self.proxy_entries(subscription.pool_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
+             enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
+             FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
+        )
+        .bind(subscription.pool_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let existing = rows.into_iter().map(proxy_entry_from_row);
         let mut owned: HashMap<(String, String, i64, String), ProxyEntry> = existing
-            .into_iter()
             .filter(|entry| entry.subscription_id == Some(subscription.id))
             .map(|entry| {
                 // Tunnel credentials live inside the encrypted spec, so the
@@ -1631,5 +1627,30 @@ fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> ProxySubscription {
         last_imported: row.get("last_imported"),
         last_skipped: row.get("last_skipped"),
         url,
+    }
+}
+
+fn proxy_entry_from_row(row: sqlx::sqlite::SqliteRow) -> ProxyEntry {
+    let nonce: Option<String> = row.get("secret_nonce");
+    let ciphertext: Option<String> = row.get("secret_ciphertext");
+    ProxyEntry {
+        id: row.get("id"),
+        pool_id: row.get("pool_id"),
+        scheme: row.get("scheme"),
+        host: row.get("host"),
+        port: row.get("port"),
+        username: row.get("username"),
+        has_secret: nonce.is_some() && ciphertext.is_some(),
+        enabled: row.get("enabled"),
+        source: row.get("source"),
+        subscription_id: row.get("subscription_id"),
+        position: row.get("position"),
+        is_tunnel: crate::proxy_feed::TUNNEL_SCHEMES
+            .contains(&row.get::<String, _>("scheme").as_str()),
+        local_port: row.get("local_port"),
+        tunnel_nonce: row.get("tunnel_nonce"),
+        tunnel_ciphertext: row.get("tunnel_ciphertext"),
+        secret_nonce: nonce,
+        secret_ciphertext: ciphertext,
     }
 }

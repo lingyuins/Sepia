@@ -1636,6 +1636,54 @@ async fn deleting_a_subscription_mid_refresh_leaves_no_orphan_entries() {
     );
 }
 
+#[tokio::test]
+async fn concurrent_subscription_merges_serialize_on_one_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("concurrent-merge.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let feed = feed_server(Arc::new(Mutex::new("http://127.0.0.1:8080".into()))).await;
+    let sub = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}"), "raw", 60, true)
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let results = futures_util::future::join_all(
+        (0..8).map(|_| store.refresh_proxy_subscription(sub.id, &client, &keys)),
+    )
+    .await;
+    for result in results {
+        result.unwrap();
+    }
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].host, "127.0.0.1");
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("concurrent-merge.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER reject_merge BEFORE UPDATE ON proxy_entries BEGIN SELECT RAISE(FAIL, 'merge rejected'); END")
+        .execute(&db)
+        .await
+        .unwrap();
+    let failed = store
+        .refresh_proxy_subscription(sub.id, &client, &keys)
+        .await;
+    assert!(failed.is_err());
+    assert!(
+        store
+            .proxy_subscription(pool.id, sub.id)
+            .await
+            .unwrap()
+            .last_error
+            .contains("merge rejected")
+    );
+}
+
 /// Concurrent imports allocate distinct inlet ports (the allocation is one
 /// atomic UPDATE, not a racy SELECT MAX + UPDATE).
 #[tokio::test]
