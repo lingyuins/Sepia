@@ -144,6 +144,9 @@ pub async fn create_response(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut body = body;
+    if !root.contains_key("model") && !model.is_empty() {
+        body["model"] = json!(model);
+    }
     let input = match root.get("input") {
         Some(Value::String(input)) => vec![
             json!({"type":"message","role":"user","content":[{"type":"input_text","text":input}]}),
