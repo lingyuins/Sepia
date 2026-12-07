@@ -20,6 +20,7 @@ import {
   holdFor,
   laneBetween,
   liveRoutingRecords,
+  isRoutingFailure,
   nextRoutingExpiryDelayMs,
   orderColumns,
   packetSteps,
@@ -176,6 +177,21 @@ test('failures without a provider fold into one failed target', () => {
       .map((edge) => [edge.count, edge.failures]),
     [[2, 2]],
   )
+})
+
+test('all known unsuccessful terminal statuses reach the failed target without attempts', () => {
+  for (const status of ['failed', 'cancelled', 'no_route', 'denied', 'quota_denied', 'invalid']) {
+    assert.equal(isRoutingFailure(status), true, status)
+    const topology = buildRoutingTopology([record({ provider: '', status })])
+    assert.equal(topology.clients[0].failures, 1, status)
+    assert.equal(topology.models[0].failures, 1, status)
+    assert.deepEqual(topology.targets.map((node) => [node.id, node.count, node.failures]), [[FAILED_TARGET_ID, 1, 1]], status)
+    assert.deepEqual(topology.edges.map((edge) => edge.failures), [1, 1], status)
+  }
+  for (const status of ['success', 'pending', 'routing', 'unknown']) {
+    assert.equal(isRoutingFailure(status), false, status)
+    assert.equal(targetNodeId({ provider: '', status }), undefined, status)
+  }
 })
 
 test('a successful row without a provider draws no target', () => {

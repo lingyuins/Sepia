@@ -10,6 +10,7 @@
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
 import { clientFamily, type RoutingRecordWire } from './usage.ts'
+import { isActiveStatus, isKnownStatus } from './status.ts'
 
 export type RoutingAttempt = {
   /** The provider's display name; empty when the hop named none. */
@@ -77,7 +78,7 @@ export const UNKNOWN_CLIENT = '—'
 export const FAILED_TARGET_ID = 'target:failed'
 
 export function isRoutingFailure(status: string): boolean {
-  return status === 'failed' || status === 'cancelled'
+  return isKnownStatus(status) && status !== 'success' && !isActiveStatus(status)
 }
 
 /** `createdAt` plus its own latency: the moment the row is done, whenever it started. */
@@ -130,7 +131,7 @@ export type RoutingNode = {
   meta: string
   /** Requests that finished in the window (one row is one request). */
   count: number
-  /** Requests on this node that failed or were cancelled. */
+  /** Unsuccessful terminal requests on this node. */
   failures: number
   lastAtMs: number
   /** The failed target that stands for failures without a provider (its label is i18n). */
@@ -143,7 +144,7 @@ export type RoutingEdge = {
   from: string
   to: string
   count: number
-  /** Requests on this link that failed or were cancelled. */
+  /** Unsuccessful terminal requests on this link. */
   failures: number
 }
 
