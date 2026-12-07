@@ -290,7 +290,7 @@ impl super::Store {
             .bind(id)
             .bind(after_position)
             .bind(after_position)
-            .bind(limit.clamp(1, 100))
+            .bind(limit.clamp(1, 101))
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

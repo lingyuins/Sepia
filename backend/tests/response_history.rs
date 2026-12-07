@@ -152,3 +152,88 @@ async fn previous_response_inherits_the_actual_decoded_and_saved_model() {
     assert_eq!(calls[1]["messages"].as_array().unwrap().len(), 3);
     assert_eq!(calls[2]["messages"].as_array().unwrap().len(), 5);
 }
+
+#[tokio::test]
+async fn conversation_pages_report_real_cursors_and_remaining_items() {
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let root = format!("http://{address}/v1/conversations");
+    let response = client
+        .post(&root)
+        .bearer_auth(&key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let conversation: Value = response.json().await.unwrap();
+    let url = format!("{root}/{}/items", conversation["id"].as_str().unwrap());
+    let items: Vec<_> = (0..101).map(|index| json!({"id":format!("item-{index}"),"type":"message","role":"user","content":"test"})).collect();
+    for chunk in items.chunks(20) {
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(&key)
+                .json(&json!({"items":chunk}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    for order in ["asc", "desc"] {
+        for limit in [1, 20, 100] {
+            let mut after = None;
+            let mut received = Vec::new();
+            loop {
+                let mut request = client
+                    .get(&url)
+                    .bearer_auth(&key)
+                    .query(&[("order", order.to_string()), ("limit", limit.to_string())]);
+                if let Some(after) = &after {
+                    request = request.query(&[("after", after)]);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), 200);
+                let page: Value = response.json().await.unwrap();
+                let data = page["data"].as_array().unwrap();
+                assert!(!data.is_empty());
+                assert_eq!(data.len(), (101 - received.len()).min(limit));
+                assert_eq!(page["first_id"], data.first().unwrap()["id"]);
+                assert_eq!(page["last_id"], data.last().unwrap()["id"]);
+                received.extend(
+                    data.iter()
+                        .map(|item| item["id"].as_str().unwrap().to_string()),
+                );
+                assert_eq!(
+                    page["has_more"],
+                    received.len() < 101,
+                    "{order} limit={limit}"
+                );
+                after = page["last_id"].as_str().map(str::to_owned);
+                if !page["has_more"].as_bool().unwrap() {
+                    break;
+                }
+            }
+            let mut expected: Vec<_> = (0..101).map(|index| format!("item-{index}")).collect();
+            if order == "desc" {
+                expected.reverse();
+            }
+            assert_eq!(received, expected);
+            let empty = client
+                .get(&url)
+                .bearer_auth(&key)
+                .query(&[("order", order), ("after", after.as_deref().unwrap())])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(empty.status(), 200);
+            let empty: Value = empty.json().await.unwrap();
+            assert_eq!(empty["data"], json!([]));
+            assert_eq!(empty["has_more"], false);
+            assert!(empty["first_id"].is_null());
+            assert!(empty["last_id"].is_null());
+        }
+    }
+}

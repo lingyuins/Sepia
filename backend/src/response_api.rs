@@ -585,7 +585,8 @@ pub async fn list_conversation_items(
     let limit = query
         .get("limit")
         .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(20);
+        .unwrap_or(20)
+        .clamp(1, 100);
     let descending = query
         .get("order")
         .map(|order| order != "asc")
@@ -595,14 +596,26 @@ pub async fn list_conversation_items(
         .conversation_items(
             client.id,
             &id,
-            limit,
+            limit + 1,
             descending,
             query.get("after").map(String::as_str),
         )
         .await
     {
-        Ok(Some(data)) => {
-            Json(json!({"object":"list","data":data,"has_more":false})).into_response()
+        Ok(Some(mut data)) => {
+            let has_more = data.len() > limit as usize;
+            data.truncate(limit as usize);
+            let first_id = data
+                .first()
+                .and_then(|item| item.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let last_id = data
+                .last()
+                .and_then(|item| item.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Json(json!({"object":"list","data":data,"has_more":has_more,"first_id":first_id,"last_id":last_id})).into_response()
         }
         Ok(None) => error(StatusCode::NOT_FOUND, "conversation not found"),
         Err(_) => error(
