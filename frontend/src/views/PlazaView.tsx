@@ -205,7 +205,7 @@ function PriceEditor({
 }
 
 export function PlazaView() {
-  const { providers, routes, channelGroups, settings, notify, refresh } = useWorkspace()
+  const { providers, providersRevision, routes, channelGroups, settings, notify, refresh } = useWorkspace()
   const t = useTranslation()
   const [tab, setTab] = useState<'models' | 'providers'>('models')
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
@@ -249,11 +249,7 @@ export function PlazaView() {
     return () => {
       cancelled = true
     }
-  }, [reloadKey])
-
-  useEffect(() => {
-    if (catalog) setReloadKey((current) => current + 1)
-  }, [providers, routes])
+  }, [reloadKey, providersRevision, routes])
 
   const syncMetadata = async () => {
     setSyncing(true)
@@ -544,13 +540,13 @@ export function PlazaView() {
             </div>
           )}
 
-          {loading && (
+          {loading && !catalog && (
             <div className="empty-state glass-panel">
               <p>{t('plazaLoading')}</p>
             </div>
           )}
 
-          {!loading && !loadError && catalog && !visible.length && (
+          {catalog && !visible.length && (
             <div className="empty-state glass-panel">
               <Wand2 size={22} />
               <strong>{t('plazaEmpty')}</strong>
@@ -558,7 +554,7 @@ export function PlazaView() {
             </div>
           )}
 
-          {!loading && !loadError && catalog && modelPage.items.length > 0 && (
+          {catalog && modelPage.items.length > 0 && (
             <>
             <div className={layout === 'grid' ? 'plaza-grid' : 'plaza-list'}>
               {gridItems.map((item) => {
