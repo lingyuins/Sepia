@@ -150,12 +150,14 @@ pub struct ChatResponse {
     /// cached reads AND cache writes for every protocol (the Anthropic
     /// decoder adds its exclusive parts in).
     pub input_tokens: u64,
+    /// Generated output including reasoning/thinking tokens for every protocol.
     pub output_tokens: u64,
     pub cached_tokens: u64,
     /// Cache-creation tokens (Anthropic `cache_creation_input_tokens`),
     /// already included in `input_tokens`; billed at the cache-write price.
     /// Other protocols report zero.
     pub cache_write_tokens: u64,
+    /// Reasoning detail already included in `output_tokens`, never an extra total.
     pub reasoning_tokens: u64,
 }
 

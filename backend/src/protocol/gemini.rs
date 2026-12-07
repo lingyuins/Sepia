@@ -404,15 +404,22 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             reason
         },
         input_tokens,
-        output_tokens,
+        output_tokens + reasoning_tokens,
     );
     response.cached_tokens = cached_tokens;
     response.cache_write_tokens = cache_write_tokens;
     response.reasoning_tokens = reasoning_tokens;
     Ok(response)
 }
+fn native_usage(input: u64, output: u64, cached: u64, reasoning: u64) -> Value {
+    // The shared output is inclusive; Gemini's candidates exclude thoughts.
+    json!({"promptTokenCount":input,"candidatesTokenCount":output.saturating_sub(reasoning),
+        "thoughtsTokenCount":reasoning,"cachedContentTokenCount":cached,
+        "totalTokenCount":input + output})
+}
 pub fn encode_response(response: &ChatResponse) -> Value {
-    json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],"usageMetadata":{"promptTokenCount":response.input_tokens,"candidatesTokenCount":response.output_tokens,"totalTokenCount":response.input_tokens + response.output_tokens}})
+    json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],
+        "usageMetadata":native_usage(response.input_tokens, response.output_tokens, response.cached_tokens, response.reasoning_tokens)})
 }
 #[derive(Default)]
 pub struct Encoder {
@@ -425,10 +432,17 @@ impl Encoder {
             if let StreamEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cached_tokens,
+                reasoning_tokens,
                 ..
             } = event
             {
-                Some((*input_tokens, *output_tokens))
+                Some(native_usage(
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_tokens,
+                    *reasoning_tokens,
+                ))
             } else {
                 None
             }
@@ -462,12 +476,12 @@ impl Encoder {
         }
         if let Some(reason) = stop {
             let mut response = json!({"candidates":[{"content":{"role":"model","parts":[]},"finishReason":gemini_finish(reason)}]});
-            if let Some((input_tokens, output_tokens)) = usage {
-                response["usageMetadata"] = json!({"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens});
+            if let Some(usage) = usage {
+                response["usageMetadata"] = usage;
             }
             output.push((None, response));
-        } else if let Some((input_tokens, output_tokens)) = usage {
-            output.push((None, json!({"usageMetadata":{"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens}})));
+        } else if let Some(usage) = usage {
+            output.push((None, json!({"usageMetadata":usage})));
         }
         output
     }

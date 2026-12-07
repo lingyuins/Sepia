@@ -504,3 +504,48 @@ fn malformed_present_optional_values_are_rejected() {
         assert!(decode_request(Protocol::Gemini, request, Some("gemini-2.0-flash")).is_err());
     }
 }
+
+#[test]
+fn gemini_usage_includes_thinking_in_output_and_splits_native_details() {
+    for (candidates, thoughts, output, total) in [
+        (20, 1000, 1020, 1120),
+        (0, 1000, 1000, 1100),
+        (20, 0, 20, 120),
+    ] {
+        let native = json!({"usageMetadata":{
+            "promptTokenCount":100,"cachedContentTokenCount":40,
+            "candidatesTokenCount":candidates,"thoughtsTokenCount":thoughts,
+            "totalTokenCount":total
+        }});
+        let response = decode_response(Protocol::Gemini, native.clone()).unwrap();
+        assert_eq!(response.input_tokens, 100);
+        assert_eq!(response.output_tokens, output);
+        assert_eq!(response.reasoning_tokens, thoughts);
+        assert_eq!(response.cached_tokens, 40);
+        let expected = &native["usageMetadata"];
+        assert_eq!(
+            &encode_response(Protocol::Gemini, &response)["usageMetadata"],
+            expected
+        );
+        let events = decode_sse(Protocol::Gemini, &format!("data: {native}\n\n")).unwrap();
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: 100,
+            output_tokens: output,
+            cached_tokens: 40,
+            cache_write_tokens: 0,
+            reasoning_tokens: thoughts,
+        }));
+        let wire = encode_sse(Protocol::Gemini, &events);
+        assert_eq!(&payloads(&wire).last().unwrap()["usageMetadata"], expected);
+        let openai = payloads(&encode_sse(Protocol::OpenAI, &events));
+        let usage = &openai
+            .iter()
+            .find(|frame| frame["usage"].is_object())
+            .unwrap()["usage"];
+        assert_eq!(usage["completion_tokens"], output);
+        assert_eq!(
+            usage["completion_tokens_details"]["reasoning_tokens"],
+            thoughts
+        );
+    }
+}
