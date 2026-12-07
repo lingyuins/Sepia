@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Bot,
   Check,
@@ -20,6 +20,7 @@ import {
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
 import { gatewayUrl } from '../gateway'
+import { mergeSettingsDraft } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -174,7 +175,9 @@ export default function SettingsView() {
   const locale = useLocale()
   const [tab, setTab] = useState<SettingsTab>('General')
   const isAdmin = session?.role === 'admin'
-  const [draft, setDraft] = useState(settings)
+  const [localDraft, setDraft] = useState(settings)
+  const baseline = useRef(settings)
+  const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
   const [endpointCopied, setEndpointCopied] = useState(false)
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
   const [mcpBusy, setMcpBusy] = useState(false)
@@ -198,8 +201,10 @@ export default function SettingsView() {
     setDraft({ ...draft, [key]: value })
 
   useEffect(() => {
-    if (!dirty) setDraft(settings)
-  }, [settings, dirty])
+    const previous = baseline.current
+    setDraft((current) => mergeSettingsDraft(current, previous, settings))
+    baseline.current = settings
+  }, [settings])
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()

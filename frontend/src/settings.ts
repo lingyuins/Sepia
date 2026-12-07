@@ -13,3 +13,14 @@ export const defaultSettings: Settings = {
   proxyPoolEnabled: false,
   singBoxPath: '',
 }
+
+/** Rebase only untouched fields; external refreshes are not local edits. */
+export function mergeSettingsDraft(draft: Settings, baseline: Settings, latest: Settings): Settings {
+  const merged = { ...latest }
+  for (const key of Object.keys(draft) as (keyof Settings)[]) {
+    if (JSON.stringify(draft[key]) !== JSON.stringify(baseline[key])) {
+      Object.assign(merged, { [key]: draft[key] })
+    }
+  }
+  return merged
+}
