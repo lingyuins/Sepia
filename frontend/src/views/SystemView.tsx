@@ -83,23 +83,32 @@ export function SystemView() {
               <h3>{t('systemUpdates')}</h3>
               <p>{t('updatesDescription')}</p>
             </div>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={!isAdmin || !updateActionEnabled(updatePhase, updateCheck)}
-              onClick={() => {
-                if (updateCheck?.update_available) void applyUpdate()
-                else void checkUpdate()
-              }}
-            >
-              {updateButtonLabel(updatePhase, updateCheck, {
-                check: t('updates'),
-                checking: t('updateChecking'),
-                apply: t('updateNow'),
-                applying: t('updateApplying'),
-                restarting: t('updateRestarting'),
-              })}
-            </button>
+            <div className="system-update-actions">
+              {updateCheck?.published_at && (
+                <span className="system-published mono tabular">
+                  {t('updatePublishedAt', {
+                    date: new Date(updateCheck.published_at).toLocaleString(locale),
+                  })}
+                </span>
+              )}
+              <button
+                type="button"
+                className="button secondary"
+                disabled={!isAdmin || !updateActionEnabled(updatePhase, updateCheck)}
+                onClick={() => {
+                  if (updateCheck?.update_available) void applyUpdate()
+                  else void checkUpdate()
+                }}
+              >
+                {updateButtonLabel(updatePhase, updateCheck, {
+                  check: t('updates'),
+                  checking: t('updateChecking'),
+                  apply: t('updateNow'),
+                  applying: t('updateApplying'),
+                  restarting: t('updateRestarting'),
+                })}
+              </button>
+            </div>
           </div>
           <dl className="system-facts">
             <div>
@@ -125,13 +134,6 @@ export function SystemView() {
               <dt>{t('latestVersion')}</dt>
               <dd className="mono tabular">
                 {updateCheck ? formatVersion(updateCheck.latest_version) : '—'}
-                {updateCheck?.published_at && (
-                  <span className="muted">
-                    {t('updatePublishedAt', {
-                      date: new Date(updateCheck.published_at).toLocaleString(locale),
-                    })}
-                  </span>
-                )}
               </dd>
             </div>
             <div>

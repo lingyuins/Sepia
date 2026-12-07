@@ -1875,6 +1875,10 @@ kbd { font-family: var(--font-mono); }
 .system-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; margin: 0; }
 .system-facts dt { color: var(--text-muted); font-size: 12px; }
 .system-facts dd { margin: 2px 0 0; font-size: 13px; }
+/* The latest release's publish time sits at the right end of the updates
+   card's title row, left of the check button — not glued to the version. */
+.system-update-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 12px; }
+.system-published { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 
 /* Ranking list */
 .ranking-list { display: flex; flex-direction: column; }
