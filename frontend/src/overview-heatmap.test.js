@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { bucketKey, heatmapBuckets, heatmapCalendarBuckets } from './overview-heatmap.ts'
+import { analyticsTrendBuckets, bucketKey, heatmapBuckets, heatmapCalendarBuckets } from './overview-heatmap.ts'
 
 const now = new Date('2026-12-04T15:30:00Z')
 
@@ -84,4 +84,15 @@ test('an open calendar window buckets hourly from its start to the clock', () =>
   assert.equal(buckets[0].time, '2026-12-04T00:00:00Z')
   assert.equal(buckets.at(-1).time, '2026-12-04T15:00:00Z')
   assert.deepEqual(buckets.filter((bucket) => bucket.requests > 0), [{ time: '2026-12-04T09:00:00Z', requests: 2 }])
+})
+
+test('the main trend keeps quiet days as zero volume and absent latency', () => {
+  const window = { from: '2026-11-26T00:00:00Z', to: '2026-12-03T00:00:00Z', bucket_seconds: 86400 }
+  const first = { time: '2026-11-26T00:00:00Z', requests: 10, successful: 9, tokens: 30, cost_micros: 500, latency_ms: 120 }
+  const last = { time: '2026-12-02T00:00:00Z', requests: 10, successful: 10, tokens: 70, cost_micros: 900, latency_ms: 0 }
+  const buckets = analyticsTrendBuckets('7 days', [last, first], now, window)
+  assert.equal(buckets.length, 7)
+  assert.deepEqual(buckets[0], first)
+  assert.deepEqual(buckets.at(-1), last)
+  assert.deepEqual(buckets.slice(1, -1), ['27', '28', '29', '30'].map((day) => ({ time: `2026-11-${day}T00:00:00Z`, requests: 0, successful: 0, tokens: 0, cost_micros: 0 })).concat([{ time: '2026-12-01T00:00:00Z', requests: 0, successful: 0, tokens: 0, cost_micros: 0 }]))
 })

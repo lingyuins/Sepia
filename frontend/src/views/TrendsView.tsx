@@ -3,7 +3,7 @@ import { ArrowDownRight, ArrowUpDown, Coins, Gauge, Layers, Layers3, Route } fro
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import { api } from '../api'
 import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
-import { heatmapBuckets } from '../overview-heatmap'
+import { analyticsTrendBuckets, heatmapBuckets } from '../overview-heatmap'
 import type { TranslationKey } from '../i18n'
 import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
@@ -95,11 +95,11 @@ export function TrendsView() {
     }
   }, [period, dimension, seriesAttempt, analytics.requests])
 
-  const data = (analytics.series || []).map((point) => ({
+  const data = analyticsTrendBuckets(period, analytics.series, new Date(), analytics.window).map((point) => ({
     ...point,
-    time: chartTimeLabel(point.time, period, locale),
+    time: chartTimeLabel(point.time, period, locale, undefined, analytics.window?.bucket_seconds),
     cost: point.cost_micros / 1_000_000,
-    latency: Math.round(point.latency_ms),
+    latency: point.latency_ms === undefined ? undefined : Math.round(point.latency_ms),
   }))
 
   const colors = [

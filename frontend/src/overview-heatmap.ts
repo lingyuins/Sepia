@@ -79,6 +79,28 @@ export function heatmapBuckets(
   return buckets
 }
 
+export type AnalyticsTrendBucket = {
+  time: string
+  requests: number
+  successful: number
+  tokens: number
+  cost_micros: number
+  latency_ms?: number
+}
+
+/** Volume has real zeros in quiet buckets; latency has no sample there. */
+export function analyticsTrendBuckets(
+  period: string,
+  series: AnalyticsTrendBucket[] | undefined,
+  now: Date,
+  window?: WindowEcho | null,
+): AnalyticsTrendBucket[] {
+  const points = new Map((series ?? []).map((point) => [point.time, point]))
+  return heatmapBuckets(period, series, now, undefined, window).map((bucket) =>
+    points.get(bucket.time) ?? { ...bucket, successful: 0, tokens: 0, cost_micros: 0 },
+  )
+}
+
 // The Overview's token activity grid is a fixed calendar, not a period-bound
 // chart: it always covers the last `weeks` ISO weeks of UTC days, opening on a
 // Monday so one column is one week, and ends today — the days still ahead in
