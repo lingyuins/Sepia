@@ -634,6 +634,98 @@ async fn unified_save_persists_new_keys_once_and_single_conversion_cascades() {
 }
 
 #[tokio::test]
+async fn imported_key_scopes_update_every_matching_address_without_adding_keys() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("imported-scopes.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.bootstrap_token = "bootstrap".into();
+    let address = serve(app(state)).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"bootstrap"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let body = json!({
+        "name":"scope import", "protocol":"openai", "mode":"unified",
+        "endpoint":"https://first.example/v1", "models":["m1", "m2"],
+        "secret":"shared", "endpoints":[
+            {"endpoint":"https://first.example/v1", "secrets":["shared", "other"]},
+            {"endpoint":"https://second.example/v1", "secrets":["shared"]}
+        ]
+    });
+    let created: Value = client
+        .post(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    let before = store.provider_keys(id).await.unwrap();
+    assert_eq!(before.len(), 3);
+    let mut update = body;
+    update["secret"] = json!("");
+    for entry in update["endpoints"].as_array_mut().unwrap() {
+        entry["secrets"] = json!([]);
+    }
+    update["key_models"] = json!([{"secret":"shared", "models":["m2"]}]);
+    let test_keys = KeyStore::testing();
+    for _ in 0..2 {
+        let response = client
+            .put(url(&format!("/api/v1/providers/{id}")))
+            .header("cookie", &cookie)
+            .json(&update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+        let keys = store.provider_keys(id).await.unwrap();
+        assert_eq!(keys.len(), before.len(), "re-import never adds keys");
+        for (key, old) in keys.iter().zip(&before) {
+            assert_eq!((key.id, key.endpoint_id), (old.id, old.endpoint_id));
+            let secret = store
+                .upstream_key_by_id(id, key.id, &test_keys)
+                .await
+                .unwrap();
+            let expected = if secret == "shared" {
+                Some(vec!["m2".to_string()])
+            } else {
+                None
+            };
+            assert_eq!(
+                key.models, expected,
+                "both addresses must receive the scope"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn add_provider_key_rejects_endpoint_ids_from_other_providers() {
     // A dialog-local or foreign endpoint id must never bind a key to another
     // channel's address row (silent misrouting) or slip past the FK.

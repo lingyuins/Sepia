@@ -1181,15 +1181,13 @@ async fn update_provider(
                         else {
                             continue;
                         };
-                        if secret == entry.secret {
-                            if let Err(message) = state
+                        if secret == entry.secret
+                            && let Err(message) = state
                                 .store
                                 .set_provider_key_models(id, key.id, Some(&entry.models))
                                 .await
-                            {
-                                return error(StatusCode::BAD_REQUEST, message);
-                            }
-                            break;
+                        {
+                            return error(StatusCode::BAD_REQUEST, message);
                         }
                     }
                 }
