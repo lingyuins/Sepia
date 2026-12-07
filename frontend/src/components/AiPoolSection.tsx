@@ -16,6 +16,7 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   const [busy, setBusy] = useState(false)
   const update = <K extends keyof AiPoolServiceDraft>(key: K, value: AiPoolServiceDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
   const providerBacked = draft.providerId !== null
+  const canKeepSecret = service?.providerId === null
   const sourceOptions = [
     { value: 'custom', label: t('aiServiceSourceCustom') },
     ...providers.filter((provider) => provider.enabled).map((provider) => ({ value: String(provider.id), label: provider.name })),
@@ -40,7 +41,7 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     event.stopPropagation()
-    const invalid = validateAiServiceDraft(draft, !!service)
+    const invalid = validateAiServiceDraft(draft, canKeepSecret)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
     try {
@@ -56,10 +57,10 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
     <Dropdown label={t('aiServiceSource')} value={draft.providerId === null ? 'custom' : String(draft.providerId)} options={sourceOptions} onChange={selectSource} />
     <small className="field-hint">{t('aiServiceSourceHint')}</small>
     {!providerBacked && <Field label={t('baseUrl')} value={draft.endpoint} onChange={(v) => update('endpoint', v)} placeholder="https://openrouter.ai/api/v1" required />}
-    {!providerBacked && <Field label={t('apiKey')} value={draft.secret} onChange={(v) => update('secret', v)} placeholder={service ? t('aiServiceKeyKept') : 'sk-…'} required={!service} hint={service ? t('aiServiceKeyKept') : undefined} />}
+    {!providerBacked && <Field label={t('apiKey')} value={draft.secret} onChange={(v) => update('secret', v)} placeholder={canKeepSecret ? t('aiServiceKeyKept') : 'sk-…'} required={!canKeepSecret} hint={canKeepSecret ? t('aiServiceKeyKept') : undefined} />}
     <div className="ai-service-model-row">
       <Dropdown label={t('aiServiceModel')} value={draft.model} options={draft.models.map((model) => ({ value: model, label: model }))} onChange={(v) => update('model', v)} placeholder={t('aiServiceModelPlaceholder')} />
-      <button type="button" className="button secondary" onClick={() => void detect()} disabled={detecting || (!providerBacked && (!draft.endpoint.trim() || (!service && !draft.secret.trim())))}>{detecting ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <RefreshCw size={14} />}{t('detectKeyModels')}</button>
+      <button type="button" className="button secondary" onClick={() => void detect()} disabled={detecting || (!providerBacked && (!draft.endpoint.trim() || (!canKeepSecret && !draft.secret.trim())))}>{detecting ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <RefreshCw size={14} />}{t('detectKeyModels')}</button>
     </div>
     {detectError && <p className="route-test-error" role="alert">{detectError}</p>}
     <div className="ai-service-limits">
