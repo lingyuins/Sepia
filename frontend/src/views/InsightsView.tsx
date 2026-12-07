@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpDown, Calendar, Layers, RefreshCw } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
@@ -59,23 +59,27 @@ export function InsightsView() {
   const [metric, setMetric] = useState<UsageMetric>('cost')
   const [data, setData] = useState<UsageResponse | null>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const sequence = useRef(0)
 
   const load = useCallback(async () => {
+    const current = ++sequence.current
     setState('loading')
     try {
-      setData(
-        await api<UsageResponse>(
-          `/api/v1/usage?period=${encodeURIComponent(period)}&group_by=${dimension}`,
-        ),
+      const result = await api<UsageResponse>(
+        `/api/v1/usage?period=${encodeURIComponent(period)}&group_by=${dimension}`,
       )
+      if (current !== sequence.current) return
+      setData(result)
       setState('ready')
     } catch {
-      setState('error')
+      if (current === sequence.current) setState('error')
     }
   }, [dimension, period])
 
   useEffect(() => {
+    setData(null)
     void load()
+    return () => { ++sequence.current }
   }, [load])
 
   const groups = useMemo(() => (data ? rankUsageGroups(data.groups, metric) : []), [data, metric])
