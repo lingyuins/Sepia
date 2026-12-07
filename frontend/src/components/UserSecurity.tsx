@@ -220,6 +220,7 @@ export function UserManagementSection() {
 
   const confirmResetPassword = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     if (!resetTarget) return
     if (resetValue.length < 8) {
       notify(t('userPasswordHint'))
@@ -243,6 +244,7 @@ export function UserManagementSection() {
 
   const confirmRemoveUser = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     if (!deleteTarget) return
     setDeleteBusy(true)
     try {

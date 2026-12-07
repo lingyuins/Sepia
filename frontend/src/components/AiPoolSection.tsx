@@ -39,6 +39,7 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   }
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    event.stopPropagation()
     const invalid = validateAiServiceDraft(draft, !!service)
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
