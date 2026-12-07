@@ -75,6 +75,8 @@ export type LiveUsageGroup = {
   model: string
   requests: number
   tokens: number
+  input_tokens: number
+  cached_tokens: number
   tps: number
   cache_rate: number
 }

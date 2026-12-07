@@ -9,7 +9,7 @@
  */
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
-import { clientFamily, type RoutingRecordWire } from './usage.ts'
+import { clientFamily, type LiveUsageGroup, type RoutingRecordWire } from './usage.ts'
 import { isActiveStatus, isKnownStatus } from './status.ts'
 
 export type RoutingAttempt = {
@@ -830,32 +830,29 @@ export function reconcilePresence<T>(
 
 /* ---- Pulse readout ---- */
 
-export type LivePulseGroup = {
-  requests: number
-  tokens: number
-  tps: number
-  cache_rate: number
-}
+export type LivePulseGroup = Pick<LiveUsageGroup, 'requests' | 'tokens' | 'tps' | 'input_tokens' | 'cached_tokens'>
 
 export type LivePulse = {
   requests: number
   tokens: number
   tps: number
-  /** Token-weighted cache rate (0..1); null without tokens. */
+  /** Total cached input / total input (0..1); null without input. */
   cache: number | null
 }
 
-/** The live window's figures, summed; the cache rate weighs each group by its tokens. */
+/** The live window's figures, summed; cache hits share the input-only denominator. */
 export function routingPulseOf(groups: readonly LivePulseGroup[]): LivePulse {
   let requests = 0
   let tokens = 0
   let tps = 0
-  let weighted = 0
+  let input = 0
+  let cached = 0
   for (const group of groups) {
     requests += group.requests
     tokens += group.tokens
     tps += group.tps
-    weighted += group.cache_rate * group.tokens
+    input += group.input_tokens
+    cached += group.cached_tokens
   }
-  return { requests, tokens, tps, cache: tokens > 0 ? weighted / tokens : null }
+  return { requests, tokens, tps, cache: input > 0 ? cached / input : null }
 }

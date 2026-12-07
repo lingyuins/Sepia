@@ -847,6 +847,8 @@ impl Store {
                     "model": row.get::<String, _>("model"),
                     "requests": row.get::<i64, _>("requests"),
                     "tokens": row.get::<i64, _>("tokens"),
+                    "input_tokens": input,
+                    "cached_tokens": cached,
                     "tps": output as f64 / window_seconds as f64,
                     "cache_rate": if input > 0 { (cached as f64 / input as f64).min(1.0) } else { 0.0 },
                 })

@@ -434,21 +434,21 @@ test('presence enters, exits in place and comes back', () => {
   ])
 })
 
-test('the pulse sums the window and weighs the cache rate by tokens', () => {
+test('the pulse divides total cached input by total input, never weighted by output tokens', () => {
   const groups = [
-    { requests: 3, tokens: 100, tps: 12.5, cache_rate: 0.2 },
-    { requests: 2, tokens: 300, tps: 7.5, cache_rate: 0.6 },
+    { requests: 3, tokens: 100, input_tokens: 100, cached_tokens: 100, tps: 0, cache_rate: 1 },
+    { requests: 2, tokens: 1000, input_tokens: 100, cached_tokens: 0, tps: 15, cache_rate: 0 },
   ]
   assert.deepEqual(routingPulseOf(groups), {
     requests: 5,
-    tokens: 400,
-    tps: 20,
+    tokens: 1100,
+    tps: 15,
     cache: 0.5,
   })
-  assert.deepEqual(routingPulseOf([{ requests: 1, tokens: 0, tps: 0, cache_rate: 0.9 }]), {
+  assert.deepEqual(routingPulseOf([{ requests: 1, tokens: 100, input_tokens: 0, cached_tokens: 0, tps: 2, cache_rate: 0 }]), {
     requests: 1,
-    tokens: 0,
-    tps: 0,
+    tokens: 100,
+    tps: 2,
     cache: null,
   })
   assert.deepEqual(routingPulseOf([]), { requests: 0, tokens: 0, tps: 0, cache: null })

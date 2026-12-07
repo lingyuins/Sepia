@@ -575,6 +575,8 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
     assert_eq!(group["model"], "live-model");
     assert_eq!(group["requests"], 1);
     assert_eq!(group["tokens"], 160);
+    assert_eq!(group["input_tokens"], 100);
+    assert_eq!(group["cached_tokens"], 50);
     assert_eq!(group["tps"], 1.0);
     assert_eq!(group["cache_rate"], 0.5);
     // A wider window admits the older request.
@@ -588,6 +590,8 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
     .await
     .unwrap();
     assert_eq!(wide["groups"][0]["requests"], 2);
+    assert_eq!(wide["groups"][0]["input_tokens"], 200);
+    assert_eq!(wide["groups"][0]["cached_tokens"], 50);
     for bad in ["0", "-5", "3601", "abc"] {
         let response = get_as(
             &client,
