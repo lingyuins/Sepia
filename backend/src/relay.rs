@@ -342,6 +342,7 @@ pub fn stream_response(
         yield Ok::<_, Infallible>(encode(&inbound, std::slice::from_ref(&start), &mut responses));
         let mut recorded_events = Vec::new();
         let mut recorded_content = Vec::new();
+        let mut recorded_calls = std::collections::HashMap::new();
         let mut terminal_reason = None;
         if inbound == crate::server::InboundProtocol::OpenAIResponses {
             recorded_events.push(json!({"type":"response.created","sequence_number":0}));
@@ -384,8 +385,13 @@ pub fn stream_response(
                             match event {
                                 StreamEvent::Delta(text) => { output_chars += text.chars().count() as u64; live_dirty = true; recorded_content.push(crate::protocol::ContentBlock::Text(text.clone())); },
                                 StreamEvent::Content(block) => { if let crate::protocol::ContentBlock::Text(text) = &block { output_chars += text.chars().count() as u64; live_dirty = true; } recorded_content.push(block.clone()); },
-                                StreamEvent::ToolCallStart { id, name, .. } => recorded_content.push(crate::protocol::ContentBlock::ToolCall { id:id.clone(), name:name.clone(), arguments:String::new() }),
-                                StreamEvent::ToolCallDelta { arguments, .. } => { if let Some(crate::protocol::ContentBlock::ToolCall { arguments: existing, .. }) = recorded_content.iter_mut().rev().find(|block| matches!(block, crate::protocol::ContentBlock::ToolCall { .. })) { existing.push_str(arguments); } }
+                                StreamEvent::ToolCallStart { index, id, name } => {
+                                    recorded_calls.insert(*index, recorded_content.len());
+                                    recorded_content.push(crate::protocol::ContentBlock::ToolCall { id:id.clone(), name:name.clone(), arguments:String::new() });
+                                },
+                                StreamEvent::ToolCallDelta { index, arguments } => {
+                                    if let Some(crate::protocol::ContentBlock::ToolCall { arguments: existing, .. }) = recorded_calls.get(index).and_then(|position| recorded_content.get_mut(*position)) { existing.push_str(arguments); }
+                                },
                                 StreamEvent::Stop(reason) => terminal_reason = Some(*reason),
                                 _ => {}
                             }

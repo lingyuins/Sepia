@@ -230,3 +230,30 @@ async fn response_input_image_is_forwarded_to_the_upstream() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["output"][0]["content"][0]["text"], "A cat");
 }
+
+#[tokio::test]
+async fn parallel_streamed_tools_persist_arguments_by_source_index() {
+    let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+        let frames = [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"first","arguments":""}},{"index":1,"id":"b","function":{"name":"second","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}},{"index":1,"function":{"arguments":"{\"b\":2}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let body = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from(body)).unwrap()
+    }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"tools","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.text().await.unwrap();
+    let request = &store.requests().await.unwrap()[0];
+    let stored = store.response(1, &request.id).await.unwrap().unwrap();
+    assert_eq!(stored.output_items[0]["arguments"], "{\"a\":1}");
+    assert_eq!(stored.output_items[1]["arguments"], "{\"b\":2}");
+}
