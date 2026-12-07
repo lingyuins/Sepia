@@ -151,13 +151,22 @@ impl<'a> Parser<'a> {
                     Some(b'b') => out.push('\u{8}'),
                     Some(b'f') => out.push('\u{c}'),
                     Some(b'u') => {
-                        let mut code = 0u32;
-                        for _ in 0..4 {
-                            let c = self.bump().ok_or("escape")?;
-                            let d = match c { b'0'..=b'9' => c - b'0', b'a'..=b'f' => c - b'a' + 10, b'A'..=b'F' => c - b'A' + 10, _ => return Err("hex") } as u32;
-                            code = code * 16 + d;
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        let high = self.hex_quad()?;
+                        let code = match high {
+                            0xd800..=0xdbff => {
+                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                                    return Err("missing low surrogate");
+                                }
+                                let low = self.hex_quad()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err("invalid low surrogate");
+                                }
+                                0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+                            }
+                            0xdc00..=0xdfff => return Err("unexpected low surrogate"),
+                            _ => high,
+                        };
+                        out.push(char::from_u32(code).ok_or("unicode scalar")?);
                     }
                     _ => return Err("escape"),
                 },
@@ -172,6 +181,20 @@ impl<'a> Parser<'a> {
                 None => return Err("unterminated string"),
             }
         }
+    }
+    fn hex_quad(&mut self) -> Result<u32, &'static str> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let c = self.bump().ok_or("escape")?;
+            let digit = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err("hex"),
+            };
+            code = code * 16 + u32::from(digit);
+        }
+        Ok(code)
     }
     fn array(&mut self) -> Result<Value, &'static str> {
         self.bump(); // [
