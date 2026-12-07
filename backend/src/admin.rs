@@ -635,7 +635,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
                 "output_price_micros": price.and_then(|(_, _, _, output, _, _)| (*output > 0).then_some(*output)),
                 "cache_read_price_micros": price.and_then(|(_, _, _, _, cache, _)| (*cache > 0).then_some(*cache)),
                 "cache_write_price_micros": price.and_then(|(_, _, _, _, _, write)| (*write > 0).then_some(*write)),
-                "routes": routes.iter().filter(|route| route.enabled && route.candidates.iter().any(|(_, candidate)| candidate == model)).map(|route| json!({"slug":route.slug,"name":route.name,"strategy":route.strategy})).collect::<Vec<_>>(),
+                "routes": routes.iter().filter(|route| route.enabled && route.candidates.iter().any(|(candidate_provider, candidate)| *candidate_provider == provider.id && candidate == model)).map(|route| json!({"slug":route.slug,"name":route.name,"strategy":route.strategy})).collect::<Vec<_>>(),
             });
             match models.iter_mut().find(|(name, _)| name == model) {
                 Some((_, serde_json::Value::Array(channels))) => channels.push(entry),

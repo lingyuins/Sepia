@@ -1527,6 +1527,19 @@ async fn mcp_read_tools_expose_the_console_surfaces() {
     assert_eq!(meter["requests"], 1);
     assert!(meter.get("rpm_used").is_some());
 
+    let unrelated = gateway
+        .store
+        .create_provider_without_keys(sepia_gateway::NewProvider {
+            name: "unrelated".into(),
+            protocol: sepia_gateway::ProviderProtocol::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1".into(),
+            models: vec!["m".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
     // Plaza catalog: configured prices and the owning route on the channel.
     let catalog = gateway
         .call(
@@ -1547,6 +1560,30 @@ async fn mcp_read_tools_expose_the_console_surfaces() {
     assert_eq!(channel["provider_id"], provider.id);
     assert_eq!(channel["input_price_micros"], 1000);
     assert_eq!(channel["routes"][0]["slug"], "demo");
+    let other = entry["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["provider_id"] == unrelated.id)
+        .unwrap();
+    assert_eq!(other["routes"], serde_json::json!([]));
+    gateway
+        .store
+        .bootstrap("admin", "catalog-pass", "test", "test")
+        .await
+        .unwrap();
+    let (session, _) = gateway.store.login("admin", "catalog-pass").await.unwrap();
+    let http_catalog: serde_json::Value = gateway
+        .client
+        .get(format!("http://{}/api/v1/models/catalog", gateway.address))
+        .header("cookie", format!("sepia_session={session}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_catalog, catalog);
 
     // Request drill-down: attempt chain and recorded bodies.
     let attempts = gateway
