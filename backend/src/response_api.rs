@@ -71,7 +71,13 @@ pub async fn create_response(
                 {
                     return error(StatusCode::BAD_REQUEST, "previous response is not complete");
                 }
-                history.extend(previous.input_items);
+                // request_json stores the normalized, expanded input used for
+                // this response; input_items remains the current turn for the
+                // input-items endpoint.
+                match previous.request_json.get("input") {
+                    Some(Value::Array(items)) => history.extend(items.iter().cloned()),
+                    _ => history.extend(previous.input_items),
+                }
                 history.extend(previous.output_items);
                 if model.is_empty() {
                     model = previous.model;

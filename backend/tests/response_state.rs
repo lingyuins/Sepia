@@ -716,3 +716,36 @@ async fn idless_conversation_items_have_stable_cursors_and_generation_finishes()
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["status"], "completed");
 }
+
+#[tokio::test]
+async fn third_previous_response_retains_ancestors_but_lists_only_current_input() {
+    let (address, _store, key, _directory) = gateway(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move { Json(json!({"id":"up","model":"chat","choices":[{"message":{"role":"assistant","content":body["messages"].to_string()},"finish_reason":"stop"}]})) }),
+    )).await;
+    let client = reqwest::Client::new();
+    let mut previous = Value::Null;
+    for turn in ["first constraint", "second request", "third request"] {
+        let response: Value = client.post(format!("http://{address}/v1/responses")).bearer_auth(&key).json(&json!({"model":"chat","input":[{"role":"user","content":turn}],"previous_response_id":previous})).send().await.unwrap().json().await.unwrap();
+        let text = response["output"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let messages: Vec<Value> = serde_json::from_str(text).unwrap();
+        assert_eq!(messages[0]["content"], "first constraint");
+        assert_eq!(messages.last().unwrap()["content"], turn);
+        previous = response["id"].clone();
+        let items: Value = client
+            .get(format!(
+                "http://{address}/v1/responses/{}/input_items",
+                previous.as_str().unwrap()
+            ))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(items["data"].as_array().unwrap().len(), 1);
+    }
+}
