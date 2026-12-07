@@ -198,9 +198,9 @@ impl TunnelSupervisor {
             self.set_status("idle", "");
             return;
         }
-        let config = build_config(&nodes);
-        let ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-        let fingerprint = {
+        let mut config = build_config(&nodes);
+        let mut ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
+        let mut fingerprint = {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(config.to_string().as_bytes()))
         };
@@ -253,6 +253,25 @@ impl TunnelSupervisor {
                 self.set_status("error", "sing-box is still stopping; will retry");
                 return;
             }
+            let mut reservations = Vec::with_capacity(nodes.len());
+            for (id, _, port) in &mut nodes {
+                match store.reserve_tunnel_port(*id).await {
+                    Ok((reserved_port, listener)) => {
+                        *port = reserved_port;
+                        reservations.push(listener);
+                    }
+                    Err(message) => {
+                        self.set_status("error", &message);
+                        return;
+                    }
+                }
+            }
+            config = build_config(&nodes);
+            ports = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
+            fingerprint = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(config.to_string().as_bytes()))
+            };
             let config_path = sing_box_directory(data_directory).join("config.json");
             let write = write_config(&config_path, &config).await;
             // Track the plaintext file from the moment the write STARTS (it
@@ -278,6 +297,7 @@ impl TunnelSupervisor {
                     // of this block, before any await below.
                     None
                 } else {
+                    drop(reservations);
                     match spawn(&binary, &config_path) {
                         Ok(child) => {
                             inner.child = Some(child);

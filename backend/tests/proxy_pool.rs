@@ -1880,9 +1880,14 @@ async fn tunnel_port_allocation_reuses_the_lowest_free_port() {
     let entries = store.proxy_entries(pool.id).await.unwrap();
     let mut ports: Vec<i64> = entries.iter().map(|e| e.local_port.unwrap()).collect();
     ports.sort();
-    assert_eq!(ports, vec![19000, 19001, 19002], "lowest-free allocation");
-    // Delete the middle node (19001) and re-import a different node: it must
-    // take the released 19001, not 19003.
+    assert!(ports.iter().all(|port| (19000..=65535).contains(port)));
+    assert!(ports.windows(2).all(|pair| pair[0] != pair[1]));
+    let released = entries
+        .iter()
+        .find(|entry| entry.id == ids[1])
+        .unwrap()
+        .local_port;
+    // Deleting a middle node makes its port available again.
     store.delete_proxy_entry(pool.id, ids[1]).await.unwrap();
     let node = sepia_gateway::proxy_feed::FeedNode {
         scheme: "ss".into(),
@@ -1898,11 +1903,44 @@ async fn tunnel_port_allocation_reuses_the_lowest_free_port() {
         .add_tunnel_entry(pool.id, None, &node, &keys)
         .await
         .unwrap();
+    assert_eq!(reused.local_port, released, "released port must be reused");
+}
+
+#[tokio::test]
+async fn occupied_tunnel_inlet_is_reallocated_before_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("port-collision.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    store
+        .import_proxy_nodes(pool.id, "trojan://pw@edge.example:443", &keys)
+        .await
+        .unwrap();
+    let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let initial = occupied.local_addr().unwrap().port() as i64;
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("port-collision.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
+        .bind(initial)
+        .bind(entry.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (recovered, reserved) = store.reserve_tunnel_port(entry.id).await.unwrap();
+    assert_ne!(recovered, initial);
     assert_eq!(
-        reused.local_port,
-        Some(19001),
-        "released port must be reused"
+        store.proxy_entries(pool.id).await.unwrap()[0].local_port,
+        Some(recovered)
     );
+    drop(reserved);
+    drop(occupied);
 }
 
 /// N1: a parsed-but-empty feed (airport outage / all-unsupported types) must

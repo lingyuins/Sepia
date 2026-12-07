@@ -23,40 +23,62 @@ use std::sync::{Arc, Mutex};
 
 pub const SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 
-/// Allocate the LOWEST free inlet port (≥19000, ≤65535) only while the entry
-/// still has none. Lowest-free (not MAX+1) reuses ports released by removed
-/// nodes, so subscription churn can never exhaust the range. SQLite
-/// serializes writers, so concurrent imports can never pick the same port.
-const ALLOCATE_TUNNEL_PORT_SQL: &str = "UPDATE proxy_entries SET local_port = \
-     (SELECT MIN(candidate.port) FROM ( \
-         SELECT 19000 AS port WHERE NOT EXISTS \
-             (SELECT 1 FROM proxy_entries WHERE local_port = 19000) \
-         UNION ALL \
-         SELECT p.local_port + 1 FROM proxy_entries p WHERE p.local_port >= 19000 \
-             AND p.local_port < 65535 AND NOT EXISTS \
-             (SELECT 1 FROM proxy_entries q WHERE q.local_port = p.local_port + 1) \
-     ) candidate) \
-     WHERE id = ? AND local_port IS NULL";
-
-/// Transactional variant of the same allocation, used inside subscription merges.
-async fn assign_tunnel_port(
+/// Reserve an OS-bindable inlet while holding SQLite's writer lock. The
+/// listener stays open through the caller's configuration write, then is
+/// released immediately before sing-box binds it.
+async fn reserve_tunnel_port(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entry_id: i64,
-) -> Result<(), String> {
-    sqlx::query(ALLOCATE_TUNNEL_PORT_SQL)
+) -> Result<(i64, std::net::TcpListener), String> {
+    let result = sqlx::query("UPDATE proxy_entries SET local_port = local_port WHERE id = ?")
         .bind(entry_id)
         .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
-    let assigned: Option<i64> =
+    if result.rows_affected() == 0 {
+        return Err("proxy entry not found".into());
+    }
+    let current: Option<i64> =
         sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
             .bind(entry_id)
             .fetch_one(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
-    if assigned.is_none() {
-        return Err("no free tunnel inlet port available (19000-65535)".into());
+    let used: std::collections::HashSet<i64> = sqlx::query_scalar(
+        "SELECT local_port FROM proxy_entries WHERE local_port IS NOT NULL AND id != ?",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .collect();
+    let candidates = current.into_iter().chain(19000..=65535);
+    for port in candidates {
+        if used.contains(&port) {
+            continue;
+        }
+        let Ok(listener) =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16))
+        else {
+            continue;
+        };
+        sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
+            .bind(port)
+            .bind(entry_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok((port, listener));
     }
+    Err("no free tunnel inlet port available (19000-65535)".into())
+}
+
+async fn assign_tunnel_port(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    entry_id: i64,
+) -> Result<(), String> {
+    reserve_tunnel_port(tx, entry_id).await?;
     Ok(())
 }
 
@@ -576,24 +598,20 @@ impl Store {
         Ok(())
     }
 
-    /// Assign a stable loopback inlet port to a tunnel entry (lowest free
-    /// port ≥19000, reusing released ports; plain entries keep NULL). The
-    /// allocation is ONE atomic UPDATE so concurrent imports can never pick
-    /// the same port.
+    /// Assign an inlet with database uniqueness and OS bindability checks.
     pub async fn ensure_tunnel_port(&self, entry_id: i64) -> Result<i64, String> {
-        sqlx::query(ALLOCATE_TUNNEL_PORT_SQL)
-            .bind(entry_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        let port: Option<i64> =
-            sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
-                .bind(entry_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?
-                .flatten();
-        port.ok_or_else(|| "no free tunnel inlet port available (19000-65535)".into())
+        let (port, _reservation) = self.reserve_tunnel_port(entry_id).await?;
+        Ok(port)
+    }
+
+    pub async fn reserve_tunnel_port(
+        &self,
+        entry_id: i64,
+    ) -> Result<(i64, std::net::TcpListener), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let reservation = reserve_tunnel_port(&mut tx, entry_id).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(reservation)
     }
 
     /// Every entry id still stored, for pruning the runtime client cache.
