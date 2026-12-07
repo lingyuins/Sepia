@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
-import { gatewayUrl } from '../gateway'
+import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { mergeSettingsDraft } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
@@ -178,6 +178,7 @@ export default function SettingsView() {
   const [localDraft, setDraft] = useState(settings)
   const baseline = useRef(settings)
   const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
+  const endpointPreview = gatewayPreviewUrl(draft)
   const [endpointCopied, setEndpointCopied] = useState(false)
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
   const [mcpBusy, setMcpBusy] = useState(false)
@@ -376,8 +377,9 @@ export default function SettingsView() {
   }
 
   const copyEndpoint = async () => {
+    if (!endpointPreview) return
     try {
-      await navigator.clipboard.writeText(gatewayUrl(draft))
+      await navigator.clipboard.writeText(endpointPreview)
       setEndpointCopied(true)
       setTimeout(() => setEndpointCopied(false), 1500)
       notify(t('endpointCopied'))
@@ -739,12 +741,12 @@ export default function SettingsView() {
               <div className="gateway-endpoint">
                 <div>
                   <span>{t('gatewayEndpoint')}</span>
-                  <code className="mono">{gatewayUrl(draft)}</code>
+                  <code className="mono">{endpointPreview ?? t('gatewayValidation')}</code>
                   <small>
                     {t('gatewayEndpointHint')}
                   </small>
                 </div>
-                <button type="button" className="button secondary" onClick={copyEndpoint}>
+                <button type="button" className="button secondary" onClick={copyEndpoint} disabled={!endpointPreview}>
                   {endpointCopied ? <Check size={14} /> : <Copy size={14} />}
                   {endpointCopied ? t('copied') : t('copyClipboard')}
                 </button>

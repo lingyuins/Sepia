@@ -15,6 +15,11 @@ export function gatewayUrl(address: GatewayAddress, path = '/v1') {
   return url.toString()
 }
 
+/** An editor may temporarily contain an incomplete host; saving stays strict. */
+export function gatewayPreviewUrl(address: GatewayAddress): string | null {
+  try { return gatewayUrl(address) } catch { return null }
+}
+
 export function gatewayDisplayHost(address: GatewayAddress) {
   // Same rules as gatewayUrl: cloud HTTPS hides the display-only stored port,
   // URL normalization drops default ports (http 80 / https 443).

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { gatewayDisplayHost, gatewayUrl } from './gateway.ts'
+import { gatewayDisplayHost, gatewayPreviewUrl, gatewayUrl } from './gateway.ts'
 import { defaultSettings } from './settings.ts'
 
 test('defaults the local gateway to port 5000', () => {
@@ -64,4 +64,13 @@ test('local and cloud HTTP display keep the explicit port', () => {
     gatewayDisplayHost({ deployment: 'cloud', protocol: 'http', host: 'gateway.example.com', port: '80' }),
     'gateway.example.com',
   )
+})
+
+test('gateway draft preview accepts incomplete hosts without weakening saved URL validation', () => {
+  for (const host of ['', ' ', '[', 'gateway host']) {
+    const draft = { deployment: 'local', protocol: 'http', host, port: '5000' }
+    assert.equal(gatewayPreviewUrl(draft), null)
+    assert.throws(() => gatewayUrl(draft))
+  }
+  assert.equal(gatewayPreviewUrl(defaultSettings), 'http://127.0.0.1:5000/v1')
 })
