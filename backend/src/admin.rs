@@ -1441,7 +1441,7 @@ async fn update_key(
 ) -> Response {
     if let Err(message) = state
         .store
-        .update_client_key(
+        .update_client_key_with_mcp(
             id,
             UpsertClientKey {
                 name: input.name,
@@ -1453,18 +1453,10 @@ async fn update_key(
                 expires_at: input.expires_at,
                 secret: None,
             },
+            input.mcp_enabled,
+            input.mcp_write,
         )
         .await
-    {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    // Metadata edits never touch the MCP grants; only an explicit grant change
-    // does, and it is validated against the stored read flag.
-    if (input.mcp_enabled.is_some() || input.mcp_write.is_some())
-        && let Err(message) = state
-            .store
-            .set_client_key_mcp(id, input.mcp_enabled, input.mcp_write)
-            .await
     {
         return error(StatusCode::BAD_REQUEST, message);
     }

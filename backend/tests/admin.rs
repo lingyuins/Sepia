@@ -1195,6 +1195,31 @@ async fn client_key_update_edits_metadata_and_preserves_secret() {
         .await
         .unwrap();
     assert_eq!(expired.status(), 400);
+    let before: Value = client
+        .get(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rejected = client
+        .put(url(&format!("/api/v1/keys/{id}")))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"should-not-save","models":["*"],"token_limit":9000,"max_amount_micros":9000000,"rpm":100,"tpm":2000,"mcp_enabled":false,"mcp_write":true}))
+        .send().await.unwrap();
+    assert_eq!(rejected.status(), 400);
+    let after: Value = client
+        .get(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after, before, "rejected MCP grant changed key metadata");
     let updated = client
         .put(url(&format!("/api/v1/keys/{id}")))
         .header("cookie", &cookie)

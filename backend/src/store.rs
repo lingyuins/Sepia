@@ -1507,19 +1507,40 @@ impl Store {
     /// equal to the stored value is kept as-is so editing other fields of an
     /// already-expired key does not require re-futuring the date.
     pub async fn update_client_key(&self, id: i64, input: UpsertClientKey) -> Result<(), String> {
-        let stored_expiration: Option<String> =
-            sqlx::query_scalar("SELECT expires_at FROM client_keys WHERE id = ?")
+        self.update_client_key_with_mcp(id, input, None, None).await
+    }
+    pub async fn update_client_key_with_mcp(
+        &self,
+        id: i64,
+        input: UpsertClientKey,
+        mcp_enabled: Option<bool>,
+        mcp_write: Option<bool>,
+    ) -> Result<(), String> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let stored =
+            sqlx::query("SELECT expires_at, mcp_enabled, mcp_write FROM client_keys WHERE id = ?")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "client key not found".to_string())?;
+                .ok_or("client key not found")?;
+        let (read, write) = resolved_mcp_grants(
+            mcp_enabled,
+            mcp_write,
+            stored.get("mcp_enabled"),
+            stored.get("mcp_write"),
+        )?;
+        let stored_expiration: Option<String> = stored.get("expires_at");
         let expires_at = if input.expires_at == stored_expiration {
             stored_expiration
         } else {
             validated_expiration(input.expires_at.as_deref())?
         };
-        sqlx::query("UPDATE client_keys SET name = ?, models = ?, token_limit = ?, max_amount_micros = ?, rpm = ?, tpm = ?, expires_at = ? WHERE id = ?")
+        sqlx::query("UPDATE client_keys SET name = ?, models = ?, token_limit = ?, max_amount_micros = ?, rpm = ?, tpm = ?, expires_at = ?, mcp_enabled = ?, mcp_write = ? WHERE id = ?")
             .bind(input.name)
             .bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?)
             .bind(input.token_limit)
@@ -1527,12 +1548,13 @@ impl Store {
             .bind(input.rpm)
             .bind(input.tpm)
             .bind(expires_at)
+            .bind(read)
+            .bind(write)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
-        // The row was confirmed above; a concurrent revoke makes this a no-op.
-        Ok(())
+        transaction.commit().await.map_err(|e| e.to_string())
     }
     /// Appends a newly created route's slug to every enabled client key whose
     /// own model list already contains ALL other enabled route slugs (an
