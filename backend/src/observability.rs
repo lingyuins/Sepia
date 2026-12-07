@@ -440,6 +440,7 @@ impl Store {
     /// such row is an orphan: mark it cancelled in batches and conclude any
     /// open `streaming` attempt placeholder with it.
     pub async fn recover_orphaned_requests(&self) -> Result<u64, String> {
+        self.recover_orphaned_quota().await?;
         let mut recovered = 0;
         loop {
             let ids: Vec<String> = sqlx::query_scalar(

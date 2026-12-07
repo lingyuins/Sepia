@@ -15,6 +15,25 @@ pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_mi
 pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE r.status NOT IN ('pending','routing') AND pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
 
 impl Store {
+    /// Only called during startup, before this process accepts requests. All
+    /// durable reservations then belong to guards lost with the old process,
+    /// including a reservation committed before its guard was constructed.
+    pub(crate) async fn recover_orphaned_quota(&self) -> Result<(), String> {
+        loop {
+            let ids: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM quota_reservations LIMIT 100")
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            for id in &ids {
+                self.settle_quota_amount(id, 0, 0).await?;
+            }
+            if ids.len() < 100 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
     pub async fn authorize_model(&self, key_id: i64, model: &str) -> Result<bool, String> {
         let models: String =
             sqlx::query("SELECT models FROM client_keys WHERE id = ? AND enabled = 1")

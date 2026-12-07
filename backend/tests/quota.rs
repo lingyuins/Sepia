@@ -294,3 +294,59 @@ async fn sub_micro_priced_reservations_round_up_instead_of_appearing_unpriced() 
     assert_eq!(store.amount_used(key.id).await.unwrap(), 0);
     assert!(store.reserve_quota(key.id, "small", 1).await.is_ok());
 }
+
+#[tokio::test]
+async fn startup_recovery_refunds_orphaned_reservations_but_keeps_settled_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("recover-quota.db");
+    let store = Store::connect(&path).await.unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "priced".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "m", 1_000_000, 1_000_000, 0, 0)
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "recover".into(),
+            models: vec!["*".into()],
+            token_limit: 5,
+            max_amount_micros: 5,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let settled = store.reserve_quota(key.id, "m", 2).await.unwrap();
+    store.settle_quota_amount(&settled, 2, 2).await.unwrap();
+    // A crash may happen between committing a reservation and attaching a
+    // guard, so recovery cannot rely on an associated in-flight request row.
+    let orphan = store.reserve_quota(key.id, "m", 3).await.unwrap();
+    assert!(store.reserve_quota(key.id, "m", 1).await.is_err());
+    let restarted = Store::connect(&path).await.unwrap();
+    assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
+    assert_eq!(restarted.amount_used(key.id).await.unwrap(), 2);
+    assert!(!restarted.settle_quota(&orphan, 0).await.unwrap());
+    assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
+    let fresh = restarted.reserve_quota(key.id, "m", 3).await.unwrap();
+    restarted.settle_quota_amount(&fresh, 3, 3).await.unwrap();
+    assert_eq!(restarted.amount_used(key.id).await.unwrap(), 5);
+    assert!(restarted.reserve_quota(key.id, "m", 1).await.is_err());
+}
