@@ -350,3 +350,57 @@ async fn startup_recovery_refunds_orphaned_reservations_but_keeps_settled_usage(
     assert_eq!(restarted.amount_used(key.id).await.unwrap(), 5);
     assert!(restarted.reserve_quota(key.id, "m", 1).await.is_err());
 }
+
+#[tokio::test]
+async fn per_model_quotas_track_separate_request_and_token_buckets() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("model-quota.db"))
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "model-quota".into(),
+            models: vec!["*".into()],
+            token_limit: 200,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_client_policy(
+            key.id,
+            &sepia_gateway::policy::ClientPolicy {
+                model_quotas: [
+                    (
+                        "a".into(),
+                        sepia_gateway::policy::ModelQuota { rpm: 1, tpm: 100 },
+                    ),
+                    (
+                        "b".into(),
+                        sepia_gateway::policy::ModelQuota { rpm: 2, tpm: 100 },
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a = store.reserve_quota(key.id, "a", 100).await.unwrap();
+    store.settle_quota(&a, 90).await.unwrap();
+    let b = store.reserve_quota(key.id, "b", 100).await.unwrap();
+    assert!(store.reserve_quota(key.id, "a", 1).await.is_err());
+    assert!(store.reserve_quota(key.id, "b", 1).await.is_err());
+    store.settle_quota(&b, 50).await.unwrap();
+    let b2 = store.reserve_quota(key.id, "b", 50).await.unwrap();
+    store.settle_quota(&b2, 50).await.unwrap();
+    assert!(store.reserve_quota(key.id, "b", 0).await.is_err());
+    // Model buckets must not double-count the key's all-time token total.
+    let other = store.reserve_quota(key.id, "other", 10).await.unwrap();
+    store.settle_quota(&other, 10).await.unwrap();
+    assert!(store.reserve_quota(key.id, "other", 1).await.is_err());
+}
