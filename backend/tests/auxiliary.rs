@@ -128,6 +128,8 @@ async fn upstream() -> (SocketAddr, Hits) {
                     .into_response();
             }
             if path.ends_with("/suno/fetch") {
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["ids"], json!(["song-1"]));
                 return axum::Json(json!({"code":"success","data":[{"task_id":"song-1","status":"SUCCESS","data":[{"id":"clip-1","audio_url":"http://audio.local/1.mp3"}]}]}))
                     .into_response();
             }
@@ -676,10 +678,11 @@ async fn video_task_poll_pins_submitting_channel_and_is_client_scoped() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["id"], "vid-1");
+    let task_id = body["id"].as_str().unwrap();
+    assert_ne!(task_id, "vid-1");
 
     let response = client
-        .get(format!("http://{address}/v1/videos/vid-1"))
+        .get(format!("http://{address}/v1/videos/{task_id}"))
         .bearer_auth(&plaintext)
         .send()
         .await
@@ -687,6 +690,7 @@ async fn video_task_poll_pins_submitting_channel_and_is_client_scoped() {
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["status"], "completed");
+    assert_eq!(body["id"], task_id);
     let paths = hits.0.lock().unwrap().clone();
     let polls: Vec<_> = paths
         .iter()
@@ -697,7 +701,7 @@ async fn video_task_poll_pins_submitting_channel_and_is_client_scoped() {
 
     // Another client key cannot poll this task.
     let response = client
-        .get(format!("http://{address}/v1/videos/vid-1"))
+        .get(format!("http://{address}/v1/videos/{task_id}"))
         .bearer_auth(&other)
         .send()
         .await
@@ -745,20 +749,23 @@ async fn suno_submit_and_fetch_use_suno_paths() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["data"], "song-1");
+    let task_id = body["data"].as_str().unwrap();
+    assert_ne!(task_id, "song-1");
 
     let response = client
         .post(format!("http://{address}/suno/fetch"))
         .bearer_auth(&plaintext)
-        .json(&json!({"ids":["song-1"]}))
+        .json(&json!({"ids":[task_id]}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["data"][0]["status"], "SUCCESS");
+    assert_eq!(body["data"][0]["task_id"], task_id);
+    assert_eq!(body["data"][0]["data"][0]["id"], "clip-1");
     let allowed_batch_hits = hits.0.lock().unwrap().len();
-    for ids in [json!(["song-1"]), json!(["missing", "song-1"])] {
+    for ids in [json!([task_id]), json!(["missing", task_id])] {
         let denied = client
             .post(format!("http://{address}/suno/fetch"))
             .bearer_auth(&other)
@@ -771,7 +778,7 @@ async fn suno_submit_and_fetch_use_suno_paths() {
     let mixed = client
         .post(format!("http://{address}/suno/fetch"))
         .bearer_auth(&plaintext)
-        .json(&json!({"ids":["song-1", "missing"]}))
+        .json(&json!({"ids":[task_id, "missing"]}))
         .send()
         .await
         .unwrap();
@@ -793,12 +800,12 @@ async fn suno_submit_and_fetch_use_suno_paths() {
     ))
     .await
     .unwrap();
-    sqlx::query("INSERT INTO auxiliary_tasks (task_id, client_key_id, provider_id, provider_key_id, kind, model, created_at) SELECT 'other-channel', client_key_id, provider_id, NULL, kind, model, created_at FROM auxiliary_tasks WHERE task_id = 'song-1'")
-        .execute(&connection).await.unwrap();
+    sqlx::query("INSERT INTO auxiliary_tasks (task_id, client_key_id, provider_id, provider_key_id, kind, model, created_at) SELECT 'other-channel', client_key_id, provider_id, NULL, kind, model, created_at FROM auxiliary_tasks WHERE task_id = ?")
+        .bind(task_id).execute(&connection).await.unwrap();
     let cross_channel = client
         .post(format!("http://{address}/suno/fetch"))
         .bearer_auth(&plaintext)
-        .json(&json!({"ids":["song-1", "other-channel"]}))
+        .json(&json!({"ids":[task_id, "other-channel"]}))
         .send()
         .await
         .unwrap();
@@ -806,14 +813,14 @@ async fn suno_submit_and_fetch_use_suno_paths() {
     assert_eq!(hits.0.lock().unwrap().len(), allowed_batch_hits);
 
     let response = client
-        .get(format!("http://{address}/suno/fetch/song-1"))
+        .get(format!("http://{address}/suno/fetch/{task_id}"))
         .bearer_auth(&plaintext)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["data"]["task_id"], "song-1");
+    assert_eq!(body["data"]["task_id"], task_id);
 
     let paths = hits.0.lock().unwrap().clone();
     let names: Vec<_> = paths.iter().map(|(path, _)| path.as_str()).collect();
@@ -1027,10 +1034,11 @@ async fn video_generations_poll_pins_submitting_channel() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["task_id"], "gen-1");
+    let task_id = body["task_id"].as_str().unwrap();
+    assert_ne!(task_id, "gen-1");
 
     let response = client
-        .get(format!("http://{address}/v1/video/generations/gen-1"))
+        .get(format!("http://{address}/v1/video/generations/{task_id}"))
         .bearer_auth(&plaintext)
         .send()
         .await
@@ -1038,6 +1046,7 @@ async fn video_generations_poll_pins_submitting_channel() {
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["status"], "completed");
+    assert_eq!(body["task_id"], task_id);
     assert!(
         hits.0
             .lock()
@@ -1047,7 +1056,7 @@ async fn video_generations_poll_pins_submitting_channel() {
     );
 
     let response = client
-        .get(format!("http://{address}/v1/video/generations/gen-1"))
+        .get(format!("http://{address}/v1/video/generations/{task_id}"))
         .bearer_auth(&other)
         .send()
         .await
@@ -1113,10 +1122,12 @@ async fn pinned_poll_stays_bounded_when_the_gateway_budget_is_unlimited() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let task_id = body["id"].as_str().unwrap();
     let before = calls.load(Ordering::SeqCst);
     let started = Instant::now();
     let response = client
-        .get(format!("http://{address}/v1/videos/vid-1"))
+        .get(format!("http://{address}/v1/videos/{task_id}"))
         .bearer_auth(&plaintext)
         .send()
         .await

@@ -1,10 +1,10 @@
 //! OpenAI-compatible auxiliary endpoints: embeddings, rerank, moderations,
 //! image generation/editing, speech, transcription/translation, video and
-//! music generation, and search. Bodies pass through verbatim (no protocol
-//! conversion); routing, key scopes, quotas and observation match inference.
+//! music generation, and search. Bodies otherwise pass through verbatim;
+//! routing, key scopes, quotas and observation match inference.
 //! Only OpenAI/OpenAIResponses providers serve these endpoints. Async video
-//! and Suno tasks are mapped to their submitting provider/key so polls reach
-//! the same upstream channel.
+//! and Suno tasks expose gateway IDs mapped to their submitting endpoint/key
+//! and upstream ID, so independent upstream task counters never alias.
 use crate::{
     ProviderProtocol, Store,
     server::{
@@ -94,6 +94,8 @@ struct TaskRow {
     provider_id: i64,
     provider_key_id: Option<i64>,
     model: String,
+    upstream_task_id: String,
+    endpoint: Option<String>,
 }
 
 async fn json_body(body: Bytes) -> Result<Value, Box<Response>> {
@@ -285,7 +287,7 @@ async fn video_poll(
     Path(task_id): Path<String>,
 ) -> Response {
     let prepared = Prepared {
-        path: format!("videos/{task_id}"),
+        path: "videos".into(),
         suno: false,
         get: true,
         payload: Payload::None,
@@ -304,7 +306,7 @@ async fn video_generations_poll(
     Path(task_id): Path<String>,
 ) -> Response {
     let prepared = Prepared {
-        path: format!("video/generations/{task_id}"),
+        path: "video/generations".into(),
         suno: false,
         get: true,
         payload: Payload::None,
@@ -378,7 +380,7 @@ async fn suno_poll(
     Path(task_id): Path<String>,
 ) -> Response {
     let prepared = Prepared {
-        path: format!("suno/fetch/{task_id}"),
+        path: "suno/fetch".into(),
         suno: true,
         get: true,
         payload: Payload::None,
@@ -473,12 +475,13 @@ async fn translations(
     forward(state, headers, peer.ip(), prepared).await
 }
 
-async fn task_row(store: &Store, client_key_id: i64, task_id: &str) -> Option<TaskRow> {
+async fn task_row(store: &Store, client_key_id: i64, task_id: &str, kind: &str) -> Option<TaskRow> {
     let row = sqlx::query(
-        "SELECT provider_id, provider_key_id, model FROM auxiliary_tasks WHERE task_id = ? AND client_key_id = ?",
+        "SELECT provider_id, provider_key_id, model, COALESCE(upstream_task_id, task_id) AS upstream_task_id, endpoint FROM auxiliary_tasks WHERE task_id = ? AND client_key_id = ? AND kind = ?",
     )
     .bind(task_id)
     .bind(client_key_id)
+    .bind(kind)
     .fetch_optional(&store.pool)
     .await
     .ok()??;
@@ -486,29 +489,35 @@ async fn task_row(store: &Store, client_key_id: i64, task_id: &str) -> Option<Ta
         provider_id: row.get("provider_id"),
         provider_key_id: row.get("provider_key_id"),
         model: row.get("model"),
+        upstream_task_id: row.get("upstream_task_id"),
+        endpoint: row.get("endpoint"),
     })
 }
 async fn insert_task(
     store: &Store,
-    task_id: &str,
+    upstream_task_id: &str,
     client_key_id: i64,
-    provider_id: i64,
+    provider: &crate::Provider,
     provider_key_id: i64,
     kind: &str,
     model: &str,
-) {
-    let _ = sqlx::query(
-        "INSERT INTO auxiliary_tasks (task_id, client_key_id, provider_id, provider_key_id, kind, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO NOTHING",
+) -> Result<String, sqlx::Error> {
+    let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO auxiliary_tasks (task_id, upstream_task_id, client_key_id, provider_id, provider_key_id, kind, model, endpoint, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(task_id)
+    .bind(&task_id)
+    .bind(upstream_task_id)
     .bind(client_key_id)
-    .bind(provider_id)
+    .bind(provider.id)
     .bind(provider_key_id)
     .bind(kind)
     .bind(model)
+    .bind(&provider.endpoint)
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(&store.pool)
-    .await;
+    .await?;
+    Ok(task_id)
 }
 fn extract_task_id(value: &Value) -> Option<String> {
     let candidate = value
@@ -524,6 +533,51 @@ fn extract_task_id(value: &Value) -> Option<String> {
             .filter(|id| !id.is_empty())
             .map(str::to_owned),
         _ => None,
+    }
+}
+
+// Treat the upstream identifier as one opaque segment, never as URL syntax.
+// URL builders discard standalone dot segments, so those IDs cannot be polled.
+fn task_poll_path(prefix: &str, task_id: &str) -> Option<String> {
+    if matches!(task_id, "" | "." | "..") {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(&format!("http://localhost/{prefix}")).ok()?;
+    url.path_segments_mut().ok()?.push(task_id);
+    Some(url.path().trim_start_matches('/').to_owned())
+}
+
+fn map_task_id(value: &mut Value, mappings: &[(String, String)]) {
+    if let Some(id) = value.as_str()
+        && let Some((_, gateway_id)) = mappings.iter().find(|(upstream_id, _)| upstream_id == id)
+    {
+        *value = Value::String(gateway_id.clone());
+    }
+}
+
+fn map_task_object(value: &mut Value, mappings: &[(String, String)]) {
+    for field in ["id", "task_id"] {
+        if let Some(id) = value.get_mut(field) {
+            map_task_id(id, mappings);
+        }
+    }
+}
+
+// Only protocol-level task identifiers are mapped. Nested media/clip IDs and
+// arbitrary metadata are not task identities, even when their strings match.
+fn map_task_response(value: &mut Value, mappings: &[(String, String)], batch: bool) {
+    map_task_object(value, mappings);
+    if let Some(data) = value.get_mut("data") {
+        match data {
+            Value::String(_) => map_task_id(data, mappings),
+            Value::Array(tasks) if batch => {
+                for task in tasks {
+                    map_task_object(task, mappings);
+                }
+            }
+            Value::Object(_) => map_task_object(data, mappings),
+            _ => {}
+        }
     }
 }
 fn usage_tokens(value: &Value) -> (u64, u64, u64, u64) {
@@ -672,7 +726,7 @@ async fn forward(
     state: AppState,
     headers: HeaderMap,
     peer: std::net::IpAddr,
-    prepared: Prepared,
+    mut prepared: Prepared,
 ) -> Response {
     let peer = crate::client_ip::client_ip(&headers, peer, state.trusted_proxy);
     let token = match extract_credential(&headers, ProtocolCredential::OpenAI, None) {
@@ -698,20 +752,32 @@ async fn forward(
     // Every task is authorized before any upstream request. Batches may not
     // mix submitting channels because a single upstream cannot serve them.
     let mut pinned = None;
+    let mut task_mappings = Vec::new();
     if let Some(task_id) = &prepared.required_task {
-        match task_row(&state.store, client.id, task_id).await {
-            Some(task) => pinned = Some(task),
-            None => return error(StatusCode::NOT_FOUND, "unknown task"),
-        }
+        let kind = if prepared.suno { "suno" } else { "video" };
+        let Some(task) = task_row(&state.store, client.id, task_id, kind).await else {
+            return error(StatusCode::NOT_FOUND, "unknown task");
+        };
+        let Some(path) = task_poll_path(&prepared.path, &task.upstream_task_id) else {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "upstream task identifier cannot be polled",
+            );
+        };
+        prepared.path = path;
+        task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
+        pinned = Some(task);
     } else {
         for task_id in &prepared.batch_tasks {
-            let Some(task) = task_row(&state.store, client.id, task_id).await else {
+            let Some(task) = task_row(&state.store, client.id, task_id, "suno").await else {
                 return error(StatusCode::NOT_FOUND, "unknown task");
             };
+            task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
             if let Some(first) = &pinned {
                 if first.provider_id != task.provider_id
                     || first.provider_key_id != task.provider_key_id
                     || first.model != task.model
+                    || first.endpoint != task.endpoint
                 {
                     return error(
                         StatusCode::BAD_REQUEST,
@@ -722,6 +788,23 @@ async fn forward(
                 pinned = Some(task);
             }
         }
+        if !task_mappings.is_empty()
+            && let Payload::Raw { bytes, .. } = &mut prepared.payload
+        {
+            // The batch handler already validated this JSON and its ids array.
+            let mut value: Value = serde_json::from_slice(bytes).expect("validated Suno batch");
+            value["ids"] = json!(task_mappings.iter().map(|(id, _)| id).collect::<Vec<_>>());
+            *bytes = value.to_string().into_bytes();
+        }
+    }
+    if pinned
+        .as_ref()
+        .is_some_and(|task| task.endpoint.is_some() && task.provider_key_id.is_none())
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "submitting task key unavailable",
+        );
     }
     let model = match pinned.as_ref().map(|task| task.model.clone()) {
         Some(model) => model,
@@ -891,16 +974,25 @@ async fn forward(
             {
                 continue;
             }
-            // Unified-channel providers fail over across addresses; pinned async
-            // polls stay on the address their key belongs to.
-            let addresses = match state.store.provider_endpoints(provider.id).await {
-                Ok(addresses) if !addresses.is_empty() => addresses,
-                _ => vec![crate::store::ProviderEndpoint {
+            // New tasks retain the exact submitting address, even after edits.
+            // Legacy rows have no snapshot and retain their key/address lookup.
+            let addresses = match pinned.as_ref().and_then(|task| task.endpoint.as_ref()) {
+                Some(endpoint) => vec![crate::store::ProviderEndpoint {
                     id: 0,
-                    endpoint: provider.endpoint.clone(),
+                    endpoint: endpoint.clone(),
                 }],
+                None => match state.store.provider_endpoints(provider.id).await {
+                    Ok(addresses) if !addresses.is_empty() => addresses,
+                    _ => vec![crate::store::ProviderEndpoint {
+                        id: 0,
+                        endpoint: provider.endpoint.clone(),
+                    }],
+                },
             };
-            let addresses: Vec<_> = match pinned_key {
+            let addresses: Vec<_> = match pinned_key
+                .as_ref()
+                .filter(|_| pinned.as_ref().is_none_or(|task| task.endpoint.is_none()))
+            {
                 Some(key_id) => {
                     let owner = state
                         .store
@@ -1194,7 +1286,7 @@ async fn forward(
                             first_byte_ms,
                         );
                     }
-                    let value: Option<Value> = serde_json::from_slice(&bytes).ok();
+                    let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
                     let (input_tokens, output_tokens, cached_tokens, cache_write_tokens) =
                         value.as_ref().map(usage_tokens).unwrap_or((0, 0, 0, 0));
                     let _ = state
@@ -1239,20 +1331,57 @@ async fn forward(
                             "request settlement unavailable",
                         );
                     }
-                    if let (Some(kind), Some(value)) = (prepared.task_kind, value.as_ref())
-                        && let Some(task_id) = extract_task_id(value)
-                    {
-                        insert_task(
+                    let bytes = if let Some(kind) = prepared.task_kind {
+                        let Some(upstream_task_id) = value.as_ref().and_then(extract_task_id)
+                        else {
+                            return error(
+                                StatusCode::BAD_GATEWAY,
+                                "upstream task response has no task identifier; upstream task may already exist",
+                            );
+                        };
+                        if matches!(upstream_task_id.as_str(), "." | "..") {
+                            return error(
+                                StatusCode::BAD_GATEWAY,
+                                "upstream task identifier cannot be polled; upstream task may already exist",
+                            );
+                        }
+                        let task_id = match insert_task(
                             &state.store,
-                            &task_id,
+                            &upstream_task_id,
                             client.id,
-                            provider.id,
+                            &target,
                             key_id,
                             kind,
                             model,
                         )
-                        .await;
-                    }
+                        .await
+                        {
+                            Ok(task_id) => task_id,
+                            Err(cause) => {
+                                eprintln!("task binding failed for {request_id}: {cause}");
+                                return error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "task binding unavailable; upstream task may already exist",
+                                );
+                            }
+                        };
+                        let value = value.as_mut().expect("task response JSON");
+                        map_task_response(value, &[(upstream_task_id, task_id)], false);
+                        value.to_string().into_bytes()
+                    } else if !task_mappings.is_empty() {
+                        if let Some(value) = value.as_mut() {
+                            map_task_response(
+                                value,
+                                &task_mappings,
+                                !prepared.batch_tasks.is_empty(),
+                            );
+                            value.to_string().into_bytes()
+                        } else {
+                            bytes
+                        }
+                    } else {
+                        bytes
+                    };
                     if snapshot.log_bodies
                         && content_type
                             .as_deref()
