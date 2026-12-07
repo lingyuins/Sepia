@@ -8,6 +8,7 @@ import {
   emptyAnalytics,
   loadWorkspaceSnapshot,
   workspaceDomains,
+  WorkspaceRefreshQueue,
   type WorkspaceData,
   type WorkspaceDomain,
 } from './workspace-data'
@@ -46,6 +47,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }))
   const dataRef = useRef(data)
   const sequence = useRef(0)
+  const refreshQueue = useRef(new WorkspaceRefreshQueue())
   // Bumped only when a refresh touches the providers domain, so panels that
   // load their own provider-adjacent admin endpoints (e.g. proxy pools) reload
   // on relevant SSE pushes — NOT on every requests/analytics commit, which
@@ -59,34 +61,36 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   ) => {
     const background = options.background === true
     periodRef.current = period
-    const current = ++sequence.current
-    const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
-    try {
-      await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
+    const current = sequence.current
+    return refreshQueue.current.run(async () => {
+      if (current !== sequence.current) return
+      const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
+      try {
+        await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
+          if (current !== sequence.current) return
+          dataRef.current = next
+          setData(next)
+          if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
+          return next
+        })
         if (current !== sequence.current) return
-        dataRef.current = next
-        setData(next)
-        if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
-        return next
-      })
-      if (current !== sequence.current) return
-      setStatus('ready')
-      setError('')
-    } catch (cause) {
-      if (current !== sequence.current) return
-      // Only an expired session changes the gate. A background (event-driven)
-      // refresh otherwise keeps the last good data and never drops a working
-      // console into the offline screen.
-      if (cause instanceof ApiError && cause.status === 401) {
-        setSession(null)
-        setStatus('login')
+        setStatus('ready')
+        setError('')
+      } catch (cause) {
+        if (current !== sequence.current) return
+        // Only an expired session changes the gate. Background failures keep
+        // the last good data instead of dropping the console offline.
+        if (cause instanceof ApiError && cause.status === 401) {
+          setSession(null)
+          setStatus('login')
+          throw cause
+        }
+        if (background) throw cause
+        setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
+        setStatus('error')
         throw cause
       }
-      if (background) throw cause
-      setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
-      setStatus('error')
-      throw cause
-    }
+    })
   }, [])
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a

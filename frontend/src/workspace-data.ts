@@ -93,6 +93,17 @@ function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provid
   })
 }
 
+/** Reads share one queue; a traffic hint must never invalidate a configuration read. */
+export class WorkspaceRefreshQueue {
+  private tail: Promise<unknown> = Promise.resolve()
+
+  run<Value>(operation: () => Promise<Value>): Promise<Value> {
+    const result = this.tail.then(operation)
+    this.tail = result.catch(() => undefined)
+    return result
+  }
+}
+
 export async function loadWorkspaceSnapshot(
   fetcher: typeof fetch,
   current: WorkspaceData | (() => WorkspaceData),
@@ -131,6 +142,7 @@ export async function loadWorkspaceSnapshot(
     version: { version: string }
   }>
 
+  if (typeof current === 'function') snapshot = current()
   const next: WorkspaceData = { ...snapshot }
   if (raw.providers || raw.analytics) {
     const baseProviders = raw.providers ? raw.providers.map(mapProvider) : snapshot.providers

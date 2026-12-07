@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { defaultSettings } from './settings.ts'
-import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings } from './workspace-data.ts'
+import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue } from './workspace-data.ts'
 
 const provider = {
   id: 7,
@@ -137,4 +137,33 @@ test('overlapping scoped refresh merges against the latest committed snapshot', 
   assert.equal(scoped.providers[0].name, 'Scoped rename')
   assert.equal(scoped.routes[0].candidates[0].provider, 'Scoped rename')
   assert.equal(scoped.analytics, full.analytics)
+})
+
+test('configuration and traffic refreshes both commit while a configuration read is in flight', async () => {
+  let latest = await loadWorkspaceSnapshot(fixtureFetch([]), current, ['providers', 'routes'], '30 days', false)
+  const queue = new WorkspaceRefreshQueue()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let started
+  const start = new Promise((resolve) => { started = resolve })
+  const configuration = queue.run(async () => {
+    started()
+    await gate
+    await loadWorkspaceSnapshot(fixtureFetch([], { provider: { ...provider, name: 'Saved name' } }), () => latest, ['providers'], '30 days', false, (next) => { latest = next })
+  })
+  await start
+  const traffic = queue.run(() => loadWorkspaceSnapshot(fixtureFetch([]), () => latest, ['analytics'], '30 days', false, (next) => { latest = next }))
+  release()
+  await Promise.all([configuration, traffic])
+  assert.equal(latest.providers[0].name, 'Saved name')
+  assert.equal(latest.routes[0].candidates[0].provider, 'Saved name')
+  assert.equal(latest.providers[0].requests, '10')
+})
+
+test('a failed refresh does not prevent the next queued domain from loading', async () => {
+  const queue = new WorkspaceRefreshQueue()
+  const failed = queue.run(async () => { throw new Error('temporary failure') })
+  const next = queue.run(() => loadWorkspaceSnapshot(fixtureFetch([]), current, ['providers'], '30 days', false))
+  await assert.rejects(failed, /temporary failure/)
+  assert.equal((await next).providers[0].name, 'Alpha')
 })
