@@ -61,13 +61,40 @@ impl super::Store {
         status: &str,
         response_json: &Value,
         output_items: &[Value],
-    ) -> Result<(), String> {
-        // Cancellation is monotonic: once cancel_requested is set, only a
-        // 'cancelled' write may land — stale worker/final writes are dropped.
-        sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,updated_at=? WHERE id=? AND client_key_id=? AND (cancel_requested=0 OR ?='cancelled')")
-            .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|e| e.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).bind(status)
-            .execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
+        events: &[Value],
+    ) -> Result<bool, String> {
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        // Lock before reading conversation history: cancellation and final
+        // output choose one outcome, including every conversation side effect.
+        let row = sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=? AND ((cancel_requested=0 AND status IN ('queued','in_progress')) OR (?='cancelled' AND status='cancelled')) RETURNING conversation_id,input_items_json")
+            .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).bind(status)
+            .fetch_optional(&mut *transaction).await.map_err(|error| error.to_string())?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if matches!(status, "completed" | "incomplete")
+            && let Some(conversation) = row.get::<Option<String>, _>("conversation_id")
+        {
+            let mut items: Vec<Value> = serde_json::from_str(row.get("input_items_json"))
+                .map_err(|error| error.to_string())?;
+            items.extend_from_slice(output_items);
+            self.append_conversation_items_tx(
+                &mut transaction,
+                client_key_id,
+                &conversation,
+                &items,
+            )
+            .await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
     }
     pub async fn response(
         &self,
@@ -152,23 +179,6 @@ impl super::Store {
         let result = sqlx::query("UPDATE api_responses SET cancel_requested=1,status='cancelled',response_json=CASE WHEN response_json IS NULL THEN NULL ELSE json_set(response_json,'$.status','cancelled') END,updated_at=? WHERE id=? AND client_key_id=? AND background=1 AND status IN ('queued','in_progress')").bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(result.rows_affected() > 0)
     }
-    pub async fn append_response_events(
-        &self,
-        client_key_id: i64,
-        id: &str,
-        events: &[Value],
-    ) -> Result<(), String> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let Some(existing) = self.response(client_key_id, id).await? else {
-            return Ok(());
-        };
-        let mut all = existing.stream_events;
-        all.extend_from_slice(events);
-        sqlx::query("UPDATE api_responses SET stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=?").bind(serde_json::to_string(&all).map_err(|e| e.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
-    }
     pub async fn create_conversation(
         &self,
         client_key_id: i64,
@@ -233,29 +243,42 @@ impl super::Store {
         id: &str,
         items: &[Value],
     ) -> Result<(), String> {
-        if self.conversation(client_key_id, id).await?.is_none() {
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        self.append_conversation_items_tx(&mut transaction, client_key_id, id, items)
+            .await?;
+        transaction.commit().await.map_err(|e| e.to_string())
+    }
+    async fn append_conversation_items_tx(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        client_key_id: i64,
+        id: &str,
+        items: &[Value],
+    ) -> Result<(), String> {
+        let result =
+            sqlx::query("UPDATE conversations SET updated_at=? WHERE id=? AND client_key_id=?")
+                .bind(chrono::Utc::now().to_rfc3339())
+                .bind(id)
+                .bind(client_key_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| error.to_string())?;
+        if result.rows_affected() == 0 {
             return Err("conversation not found".into());
         }
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let next: i64 = sqlx::query(
             "SELECT COALESCE(MAX(position)+1,0) FROM conversation_items WHERE conversation_id=?",
         )
         .bind(id)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut **transaction)
         .await
         .map_err(|e| e.to_string())?
         .get(0);
         for (offset, item) in items.iter().enumerate() {
             let item = conversation_item(item.clone(), id, next + offset as i64)?;
-            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut **transaction).await.map_err(|e| e.to_string())?;
         }
-        sqlx::query("UPDATE conversations SET updated_at=? WHERE id=?")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| e.to_string())?;
-        transaction.commit().await.map_err(|e| e.to_string())
+        Ok(())
     }
     pub async fn conversation_items(
         &self,

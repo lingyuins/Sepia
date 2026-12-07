@@ -517,16 +517,21 @@ async fn cancelled_response_status_survives_stale_worker_writes() {
         })
         .await
         .unwrap();
+    let conversation = store
+        .create_conversation(key.id, &json!({}), &[])
+        .await
+        .unwrap();
+    let conversation = conversation["id"].as_str().unwrap();
     store
         .create_response(
             key.id,
             "resp-x",
             "chat",
             true,
-            None,
+            Some(conversation),
             None,
             &json!({"model":"chat"}),
-            &[],
+            &[json!({"role":"user","content":"current"})],
         )
         .await
         .unwrap();
@@ -556,7 +561,14 @@ async fn cancelled_response_status_survives_stale_worker_writes() {
         .await
         .unwrap();
     store
-        .update_response(key.id, "resp-x", "failed", &json!({"status":"failed"}), &[])
+        .update_response(
+            key.id,
+            "resp-x",
+            "failed",
+            &json!({"status":"failed"}),
+            &[],
+            &[],
+        )
         .await
         .unwrap();
     store
@@ -565,6 +577,7 @@ async fn cancelled_response_status_survives_stale_worker_writes() {
             "resp-x",
             "completed",
             &json!({"status":"completed"}),
+            &[],
             &[],
         )
         .await
@@ -579,12 +592,64 @@ async fn cancelled_response_status_survives_stale_worker_writes() {
             "cancelled",
             &json!({"status":"cancelled"}),
             &[],
+            &[],
         )
         .await
         .unwrap();
     let stored = store.response(key.id, "resp-x").await.unwrap().unwrap();
     assert_eq!(stored.status, "cancelled");
     assert_eq!(stored.response_json.unwrap()["status"], "cancelled");
+    assert!(
+        store
+            .conversation_items(key.id, conversation, 100, false, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .create_response(
+            key.id,
+            "winner",
+            "chat",
+            true,
+            Some(conversation),
+            None,
+            &json!({"model":"chat"}),
+            &[json!({"role":"user","content":"current"})],
+        )
+        .await
+        .unwrap();
+    let output = [
+        json!({"id":"msg-winner","type":"message","role":"assistant","content":[{"type":"output_text","text":"result"}]}),
+    ];
+    assert!(
+        store
+            .update_response(
+                key.id,
+                "winner",
+                "completed",
+                &json!({"status":"completed","output":output}),
+                &output,
+                &[]
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .request_response_cancel(key.id, "winner")
+            .await
+            .unwrap()
+    );
+    let history = store
+        .conversation_items(key.id, conversation, 100, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["content"], "current");
+    assert_eq!(history[1], output[0]);
 }
 
 #[tokio::test]
@@ -978,4 +1043,75 @@ async fn cancelling_background_response_closes_upstream_body_and_releases_reques
         .unwrap();
     assert_eq!(saved.status, "cancelled");
     assert!(saved.output_items.is_empty());
+}
+
+#[tokio::test]
+async fn failed_conversation_commit_never_publishes_response_success() {
+    let (address, store, key, directory) = gateway(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        if body["stream"] == true {
+            axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"generated\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n")).unwrap()
+        } else { axum::response::IntoResponse::into_response(reply("generated")) }
+    }))).await;
+    let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE provider_models SET input_price_micros=1000000,output_price_micros=2000000",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fail_append BEFORE INSERT ON conversation_items BEGIN SELECT RAISE(ABORT, 'injected append failure'); END").execute(&pool).await.unwrap();
+    let client = reqwest::Client::new();
+    for stream in [false, true] {
+        let response = client.post(format!("http://{address}/v1/responses")).bearer_auth(&key)
+            .json(&json!({"model":"chat","conversation":conversation["id"],"input":"go","stream":stream})).send().await.unwrap();
+        let events = if stream {
+            assert_eq!(response.status(), 200);
+            let events = response_events(&response.text().await.unwrap());
+            assert_eq!(events.last().unwrap()["type"], "response.failed");
+            Some(events)
+        } else {
+            assert_eq!(response.status(), 500);
+            None
+        };
+        let requests = store.requests().await.unwrap();
+        let request = requests
+            .iter()
+            .find(|request| {
+                events.as_ref().is_none_or(|events| {
+                    events[0]["response"]["id"] == format!("resp_{}", request.id)
+                })
+            })
+            .unwrap();
+        assert_eq!(request.status, "failed");
+        assert_eq!(request.input_tokens, 4);
+        assert_eq!(request.output_tokens, 2);
+        assert_eq!(
+            request.cost_micros, 8,
+            "generated usage remains billable despite persistence failure"
+        );
+        let saved = store.response(1, &request.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, "failed");
+        assert!(saved.output_items.is_empty());
+        if let Some(events) = events {
+            assert_eq!(saved.stream_events, events);
+            assert_eq!(
+                saved.response_json.unwrap(),
+                events.last().unwrap()["response"]
+            );
+        }
+        assert!(
+            store
+                .conversation_items(1, conversation["id"].as_str().unwrap(), 100, false, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

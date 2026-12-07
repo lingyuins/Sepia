@@ -214,33 +214,16 @@ pub async fn json_response(
             let value = context
                 .map(|context| crate::responses::encode_response_with_context(&response, context))
                 .unwrap_or_else(|| crate::responses::encode_response(&response));
-            if let (Some((client_key, id)), Some(context)) = (&response_state, context) {
+            if let (Some((client_key, id)), Some(context)) = (&response_state, context)
+                && (context.store || context.background)
+            {
                 let id = id.strip_prefix("resp_").unwrap_or(id);
-                if state
-                    .store
-                    .response(*client_key, id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|stored| stored.cancel_requested)
-                {
-                    return Response::builder()
-                        .status(StatusCode::CONFLICT)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            json!({"error":{"message":"response was cancelled"}}).to_string(),
-                        ))
-                        .unwrap();
-                }
                 let output = crate::responses::output_items(&response);
                 let status = value
                     .get("status")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("completed");
-                let _ = state
-                    .store
-                    .update_response(*client_key, id, status, &value, &output)
-                    .await;
+                    .unwrap_or("failed");
+                let mut recorded = Vec::new();
                 if context.background {
                     let mut encoder = crate::responses::StreamEncoder::with_context(
                         response.id.clone(),
@@ -260,20 +243,27 @@ pub async fn json_response(
                         reasoning_tokens: response.reasoning_tokens,
                     });
                     events.push(StreamEvent::Stop(response.finish_reason));
-                    let mut recorded = Vec::new();
                     record_response_events(&mut recorded, &encoder.encode(&events));
-                    let _ = state
-                        .store
-                        .append_response_events(*client_key, id, &recorded)
-                        .await;
                 }
-                if let Some(conversation) = &context.conversation {
-                    let mut items = context.input_items.clone();
-                    items.extend(output);
-                    let _ = state
-                        .store
-                        .append_conversation_items(*client_key, conversation, &items)
-                        .await;
+                match state
+                    .store
+                    .update_response(*client_key, id, status, &value, &output, &recorded)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return crate::server::error(
+                            StatusCode::CONFLICT,
+                            "response was cancelled",
+                        );
+                    }
+                    Err(_) => {
+                        let _ = state.store.fail_active_response(*client_key, id).await;
+                        return crate::server::error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "response state unavailable",
+                        );
+                    }
                 }
             }
             value
@@ -516,8 +506,8 @@ pub fn stream_response(
             }
             terminal_output = encoded;
         }
-        let status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
-        let attempt_error = if status == "failed" {
+        let mut status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
+        let mut attempt_error = if status == "failed" {
             Some(failure_reason.unwrap_or_else(|| if terminal_reason == Some(crate::protocol::FinishReason::Other) { "upstream stream reported failure".into() } else { "upstream stream ended without a stop frame".into() }))
         } else {
             None
@@ -530,16 +520,36 @@ pub fn stream_response(
         response.cache_write_tokens = usage.3;
         response.reasoning_tokens = usage.4;
         let mut logged_value = None;
-        if let (Some((client_key, id)), Some(response_context)) = (&context.response_state, &context.response_context) {
+        if let (Some((client_key, id)), Some(response_context)) = (&context.response_state, &context.response_context)
+            && (response_context.store || response_context.background)
+        {
             let id = id.strip_prefix("resp_").unwrap_or(id);
-            if context.store.response(*client_key, id).await.ok().flatten().is_some_and(|stored| stored.cancel_requested) {
-                return;
+            // Persist the very snapshot sent to the client, including the
+            // encoder's item identities and explicit failure/truncation state.
+            let mut value = recorded_events.last().expect("Responses emits a terminal event")["response"].clone();
+            let output = value["output"].as_array().expect("terminal response has output");
+            match context.store.update_response(*client_key, id, value.get("status").and_then(serde_json::Value::as_str).unwrap_or("failed"), &value, output, &recorded_events).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    status = "cancelled";
+                    terminal_output.clear();
+                }
+                Err(_) => {
+                    status = "failed";
+                    attempt_error = Some("response finalization failed".into());
+                    value["status"] = "failed".into();
+                    value["error"] = json!({"code":"server_error","message":"Response finalization failed"});
+                    value["output"] = json!([]);
+                    let mut terminal_events = Vec::new();
+                    record_response_events(&mut terminal_events, &terminal_output);
+                    let sequence = terminal_events.first().and_then(|event| event["sequence_number"].as_u64()).unwrap_or(recorded_events.len() as u64);
+                    recorded_events.retain(|event| event["sequence_number"].as_u64().is_some_and(|number| number < sequence));
+                    let event = json!({"type":"response.failed","sequence_number":sequence,"response":value});
+                    terminal_output = format!("event: response.failed\ndata: {event}\n\n");
+                    recorded_events.push(event);
+                    let _ = context.store.update_response(*client_key, id, "failed", &value, &[], &recorded_events).await;
+                }
             }
-            let value = crate::responses::encode_response_with_context(&response, response_context);
-            let output = crate::responses::output_items(&response);
-            let _ = context.store.update_response(*client_key, id, value.get("status").and_then(serde_json::Value::as_str).unwrap_or("failed"), &value, &output).await;
-            let _ = context.store.append_response_events(*client_key, id, &recorded_events).await;
-            if let Some(conversation) = &response_context.conversation { let mut items = response_context.input_items.clone(); items.extend(output); let _ = context.store.append_conversation_items(*client_key, conversation, &items).await; }
             logged_value = Some(value);
         }
         let _ = context.store.set_request_details(&context.request_id, context.first_byte_ms, usage.2, usage.3, usage.4).await;

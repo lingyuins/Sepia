@@ -1261,21 +1261,6 @@ pub async fn relay(
                                 decoded.reasoning_tokens,
                             )
                             .await;
-                        record_attempt(
-                            &state,
-                            crate::observability::NewAttempt {
-                                request_id: &request_id,
-                                provider_id: Some(provider.id),
-                                provider_key_id: Some(key_id),
-                                model,
-                                status: "success",
-                                error: None,
-                                input_tokens: decoded.input_tokens,
-                                output_tokens: decoded.output_tokens,
-                                latency_ms: attempt_started.elapsed().as_millis() as i64,
-                            },
-                        )
-                        .await;
                         let cost = pricing.cost(
                             decoded.input_tokens,
                             decoded.output_tokens,
@@ -1284,8 +1269,56 @@ pub async fn relay(
                             // Shared-model input includes both cache categories.
                             true,
                         );
+                        let input_tokens = decoded.input_tokens;
+                        let output_tokens = decoded.output_tokens;
+                        let mut decoded = Some(decoded);
+                        // A Responses transaction must decide completion versus
+                        // cancellation before accounting and terminal observers.
+                        let rendered = if inbound == InboundProtocol::OpenAIResponses {
+                            Some(
+                                json_response(
+                                    InboundProtocol::OpenAIResponses,
+                                    ChatResponse {
+                                        id: request_id.clone(),
+                                        ..decoded.take().unwrap()
+                                    },
+                                    response_context.as_ref(),
+                                    response_state.as_ref().map(|lifecycle| {
+                                        (lifecycle.client_key, lifecycle.id.clone())
+                                    }),
+                                    &state,
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let status = match rendered.as_ref().map(|response| response.status()) {
+                            Some(StatusCode::CONFLICT) => "cancelled",
+                            Some(status) if !status.is_success() => "failed",
+                            _ => "success",
+                        };
+                        record_attempt(
+                            &state,
+                            crate::observability::NewAttempt {
+                                request_id: &request_id,
+                                provider_id: Some(provider.id),
+                                provider_key_id: Some(key_id),
+                                model,
+                                status,
+                                error: if status == "success" {
+                                    None
+                                } else {
+                                    Some("response finalization did not complete")
+                                },
+                                input_tokens,
+                                output_tokens,
+                                latency_ms: attempt_started.elapsed().as_millis() as i64,
+                            },
+                        )
+                        .await;
                         if guard
-                            .complete("success", decoded.input_tokens, decoded.output_tokens, cost)
+                            .complete(status, input_tokens, output_tokens, cost)
                             .await
                             .is_err()
                         {
@@ -1294,11 +1327,14 @@ pub async fn relay(
                                 "request settlement unavailable",
                             );
                         }
+                        if let Some(response) = rendered {
+                            return response;
+                        }
                         return json_response(
                             inbound,
                             ChatResponse {
                                 id: request_id.clone(),
-                                ..decoded
+                                ..decoded.unwrap()
                             },
                             response_context.as_ref(),
                             response_state
