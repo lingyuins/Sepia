@@ -1229,6 +1229,12 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
         let name = tool["name"].as_str().unwrap();
         check(&tool["inputSchema"], name, name);
     }
+    let update_route = tools
+        .iter()
+        .find(|tool| tool["name"] == "update_route")
+        .unwrap();
+    let budget = &update_route["inputSchema"]["properties"]["max_attempts"];
+    assert_eq!(budget["type"], serde_json::json!(["integer", "null"]));
 }
 
 #[tokio::test]
