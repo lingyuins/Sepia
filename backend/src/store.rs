@@ -502,16 +502,30 @@ impl Store {
         if password.len() < 8 {
             return Err("a password of at least 8 characters required".into());
         }
+        let hash = password_hash(password)?;
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let result = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
-            .bind(password_hash(password)?)
+            .bind(hash)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
             return Err("user not found".into());
         }
-        Ok(())
+        sqlx::query(
+            "DELETE FROM sessions WHERE username = (SELECT username FROM users WHERE id = ?)",
+        )
+        .bind(id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM webauthn_challenges WHERE user_id = ? AND kind = 'register'")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+        transaction.commit().await.map_err(|e| e.to_string())
     }
     pub async fn delete_user(&self, id: i64) -> Result<(), String> {
         let mut transaction = self

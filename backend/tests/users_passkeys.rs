@@ -704,3 +704,70 @@ async fn concurrent_admin_removals_preserve_an_administrator() {
     }
 }
 
+#[tokio::test]
+async fn password_reset_revokes_sessions_and_pending_registration_only() {
+    let (base, client, directory, _server) = harness().await;
+    bootstrap(&client, &base, "original-pass").await;
+    let cookie = login_cookie(&client, &base, "admin", "original-pass").await;
+    let store = Store::connect(&directory.path().join("users.db"))
+        .await
+        .unwrap();
+    let user = store.user_by_name("admin").await.unwrap().unwrap();
+    let mut authenticator = Authenticator::new();
+    let mut pending = Value::Null;
+    for register in [true, false] {
+        let options: Value = client
+            .post(format!("{base}/api/v1/auth/passkey/register/options"))
+            .header("cookie", &cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if register {
+            let credential = authenticator.register(&options["options"], &base);
+            let response = client.post(format!("{base}/api/v1/auth/passkey/register/finish"))
+                .header("cookie", &cookie)
+                .json(&json!({"challenge":options["challenge"],"name":"existing","credential":credential}))
+                .send().await.unwrap();
+            assert_eq!(response.status(), 200);
+        } else {
+            pending = options;
+        }
+    }
+    let response = client
+        .post(format!("{base}/api/v1/users/{}/password", user.id))
+        .header("cookie", &cookie)
+        .json(&json!({"password":"replacement-pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let stale = client
+        .get(format!("{base}/api/v1/auth/session"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 401);
+    let denied = client
+        .post(format!("{base}/api/v1/auth/passkey/register/options"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    assert!(
+        store
+            .take_passkey_challenge(pending["challenge"].as_str().unwrap(), "register")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.passkeys(user.id).await.unwrap().len(), 1);
+    assert!(store.login("admin", "original-pass").await.is_err());
+    login_cookie(&client, &base, "admin", "replacement-pass").await;
+}
