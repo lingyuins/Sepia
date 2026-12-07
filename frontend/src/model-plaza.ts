@@ -121,14 +121,13 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
   }))
 }
 
-// Group local models into families by the normalized base id so dated / free /
-// preview variants and channel-specific router prefixes / functional suffixes
-// (dmxapi-kimi-k2.5-cc → kimi-k2.5) collapse into a single plaza card.
+// Normalize original catalog names: backend baseModel is only a metadata lookup
+// hint and may already have removed a variant targeted by an explicit rule.
 export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput | CompiledRules = {}): PlazaFamily[] {
   const compiled = 'explicitFullByKey' in rules ? rules : compileNormalizeRules(rules)
   const byBase = new Map<string, PlazaModel[]>()
   for (const model of models) {
-    const base = normalizeModelName(model.baseModel, compiled)
+    const base = normalizeModelName(model.model, compiled)
     const list = byBase.get(base) ?? []
     list.push(model)
     byBase.set(base, list)

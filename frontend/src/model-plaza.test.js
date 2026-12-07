@@ -178,3 +178,15 @@ test('formatContext renders token windows compactly', () => {
   assert.equal(formatContext(1_000_000), '1M')
   assert.equal(formatContext(2_500_000), '2.5M')
 })
+
+test('explicit variant mapping uses the raw name rather than metadata base matching', () => {
+  const models = mapCatalog([
+    { ...catalog[0], model: 'gpt-x-preview', base_model: 'gpt-x' },
+    { ...catalog[0], model: 'gpt-x', base_model: 'gpt-x' },
+  ])
+  const families = groupFamilies(models, { explicitMappings: [{ variant: 'gpt-x-preview', canonical: 'gpt-x-beta' }] })
+  assert.deepEqual(families.map((family) => ({ base: family.base, variants: family.variants.map((variant) => variant.model) })), [
+    { base: 'gpt-x', variants: ['gpt-x'] },
+    { base: 'gpt-x-beta', variants: ['gpt-x-preview'] },
+  ])
+})
