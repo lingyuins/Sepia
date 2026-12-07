@@ -893,6 +893,7 @@ pub async fn relay(
                                 *protocol,
                                 &rewrite,
                                 &out_headers,
+                                Some(out_body),
                                 &selection,
                             )
                             .await

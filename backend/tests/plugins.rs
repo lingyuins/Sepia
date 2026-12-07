@@ -1319,6 +1319,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
             sepia_gateway::protocol::Protocol::OpenAI,
             &Default::default(),
             &[],
+            None,
             &selection,
         )
         .await;
@@ -1452,6 +1453,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         sepia_gateway::protocol::Protocol::OpenAI,
         &Default::default(),
         &[],
+        None,
         &dead_selection,
     )
     .await

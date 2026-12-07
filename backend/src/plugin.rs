@@ -1504,6 +1504,7 @@ pub async fn provider_fetch(
     protocol: crate::protocol::Protocol,
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
+    final_body: Option<Value>,
     selection: &crate::proxy::Selection,
 ) -> Result<reqwest::Response, crate::relay::RelayError> {
     // The guest surfaces host HTTP failures as strings; this flag carries the
@@ -1543,7 +1544,10 @@ pub async fn provider_fetch(
             &selection.client,
             &record,
             "provider.fetch",
-            provider_fetch_payload(provider, secret, request, model, protocol, rewrite, headers),
+            provider_fetch_payload(
+                provider, secret, request, model, protocol, rewrite, headers, final_body,
+            )
+            .map_err(plugin_error)?,
             None,
             Some(connect_fault.clone()),
             Some(verdicts.clone()),
@@ -1586,14 +1590,11 @@ pub async fn provider_fetch(
         .map_err(|error| plugin_error(format!("plugin response: {error}")))
 }
 
-/// Payload of the `provider.fetch` hook: the shared request with built-in
-/// parameter rewriting ALREADY applied host-side (typed fields plus
-/// passthrough, only-if-absent defaults), so every plugin — including ones
-/// written before rewriting existed — forwards rewritten values without
-/// knowing the rules. `headers` carries the merged static outbound headers
-/// (plugin `before_upstream` output wins by name, sensitive headers filtered)
-/// for plugins that build their own HTTP request; older plugins ignore it.
-/// `model` is the effective upstream model.
+/// The provider's legacy shared request includes the final upstream hook body,
+/// decoded using the selected wire protocol. Guests need no new body field to
+/// observe rewrites. Probe/direct callers without a final body retain shared
+/// parameter rewriting; neither path re-applies effective model rules.
+/// Headers carry the merged outbound headers for guests that forward them.
 fn provider_fetch_payload(
     provider: &crate::Provider,
     secret: &str,
@@ -1602,25 +1603,64 @@ fn provider_fetch_payload(
     protocol: crate::protocol::Protocol,
     rewrite: &crate::rewrite::RewriteConfig,
     headers: &[(String, String)],
-) -> Value {
-    let mut rewritten = request.clone();
-    crate::rewrite::apply_shared_params(&mut rewritten, rewrite);
-    // The caller already computed the effective upstream model from the
-    // original candidate model; overwrite (never re-apply) so non-idempotent
-    // model rules like `a → aa` run exactly once.
-    rewritten.model = model.to_string();
-    json!({
+    final_body: Option<Value>,
+) -> Result<Value, String> {
+    let rewritten = if let Some(body) = final_body {
+        let mut decoded = if protocol == crate::protocol::Protocol::OpenAIResponses {
+            // The Responses frontend decoder separates response lifecycle
+            // metadata. Provider passthrough must also retain final custom
+            // parameters, including ones introduced by an upstream hook.
+            let (mut decoded, context) = crate::responses::decode_request_with_context(body)?;
+            if let Value::Object(fields) = context.original {
+                decoded
+                    .passthrough
+                    .extend(fields.into_iter().filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "model"
+                                | "input"
+                                | "instructions"
+                                | "max_output_tokens"
+                                | "temperature"
+                                | "top_p"
+                                | "stream"
+                                | "tools"
+                                | "tool_choice"
+                        )
+                    }));
+            }
+            decoded
+        } else {
+            crate::protocol::decode_request(
+                protocol,
+                body,
+                (protocol == crate::protocol::Protocol::Gemini).then_some(model),
+            )?
+        };
+        if protocol == crate::protocol::Protocol::Gemini {
+            // Gemini carries streaming in the path, not its JSON body.
+            decoded.stream = request.stream;
+        }
+        decoded
+    } else {
+        let mut rewritten = request.clone();
+        crate::rewrite::apply_shared_params(&mut rewritten, rewrite);
+        // The caller already computed this from the original candidate model.
+        rewritten.model = model.to_owned();
+        rewritten
+    };
+    Ok(json!({
         "provider": provider_descriptor(provider),
         "secret": secret,
-        "model": model,
+        "model": rewritten.model,
         "protocol": protocol_label(protocol),
-        "stream": request.stream,
+        "stream": rewritten.stream,
         "request": request_json(&rewritten),
         "headers": headers
             .iter()
             .map(|(name, value)| json!({"name": name, "value": value}))
             .collect::<Vec<_>>(),
-    })
+    }))
 }
 
 fn provider_descriptor(provider: &crate::Provider) -> Value {
@@ -1891,7 +1931,9 @@ mod tests {
             crate::protocol::Protocol::OpenAI,
             &rewrite,
             &headers,
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(payload["model"], "real-model");
         assert_eq!(payload["secret"], "sk-secret");
         assert_eq!(
@@ -1949,11 +1991,116 @@ mod tests {
             crate::protocol::Protocol::OpenAI,
             &rewrite,
             &[],
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(payload["model"], "aa-model");
         assert_eq!(
             payload["request"]["model"], "aa-model",
             "non-idempotent model rule must not run twice"
         );
+    }
+
+    #[test]
+    fn provider_fetch_payload_maps_final_hook_body_for_every_protocol_without_rewriting_twice() {
+        use crate::protocol::{ChatRequest, Message, Protocol, Role};
+        let provider = crate::Provider {
+            id: 7,
+            name: "plug".into(),
+            protocol: crate::ProviderProtocol::OpenAI,
+            endpoint: "plugin://echo".into(),
+            models: vec!["a-model".into()],
+            key_count: 1,
+            group_id: String::new(),
+            enabled: true,
+            plugin_id: Some("echo".into()),
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        };
+        let request = ChatRequest {
+            model: "a-model".into(),
+            messages: vec![Message::new(Role::User, "original")],
+            max_tokens: Some(17),
+            stream: true,
+            ..Default::default()
+        };
+        let rewrite = crate::rewrite::RewriteConfig {
+            param_replace: vec![
+                crate::rewrite::ParamReplaceRule {
+                    field: "model".into(),
+                    pattern: "a".into(),
+                    replacement: "aa".into(),
+                },
+                crate::rewrite::ParamReplaceRule {
+                    field: "custom_string".into(),
+                    pattern: "hook".into(),
+                    replacement: "duplicated".into(),
+                },
+            ],
+            param_defaults: vec![crate::rewrite::ParamDefaultRule {
+                field: "resurrect".into(),
+                value: json!(true),
+            }],
+            ..Default::default()
+        };
+        for (protocol, body) in [
+            (
+                Protocol::OpenAI,
+                json!({"model":"aa-model","messages":[{"role":"user","content":"final"}],"max_tokens":37,"temperature":0.3,"stream":true,"custom_string":"hook-value"}),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({"model":"aa-model","messages":[{"role":"user","content":"final"}],"max_tokens":37,"temperature":0.3,"stream":true,"custom_string":"hook-value"}),
+            ),
+            (
+                Protocol::OpenAIResponses,
+                json!({"model":"aa-model","input":"final","max_output_tokens":37,"temperature":0.3,"stream":true,"custom_string":"hook-value"}),
+            ),
+            (
+                Protocol::Gemini,
+                json!({"contents":[{"role":"user","parts":[{"text":"final"}]}],"generationConfig":{"maxOutputTokens":37,"temperature":0.3},"custom_string":"hook-value"}),
+            ),
+        ] {
+            let payload = provider_fetch_payload(
+                &provider,
+                "secret",
+                &request,
+                "aa-model",
+                protocol,
+                &rewrite,
+                &[],
+                Some(body),
+            )
+            .unwrap();
+            assert_eq!(payload["model"], "aa-model", "{protocol:?}");
+            assert_eq!(payload["stream"], true, "{protocol:?}");
+            assert_eq!(payload["request"]["max_tokens"], 37, "{protocol:?}");
+            assert_eq!(payload["request"]["temperature"], 0.3, "{protocol:?}");
+            assert_eq!(
+                payload["request"]["messages"][0]["text"], "final",
+                "{protocol:?}"
+            );
+            assert_eq!(
+                payload["request"]["passthrough"]["custom_string"], "hook-value",
+                "{protocol:?}"
+            );
+            assert!(
+                payload["request"]["passthrough"].get("resurrect").is_none(),
+                "{protocol:?}"
+            );
+            assert!(
+                provider_fetch_payload(
+                    &provider,
+                    "secret",
+                    &request,
+                    "aa-model",
+                    protocol,
+                    &rewrite,
+                    &[],
+                    Some(json!({}))
+                )
+                .is_err()
+            );
+        }
     }
 }

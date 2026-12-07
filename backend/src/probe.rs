@@ -216,6 +216,7 @@ pub async fn probe_model_for(
             *protocol,
             &rewrite,
             &crate::rewrite::header_pairs(&rewrite),
+            None,
             &selection,
         )
         .await
