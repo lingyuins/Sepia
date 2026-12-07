@@ -701,6 +701,63 @@ async fn suno_submit_and_fetch_use_suno_paths() {
 }
 
 #[tokio::test]
+async fn suno_actions_are_single_path_segments() {
+    let (upstream, hits) = upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("suno-action.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "suno".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["suno_music".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "suno_music".into())]).await;
+    let key = client_key(&store, vec!["suno_music".into()]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    for action in [
+        "music%2Fextra",
+        "music%5Cextra",
+        "music%3Fextra",
+        "music%23extra",
+        "music%0Aextra",
+        "music.name",
+    ] {
+        let response = client
+            .post(format!("http://{address}/suno/submit/{action}"))
+            .bearer_auth(&key)
+            .json(&json!({"prompt":"local validation"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{action}");
+    }
+    assert!(hits.0.lock().unwrap().is_empty());
+    let response = client
+        .post(format!("http://{address}/suno/submit/music"))
+        .bearer_auth(&key)
+        .json(&json!({"prompt":"local validation"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(hits.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn model_scope_denies_auxiliary_requests() {
     let (upstream, hits) = upstream().await;
     let directory = tempfile::tempdir().unwrap();

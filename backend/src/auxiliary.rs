@@ -323,6 +323,13 @@ async fn suno_submit(
     Path(action): Path<String>,
     body: Bytes,
 ) -> Response {
+    if action.is_empty()
+        || !action
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid Suno action");
+    }
     if let Err(response) = json_body(body.clone()).await {
         return *response;
     }
