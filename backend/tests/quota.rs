@@ -404,3 +404,257 @@ async fn per_model_quotas_track_separate_request_and_token_buckets() {
     store.settle_quota(&other, 10).await.unwrap();
     assert!(store.reserve_quota(key.id, "other", 1).await.is_err());
 }
+
+async fn quota_test_server(
+    router: axum::Router,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (address, task)
+}
+
+struct QuotaGateway {
+    _directory: tempfile::TempDir,
+    store: Store,
+    address: std::net::SocketAddr,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for QuotaGateway {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn quota_gateway() -> QuotaGateway {
+    use axum::response::IntoResponse;
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handler_hits = hits.clone();
+    let upstream = axum::Router::new().fallback(axum::routing::any(
+        move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let hits = handler_hits.clone();
+            async move {
+                let model = body["model"].as_str().unwrap().to_string();
+                hits.lock().unwrap().push(model.clone());
+                axum::Json(serde_json::json!({
+                    "id":"quota-response", "object":"chat.completion", "model":model,
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+                })).into_response()
+            }
+        },
+    ));
+    let (upstream, upstream_task) = quota_test_server(upstream).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("http-quota.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "quota-upstream".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["candidate-a".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "candidate-a", 1_000_000, 4_000_000, 0, 0)
+        .await
+        .unwrap();
+    store
+        .create_route(sepia_gateway::NewRoute {
+            slug: "smart".into(),
+            name: "smart".into(),
+            description: String::new(),
+            patterns: vec!["*".into()],
+            provider_id: provider.id,
+            model: "candidate-a".into(),
+            is_default: true,
+            list_members: false,
+            candidates: vec![(provider.id, "candidate-a".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
+    let (address, gateway_task) = quota_test_server(sepia_gateway::server::app(state)).await;
+    QuotaGateway {
+        _directory: directory,
+        store,
+        address,
+        hits,
+        tasks: vec![upstream_task, gateway_task],
+    }
+}
+
+fn quota_key(name: &str) -> UpsertClientKey {
+    UpsertClientKey {
+        name: name.into(),
+        models: vec!["*".into()],
+        token_limit: 0,
+        max_amount_micros: 0,
+        rpm: 0,
+        tpm: 0,
+        expires_at: None,
+        secret: None,
+    }
+}
+
+#[tokio::test]
+async fn http_admission_counts_known_input_before_sending_chat_and_auxiliary() {
+    let gateway = quota_gateway().await;
+    let http = reqwest::Client::new();
+    for (name, token_limit, tpm, amount, path, body) in [
+        (
+            "tokens",
+            10,
+            0,
+            0,
+            "/v1/chat/completions",
+            serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"x".repeat(40_000)}]}),
+        ),
+        (
+            "tpm",
+            0,
+            10,
+            0,
+            "/v1/chat/completions",
+            serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"x".repeat(40_000)}]}),
+        ),
+        (
+            "amount",
+            0,
+            0,
+            200,
+            "/v1/chat/completions",
+            serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"x".repeat(40_000)}]}),
+        ),
+        (
+            "aux-input",
+            0,
+            2_000,
+            0,
+            "/v1/embeddings",
+            serde_json::json!({"model":"smart","input":"x".repeat(40_000)}),
+        ),
+        (
+            "default-output",
+            0,
+            1_024,
+            0,
+            "/v1/chat/completions",
+            serde_json::json!({"model":"smart","messages":[{"role":"user","content":"abcd"}]}),
+        ),
+    ] {
+        let key = gateway
+            .store
+            .create_client_key(UpsertClientKey {
+                token_limit,
+                tpm,
+                max_amount_micros: amount,
+                ..quota_key(name)
+            })
+            .await
+            .unwrap();
+        let response = http
+            .post(format!("http://{}{path}", gateway.address))
+            .bearer_auth(&key.plaintext)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "{name}"
+        );
+    }
+    assert!(gateway.hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn split_estimates_price_input_and_output_separately_and_reject_overflow() {
+    let gateway = quota_gateway().await;
+    let key = gateway
+        .store
+        .create_client_key(UpsertClientKey {
+            token_limit: 1_001,
+            max_amount_micros: 1_004,
+            ..quota_key("split")
+        })
+        .await
+        .unwrap();
+    let reservation = gateway
+        .store
+        .reserve_quota_estimate(key.id, "candidate-a", 1_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 1_004);
+    assert!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", 1, 0)
+            .await
+            .is_err()
+    );
+    gateway
+        .store
+        .settle_quota_amount(&reservation, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", 1, 1_000)
+            .await
+            .unwrap_err(),
+        "amount quota exceeded"
+    );
+    assert!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", i64::MAX, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", -1, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        gateway
+            .store
+            .reserve_quota_estimate(key.id, "candidate-a", 1, -1)
+            .await
+            .is_err()
+    );
+    assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 0);
+    let response = reqwest::Client::new().post(format!("http://{}/v1/chat/completions", gateway.address))
+        .bearer_auth(&key.plaintext)
+        .json(&serde_json::json!({"model":"smart","max_tokens":1,"messages":[{"role":"user","content":"x".repeat(4_000)}]}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+}

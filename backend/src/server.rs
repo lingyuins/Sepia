@@ -646,6 +646,8 @@ pub async fn relay(
                 .unwrap_or(1)
         })
         .collect();
+    let input_estimate =
+        crate::strategy::estimate_tokens(request.system.as_deref(), &request.messages);
     let candidates = crate::strategy::order(
         &route.strategy,
         route.id,
@@ -656,10 +658,7 @@ pub async fn relay(
             route_id: route.id,
             prices: &snapshot.prices,
             contexts: &snapshot.contexts,
-            estimated_tokens: crate::strategy::estimate_tokens(
-                request.system.as_deref(),
-                &request.messages,
-            ),
+            estimated_tokens: input_estimate,
         },
     );
     let quota_model = route
@@ -678,10 +677,11 @@ pub async fn relay(
     }
     let reservation = match state
         .store
-        .reserve_quota(
+        .reserve_quota_estimate(
             client.id,
             quota_model,
-            request.max_tokens.unwrap_or(1024) as i64,
+            input_estimate,
+            i64::from(request.max_tokens.unwrap_or(1024)),
         )
         .await
     {

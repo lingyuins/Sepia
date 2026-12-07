@@ -54,7 +54,20 @@ impl Store {
         model: &str,
         tokens: i64,
     ) -> Result<String, String> {
-        self.reserve_quota_at(key_id, model, tokens, Utc::now())
+        // Legacy callers supply a total; split it evenly to retain the
+        // historical blended-price estimate. Request handlers know both parts.
+        self.reserve_quota_estimate(key_id, model, tokens / 2, tokens - tokens / 2)
+            .await
+    }
+
+    pub async fn reserve_quota_estimate(
+        &self,
+        key_id: i64,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> Result<String, String> {
+        self.reserve_quota_at(key_id, model, input_tokens, output_tokens, Utc::now())
             .await
     }
 
@@ -62,12 +75,16 @@ impl Store {
         &self,
         key_id: i64,
         model: &str,
-        tokens: i64,
+        input_tokens: i64,
+        output_tokens: i64,
         now: chrono::DateTime<Utc>,
     ) -> Result<String, String> {
-        if tokens < 0 {
+        if input_tokens < 0 || output_tokens < 0 {
             return Err("invalid token reservation".into());
         }
+        let tokens = input_tokens
+            .checked_add(output_tokens)
+            .ok_or("invalid token reservation")?;
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -132,9 +149,11 @@ impl Store {
                 .map_err(|e| e.to_string())?
                 .get(0);
         if rpm > 0 && requests >= rpm
-            || tpm > 0 && minute_tokens + tokens > tpm
+            || minute_tokens.checked_add(tokens).is_none()
+            || tpm > 0 && minute_tokens as i128 + tokens as i128 > tpm as i128
+            || used.checked_add(tokens).is_none()
             || row.get::<i64, _>("token_limit") > 0
-                && used + tokens > row.get::<i64, _>("token_limit")
+                && used as i128 + tokens as i128 > row.get::<i64, _>("token_limit") as i128
         {
             return Err("quota exceeded".into());
         }
@@ -154,22 +173,26 @@ impl Store {
             // (embedding/rerank display price) is NOT a priced channel, so it
             // must not slip past the "amount quota requires model pricing"
             // check and then settle at zero cost forever.
-            let price: Option<i64> = sqlx::query_scalar(&format!("SELECT MAX(pm.input_price_micros + pm.output_price_micros) FROM provider_models pm WHERE pm.model = ? AND {PRICED_GATE}"))
+            let price = sqlx::query(&format!("SELECT input_price_micros, output_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} ORDER BY (CAST(input_price_micros AS REAL) + output_price_micros) DESC LIMIT 1"))
                 .bind(model)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             // Pricing presence is independent of integer rounding. Round the
             // admission estimate up so concurrent sub-micro requests still
             // reserve budget; final billing retains its existing precision.
             if let Some(price) = price {
-                reserved_cost =
-                    i64::try_from((price as i128 * tokens as i128 + 1_999_999) / 2_000_000)
-                        .map_err(|_| "invalid amount reservation")?;
+                let numerator = price.get::<i64, _>("input_price_micros") as i128
+                    * input_tokens as i128
+                    + price.get::<i64, _>("output_price_micros") as i128 * output_tokens as i128;
+                reserved_cost = i64::try_from((numerator + 999_999) / 1_000_000)
+                    .map_err(|_| "invalid amount reservation")?;
             } else {
                 return Err("amount quota requires model pricing".into());
             }
-            if spent + reserved_cost > row.get::<i64, _>("max_amount_micros") {
+            if spent as i128 + reserved_cost as i128
+                > row.get::<i64, _>("max_amount_micros") as i128
+            {
                 return Err("amount quota exceeded".into());
             }
         }
@@ -392,7 +415,10 @@ mod tests {
             .await
             .unwrap();
         let now = "2026-01-01T23:59:59.999999+00:00".parse().unwrap();
-        let reservation = store.reserve_quota_at(key.id, "m", 10, now).await.unwrap();
+        let reservation = store
+            .reserve_quota_at(key.id, "m", 5, 5, now)
+            .await
+            .unwrap();
         store.settle_quota_amount(&reservation, 4, 4).await.unwrap();
         let rows: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT period, tokens, amount_micros FROM quota_usage WHERE client_key_id = ? ORDER BY period",

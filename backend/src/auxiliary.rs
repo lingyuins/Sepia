@@ -741,6 +741,9 @@ async fn forward(
     let route_label = route
         .map(|route| route.slug.clone())
         .unwrap_or(model.clone());
+    let input_estimate = i64::try_from(prepared.payload.size().div_ceil(4))
+        .unwrap_or(i64::MAX)
+        .max(1);
     let targets: Vec<(i64, String, Option<i64>)> = match &pinned {
         Some(task) => vec![(task.provider_id, task.model.clone(), task.provider_key_id)],
         None => {
@@ -756,7 +759,7 @@ async fn forward(
                     route_id: route.id,
                     prices: &snapshot.prices,
                     contexts: &snapshot.contexts,
-                    estimated_tokens: ((prepared.payload.size() as i64 + 3) / 4).max(1),
+                    estimated_tokens: input_estimate,
                 },
             );
             ordered
@@ -780,7 +783,7 @@ async fn forward(
     }
     let reservation = match state
         .store
-        .reserve_quota(client.id, quota_model, 1024)
+        .reserve_quota_estimate(client.id, quota_model, input_estimate, 1024)
         .await
     {
         Ok(id) => id,
