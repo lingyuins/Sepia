@@ -792,18 +792,24 @@ pub async fn relay(
                             }
                         };
                         attempted_keys.push(key_id);
-                        if let Err(message) = state
+                        let pricing = match state
                             .store
                             .reassign_quota_model(guard.reservation(), model)
                             .await
                         {
-                            if message.contains("quota") || message.contains("pricing") {
-                                quota_error = Some(message);
-                                continue 'candidates;
+                            Ok(pricing) => pricing,
+                            Err(message) => {
+                                if message.contains("quota") || message.contains("pricing") {
+                                    quota_error = Some(message);
+                                    continue 'candidates;
+                                }
+                                let _ = guard.complete("failed", 0, 0, 0).await;
+                                return error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "quota unavailable",
+                                );
                             }
-                            let _ = guard.complete("failed", 0, 0, 0).await;
-                            return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
-                        }
+                        };
                         attempts_used += 1;
                         let attempt_started = Instant::now();
                         let inflight = state.routing_stats.inflight_slot(provider.id);
@@ -1137,6 +1143,7 @@ pub async fn relay(
                                     provider_id: provider.id,
                                     provider_key_id: key_id,
                                     model: model.clone(),
+                                    pricing,
                                     guard,
                                     started,
                                     first_byte_ms,
@@ -1272,20 +1279,14 @@ pub async fn relay(
                             },
                         )
                         .await;
-                        let cost = state
-                            .store
-                            .model_cost(
-                                model,
-                                decoded.input_tokens,
-                                decoded.output_tokens,
-                                decoded.cached_tokens,
-                                decoded.cache_write_tokens,
-                                // Shared-model input is normalized to include
-                                // cached + cache-write for EVERY protocol.
-                                true,
-                            )
-                            .await
-                            .unwrap_or(0);
+                        let cost = pricing.cost(
+                            decoded.input_tokens,
+                            decoded.output_tokens,
+                            decoded.cached_tokens,
+                            decoded.cache_write_tokens,
+                            // Shared-model input includes both cache categories.
+                            true,
+                        );
                         if guard
                             .complete("success", decoded.input_tokens, decoded.output_tokens, cost)
                             .await

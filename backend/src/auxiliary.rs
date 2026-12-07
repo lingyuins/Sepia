@@ -958,18 +958,21 @@ async fn forward(
                         }
                     };
                     attempted_keys.push(key_id);
-                    if let Err(message) = state
+                    let pricing = match state
                         .store
                         .reassign_quota_model(guard.reservation(), model)
                         .await
                     {
-                        if message.contains("quota") || message.contains("pricing") {
-                            quota_error = Some(message);
-                            continue 'candidates;
+                        Ok(pricing) => pricing,
+                        Err(message) => {
+                            if message.contains("quota") || message.contains("pricing") {
+                                quota_error = Some(message);
+                                continue 'candidates;
+                            }
+                            let _ = guard.complete("failed", 0, 0, 0).await;
+                            return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
                         }
-                        let _ = guard.complete("failed", 0, 0, 0).await;
-                        return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
-                    }
+                    };
                     attempts_used += 1;
                     let attempt_started = Instant::now();
                     let _inflight = state.routing_stats.inflight_slot(provider.id);
@@ -1219,18 +1222,13 @@ async fn forward(
                         },
                     )
                     .await;
-                    let cost = state
-                        .store
-                        .model_cost(
-                            model,
-                            input_tokens,
-                            output_tokens,
-                            cached_tokens,
-                            cache_write_tokens,
-                            true,
-                        )
-                        .await
-                        .unwrap_or(0);
+                    let cost = pricing.cost(
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                        cache_write_tokens,
+                        true,
+                    );
                     if guard
                         .complete("success", input_tokens, output_tokens, cost)
                         .await

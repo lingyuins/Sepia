@@ -304,6 +304,7 @@ pub struct StreamContext {
     pub provider_id: i64,
     pub provider_key_id: i64,
     pub model: String,
+    pub pricing: crate::quota::ModelPricing,
     pub guard: crate::lifecycle::RequestGuard,
     pub started: Instant,
     pub first_byte_ms: i64,
@@ -529,7 +530,7 @@ pub fn stream_response(
         }
         // Shared-model input is normalized to include cached + cache-write for
         // every upstream protocol (the Anthropic decoder adds the parts in).
-        let cost = context.store.model_cost(&context.model, usage.0, usage.1, usage.2, usage.3, true).await.unwrap_or(0);
+        let cost = context.pricing.cost(usage.0, usage.1, usage.2, usage.3, true);
         let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
     };
     Response::builder()
