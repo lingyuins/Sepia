@@ -374,7 +374,11 @@ impl Store {
             return Err("invalid credentials".into());
         }
         let role = UserRole::parse(&row.get::<String, _>("role"))?;
-        Ok((self.login_token(username).await?, role))
+        Ok((
+            self.login_token_for_password(username, row.get("password_hash"))
+                .await?,
+            role,
+        ))
     }
     async fn login_token_for_password(&self, username: &str, hash: &str) -> Result<String, String> {
         let token = random_token("sepia_session_");
@@ -2096,4 +2100,38 @@ fn normalize_expiration(value: &str) -> Result<String, String> {
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         })
         .map_err(|error| format!("invalid client key expiration: {error}"))
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reset_prevents_session_issuance_with_an_already_verified_old_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("reset-race.db"))
+            .await
+            .unwrap();
+        let user = store
+            .create_user("admin", "original-pass", UserRole::Admin)
+            .await
+            .unwrap();
+        let verified_hash: String = sqlx::query("SELECT password_hash FROM users WHERE id = ?")
+            .bind(user.id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("password_hash");
+        store
+            .reset_user_password(user.id, "replacement-pass")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .login_token_for_password("admin", &verified_hash)
+                .await
+                .is_err()
+        );
+        assert!(store.login("admin", "replacement-pass").await.is_ok());
+    }
 }
