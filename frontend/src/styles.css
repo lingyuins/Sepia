@@ -767,7 +767,7 @@ kbd { font-family: var(--font-mono); }
 /* The rate's own colour is set inline from the row's band. */
 .ov-provider-rate { color: var(--ov-muted); font-size: var(--ov-text-body); font-family: var(--ov-font-mono); font-variant-numeric: tabular-nums; }
 .ov-provider-visual { display: flex; flex-direction: column; justify-content: center; min-width: 0; }
-.ov-provider-strip { display: flex; align-items: flex-end; gap: 2px; height: 14px; }
+.ov-provider-strip { display: flex; align-items: flex-end; gap: 2px; height: 24px; padding-bottom: 8px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 /* A bar is a mark: its height is the bucket's volume against the row's busiest bucket, its colour is
    the bucket's OWN success verdict (--bar-tone), and the failed share sits on top as a dark cap
    (--bar-failed). An idle bucket is a tick of the track on the baseline. */
