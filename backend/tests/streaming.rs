@@ -533,11 +533,21 @@ async fn failed_request_lists_all_distinct_attempt_errors_once() {
 
 #[tokio::test]
 async fn gemini_downstream_keeps_fragmented_tool_arguments() {
+    assert_downstream_fragmented_tool_arguments(false).await;
+}
+
+#[tokio::test]
+async fn anthropic_downstream_keeps_fragmented_tool_arguments_and_final_usage() {
+    assert_downstream_fragmented_tool_arguments(true).await;
+}
+
+async fn assert_downstream_fragmented_tool_arguments(anthropic: bool) {
     let frames = [
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_weather","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}),
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12}}),
     ];
     let wire = frames
         .iter()
@@ -588,17 +598,60 @@ async fn gemini_downstream_keeps_fragmented_tool_arguments() {
         .unwrap()
         .plaintext;
     let address = serve(app(AppState::for_testing(store).await)).await;
-    let response = reqwest::Client::new()
-        .post(format!(
-            "http://{address}/v1beta/models/chat:streamGenerateContent"
-        ))
-        .header("x-goog-api-key", key)
-        .json(&json!({"contents":[{"role":"user","parts":[{"text":"Weather?"}]}]}))
-        .send()
-        .await
-        .unwrap();
+    let client = reqwest::Client::new();
+    let request = if anthropic {
+        client.post(format!("http://{address}/v1/messages"))
+            .header("x-api-key", &key).header("anthropic-version", "2023-06-01")
+            .json(&json!({"model":"chat","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Weather?"}]}))
+    } else {
+        client
+            .post(format!(
+                "http://{address}/v1beta/models/chat:streamGenerateContent"
+            ))
+            .header("x-goog-api-key", &key)
+            .json(&json!({"contents":[{"role":"user","parts":[{"text":"Weather?"}]}]}))
+    };
+    let response = request.send().await.unwrap();
     assert_eq!(response.status(), 200);
     let wire = response.text().await.unwrap();
+    if anthropic {
+        let frames = wire
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let starts = frames
+            .iter()
+            .filter(|v| v["type"] == "content_block_start")
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 2, "{wire}");
+        assert_eq!(starts[1]["index"], 1);
+        assert_eq!(starts[1]["content_block"]["id"], "call_weather");
+        let last = frames
+            .iter()
+            .rev()
+            .find(|v| v["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(last["usage"]["input_tokens"], 30);
+        assert_eq!(last["usage"]["output_tokens"], 12);
+        let events = sepia_gateway::protocol::decode_sse(
+            sepia_gateway::protocol::Protocol::Anthropic,
+            &wire,
+        )
+        .unwrap();
+        let arguments = events
+            .iter()
+            .filter_map(|event| match event {
+                sepia_gateway::protocol::StreamEvent::ToolCallDelta {
+                    index: 1,
+                    arguments,
+                } => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+        return;
+    }
     let parts = wire
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))

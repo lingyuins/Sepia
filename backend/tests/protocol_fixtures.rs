@@ -244,19 +244,14 @@ fn anthropic_message_start_always_contains_usage() {
 
 #[test]
 fn anthropic_incremental_encoding_starts_and_stops_the_text_block_once() {
-    let start = encode_sse(
-        Protocol::Anthropic,
-        &[StreamEvent::Start {
-            id: "msg_out".into(),
-            model: "claude-3-5-sonnet-20241022".into(),
-        }],
-    );
-    let first = encode_sse(Protocol::Anthropic, &[StreamEvent::Delta("Hello".into())]);
-    let second = encode_sse(Protocol::Anthropic, &[StreamEvent::Delta("!".into())]);
-    let stop = encode_sse(
-        Protocol::Anthropic,
-        &[StreamEvent::Stop(FinishReason::Stop)],
-    );
+    let mut encoder = sepia_gateway::protocol::SseEncoder::new(Protocol::Anthropic);
+    let start = encoder.encode(&[StreamEvent::Start {
+        id: "msg_out".into(),
+        model: "claude-3-5-sonnet-20241022".into(),
+    }]);
+    let first = encoder.encode(&[StreamEvent::Delta("Hello".into())]);
+    let second = encoder.encode(&[StreamEvent::Delta("!".into())]);
+    let stop = encoder.encode(&[StreamEvent::Stop(FinishReason::Stop)]);
     let wire = format!("{start}{first}{second}{stop}");
     assert_eq!(wire.matches("event: content_block_start\n").count(), 1);
     assert_eq!(wire.matches("event: content_block_delta\n").count(), 2);
@@ -548,4 +543,87 @@ fn gemini_usage_includes_thinking_in_output_and_splits_native_details() {
             thoughts
         );
     }
+}
+
+#[test]
+fn anthropic_stream_retains_tool_blocks_and_usage_across_frames() {
+    let mut encoder = sepia_gateway::protocol::SseEncoder::new(Protocol::Anthropic);
+    let events = [
+        StreamEvent::Start {
+            id: "msg".into(),
+            model: "model".into(),
+        },
+        StreamEvent::Delta("Before".into()),
+        StreamEvent::ToolCallStart {
+            index: 7,
+            id: "a".into(),
+            name: "first".into(),
+        },
+        StreamEvent::ToolCallStart {
+            index: 9,
+            id: "b".into(),
+            name: "second".into(),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 7,
+            arguments: "{}".into(),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 9,
+            arguments: "{\"x\":1}".into(),
+        },
+        StreamEvent::ToolCallEnd { index: 7 },
+        StreamEvent::Usage {
+            input_tokens: 30,
+            output_tokens: 12,
+            cached_tokens: 5,
+            cache_write_tokens: 3,
+            reasoning_tokens: 0,
+        },
+        StreamEvent::Stop(FinishReason::ToolUse),
+    ];
+    let wire = events
+        .iter()
+        .map(|event| encoder.encode(std::slice::from_ref(event)))
+        .collect::<String>();
+    let frames = payloads(&wire);
+    let starts = frames
+        .iter()
+        .filter(|v| v["type"] == "content_block_start")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|v| v["index"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let stops = frames
+        .iter()
+        .filter(|v| v["type"] == "content_block_stop")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stops
+            .iter()
+            .map(|v| v["index"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let final_usage = &frames
+        .iter()
+        .rev()
+        .find(|v| v["type"] == "message_delta")
+        .unwrap()["usage"];
+    assert_eq!(final_usage["input_tokens"], 22);
+    assert_eq!(final_usage["output_tokens"], 12);
+    assert_eq!(wire.matches("event: message_stop\n").count(), 1);
+    let decoded = decode_sse(Protocol::Anthropic, &wire).unwrap();
+    assert!(decoded.contains(&StreamEvent::ToolCallDelta {
+        index: 1,
+        arguments: "{}".into()
+    }));
+    assert!(decoded.contains(&StreamEvent::ToolCallDelta {
+        index: 2,
+        arguments: "{\"x\":1}".into()
+    }));
 }

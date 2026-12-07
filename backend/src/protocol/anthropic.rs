@@ -349,105 +349,129 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
 pub fn encode_response(response: &ChatResponse) -> Value {
     json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
 }
-pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
-    // Shared-model input INCLUDES cached + cache-write; the Anthropic wire
-    // splits them back out so a native client sees its own convention.
-    let usage = events.iter().rev().find_map(|event| {
-        if let StreamEvent::Usage {
-            input_tokens,
-            output_tokens,
-            cached_tokens,
-            cache_write_tokens,
-            ..
-        } = event
-        {
-            Some((
+#[derive(Default)]
+pub struct Encoder {
+    started: bool,
+    stopped: bool,
+    next_index: usize,
+    text_index: Option<usize>,
+    calls: std::collections::BTreeMap<usize, usize>,
+    usage: (u64, u64),
+}
+
+impl Encoder {
+    fn start_block(
+        &mut self,
+        output: &mut Vec<(Option<&'static str>, Value)>,
+        block: Value,
+    ) -> usize {
+        let index = self.next_index;
+        self.next_index += 1;
+        output.push((
+            Some("content_block_start"),
+            json!({"type":"content_block_start","index":index,"content_block":block}),
+        ));
+        index
+    }
+
+    fn stop_block(output: &mut Vec<(Option<&'static str>, Value)>, index: usize) {
+        output.push((
+            Some("content_block_stop"),
+            json!({"type":"content_block_stop","index":index}),
+        ));
+    }
+
+    fn close_text(&mut self, output: &mut Vec<(Option<&'static str>, Value)>) {
+        if let Some(index) = self.text_index.take() {
+            Self::stop_block(output, index);
+        }
+    }
+
+    pub fn encode(&mut self, events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
+        if self.stopped {
+            return Vec::new();
+        }
+        let usage = events.iter().rev().find_map(|event| match event {
+            StreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                ..
+            } => Some((
                 input_tokens.saturating_sub(cached_tokens + cache_write_tokens),
                 *output_tokens,
-            ))
-        } else {
-            None
+            )),
+            _ => None,
+        });
+        if let Some(usage) = usage {
+            self.usage = usage;
         }
-    });
-    let stop = events.iter().rev().find_map(|event| {
-        if let StreamEvent::Stop(reason) = event {
-            Some(*reason)
-        } else {
-            None
-        }
-    });
-    let mut output = Vec::new();
-    let mut index = 0usize;
-    let mut open = false;
-    let mut text_started = true;
-    let mut started = false;
-    let mut stopped = false;
-    fn close_block(output: &mut Vec<(Option<&'static str>, Value)>, open: &mut bool, index: usize) {
-        if *open {
-            output.push((
-                Some("content_block_stop"),
-                json!({"type":"content_block_stop","index":index}),
-            ));
-            *open = false;
-        }
-    }
-    for event in events {
-        match event {
-            StreamEvent::Start { id, model } => {
-                if started { continue; }
-                started = true;
-                let (input_tokens, output_tokens) = usage.unwrap_or((0, 0));
-                output.push((Some("message_start"), json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}}})));
-                output.push((Some("content_block_start"), json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})));
-                text_started = true;
-                open = true;
-            }
-            StreamEvent::Delta(text) => {
-                if !text_started { output.push((Some("content_block_start"), json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}))); text_started = true; }
-                open = true;
-                output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
-            }
-            StreamEvent::Content(ContentBlock::Text(text)) => {
-                if !text_started { output.push((Some("content_block_start"), json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}))); text_started = true; }
-                open = true;
-                output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
-            }
-            StreamEvent::Content(block) => {
-                close_block(&mut output, &mut open, index);
-                output.push((Some("content_block_start"), json!({"type":"content_block_start","index":index,"content_block":content_block_value(block)})));
-                output.push((Some("content_block_stop"), json!({"type":"content_block_stop","index":index})));
-                index += 1;
-            }
-            StreamEvent::ToolCallStart { index: call_index, id, name } => {
-                close_block(&mut output, &mut open, index);
-                index = *call_index;
-                output.push((Some("content_block_start"), json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}})));
-                open = true;
-            }
-            StreamEvent::ToolCallDelta { index: call_index, arguments } => output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":call_index,"delta":{"type":"input_json_delta","partial_json":arguments}}))),
-            StreamEvent::ToolCallEnd { index: call_index } => { close_block(&mut output, &mut open, index); index = call_index + 1; }
-            StreamEvent::Usage { .. } => {}
-            StreamEvent::Stop(reason) => {
-                if stopped { continue; }
-                if text_started && !started { open = true; }
-                close_block(&mut output, &mut open, index);
-                let (input_tokens, output_tokens) = usage.unwrap_or((0, 0));
-                output.push((Some("message_delta"), json!({"type":"message_delta","delta":{"stop_reason":anthropic_finish(*reason)},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
-                output.push((Some("message_stop"), json!({"type":"message_stop"})));
-                stopped = true;
+        let mut output = Vec::new();
+        for event in events {
+            match event {
+                StreamEvent::Start { id, model } if !self.started => {
+                    self.started = true;
+                    let (input_tokens, output_tokens) = self.usage;
+                    output.push((Some("message_start"), json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}}})));
+                    self.text_index =
+                        Some(self.start_block(&mut output, json!({"type":"text","text":""})));
+                }
+                StreamEvent::Delta(text) | StreamEvent::Content(ContentBlock::Text(text)) => {
+                    let index = match self.text_index {
+                        Some(index) => index,
+                        None => {
+                            let index =
+                                self.start_block(&mut output, json!({"type":"text","text":""}));
+                            self.text_index = Some(index);
+                            index
+                        }
+                    };
+                    output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
+                }
+                StreamEvent::Content(block) => {
+                    self.close_text(&mut output);
+                    let index = self.start_block(&mut output, content_block_value(block));
+                    Self::stop_block(&mut output, index);
+                }
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    self.close_text(&mut output);
+                    let wire_index = self.start_block(
+                        &mut output,
+                        json!({"type":"tool_use","id":id,"name":name,"input":{}}),
+                    );
+                    self.calls.insert(*index, wire_index);
+                }
+                StreamEvent::ToolCallDelta { index, arguments } => {
+                    if let Some(index) = self.calls.get(index) {
+                        output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}})));
+                    }
+                }
+                StreamEvent::ToolCallEnd { index } => {
+                    if let Some(index) = self.calls.remove(index) {
+                        Self::stop_block(&mut output, index);
+                    }
+                }
+                StreamEvent::Stop(reason) => {
+                    self.close_text(&mut output);
+                    for (_, index) in std::mem::take(&mut self.calls) {
+                        Self::stop_block(&mut output, index);
+                    }
+                    let (input_tokens, output_tokens) = self.usage;
+                    output.push((Some("message_delta"), json!({"type":"message_delta","delta":{"stop_reason":anthropic_finish(*reason)},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
+                    output.push((Some("message_stop"), json!({"type":"message_stop"})));
+                    self.stopped = true;
+                    break;
+                }
+                StreamEvent::Start { .. } | StreamEvent::Usage { .. } => {}
             }
         }
-    }
-    if !stopped && let Some((input_tokens, output_tokens)) = usage {
-        close_block(&mut output, &mut open, index);
-        if let Some(reason) = stop {
-            output.push((Some("message_delta"), json!({"type":"message_delta","delta":{"stop_reason":anthropic_finish(reason)},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
-            output.push((Some("message_stop"), json!({"type":"message_stop"})));
-        } else {
+        if !self.stopped && usage.is_some() {
+            let (input_tokens, output_tokens) = self.usage;
             output.push((Some("message_delta"), json!({"type":"message_delta","delta":{},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
         }
+        output
     }
-    output
 }
 pub fn decode_sse(
     root: &Map<String, Value>,
