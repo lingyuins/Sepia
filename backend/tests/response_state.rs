@@ -570,3 +570,58 @@ async fn cancelled_response_status_survives_stale_worker_writes() {
     assert_eq!(stored.status, "cancelled");
     assert_eq!(stored.response_json.unwrap()["status"], "cancelled");
 }
+
+#[tokio::test]
+async fn history_keeps_the_current_string_input() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            reply(last["content"].as_str().unwrap())
+        }),
+    );
+    let (address, _, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let first: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"old"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let next: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","previous_response_id":first["id"],"input":"new"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next["output"][0]["content"][0]["text"], "new");
+    let conversation: Value = client
+        .post(format!("http://{address}/v1/conversations"))
+        .bearer_auth(&key)
+        .json(&json!({"items":[{"role":"user","content":"old"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let next: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","conversation":conversation["id"],"input":"new"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(next["output"][0]["content"][0]["text"], "new");
+}

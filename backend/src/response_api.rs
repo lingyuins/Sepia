@@ -125,13 +125,21 @@ pub async fn create_response(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut body = body;
+    let input = match root.get("input") {
+        Some(Value::String(input)) => vec![
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":input}]}),
+        ],
+        Some(Value::Array(items)) => items.clone(),
+        None => Vec::new(),
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "input must be a string or item array",
+            );
+        }
+    };
     if !history.is_empty() {
-        let new_items = body
-            .get("input")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        history.extend(new_items);
+        history.extend(input.iter().cloned());
         body["input"] = Value::Array(history);
         body.as_object_mut().unwrap().remove("previous_response_id");
         body.as_object_mut().unwrap().remove("conversation");
@@ -155,13 +163,6 @@ pub async fn create_response(
     let background_peer = peer;
     let task_client = client.clone();
     if store || background {
-        let input = match root.get("input") {
-            Some(Value::String(input)) => vec![
-                json!({"type":"message","role":"user","content":[{"type":"input_text","text":input}]}),
-            ],
-            Some(Value::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        };
         if state
             .store
             .create_response(
