@@ -318,3 +318,74 @@ async fn streamed_terminal_reason_matches_saved_response_and_request_outcome() {
         );
     }
 }
+
+#[test]
+fn interleaved_response_items_keep_their_announced_identity() {
+    use sepia_gateway::{
+        protocol::{FinishReason, StreamEvent},
+        responses::StreamEncoder,
+    };
+    for text_first in [false, true] {
+        let mut encoder = StreamEncoder::new("identity".into(), "chat".into());
+        let mut events = vec![StreamEvent::Start {
+            id: "identity".into(),
+            model: "chat".into(),
+        }];
+        if text_first {
+            events.push(StreamEvent::Delta("before".into()));
+        }
+        events.push(StreamEvent::ToolCallStart {
+            index: 7,
+            id: "a".into(),
+            name: "first".into(),
+        });
+        events.push(StreamEvent::ToolCallStart {
+            index: 2,
+            id: "b".into(),
+            name: "second".into(),
+        });
+        events.push(StreamEvent::ToolCallDelta {
+            index: 2,
+            arguments: "{\"b\":2}".into(),
+        });
+        events.push(StreamEvent::Delta("after".into()));
+        events.push(StreamEvent::ToolCallDelta {
+            index: 7,
+            arguments: "{\"a\":1}".into(),
+        });
+        events.push(StreamEvent::Stop(FinishReason::ToolUse));
+        let encoded = encoder.encode(&events);
+        let frames: Vec<Value> = encoded
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let output = frames.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap();
+        assert_eq!(output.len(), 3);
+        for event in &frames {
+            if let Some(index) = event["output_index"].as_u64() {
+                let item = &output[index as usize];
+                if let Some(id) = event.get("item_id") {
+                    assert_eq!(id, &item["id"]);
+                }
+                if event["type"] == "response.output_item.added" {
+                    assert_eq!(event["item"]["id"], item["id"]);
+                }
+                if event["type"] == "response.output_item.done" {
+                    assert_eq!(&event["item"], item);
+                }
+            }
+        }
+        let text = output
+            .iter()
+            .find(|item| item["type"] == "message")
+            .unwrap();
+        assert_eq!(
+            text["content"][0]["text"],
+            if text_first { "beforeafter" } else { "after" }
+        );
+        assert_eq!(output[usize::from(text_first)]["arguments"], "{\"a\":1}");
+    }
+}

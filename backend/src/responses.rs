@@ -206,33 +206,32 @@ pub fn decode_request(value: Value) -> Result<ChatRequest, String> {
 
 pub fn output_items(response: &ChatResponse) -> Vec<Value> {
     let mut output = Vec::new();
-    let text = response
-        .content
-        .iter()
-        .filter_map(|block| {
-            if let ContentBlock::Text(text) = block {
-                Some(text.as_str())
-            } else {
-                None
+    let mut text = Some(
+        response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>(),
+    );
+    for block in &response.content {
+        match block {
+            ContentBlock::Text(_) => {
+                if let Some(text) = text.take() {
+                    output.push(json!({"id":format!("msg_{}",response.id),"type":"message","status":if matches!(response.finish_reason, FinishReason::Stop | FinishReason::ToolUse) { "completed" } else { "incomplete" },"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]}));
+                }
             }
-        })
-        .collect::<String>();
-    if !text.is_empty() || response.content.is_empty() {
-        output.push(json!({"id":format!("msg_{}",response.id),"type":"message","status":if response.finish_reason == FinishReason::Stop || response.finish_reason == FinishReason::ToolUse { "completed" } else { "incomplete" },"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]}));
-    }
-    for (index, block) in response
-        .content
-        .iter()
-        .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
-        .enumerate()
-    {
-        if let ContentBlock::ToolCall {
-            id,
-            name,
-            arguments,
-        } = block
-        {
-            output.push(json!({"id":format!("fc_{}_{}",response.id,index),"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":arguments}));
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                let index = output.len();
+                output.push(json!({"id":format!("fc_{}_{}",response.id,index),"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":arguments}));
+            }
+            _ => {}
         }
     }
     output
@@ -349,16 +348,24 @@ impl StreamEncoder {
         response_object(&response, self.context.as_ref(), in_progress)
     }
     fn content(&self) -> Vec<ContentBlock> {
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text(self.text.clone()));
+        let mut content = BTreeMap::new();
+        if self.message_started {
+            content.insert(
+                self.text_output_index,
+                ContentBlock::Text(self.text.clone()),
+            );
         }
-        content.extend(self.calls.values().map(|call| ContentBlock::ToolCall {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-        }));
-        content
+        for call in self.calls.values() {
+            content.insert(
+                call.output_index,
+                ContentBlock::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+            );
+        }
+        content.into_values().collect()
     }
     fn start(&mut self, output: &mut String) {
         if self.started {
@@ -386,7 +393,7 @@ impl StreamEncoder {
         ));
         output.push_str(&self.frame("response.content_part.added", json!({"item_id":format!("msg_{}",self.id),"output_index":index,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}})));
     }
-    fn finish_message(&mut self, output: &mut String) {
+    fn finish_message(&mut self, output: &mut String, reason: FinishReason) {
         if !self.message_started || self.message_done {
             return;
         }
@@ -394,14 +401,22 @@ impl StreamEncoder {
         let index = self.text_output_index;
         output.push_str(&self.frame("response.output_text.done", json!({"item_id":format!("msg_{}",self.id),"output_index":index,"content_index":0,"text":self.text,"logprobs":[]})));
         output.push_str(&self.frame("response.content_part.done", json!({"item_id":format!("msg_{}",self.id),"output_index":index,"content_index":0,"part":{"type":"output_text","text":self.text,"annotations":[],"logprobs":[]}})));
-        output.push_str(&self.frame("response.output_item.done", json!({"output_index":index,"item":{"id":format!("msg_{}",self.id),"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[],"logprobs":[]}]}})));
+        let status = if matches!(reason, FinishReason::Stop | FinishReason::ToolUse) {
+            "completed"
+        } else {
+            "incomplete"
+        };
+        output.push_str(&self.frame("response.output_item.done", json!({"output_index":index,"item":{"id":format!("msg_{}",self.id),"type":"message","status":status,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[],"logprobs":[]}]}})));
     }
     fn stop(&mut self, reason: FinishReason, output: &mut String) {
         if self.finished {
             return;
         }
         self.start(output);
-        self.finish_message(output);
+        if !self.message_started && self.calls.is_empty() {
+            self.start_message(output);
+        }
+        self.finish_message(output, reason);
         let calls: Vec<Call> = self.calls.values().cloned().collect();
         for call in calls {
             output.push_str(&self.frame("response.function_call_arguments.done", json!({"item_id":format!("fc_{}_{}",self.id,call.output_index),"output_index":call.output_index,"arguments":call.arguments})));
@@ -461,8 +476,7 @@ impl StreamEncoder {
                 }
                 StreamEvent::Content(_) => {}
                 StreamEvent::ToolCallStart { index, id, name } => {
-                    self.finish_message(&mut output);
-                    let output_index = *index + usize::from(self.message_started);
+                    let output_index = self.calls.len() + usize::from(self.message_started);
                     self.calls.insert(
                         *index,
                         Call {
