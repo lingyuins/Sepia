@@ -255,6 +255,7 @@ async fn strategy_and_weights_round_trip_through_management_api() {
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),

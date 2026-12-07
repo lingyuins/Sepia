@@ -24,6 +24,7 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
@@ -289,6 +290,7 @@ async fn provider_creation_discovers_models_before_persisting() {
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
@@ -395,6 +397,7 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
@@ -756,6 +759,7 @@ async fn workspace_and_gateway_address_settings_round_trip() {
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),

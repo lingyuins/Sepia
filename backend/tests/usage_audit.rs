@@ -46,6 +46,7 @@ async fn harness() -> (
                 .await
                 .unwrap(),
         ),
+        ai_concurrency: Default::default(),
         key_health: Default::default(),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
         proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
