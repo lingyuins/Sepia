@@ -30,6 +30,7 @@ async fn start_gateway() -> (String, tempfile::TempDir) {
         tunnels: sepia_gateway::tunnel::shared(),
         events: Default::default(),
         live: Default::default(),
+        response_tasks: Default::default(),
         secure_cookie: false,
         trusted_proxy: false,
         metadata_source: sepia_gateway::metadata::DEFAULT_SOURCE.into(),

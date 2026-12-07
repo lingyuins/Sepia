@@ -57,6 +57,7 @@ pub struct AppState {
     /// In-flight stream progress for the console's live log cards; process
     /// memory only, never persisted (terminal accounting stays in SQLite).
     pub live: crate::live::LiveRequests,
+    pub response_tasks: crate::response_api::ResponseTasks,
 }
 impl AppState {
     /// The shared outbound client, rebuilt only when the configured TCP
@@ -131,6 +132,7 @@ impl AppState {
             tunnels: crate::tunnel::shared(),
             events: Default::default(),
             live: crate::live::LiveRequests::new(),
+            response_tasks: Default::default(),
         }
     }
 }

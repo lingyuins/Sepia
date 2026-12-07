@@ -16,6 +16,19 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+pub type ResponseTasks =
+    std::sync::Arc<std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>;
+
+struct ResponseTaskGuard {
+    tasks: ResponseTasks,
+    id: String,
+}
+impl Drop for ResponseTaskGuard {
+    fn drop(&mut self) {
+        self.tasks.lock().unwrap().remove(&self.id);
+    }
+}
+
 fn response_id(id: &str) -> String {
     id.strip_prefix("resp_").unwrap_or(id).to_string()
 }
@@ -191,60 +204,69 @@ pub async fn create_response(
         }
     }
     if background {
-        tokio::spawn(async move {
-            let _ = background_state
-                .store
-                .response_status(task_client.id, &response_id(&id_for_task), "in_progress")
-                .await;
-            if let Some(stored) = background_state
-                .store
-                .response(task_client.id, &response_id(&id_for_task))
-                .await
-                .ok()
-                .flatten()
-            {
-                let mut progress = placeholder(&stored);
-                progress["status"] = "in_progress".into();
+        {
+            let mut tasks = state.response_tasks.lock().unwrap();
+            let cleanup = ResponseTaskGuard {
+                tasks: state.response_tasks.clone(),
+                id: id.clone(),
+            };
+            let task = tokio::spawn(async move {
+                let _cleanup = cleanup;
                 let _ = background_state
                     .store
-                    .update_response_json(
-                        task_client.id,
-                        &response_id(&id_for_task),
-                        "in_progress",
-                        &progress,
-                    )
+                    .response_status(task_client.id, &response_id(&id_for_task), "in_progress")
                     .await;
-            }
-            let response = crate::server::relay(
-                background_state.clone(),
-                background_headers,
-                background_inbound,
-                background_peer,
-                background_body,
-                Some(crate::server::ResponseLifecycle {
-                    client_key: task_client.id,
-                    id: id_for_task.clone(),
-                    input_items: input,
-                }),
-            )
-            .await;
-            let (parts, body) = response.into_parts();
-            if !parts.status.is_success()
-                && background_state
+                if let Some(stored) = background_state
                     .store
                     .response(task_client.id, &response_id(&id_for_task))
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|stored| !terminal(&stored.status))
-            {
-                let _ = background_state
-                    .store
-                    .response_status(task_client.id, &response_id(&id_for_task), "failed")
-                    .await;
-            }
-            let _ = body;
-        });
+                {
+                    let mut progress = placeholder(&stored);
+                    progress["status"] = "in_progress".into();
+                    let _ = background_state
+                        .store
+                        .update_response_json(
+                            task_client.id,
+                            &response_id(&id_for_task),
+                            "in_progress",
+                            &progress,
+                        )
+                        .await;
+                }
+                let response = crate::server::relay(
+                    background_state.clone(),
+                    background_headers,
+                    background_inbound,
+                    background_peer,
+                    background_body,
+                    Some(crate::server::ResponseLifecycle {
+                        client_key: task_client.id,
+                        id: id_for_task.clone(),
+                        input_items: input,
+                    }),
+                )
+                .await;
+                let (parts, body) = response.into_parts();
+                if !parts.status.is_success()
+                    && background_state
+                        .store
+                        .response(task_client.id, &response_id(&id_for_task))
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|stored| !terminal(&stored.status))
+                {
+                    let _ = background_state
+                        .store
+                        .response_status(task_client.id, &response_id(&id_for_task), "failed")
+                        .await;
+                }
+                let _ = body;
+            });
+            tasks.insert(id.clone(), task);
+        }
         let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":0,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
         return Json(value).into_response();
     }
@@ -355,6 +377,15 @@ pub async fn cancel_response(
             .await
         {
             Ok(true) => {
+                let task = state
+                    .response_tasks
+                    .lock()
+                    .unwrap()
+                    .remove(&response_id(&id));
+                if let Some(task) = task {
+                    task.abort();
+                    let _ = task.await;
+                }
                 // The guarded UPDATE already persisted status='cancelled' (and
                 // the JSON status when a body exists); reflect it in the reply.
                 let mut value = stored

@@ -182,6 +182,7 @@ async fn main() -> Result<(), String> {
         tunnels: sepia_gateway::tunnel::shared(),
         events,
         live: sepia_gateway::live::LiveRequests::new(),
+        response_tasks: Default::default(),
     };
     // sing-box sidecar sweep: keeps the local tunnel inlets in sync with the
     // enabled tunnel entries (spawn/respawn/restart on spec change, download

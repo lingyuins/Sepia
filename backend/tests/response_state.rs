@@ -897,3 +897,85 @@ async fn dropped_foreground_response_stream_reaches_failed_terminal_state() {
     assert_eq!(saved["status"], "failed");
     assert!(saved["error"].is_object());
 }
+
+#[tokio::test]
+async fn cancelling_background_response_closes_upstream_body_and_releases_request() {
+    struct Closed(tokio::sync::mpsc::UnboundedSender<()>);
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let upstream_started = started.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let closed = Closed(closed_tx.clone());
+            let started = upstream_started.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    let _closed = closed;
+                    started.notify_one();
+                    yield Ok::<_, std::convert::Infallible>("{\"choices\":[");
+                    std::future::pending::<()>().await;
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"go","background":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let cancelled: Value = client
+        .post(format!("http://{address}/v1/responses/{id}/cancel"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    tokio::time::timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("cancel must drop the active upstream connection")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let requests = store.requests().await.unwrap();
+            if requests.iter().any(|request| {
+                request.id == id.strip_prefix("resp_").unwrap() && request.status == "cancelled"
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancel releases request and quota guard");
+    let saved = store
+        .response(1, id.strip_prefix("resp_").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, "cancelled");
+    assert!(saved.output_items.is_empty());
+}
