@@ -42,7 +42,27 @@ impl Store {
                 return Err("invalid IP whitelist".into());
             }
         }
-        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        for id in &policy.model_groups {
+            if *id == ALL_ROUTES_GROUP_ID {
+                continue;
+            }
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_groups WHERE id = ?)")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if !exists {
+                return Err("model group not found".into());
+            }
+        }
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn client_policy(&self, key_id: i64) -> Result<ClientPolicy, String> {
@@ -231,25 +251,31 @@ impl Store {
         if id == ALL_ROUTES_GROUP_ID {
             return Err("built-in model group cannot be deleted".into());
         }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let rows = sqlx::query("SELECT client_key_id, model_groups FROM client_key_policies")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         for row in rows {
             let referenced: Vec<i64> =
-                serde_json::from_str(row.get("model_groups")).unwrap_or_default();
+                serde_json::from_str(row.get("model_groups")).map_err(|e| e.to_string())?;
             if referenced.contains(&id) {
                 return Err("model group is referenced by a client key".into());
             }
         }
         let result = sqlx::query("DELETE FROM model_groups WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
             return Err("model group not found".into());
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
     /// Members of every model group referenced by a key's policy, deduplicated

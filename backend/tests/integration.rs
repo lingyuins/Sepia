@@ -866,3 +866,81 @@ async fn normalize_batches_validate_the_committed_rule_set_and_roll_back_togethe
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn model_group_policy_binding_and_deletion_never_leave_dangling_grants() {
+    use sepia_gateway::policy::{ALL_ROUTES_GROUP_ID, ClientPolicy};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("group-policy.db");
+    let store = Store::connect(&path).await.unwrap();
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "group-policy".into(),
+            models: vec![],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let policy = |id| ClientPolicy {
+        model_groups: vec![id],
+        ..Default::default()
+    };
+    assert!(
+        store
+            .set_client_policy(key.id, &policy(12345))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .client_policy(key.id)
+            .await
+            .unwrap()
+            .model_groups
+            .is_empty()
+    );
+    // The virtual built-in group remains a valid policy reference.
+    store
+        .set_client_policy(key.id, &policy(ALL_ROUTES_GROUP_ID))
+        .await
+        .unwrap();
+    store
+        .set_client_policy(key.id, &ClientPolicy::default())
+        .await
+        .unwrap();
+    let group = store
+        .create_model_group("original", "", &["old-model".into()])
+        .await
+        .unwrap();
+    let other = Store::connect(&path).await.unwrap();
+    let binding = policy(group.id);
+    let (bound, deleted) = tokio::join!(
+        store.set_client_policy(key.id, &binding),
+        other.delete_model_group(group.id),
+    );
+    assert_ne!(bound.is_ok(), deleted.is_ok());
+    if bound.is_ok() {
+        assert_eq!(
+            store.model_group_members(key.id).await.unwrap(),
+            ["old-model"]
+        );
+        assert!(other.delete_model_group(group.id).await.is_err());
+        store
+            .set_client_policy(key.id, &ClientPolicy::default())
+            .await
+            .unwrap();
+        other.delete_model_group(group.id).await.unwrap();
+    }
+    assert!(store.set_client_policy(key.id, &binding).await.is_err());
+    store
+        .create_model_group("replacement", "", &["sensitive-model".into()])
+        .await
+        .unwrap();
+    assert!(store.model_group_members(key.id).await.unwrap().is_empty());
+}
