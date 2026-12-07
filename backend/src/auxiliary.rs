@@ -62,8 +62,8 @@ struct Prepared {
     task_kind: Option<&'static str>,
     /// Polls must resolve a task owned by this client.
     required_task: Option<String>,
-    /// Suno batch fetch pins the first known task's channel when present.
-    lookup_task: Option<String>,
+    /// Every requested batch task must belong to this client and channel.
+    batch_tasks: Vec<String>,
     log_request: String,
 }
 enum Payload {
@@ -119,7 +119,7 @@ fn raw_prepared(path: &str, task_kind: Option<&'static str>, body: Bytes) -> Pre
         model: None,
         task_kind,
         required_task: None,
-        lookup_task: None,
+        batch_tasks: Vec::new(),
         log_request: String::from_utf8_lossy(&body).into_owned(),
     }
 }
@@ -292,7 +292,7 @@ async fn video_poll(
         model: None,
         task_kind: None,
         required_task: Some(task_id),
-        lookup_task: None,
+        batch_tasks: Vec::new(),
         log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
@@ -311,7 +311,7 @@ async fn video_generations_poll(
         model: None,
         task_kind: None,
         required_task: Some(task_id),
-        lookup_task: None,
+        batch_tasks: Vec::new(),
         log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
@@ -352,15 +352,23 @@ async fn suno_fetch(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("suno/fetch", None, body);
-    prepared.suno = true;
-    prepared.model = Some("suno_music".into());
-    prepared.lookup_task = value
+    let Some(ids) = value
         .get("ids")
         .and_then(Value::as_array)
-        .and_then(|ids| ids.first())
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .filter(|ids| !ids.is_empty())
+    else {
+        return error(StatusCode::BAD_REQUEST, "nonempty task ids are required");
+    };
+    let Some(ids) = ids
+        .iter()
+        .map(|id| id.as_str().filter(|id| !id.is_empty()).map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return error(StatusCode::BAD_REQUEST, "task ids must be nonempty strings");
+    };
+    let mut prepared = raw_prepared("suno/fetch", None, body);
+    prepared.suno = true;
+    prepared.batch_tasks = ids;
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn suno_poll(
@@ -377,7 +385,7 @@ async fn suno_poll(
         model: None,
         task_kind: None,
         required_task: Some(task_id),
-        lookup_task: None,
+        batch_tasks: Vec::new(),
         log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
@@ -424,7 +432,7 @@ async fn multipart_prepared(
         model: model.clone(),
         task_kind: None,
         required_task: None,
-        lookup_task: None,
+        batch_tasks: Vec::new(),
         log_request: json!({"model":model,"fields":fields}).to_string(),
     })
 }
@@ -677,16 +685,33 @@ async fn forward(
     if !Store::ip_allowed(&policy, peer) {
         return error(StatusCode::FORBIDDEN, "client IP is not allowed");
     }
-    // Polls are authorized by task ownership; batch fetch pins the first
-    // known task's channel so results come from the submitting upstream.
+    // Every task is authorized before any upstream request. Batches may not
+    // mix submitting channels because a single upstream cannot serve them.
     let mut pinned = None;
     if let Some(task_id) = &prepared.required_task {
         match task_row(&state.store, client.id, task_id).await {
             Some(task) => pinned = Some(task),
             None => return error(StatusCode::NOT_FOUND, "unknown task"),
         }
-    } else if let Some(task_id) = &prepared.lookup_task {
-        pinned = task_row(&state.store, client.id, task_id).await;
+    } else {
+        for task_id in &prepared.batch_tasks {
+            let Some(task) = task_row(&state.store, client.id, task_id).await else {
+                return error(StatusCode::NOT_FOUND, "unknown task");
+            };
+            if let Some(first) = &pinned {
+                if first.provider_id != task.provider_id
+                    || first.provider_key_id != task.provider_key_id
+                    || first.model != task.model
+                {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "batch tasks must use the same submitting channel",
+                    );
+                }
+            } else {
+                pinned = Some(task);
+            }
+        }
     }
     let model = match pinned.as_ref().map(|task| task.model.clone()) {
         Some(model) => model,
@@ -1310,7 +1335,7 @@ mod tests {
             model: None,
             task_kind: None,
             required_task: Some("task".into()),
-            lookup_task: None,
+            batch_tasks: Vec::new(),
             log_request: String::new(),
         };
         assert_eq!(poll.payload.size(), 0);

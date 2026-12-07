@@ -656,6 +656,7 @@ async fn suno_submit_and_fetch_use_suno_paths() {
         .await
         .unwrap();
     default_route(&store, vec![(provider.id, "suno_music".into())]).await;
+    let other = client_key(&store, vec!["suno_music".into()]).await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
     let client = reqwest::Client::new();
@@ -681,6 +682,53 @@ async fn suno_submit_and_fetch_use_suno_paths() {
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["data"][0]["status"], "SUCCESS");
+    let allowed_batch_hits = hits.0.lock().unwrap().len();
+    for ids in [json!(["song-1"]), json!(["missing", "song-1"])] {
+        let denied = client
+            .post(format!("http://{address}/suno/fetch"))
+            .bearer_auth(&other)
+            .json(&json!({"ids":ids}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 404);
+    }
+    let mixed = client
+        .post(format!("http://{address}/suno/fetch"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"ids":["song-1", "missing"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed.status(), 404);
+    for ids in [json!([]), json!([123]), json!("song-1")] {
+        let invalid = client
+            .post(format!("http://{address}/suno/fetch"))
+            .bearer_auth(&plaintext)
+            .json(&json!({"ids":ids}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400);
+    }
+    assert_eq!(hits.0.lock().unwrap().len(), allowed_batch_hits);
+    let connection = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("suno.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO auxiliary_tasks (task_id, client_key_id, provider_id, provider_key_id, kind, model, created_at) SELECT 'other-channel', client_key_id, provider_id, NULL, kind, model, created_at FROM auxiliary_tasks WHERE task_id = 'song-1'")
+        .execute(&connection).await.unwrap();
+    let cross_channel = client
+        .post(format!("http://{address}/suno/fetch"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"ids":["song-1", "other-channel"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_channel.status(), 400);
+    assert_eq!(hits.0.lock().unwrap().len(), allowed_batch_hits);
 
     let response = client
         .get(format!("http://{address}/suno/fetch/song-1"))
