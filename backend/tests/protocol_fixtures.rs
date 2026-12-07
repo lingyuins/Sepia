@@ -627,3 +627,32 @@ fn anthropic_stream_retains_tool_blocks_and_usage_across_frames() {
         arguments: "{\"x\":1}".into()
     }));
 }
+
+#[test]
+fn sse_data_fields_accept_optional_space_and_multiline_json() {
+    for (protocol, wire) in [
+        (Protocol::OpenAI, OPENAI_SSE.to_owned()),
+        (Protocol::Anthropic, ANTHROPIC_SSE.to_owned()),
+        (Protocol::Gemini, format!("data: {GEMINI_JSON}\n\n")),
+        (Protocol::OpenAIResponses, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n".to_owned()),
+    ] {
+        let expected = decode_sse(protocol, &wire).unwrap();
+        let mut count = 0;
+        let mixed = wire.lines().map(|line| {
+            if let Some(data) = line.strip_prefix("data: ") {
+                count += 1;
+                if count % 2 == 1 { return format!("data:{data}"); }
+            }
+            line.to_owned()
+        }).collect::<Vec<_>>().join("\r\n");
+        assert_eq!(decode_sse(protocol, &mixed).unwrap(), expected, "{protocol:?}");
+    }
+    let multiline = "event: ignored\ndata\nid: 1\ndata:{\ndata:  \"choices\": [{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]\ndata:}\n\n";
+    assert_eq!(
+        decode_sse(Protocol::OpenAI, multiline).unwrap(),
+        vec![
+            StreamEvent::Delta("ok".into()),
+            StreamEvent::Stop(FinishReason::Stop)
+        ]
+    );
+}

@@ -159,7 +159,14 @@ impl SseDecoder {
         for block in frame.replace("\r\n", "\n").split("\n\n") {
             let data = block
                 .lines()
-                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| {
+                    if line == "data" {
+                        Some("")
+                    } else {
+                        line.strip_prefix("data:")
+                            .map(|value| value.strip_prefix(' ').unwrap_or(value))
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             if data.is_empty() || data == "[DONE]" {
