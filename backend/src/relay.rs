@@ -344,6 +344,24 @@ fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) 
     }
 }
 
+struct ResponseGuard {
+    store: Store,
+    identity: Option<(i64, String)>,
+}
+impl Drop for ResponseGuard {
+    fn drop(&mut self) {
+        if let Some((client_key, id)) = self.identity.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let store = self.store.clone();
+            runtime.spawn(async move {
+                let id = id.strip_prefix("resp_").unwrap_or(&id);
+                let _ = store.fail_active_response(client_key, id).await;
+            });
+        }
+    }
+}
+
 pub fn stream_response(
     inbound: crate::server::InboundProtocol,
     outbound: Protocol,
@@ -356,7 +374,15 @@ pub fn stream_response(
     let provider_id = context.provider_id;
     let model = context.model.clone();
     let first_byte_ms = context.first_byte_ms;
+    let response_guard = ResponseGuard {
+        store: context.store.clone(),
+        identity: context.response_state.clone(),
+    };
     let stream = async_stream::stream! {
+        let _response_guard = response_guard;
+        if let Some((client_key, id)) = &context.response_state {
+            let _ = context.store.response_status(*client_key, id.strip_prefix("resp_").unwrap_or(id), "in_progress").await;
+        }
         let _inflight = context.inflight.take();
         // Dropped at stream end AND on client disconnect: the live snapshot
         // must never outlive the stream it describes.
@@ -466,13 +492,14 @@ pub fn stream_response(
             buffer.drain(..start);
             if failed { break; }
         }
+        let mut terminal_output = String::new();
         if failed {
             match inbound {
-                crate::server::InboundProtocol::Provider(Protocol::Anthropic) => yield Ok("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream failed\"}}\n\n".into()),
+                crate::server::InboundProtocol::Provider(Protocol::Anthropic) => terminal_output = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream failed\"}}\n\n".into(),
                 crate::server::InboundProtocol::OpenAIResponses => {
                     let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
                     record_response_events(&mut recorded_events, &encoded);
-                    yield Ok(encoded);
+                    terminal_output = encoded;
                 }
                 crate::server::InboundProtocol::Provider(_) | crate::server::InboundProtocol::Gemini { .. } => {}
             }
@@ -481,13 +508,13 @@ pub fn stream_response(
             if inbound == crate::server::InboundProtocol::OpenAIResponses {
                 record_response_events(&mut recorded_events, &encoded);
             }
-            yield Ok(encoded);
+            terminal_output = encoded;
         } else if !stopped {
             let encoded = encode(&inbound, &[StreamEvent::Stop(crate::protocol::FinishReason::Other)], &mut responses);
             if inbound == crate::server::InboundProtocol::OpenAIResponses {
                 record_response_events(&mut recorded_events, &encoded);
             }
-            yield Ok(encoded);
+            terminal_output = encoded;
         }
         let status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
         let attempt_error = if status == "failed" {
@@ -532,6 +559,7 @@ pub fn stream_response(
         // every upstream protocol (the Anthropic decoder adds the parts in).
         let cost = context.pricing.cost(usage.0, usage.1, usage.2, usage.3, true);
         let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
+        if !terminal_output.is_empty() { yield Ok(terminal_output); }
     };
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")

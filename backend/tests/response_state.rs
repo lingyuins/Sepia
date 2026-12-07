@@ -847,3 +847,53 @@ async fn response_replay_preserves_complete_stream_and_exclusive_cursor() {
         assert_eq!(response_events(&replay), events[4..]);
     }
 }
+
+#[tokio::test]
+async fn dropped_foreground_response_stream_reaches_failed_terminal_state() {
+    let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+            std::future::pending::<()>().await;
+        };
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from_stream(stream)).unwrap()
+    }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let mut response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"go","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    let initial = response.chunk().await.unwrap().unwrap();
+    let events = response_events(std::str::from_utf8(&initial).unwrap());
+    let id = events[0]["response"]["id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("resp_")
+        .unwrap();
+    drop(response);
+    let final_response = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let stored = store.response(1, id).await.unwrap().unwrap();
+            if stored.status == "failed" {
+                break stored;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("published response must not remain queued/in_progress after disconnect");
+    assert!(final_response.output_items.is_empty());
+    let saved: Value = reqwest::Client::new()
+        .get(format!("http://{address}/v1/responses/resp_{id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["status"], "failed");
+    assert!(saved["error"].is_object());
+}

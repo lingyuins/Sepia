@@ -138,6 +138,12 @@ impl super::Store {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub async fn fail_active_response(&self, client_key_id: i64, id: &str) -> Result<(), String> {
+        sqlx::query("UPDATE api_responses SET status='failed',response_json=CASE WHEN response_json IS NULL THEN NULL ELSE json_set(response_json,'$.status','failed','$.error',json('{\"code\":\"server_error\",\"message\":\"Response stream disconnected\"}')) END,updated_at=? WHERE id=? AND client_key_id=? AND cancel_requested=0 AND status IN ('queued','in_progress')")
+            .bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
+            .execute(&self.pool).await.map_err(|error| error.to_string())?;
+        Ok(())
+    }
     pub async fn request_response_cancel(
         &self,
         client_key_id: i64,
