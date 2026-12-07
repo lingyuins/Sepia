@@ -854,10 +854,7 @@ async fn host_http(
             headers.insert(name.as_str().to_string(), json!(text));
         }
     }
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_IO_BYTES {
-        return Err("http response exceeds 1 MiB".into());
-    }
+    let bytes = read_host_response(response, "http response exceeds 1 MiB").await?;
     let body = String::from_utf8_lossy(&bytes).to_string();
     Ok(json!({"status": status, "headers": headers, "body": body}))
 }
@@ -923,12 +920,29 @@ async fn host_admin(
         .await
         .map_err(|e| format!("admin request failed: {e}"))?;
     let status = response.status().as_u16();
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_IO_BYTES {
-        return Err("admin response exceeds 1 MiB".into());
-    }
+    let bytes = read_host_response(response, "admin response exceeds 1 MiB").await?;
     let body = String::from_utf8_lossy(&bytes).to_string();
     Ok(json!({"status": status, "body": body}))
+}
+
+async fn read_host_response(
+    mut response: reqwest::Response,
+    error: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_IO_BYTES as u64)
+    {
+        return Err(error.into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > MAX_IO_BYTES - bytes.len() {
+            return Err(error.into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Shared, swappable runtime handle stored in AppState.
@@ -1630,6 +1644,71 @@ mod tests {
                 .expect("oversized entry accepted");
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn host_responses_stop_before_an_unbounded_chunked_body_finishes() {
+        use axum::{Router, body::Body, routing::any};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().fallback(any(|| async {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(vec![b'x'; MAX_IO_BYTES + 1])
+                    });
+                    Body::from_stream(futures_util::StreamExt::chain(
+                        first,
+                        futures_util::stream::pending(),
+                    ))
+                })),
+            )
+            .await
+            .unwrap();
+        });
+        let manifest: Manifest = serde_json::from_value(json!({
+            "id":"test", "name":"Test", "version":"1.0.0",
+            "permissions":["http","admin"], "http_origins":[base],
+        }))
+        .unwrap();
+        let http = reqwest::Client::new();
+        for admin in [false, true] {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                if admin {
+                    host_admin(
+                        Some(AdminContext {
+                            base_url: base.clone(),
+                            cookie: "session=test".into(),
+                        }),
+                        &manifest,
+                        &http,
+                        json!({"path":"/large","method":"GET"}),
+                    )
+                    .await
+                } else {
+                    host_http(
+                        &http,
+                        &manifest,
+                        json!({"url":format!("{base}/large")}),
+                        None,
+                        None,
+                    )
+                    .await
+                }
+            })
+            .await
+            .expect("response reader waited for an unbounded body");
+            assert_eq!(
+                result.unwrap_err(),
+                if admin {
+                    "admin response exceeds 1 MiB"
+                } else {
+                    "http response exceeds 1 MiB"
+                }
+            );
+        }
+        server.abort();
     }
     #[test]
     fn provider_fetch_payload_applies_builtin_rewrite_host_side() {
