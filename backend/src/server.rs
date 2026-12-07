@@ -693,12 +693,13 @@ pub async fn relay(
             return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
         }
     };
-    let guard = crate::lifecycle::RequestGuard::new(
+    let mut guard = crate::lifecycle::RequestGuard::new(
         state.store.clone(),
         request_id.clone(),
         reservation,
         state.events.clone(),
     );
+    guard.observe_completion(state.clone(), request.model.clone(), request.stream);
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
@@ -813,6 +814,7 @@ pub async fn relay(
                             }
                         };
                         attempts_used += 1;
+                        guard.observe_attempt(provider.id, model);
                         let attempt_started = Instant::now();
                         let inflight = state.routing_stats.inflight_slot(provider.id);
                         // Outbound proxy selection: a bound, enabled pool with a
@@ -1083,16 +1085,6 @@ pub async fn relay(
                             let _ = guard.complete("failed", 0, 0, 0).await;
                             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
                         }
-                        crate::plugin::observe_completion(
-                            &state,
-                            json!({
-                                "request_id": request_id,
-                                "model": model,
-                                "provider_id": provider.id,
-                                "success": true,
-                                "stream": request.stream,
-                            }),
-                        );
                         if request.stream {
                             let start = StreamEvent::Start {
                                 id: request_id.clone(),

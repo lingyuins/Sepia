@@ -8,6 +8,30 @@ pub struct RequestGuard {
     started: std::time::Instant,
     state: Arc<Mutex<GuardState>>,
     events: crate::events::Events,
+    observer: Option<CompletionObserver>,
+}
+
+struct CompletionObserver {
+    state: crate::server::AppState,
+    model: String,
+    stream: bool,
+    provider_id: Option<i64>,
+}
+
+impl CompletionObserver {
+    fn observe(&self, request_id: &str, status: &str) {
+        crate::plugin::observe_completion(
+            &self.state,
+            serde_json::json!({
+                "request_id": request_id,
+                "model": self.model,
+                "provider_id": self.provider_id,
+                "success": status == "success",
+                "status": status,
+                "stream": self.stream,
+            }),
+        );
+    }
 }
 #[derive(Clone)]
 struct GuardState {
@@ -27,8 +51,30 @@ impl RequestGuard {
             started: std::time::Instant::now(),
             state: Arc::new(Mutex::new(GuardState { completed: false })),
             events,
+            observer: None,
         }
     }
+    pub fn observe_completion(
+        &mut self,
+        state: crate::server::AppState,
+        model: String,
+        stream: bool,
+    ) {
+        self.observer = Some(CompletionObserver {
+            state,
+            model,
+            stream,
+            provider_id: None,
+        });
+    }
+
+    pub fn observe_attempt(&mut self, provider_id: i64, model: &str) {
+        if let Some(observer) = &mut self.observer {
+            observer.provider_id = Some(provider_id);
+            observer.model = model.to_owned();
+        }
+    }
+
     pub async fn complete(
         &self,
         status: &str,
@@ -81,6 +127,9 @@ impl RequestGuard {
             .map_err(|_| "request state poisoned")?
             .completed = true;
         self.events.publish(crate::events::REQUESTS_CHANGED);
+        if let Some(observer) = &self.observer {
+            observer.observe(&self.request_id, status);
+        }
         Ok(())
     }
     pub fn reservation(&self) -> &str {
@@ -101,14 +150,26 @@ impl Drop for RequestGuard {
         let request_id = self.request_id.clone();
         let reservation = self.reservation.clone();
         let events = self.events.clone();
+        let observer = self.observer.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = store.settle_quota(&reservation, 0).await;
-                let _ = store
+                match store.settle_quota(&reservation, 0).await {
+                    Ok(true) => {}
+                    Ok(false) if store.request_key_deleted(&request_id).await == Ok(true) => {}
+                    _ => return,
+                }
+                if store
                     .finish_request(&request_id, "cancelled", 0, 0, 0)
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let _ = store.cancel_streaming_attempts(&request_id).await;
                 events.publish(crate::events::REQUESTS_CHANGED);
+                if let Some(observer) = observer {
+                    observer.observe(&request_id, "cancelled");
+                }
             });
         }
     }
