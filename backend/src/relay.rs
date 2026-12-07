@@ -1,8 +1,8 @@
 use crate::{
     Provider, Store,
     protocol::{
-        ChatRequest, ChatResponse, Protocol, SseDecoder, StreamEvent, encode_request,
-        encode_response, encode_sse,
+        ChatRequest, ChatResponse, Protocol, SseDecoder, SseEncoder, StreamEvent, encode_request,
+        encode_response,
     },
 };
 use axum::{
@@ -331,11 +331,14 @@ pub fn stream_response(
             },
             _ => None,
         };
-        let encode = |inbound: &crate::server::InboundProtocol, events: &[StreamEvent], responses: &mut Option<crate::responses::StreamEncoder>| {
+        let mut provider_encoder = SseEncoder::new(match inbound {
+            crate::server::InboundProtocol::Provider(protocol) => protocol,
+            _ => Protocol::Gemini,
+        });
+        let mut encode = |inbound: &crate::server::InboundProtocol, events: &[StreamEvent], responses: &mut Option<crate::responses::StreamEncoder>| {
             match (inbound, responses) {
                 (crate::server::InboundProtocol::OpenAIResponses, Some(encoder)) => encoder.encode(events),
-                (crate::server::InboundProtocol::Provider(protocol), _) => encode_sse(*protocol, events),
-                (crate::server::InboundProtocol::Gemini { .. }, _) => encode_sse(Protocol::Gemini, events),
+                (crate::server::InboundProtocol::Provider(_) | crate::server::InboundProtocol::Gemini { .. }, _) => provider_encoder.encode(events),
                 _ => String::new(),
             }
         };

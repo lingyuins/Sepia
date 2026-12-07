@@ -530,3 +530,92 @@ async fn failed_request_lists_all_distinct_attempt_errors_once() {
         ]
     );
 }
+
+#[tokio::test]
+async fn gemini_downstream_keeps_fragmented_tool_arguments() {
+    let frames = [
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_weather","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ];
+    let wire = frames
+        .iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<String>();
+    let upstream = serve(Router::new().fallback(post(move || {
+        let wire = wire.clone();
+        async move {
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(wire))
+                .unwrap()
+        }
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("tools.db"))
+        .await
+        .unwrap();
+    let provider = provider(&store, "tools", ProviderProtocol::OpenAI, upstream).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{address}/v1beta/models/chat:streamGenerateContent"
+        ))
+        .header("x-goog-api-key", key)
+        .json(&json!({"contents":[{"role":"user","parts":[{"text":"Weather?"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let wire = response.text().await.unwrap();
+    let parts = wire
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| {
+            value
+                .pointer("/candidates/0/content/parts")
+                .and_then(|parts| parts.as_array())
+                .cloned()
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        vec![
+            json!({"functionCall":{"id":"call_weather","name":"weather","args":{"city":"Paris"}}})
+        ],
+        "{wire}"
+    );
+}

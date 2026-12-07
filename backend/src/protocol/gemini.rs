@@ -414,51 +414,63 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
 pub fn encode_response(response: &ChatResponse) -> Value {
     json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],"usageMetadata":{"promptTokenCount":response.input_tokens,"candidatesTokenCount":response.output_tokens,"totalTokenCount":response.input_tokens + response.output_tokens}})
 }
-pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
-    let usage = events.iter().rev().find_map(|event| {
-        if let StreamEvent::Usage {
-            input_tokens,
-            output_tokens,
-            ..
-        } = event
-        {
-            Some((*input_tokens, *output_tokens))
-        } else {
-            None
-        }
-    });
-    let stop = events.iter().rev().find_map(|event| {
-        if let StreamEvent::Stop(reason) = event {
-            Some(*reason)
-        } else {
-            None
-        }
-    });
-    let mut calls: HashMap<usize, (String, String, String)> = HashMap::new();
-    let mut output = Vec::new();
-    for event in events {
-        match event {
+#[derive(Default)]
+pub struct Encoder {
+    calls: HashMap<usize, (String, String, String)>,
+}
+
+impl Encoder {
+    pub fn encode(&mut self, events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
+        let usage = events.iter().rev().find_map(|event| {
+            if let StreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            } = event
+            {
+                Some((*input_tokens, *output_tokens))
+            } else {
+                None
+            }
+        });
+        let stop = events.iter().rev().find_map(|event| {
+            if let StreamEvent::Stop(reason) = event {
+                Some(*reason)
+            } else {
+                None
+            }
+        });
+        let mut output = Vec::new();
+        for event in events {
+            match event {
             StreamEvent::Start { .. } | StreamEvent::Usage { .. } | StreamEvent::Stop(_) => {}
             StreamEvent::Delta(text) => output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]}))),
             StreamEvent::Content(block) => output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[content_block_value(block)]}}]}))),
-            StreamEvent::ToolCallStart { index, id, name } => { calls.insert(*index, (id.clone(), name.clone(), String::new())); }
-            StreamEvent::ToolCallDelta { index, arguments } => { if let Some(call) = calls.get_mut(index) { call.2.push_str(arguments); } }
-            StreamEvent::ToolCallEnd { index } => { if let Some((id, name, arguments)) = calls.remove(index) { output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":id,"name":name,"args":serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!({"value":arguments}))}}]}}]}))); } }
+            StreamEvent::ToolCallStart { index, id, name } => { self.calls.insert(*index, (id.clone(), name.clone(), String::new())); }
+            StreamEvent::ToolCallDelta { index, arguments } => { if let Some(call) = self.calls.get_mut(index) { call.2.push_str(arguments); } }
+            StreamEvent::ToolCallEnd { index } => { if let Some((id, name, arguments)) = self.calls.remove(index) { output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":id,"name":name,"args":serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!({"value":arguments}))}}]}}]}))); } }
         }
-    }
-    for (_, (id, name, arguments)) in calls {
-        output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":id,"name":name,"args":serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!({"value":arguments}))}}]}}]})));
-    }
-    if let Some(reason) = stop {
-        let mut response = json!({"candidates":[{"content":{"role":"model","parts":[]},"finishReason":gemini_finish(reason)}]});
-        if let Some((input_tokens, output_tokens)) = usage {
-            response["usageMetadata"] = json!({"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens});
         }
-        output.push((None, response));
-    } else if let Some((input_tokens, output_tokens)) = usage {
-        output.push((None, json!({"usageMetadata":{"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens}})));
+        // Chat Completions has no per-call end event; its terminal event ends
+        // every remaining call. Never flush at an arbitrary frame boundary.
+        if stop.is_some() {
+            let mut calls = self.calls.drain().collect::<Vec<_>>();
+            calls.sort_unstable_by_key(|(index, _)| *index);
+            for (_, (id, name, arguments)) in calls {
+                output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":id,"name":name,"args":serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!({"value":arguments}))}}]}}]})));
+            }
+        }
+        if let Some(reason) = stop {
+            let mut response = json!({"candidates":[{"content":{"role":"model","parts":[]},"finishReason":gemini_finish(reason)}]});
+            if let Some((input_tokens, output_tokens)) = usage {
+                response["usageMetadata"] = json!({"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens});
+            }
+            output.push((None, response));
+        } else if let Some((input_tokens, output_tokens)) = usage {
+            output.push((None, json!({"usageMetadata":{"promptTokenCount":input_tokens,"candidatesTokenCount":output_tokens,"totalTokenCount":input_tokens + output_tokens}})));
+        }
+        output
     }
-    output
 }
 pub fn decode_sse(
     value: Value,

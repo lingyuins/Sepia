@@ -204,3 +204,37 @@ fn files_and_audio_are_not_silently_discarded() {
     assert!(encoded.to_string().contains("notes.txt"));
     let _: Value = encoded;
 }
+
+#[test]
+fn gemini_stream_buffers_interleaved_tools_until_each_call_ends() {
+    let mut encoder = sepia_gateway::protocol::SseEncoder::new(Protocol::Gemini);
+    for index in [3, 9] {
+        assert!(
+            encoder
+                .encode(&[StreamEvent::ToolCallStart {
+                    index,
+                    id: format!("call_{index}"),
+                    name: "weather".into(),
+                }])
+                .is_empty()
+        );
+    }
+    for (index, arguments) in [(3, "{\"city\":"), (9, "{}"), (3, "\"Paris\"}")] {
+        assert!(
+            encoder
+                .encode(&[StreamEvent::ToolCallDelta {
+                    index,
+                    arguments: arguments.into(),
+                }])
+                .is_empty()
+        );
+    }
+    let first = encoder.encode(&[StreamEvent::ToolCallEnd { index: 3 }]);
+    let decoded = decode_sse(Protocol::Gemini, &first).unwrap();
+    assert!(decoded.iter().any(|event| matches!(event,
+        StreamEvent::ToolCallDelta { arguments, .. } if arguments == "{\"city\":\"Paris\"}")));
+    assert!(!first.contains("call_9"));
+    let second = encoder.encode(&[StreamEvent::ToolCallEnd { index: 9 }]);
+    assert!(second.contains("call_9"));
+    assert!(!second.contains("call_3"));
+}

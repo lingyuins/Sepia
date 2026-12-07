@@ -78,35 +78,55 @@ pub fn encode_response(protocol: Protocol, response: &ChatResponse) -> Value {
         Protocol::OpenAIResponses => crate::responses::encode_response(response),
     }
 }
+/// Encodes a complete event sequence. Incremental callers must retain `SseEncoder`.
 pub fn encode_sse(protocol: Protocol, events: &[StreamEvent]) -> String {
-    let mapped = match protocol {
-        Protocol::OpenAI => openai::encode_sse(events),
-        Protocol::Anthropic => anthropic::encode_sse(events),
-        Protocol::Gemini => gemini::encode_sse(events),
-        Protocol::OpenAIResponses => {
-            return crate::responses::StreamEncoder::new(String::new(), String::new())
-                .encode(events);
+    SseEncoder::new(protocol).encode(events)
+}
+
+pub struct SseEncoder {
+    protocol: Protocol,
+    gemini: gemini::Encoder,
+}
+
+impl SseEncoder {
+    pub fn new(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            gemini: gemini::Encoder::default(),
         }
-    };
-    let mut output = mapped
-        .into_iter()
-        .map(|(name, value)| {
-            format!(
-                "{}data: {}\n\n",
-                name.map(|name| format!("event: {name}\n"))
-                    .unwrap_or_default(),
-                value
-            )
-        })
-        .collect::<String>();
-    if protocol == Protocol::OpenAI
-        && events
-            .iter()
-            .any(|event| matches!(event, StreamEvent::Stop(_)))
-    {
-        output.push_str("data: [DONE]\n\n");
     }
-    output
+
+    pub fn encode(&mut self, events: &[StreamEvent]) -> String {
+        let protocol = self.protocol;
+        let mapped = match protocol {
+            Protocol::OpenAI => openai::encode_sse(events),
+            Protocol::Anthropic => anthropic::encode_sse(events),
+            Protocol::Gemini => self.gemini.encode(events),
+            Protocol::OpenAIResponses => {
+                return crate::responses::StreamEncoder::new(String::new(), String::new())
+                    .encode(events);
+            }
+        };
+        let mut output = mapped
+            .into_iter()
+            .map(|(name, value)| {
+                format!(
+                    "{}data: {}\n\n",
+                    name.map(|name| format!("event: {name}\n"))
+                        .unwrap_or_default(),
+                    value
+                )
+            })
+            .collect::<String>();
+        if protocol == Protocol::OpenAI
+            && events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Stop(_)))
+        {
+            output.push_str("data: [DONE]\n\n");
+        }
+        output
+    }
 }
 pub fn decode_sse(protocol: Protocol, input: &str) -> Result<Vec<StreamEvent>, String> {
     SseDecoder::new(protocol).decode(input)
