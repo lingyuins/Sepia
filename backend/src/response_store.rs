@@ -280,6 +280,33 @@ impl super::Store {
         }
         Ok(())
     }
+    /// Load stored history in stable row order. Internal response expansion must not
+    /// use caller-controlled item IDs as a pagination cursor.
+    pub(crate) async fn conversation_history(
+        &self,
+        client_key_id: i64,
+        id: &str,
+    ) -> Result<Option<Vec<Value>>, String> {
+        if self.conversation(client_key_id, id).await?.is_none() {
+            return Ok(None);
+        }
+        let rows = sqlx::query(
+            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? ORDER BY position ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|row| {
+                let position = row.get("position");
+                let item = serde_json::from_str(row.get::<&str, _>("item_json"))
+                    .map_err(|error| error.to_string())?;
+                conversation_item(item, id, position)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
     pub async fn conversation_items(
         &self,
         client_key_id: i64,
@@ -288,9 +315,6 @@ impl super::Store {
         descending: bool,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, String> {
-        if self.conversation(client_key_id, id).await?.is_none() {
-            return Ok(None);
-        }
         let after_position = if let Some(after) = after {
             sqlx::query(
                 "SELECT position FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?",
@@ -304,6 +328,22 @@ impl super::Store {
         } else {
             None
         };
+        Ok(self
+            .conversation_item_rows(client_key_id, id, limit, descending, after_position)
+            .await?
+            .map(|rows| rows.into_iter().map(|(_, item)| item).collect()))
+    }
+    async fn conversation_item_rows(
+        &self,
+        client_key_id: i64,
+        id: &str,
+        limit: i64,
+        descending: bool,
+        after_position: Option<i64>,
+    ) -> Result<Option<Vec<(i64, Value)>>, String> {
+        if self.conversation(client_key_id, id).await?.is_none() {
+            return Ok(None);
+        }
         let order = if descending { "DESC" } else { "ASC" };
         let comparison = if descending { "<" } else { ">" };
         let query = format!(
@@ -319,13 +359,15 @@ impl super::Store {
             .map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
+                let position: i64 = row.get("position");
                 let item = serde_json::from_str(row.get::<&str, _>("item_json"))
-                    .map_err(|e| e.to_string())?;
-                conversation_item(item, id, row.get("position"))
+                    .map_err(|error| error.to_string())?;
+                Ok((position, conversation_item(item, id, position)?))
             })
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<Vec<_>, String>>()
             .map(Some)
     }
+
     pub async fn delete_conversation_item(
         &self,
         client_key_id: i64,

@@ -106,38 +106,16 @@ pub async fn create_response(
         }
     }
     if let Some(id) = conversation {
-        let mut conversation_items = Vec::new();
-        let mut after = None;
-        loop {
-            match state
-                .store
-                .conversation_items(client.id, id, 100, false, after.as_deref())
-                .await
-            {
-                Ok(Some(items)) => {
-                    if items.is_empty() {
-                        break;
-                    }
-                    after = items
-                        .last()
-                        .and_then(|item| item.get("id").and_then(Value::as_str))
-                        .map(str::to_owned);
-                    let count = items.len();
-                    conversation_items.extend(items);
-                    if count < 100 {
-                        break;
-                    }
-                }
-                Ok(None) => return error(StatusCode::NOT_FOUND, "conversation not found"),
-                Err(_) => {
-                    return error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "conversation state unavailable",
-                    );
-                }
+        match state.store.conversation_history(client.id, id).await {
+            Ok(Some(items)) => history.extend(items),
+            Ok(None) => return error(StatusCode::NOT_FOUND, "conversation not found"),
+            Err(_) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "conversation state unavailable",
+                );
             }
         }
-        history.extend(conversation_items);
     }
     let background = root
         .get("background")

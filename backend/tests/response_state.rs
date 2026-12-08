@@ -799,6 +799,51 @@ async fn idless_conversation_items_have_stable_cursors_and_generation_finishes()
 }
 
 #[tokio::test]
+async fn duplicate_explicit_conversation_ids_do_not_stall_response_history_pages() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 121);
+            assert_eq!(messages[0]["content"], "item-0");
+            assert_eq!(messages[119]["content"], "item-119");
+            assert_eq!(messages[120]["content"], "latest");
+            reply("ok")
+        }),
+    );
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let items = (0..120)
+        .map(|index| json!({"id":"duplicate","role":"user","content":format!("item-{index}")}))
+        .collect::<Vec<_>>();
+    let conversation = store
+        .create_conversation(1, &json!({}), &items[..20])
+        .await
+        .unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    store
+        .append_conversation_items(1, id, &items[20..])
+        .await
+        .unwrap();
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(key)
+            .json(&json!({"model":"chat","conversation":id,"input":"latest"}))
+            .send(),
+    )
+    .await
+    .expect("duplicate IDs must not prevent the history cursor from advancing")
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["status"],
+        "completed"
+    );
+}
+
+#[tokio::test]
 async fn third_previous_response_retains_ancestors_but_lists_only_current_input() {
     let (address, _store, key, _directory) = gateway(Router::new().route(
         "/v1/chat/completions",
