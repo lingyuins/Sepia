@@ -13,9 +13,9 @@ pub(crate) const FRAME_ERROR: &str = "upstream stream frame exceeds 1 MiB limit"
 pub(crate) const RETENTION_ERROR: &str = "response stream retention budget exceeded (16 MiB)";
 
 /// One budget for Responses encoder state, reconstructed output and replay.
-/// Charges include per-node overhead, not only string payloads, so arbitrarily
-/// many empty tools/events cannot bypass the bound. Terminal failures are small
-/// and have a separate reserve; they must remain recordable after exhaustion.
+/// State charges reserve the bounded terminal prefix too; replay charges include
+/// per-node overhead, so empty tools/events cannot bypass the bound. The final
+/// reserve covers fixed error metadata even after content admission stops.
 #[derive(Clone)]
 pub(crate) struct ResponseBudget(Arc<AtomicUsize>);
 impl ResponseBudget {
@@ -78,6 +78,22 @@ pub(crate) fn event_bytes(event: &StreamEvent) -> usize {
         StreamEvent::ToolCallDelta { arguments, .. } => arguments.len(),
         _ => 0,
     }
+}
+/// Appending a delta grows strings, not the number of retained state nodes.
+/// Reserve string capacity/serialized terminal copies without charging a new
+/// node for every fragment of the same text or tool argument.
+pub(crate) fn response_state_bytes(event: &StreamEvent) -> usize {
+    let (payload, node) = match event {
+        StreamEvent::Delta(text)
+        | StreamEvent::ToolCallDelta {
+            arguments: text, ..
+        } => (text.len(), 0),
+        StreamEvent::Content(ContentBlock::Text(text)) => (text.len(), 256),
+        StreamEvent::ToolCallStart { id, name, .. } => (id.len() + name.len(), 256),
+        StreamEvent::Content(block @ ContentBlock::ToolCall { .. }) => (block_bytes(block), 256),
+        _ => (0, 0),
+    };
+    payload.saturating_mul(3).saturating_add(node)
 }
 fn prefix(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
@@ -336,8 +352,10 @@ mod tests {
     fn responses_encoder_bounds_text_and_tools_together_and_stops_after_failure() {
         let mut encoder = crate::responses::StreamEncoder::new("id".into(), "model".into());
         let text = "x".repeat(BODY_LIMIT);
-        let first = encoder.encode(&[StreamEvent::Delta(text)]);
-        assert!(first.contains("response.output_text.delta"));
+        for _ in 0..4 {
+            let output = encoder.encode(&[StreamEvent::Delta(text.clone())]);
+            assert!(output.contains("response.output_text.delta"));
+        }
         let failed = encoder.encode(&[
             StreamEvent::ToolCallStart {
                 index: 0,
@@ -346,7 +364,7 @@ mod tests {
             },
             StreamEvent::ToolCallDelta {
                 index: 0,
-                arguments: "y".repeat(BODY_LIMIT),
+                arguments: "y".repeat(BODY_LIMIT * 2),
             },
             StreamEvent::Stop(crate::protocol::FinishReason::Stop),
         ]);
@@ -354,6 +372,8 @@ mod tests {
         assert!(failed.contains("retention budget"));
         assert!(!failed.contains("response.completed"));
         assert!(!failed.contains(&"y".repeat(32)));
+        assert!(failed.contains("\"output_text\""));
+        assert!(failed.contains(&"x".repeat(32)));
         assert!(
             encoder
                 .encode(&[StreamEvent::Delta("late".into())])

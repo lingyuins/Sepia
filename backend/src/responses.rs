@@ -347,16 +347,19 @@ impl StreamEncoder {
     pub fn retention_exceeded(&self) -> bool {
         self.retention_exceeded
     }
-    /// Failure must fit even after the replay budget is exhausted. Previous
-    /// deltas remain a partial prefix, never an apparently complete output.
+    /// Content charges reserve this terminal prefix; omit echoed request metadata
+    /// so even a failed initial/terminal replay admission remains bounded.
     pub(crate) fn failure(&mut self, message: &str) -> String {
         self.finished = true;
-        self.frame("response.failed", json!({"response":{
-            "id":format!("resp_{}", self.id.strip_prefix("resp_").unwrap_or(&self.id)),
-            "object":"response", "model":self.model, "status":"failed", "output":[],
-            "error":{"code":"server_error","message":message},
-            "usage":{"input_tokens":self.input_tokens,"output_tokens":self.output_tokens,"total_tokens":self.input_tokens + self.output_tokens}
-        }}))
+        let mut response = self.response(FinishReason::Other, false, None);
+        response["error"] = json!({"code":"server_error","message":message});
+        for item in response["output"]
+            .as_array_mut()
+            .expect("response output array")
+        {
+            item["status"] = "incomplete".into();
+        }
+        self.frame("response.failed", json!({"response":response}))
     }
     fn frame(&mut self, name: &str, mut data: Value) -> String {
         data["type"] = name.into();
@@ -364,19 +367,24 @@ impl StreamEncoder {
         self.sequence += 1;
         format!("event: {name}\ndata: {data}\n\n")
     }
-    fn response(&self, in_progress: bool) -> Value {
+    fn response(
+        &self,
+        reason: FinishReason,
+        in_progress: bool,
+        context: Option<&ResponseContext>,
+    ) -> Value {
         let mut response = ChatResponse::from_content(
             self.id.clone(),
             self.model.clone(),
             self.content(),
-            FinishReason::Stop,
+            reason,
             self.input_tokens,
             self.output_tokens,
         );
         response.cached_tokens = self.cached_tokens;
         response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
-        response_object(&response, self.context.as_ref(), in_progress)
+        response_object(&response, context, in_progress)
     }
     fn content(&self) -> Vec<ContentBlock> {
         let mut content = BTreeMap::new();
@@ -403,10 +411,13 @@ impl StreamEncoder {
             return;
         }
         self.started = true;
-        output.push_str(&self.frame("response.created", json!({"response":self.response(true)})));
+        output.push_str(&self.frame(
+            "response.created",
+            json!({"response":self.response(FinishReason::Stop, true, self.context.as_ref())}),
+        ));
         output.push_str(&self.frame(
             "response.in_progress",
-            json!({"response":self.response(true)}),
+            json!({"response":self.response(FinishReason::Stop, true, self.context.as_ref())}),
         ));
     }
     fn start_message(&mut self, output: &mut String) {
@@ -479,15 +490,9 @@ impl StreamEncoder {
             if self.finished {
                 break;
             }
-            if matches!(
-                event,
-                StreamEvent::Delta(_)
-                    | StreamEvent::Content(_)
-                    | StreamEvent::ToolCallStart { .. }
-                    | StreamEvent::ToolCallDelta { .. }
-            ) && !self
+            if !self
                 .budget
-                .charge(crate::stream_capture::event_bytes(event).saturating_mul(8))
+                .charge(crate::stream_capture::response_state_bytes(event))
             {
                 self.retention_exceeded = true;
                 output.push_str(&self.failure(crate::stream_capture::RETENTION_ERROR));

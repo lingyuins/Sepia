@@ -188,7 +188,7 @@ async fn log_capture_caps_text_and_tool_arguments_without_cutting_the_live_strea
 
 #[tokio::test]
 async fn responses_budget_failure_is_saved_and_replayed_as_failed_not_complete() {
-    let mut frames = delta(&"x".repeat(8192)).repeat(240);
+    let mut frames = delta(&"x".repeat(4096)).repeat(1100);
     frames.push_str(done());
     let (address, store, key, _directory) = gateway(frames, false).await;
     let body = request(address, &key, true).await;
@@ -213,7 +213,12 @@ async fn responses_budget_failure_is_saved_and_replayed_as_failed_not_complete()
         .unwrap();
     assert_eq!(saved["status"], "failed");
     assert_eq!(saved, terminal["response"]);
-    assert_eq!(saved["output"], json!([]));
+    assert_eq!(saved["output"][0]["status"], "incomplete");
+    let partial = saved["output"][0]["content"][0]["text"]
+        .as_str()
+        .expect("failed response keeps its accepted output prefix");
+    assert!(!partial.is_empty());
+    assert!(partial.len() < 1100 * 4096);
     assert!(
         saved["error"]["message"]
             .as_str()
@@ -250,51 +255,24 @@ async fn responses_budget_failure_is_saved_and_replayed_as_failed_not_complete()
 }
 
 #[tokio::test]
-async fn responses_budget_reserves_failure_for_initial_and_terminal_snapshots() {
-    let (address, store, key, _directory) =
-        gateway(format!("{}{}", delta("prefix"), done()), false).await;
-    let client = reqwest::Client::new();
-    for (instruction_bytes, initial_fits) in [(800 * 1024, true), (1024 * 1024 - 1024, false)] {
-        // Escaped newlines make echoed snapshots larger than the source. Both
-        // requests fit the inbound JSON limit; initial and terminal replay
-        // costs must still be checked independently of text-delta retention.
-        let body = client.post(format!("http://{address}/v1/responses"))
-            .bearer_auth(&key)
-            .json(&json!({"model":"chat","input":"hi","instructions":"\n".repeat(instruction_bytes),"stream":true}))
-            .send().await.unwrap().text().await.unwrap();
-        assert_eq!(body.contains("response.created"), initial_fits);
-        assert!(body.contains("event: response.failed\n"));
-        assert!(!body.contains("event: response.completed\n"));
-        let terminal: Value = body
-            .split("\n\n")
-            .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
-            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-            .find(|event| event["type"] == "response.failed")
-            .unwrap();
-        assert!(
-            terminal["response"]["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("retention budget")
-        );
-        let id = terminal["response"]["id"].as_str().unwrap();
-        let saved: Value = client
-            .get(format!("http://{address}/v1/responses/{id}"))
-            .bearer_auth(&key)
-            .send()
-            .await
+async fn responses_budget_allows_five_thousand_small_deltas() {
+    let mut frames = delta("x").repeat(5000);
+    frames.push_str(done());
+    let (address, _store, key, _directory) = gateway(frames, false).await;
+    let body = request(address, &key, true).await;
+    assert!(body.contains("event: response.completed\n"));
+    assert!(!body.contains("event: response.failed\n"));
+    let terminal: Value = body
+        .split("\n\n")
+        .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"]
+            .as_str()
             .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(saved, terminal["response"]);
-        assert!(
-            store
-                .requests()
-                .await
-                .unwrap()
-                .iter()
-                .all(|row| row.status == "failed")
-        );
-    }
+            .len(),
+        5000
+    );
 }

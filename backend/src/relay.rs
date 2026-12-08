@@ -326,7 +326,7 @@ fn record_bounded_response_events(
     // Account for parsed JSON nodes as well as bytes; tiny events are not free.
     let cost = encoded
         .len()
-        .saturating_mul(4)
+        .saturating_mul(2)
         .saturating_add(encoded.matches("\n\n").count().saturating_mul(512));
     if !budget.charge(cost) {
         return false;
