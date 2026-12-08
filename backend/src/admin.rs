@@ -21,6 +21,7 @@ pub struct PasswordLoginLimiter {
     >,
     by_ip: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
     verifications: std::sync::Arc<tokio::sync::Semaphore>,
+    admissions: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Default for PasswordLoginLimiter {
     fn default() -> Self {
@@ -28,46 +29,116 @@ impl Default for PasswordLoginLimiter {
             attempts: Default::default(),
             by_ip: Default::default(),
             verifications: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            admissions: std::sync::Arc::new(tokio::sync::Semaphore::new(36)),
         }
     }
 }
+struct LoginReservation {
+    limiter: std::sync::Arc<PasswordLoginLimiter>,
+    account: (std::net::IpAddr, String),
+    ip: std::net::IpAddr,
+    account_started: std::time::Instant,
+    ip_started: std::time::Instant,
+    retain: bool,
+}
+impl LoginReservation {
+    fn retain_failure(&mut self) {
+        self.retain = true;
+    }
+}
+impl Drop for LoginReservation {
+    fn drop(&mut self) {
+        if self.retain {
+            return;
+        }
+        if let Ok(mut attempts) = self.limiter.attempts.lock()
+            && let Some((count, started)) = attempts.get_mut(&self.account)
+            && *started == self.account_started
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                attempts.remove(&self.account);
+            }
+        }
+        if let Ok(mut by_ip) = self.limiter.by_ip.lock()
+            && let Some((count, started)) = by_ip.get_mut(&self.ip)
+            && *started == self.ip_started
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+struct LoginPermit {
+    verification: Option<tokio::sync::OwnedSemaphorePermit>,
+    _admission: tokio::sync::OwnedSemaphorePermit,
+    reservation: LoginReservation,
+}
+impl LoginPermit {
+    fn into_verification(&mut self) -> tokio::sync::OwnedSemaphorePermit {
+        self.verification
+            .take()
+            .expect("verification permit used once")
+    }
+    fn retain_failure(&mut self) {
+        self.reservation.retain_failure();
+    }
+}
 impl PasswordLoginLimiter {
-    fn acquire(
-        &self,
+    async fn acquire(
+        self: &std::sync::Arc<Self>,
         ip: std::net::IpAddr,
         username: &str,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    ) -> Option<LoginPermit> {
+        let admission = self.admissions.clone().try_acquire_owned().ok()?;
         let now = std::time::Instant::now();
         let window = std::time::Duration::from_secs(60);
-        let mut attempts = self.attempts.lock().unwrap();
-        let mut by_ip = self.by_ip.lock().unwrap();
-        attempts.retain(|_, (_, started)| now.duration_since(*started) < window);
-        by_ip.retain(|_, (_, started)| now.duration_since(*started) < window);
-        if by_ip.len() >= 4096 && !by_ip.contains_key(&ip) {
-            return None;
-        }
         let account = (ip, crate::crypto::token_hash(username));
-        if attempts
-            .get(&account)
-            .is_some_and(|(count, _)| *count >= 10)
-            || by_ip.get(&ip).is_some_and(|(count, _)| *count >= 30)
+        let account_started;
+        let ip_started;
         {
-            return None;
+            let mut attempts = self.attempts.lock().unwrap();
+            let mut by_ip = self.by_ip.lock().unwrap();
+            attempts.retain(|_, (_, started)| now.duration_since(*started) < window);
+            by_ip.retain(|_, (_, started)| now.duration_since(*started) < window);
+            if by_ip.len() >= 4096 && !by_ip.contains_key(&ip)
+                || attempts
+                    .get(&account)
+                    .is_some_and(|(count, _)| *count >= 10)
+                || by_ip.get(&ip).is_some_and(|(count, _)| *count >= 30)
+            {
+                return None;
+            }
+            if attempts.len() >= 4096 && !attempts.contains_key(&account) {
+                return None;
+            }
+            account_started = {
+                let entry = attempts.entry(account.clone()).or_insert((0, now));
+                entry.0 += 1;
+                entry.1
+            };
+            ip_started = {
+                let entry = by_ip.entry(ip).or_insert((0, now));
+                entry.0 += 1;
+                entry.1
+            };
         }
-        if attempts.len() >= 4096
-            && !attempts.contains_key(&account)
-            && let Some(oldest) = attempts
-                .iter()
-                .min_by_key(|(_, (_, started))| *started)
-                .map(|(key, _)| key.clone())
-        {
-            attempts.remove(&oldest);
-        }
-        let entry = attempts.entry(account).or_insert((0, now));
-        entry.0 += 1;
-        let entry = by_ip.entry(ip).or_insert((0, now));
-        entry.0 += 1;
-        self.verifications.clone().try_acquire_owned().ok()
+        let reservation = LoginReservation {
+            limiter: self.clone(),
+            account,
+            ip,
+            account_started,
+            ip_started,
+            retain: false,
+        };
+        let verification = self.verifications.clone().acquire_owned().await.ok()?;
+        Some(LoginPermit {
+            verification: Some(verification),
+            _admission: admission,
+            reservation,
+        })
     }
 }
 #[derive(Deserialize)]
@@ -314,12 +385,13 @@ async fn login(
     Json(input): Json<Credentials>,
 ) -> Response {
     let ip = crate::client_ip::client_ip(&headers, peer.ip(), state.trusted_proxy);
-    let Some(permit) = state.password_login_limiter.acquire(ip, &input.username) else {
+    let limiter = state.password_login_limiter.clone();
+    let Some(mut permit) = limiter.acquire(ip, &input.username).await else {
         return error(StatusCode::TOO_MANY_REQUESTS, "too many login attempts");
     };
     match state
         .store
-        .login_bounded(&input.username, &input.password, permit)
+        .login_bounded(&input.username, &input.password, permit.into_verification())
         .await
     {
         Ok((token, role)) => Response::builder()
@@ -336,7 +408,12 @@ async fn login(
                     .into_body(),
             )
             .unwrap(),
-        Err(message) => error(StatusCode::UNAUTHORIZED, message),
+        Err(message) => {
+            if message == "invalid credentials" {
+                permit.retain_failure();
+            }
+            error(StatusCode::UNAUTHORIZED, message)
+        }
     }
 }
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2947,42 +3024,130 @@ mod login_limit_tests {
     use super::*;
 
     #[tokio::test]
-    async fn login_rejects_when_all_verification_workers_are_reserved() {
+    async fn login_waits_for_a_verification_slot_instead_of_rejecting() {
         let directory = tempfile::tempdir().unwrap();
         let store = crate::Store::connect(&directory.path().join("login-busy.db"))
             .await
             .unwrap();
         let state = AppState::for_testing(store).await;
-        let held: Vec<_> = (1..=4)
-            .map(|index| {
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(
                 state
                     .password_login_limiter
-                    .acquire(format!("192.0.2.{index}").parse().unwrap(), "admin")
-                    .unwrap()
-            })
-            .collect();
-        let busy = login(
-            State(state.clone()),
-            axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
-            HeaderMap::new(),
-            Json(Credentials {
-                username: "admin".into(),
-                password: "incorrect-pass".into(),
-            }),
-        )
-        .await;
-        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
-        drop(held);
-        let available = login(
+                    .verifications
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let state_for_login = state.clone();
+        let login = tokio::spawn(async move {
+            super::login(
+                State(state_for_login),
+                axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(Credentials {
+                    username: "admin".into(),
+                    password: "incorrect-pass".into(),
+                }),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !login.is_finished(),
+            "saturated verification workers should queue"
+        );
+        drop(permits);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), login)
+            .await
+            .expect("queued login should resume when a worker is available")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn successful_logins_do_not_consume_the_failure_rate_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("login-success.db"))
+            .await
+            .unwrap();
+        store
+            .create_user("admin", "correct-pass", crate::store::UserRole::Admin)
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let login_once = |state: AppState| async move {
+            super::login(
+                State(state),
+                axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(Credentials {
+                    username: "admin".into(),
+                    password: "correct-pass".into(),
+                }),
+            )
+            .await
+        };
+        let (first, second, third) = tokio::join!(
+            login_once(state.clone()),
+            login_once(state.clone()),
+            login_once(state.clone()),
+        );
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(third.status(), StatusCode::OK);
+        for _ in 0..11 {
+            let response = super::login(
+                State(state.clone()),
+                axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(Credentials {
+                    username: "admin".into(),
+                    password: "correct-pass".into(),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_logins_still_exhaust_the_per_account_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("login-failed.db"))
+            .await
+            .unwrap();
+        store
+            .create_user("admin", "correct-pass", crate::store::UserRole::Admin)
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        for _ in 0..10 {
+            let response = super::login(
+                State(state.clone()),
+                axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
+                HeaderMap::new(),
+                Json(Credentials {
+                    username: "admin".into(),
+                    password: "wrong-pass".into(),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let limited = super::login(
             State(state),
             axum::extract::ConnectInfo("192.0.2.10:1234".parse().unwrap()),
             HeaderMap::new(),
             Json(Credentials {
                 username: "admin".into(),
-                password: "incorrect-pass".into(),
+                password: "wrong-pass".into(),
             }),
         )
         .await;
-        assert_eq!(available.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }
