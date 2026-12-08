@@ -77,7 +77,7 @@ struct LoginPermit {
     reservation: LoginReservation,
 }
 impl LoginPermit {
-    fn into_verification(&mut self) -> tokio::sync::OwnedSemaphorePermit {
+    fn take_verification(&mut self) -> tokio::sync::OwnedSemaphorePermit {
         self.verification
             .take()
             .expect("verification permit used once")
@@ -391,7 +391,7 @@ async fn login(
     };
     match state
         .store
-        .login_bounded(&input.username, &input.password, permit.into_verification())
+        .login_bounded(&input.username, &input.password, permit.take_verification())
         .await
     {
         Ok((token, role)) => Response::builder()
