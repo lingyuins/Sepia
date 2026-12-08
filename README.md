@@ -61,18 +61,20 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 领域 | 能力 |
 | --- | --- |
 | 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、统一多渠道地址故障转移、启停与分组；内置请求改写（静态请求头、参数正则替换、参数默认值、系统提示词替换） |
-| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移（尝试次数可设为无限，按轮循环全部候选直到成功，并支持每路由单独覆盖）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
+| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移；全局或逐路由设置尝试预算（0 = 无限，仅重试可恢复失败，全部端点不支持时结束）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
-| 模型广场 | 按变体家族聚合各供应商模型，展示真实渠道、可用性与已配置价格；一键同步多源模型元数据（models.dev 主源 + OpenRouter 实时价覆盖 + LiteLLM 价格校准，任一源失败自动降级并提示，全部失败才报错），参考价与配置价分离标注，支持逐模型改价 |
+| 模型广场 | 按变体家族聚合各供应商模型，展示渠道、可用性、输入/输出及缓存读写价格；同步 models.dev、OpenRouter、LiteLLM 多源元数据，单源失败降级并提示；新建供应商或新增模型时自动回填未配置的参考价，已有配置不被覆盖；参考价与配置价分开标注 |
 | 客户端密钥 | 明文仅在创建时返回一次；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；新建路由自动扩展已全选路由的密钥；可单独授予 MCP 读/写访问 |
-| 请求观测与费用 | 记录客户端 IP、首字延迟、缓存输入与推理输出 Token 明细及真实总延迟；缓存读取 Token 可单独计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；请求历史保留期可配置（0 = 永久保留，超期记录连同尝试与正文自动分批清理）；Token/费用分析按真实请求日志聚合 |
+| 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
+| 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
+| 出站代理池 | 设置 → 代理管理 HTTP/HTTPS/SOCKS5/SOCKS5H 节点、订阅与粘贴导入；vmess/vless/trojan/ss 通过本地 sing-box 边车转发；供应商绑定、轮询与被动健康冷却，无可用节点时回退直连（不是强制代理或断网保护） |
 | MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，28 个管理工具（18 读 + 10 写）：读面与控制台可见内容对齐（供应商/路由/密钥/模型目录/分组/插件/设置/代理池、用量/分析/时间序列/实时路由、请求及尝试链与已记录正文、审计），写面覆盖供应商/路由增改删、启停、定价、模型名归一化规则与真实路由探针；以客户端密钥鉴权并逐请求复核授权，读/写两档授权默认关闭；调用审计随请求保留期清理 |
 | AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
 | 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题 |
-| 应用内更新 | 设置「关于」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
+| 应用内更新 | 「系统」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
 | 安全与持久化 | SQLite 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
 OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions 或 Responses，首腿失败在同一供应商内换另一端点一次后再推进候选。
@@ -173,6 +175,14 @@ Compose 将端口仅绑定到本机回环地址，并要求在 `.env` 中提供 
 
 开启 `SEPIA_TRUSTED_PROXY=true` 后，网关按 `X-Forwarded-For`（取最左侧合法地址，缺失时回退 `X-Real-IP`）识别真实客户端 IP，请求记录的 `client_ip` 与客户端密钥的 IP 白名单都按它判定；关闭时忽略这些请求头，只使用 TCP 直连地址。仅在网关前确有受信代理时开启，直接暴露端口时开启会允许客户端伪造来源 IP。Docker 自身的 `-p` 端口映射不会附加转发头，记录的仍是桥接网关地址；需要真实 IP 时请在容器前部署 nginx / Caddy 等转发 `X-Forwarded-For` 的代理。**代理必须覆写（而非追加）转发头**：网关取最左侧地址，若代理把客户端自带的 `X-Forwarded-For` 原样保留在左侧（如 nginx 默认的 `$proxy_add_x_forwarded_for` 追加语义），客户端即可伪造来源 IP 绕过密钥 IP 白名单。nginx 应使用 `proxy_set_header X-Forwarded-For $remote_addr;`（Caddy 的 `reverse_proxy` 默认覆写，无需额外配置）。
 
+### 出站代理池与隧道节点
+
+在「设置 → 代理」开启代理池，创建池并添加普通代理节点、订阅地址或粘贴节点分享链接，再在供应商编辑器选择该池。订阅支持 raw URI、V2Ray、Clash 与 SIP008 格式；无法支持的协议或传输会跳过并统计，拉取失败或没有可用节点时保留原节点。
+
+vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入口，目标域名交给隧道出口解析。首次启用隧道节点时自动下载并校验官方二进制，也可在该页的 `sing_box_path` 设置本地可执行文件；状态卡显示运行状态、就绪节点数、版本和路径。节点凭据加密保存，启动时的临时明文配置在入口就绪后删除。
+
+代理覆盖绑定供应商的推理、模型发现与探针，以及使用默认池的插件宿主 HTTP 和应用内更新；模型元数据同步与 AI 服务池保持直连。总开关关闭、未绑定池、池停用或无健康节点时均回退直连；**需要禁止直连时，应另用网络策略约束出口**。
+
 ### 环境变量
 
 | 变量 | 用途 |
@@ -207,7 +217,7 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 ### 应用内更新
 
-控制台「设置 → 关于」显示网关当前版本，可检查 GitHub Release 中的最新版本并一键更新：网关下载当前平台的 `.tar.gz` 发布包，校验随包发布的 `.sha256`，将新版二进制与前端暂存到数据目录（`<数据目录>/updates/<版本>/`），随后自动重启进入新版本，页面在网关恢复后自动刷新。
+控制台「系统」页显示网关当前版本，可检查 GitHub Release 中的最新版本并一键更新：网关下载当前平台的 `.tar.gz` 发布包，校验随包发布的 `.sha256`，将新版二进制与前端暂存到数据目录（`<数据目录>/updates/<版本>/`），随后自动重启进入新版本，页面在网关恢复后自动刷新；重启超时会显示错误，不会盲目刷新页面。
 
 - 更新只接受 semver 更高的版本；下载、校验或解包失败不会改动现有安装。
 - Docker 中同样可用：镜像内的二进制只读，但更新暂存在 `/data` 卷中，容器启动时入口二进制会自动交接到暂存的新版本，容器重启后更新依然生效。重建或升级到包含更新版本的镜像后，旧暂存会被自动清理。
@@ -221,7 +231,7 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 将客户端基础地址指向 Sepia，而不是上游供应商，并使用控制台创建的客户端密钥。
 
-网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.2.10`）；客户端请求未显式设置时使用该默认值。
+网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.2.10`）；出站请求已通过改写规则或插件设置 User-Agent 时使用该值。客户端原始 User-Agent 单独记录在请求日志中，不会因默认出站头而丢失。
 
 ### OpenAI Chat Completions
 
@@ -310,6 +320,20 @@ curl http://127.0.0.1:5000/v1/embeddings \
 
 ---
 
+### 插件示例与开发入口
+
+示例源码单独维护在 [Sepia-plugin-examples](https://github.com/lingyuins/Sepia-plugin-examples)，不是主仓库的子模块。需要本地示例时，从主仓库根目录执行：
+
+```sh
+git clone https://github.com/lingyuins/Sepia-plugin-examples.git plugin-examples
+cd plugin-examples
+rustup target add wasm32-unknown-unknown
+cargo build --locked --target wasm32-unknown-unknown --release
+node package.mjs
+```
+
+已有 `plugin-examples/` 目录时直接进入，不要重复克隆。构建得到 `sepia-examples.zip`，在「插件」页以管理员身份安装。中英文示例文档说明十个事件、配置开关、RPC 与宿主能力边界；`provider.models` / `provider.fetch` 返回的是明确的合成演示数据，不是真实模型服务。SDK 位于 `backend/plugin-sdk/`，示例通过锁定的 Git 提交引用它；本地 SDK 覆盖仅用于开发，不应提交。
+
 <a id="development"></a>
 
 ## 开发与验证
@@ -359,7 +383,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 - 模型广场保留完整目录数据，网格每页显示 48 个模型家族、列表每页显示 60 个；搜索和筛选后再分页。加载失败提供重试，不会把失败响应显示为空目录。
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
-- 请求页的搜索、分页和 CSV/JSON 导出只覆盖网关返回的最近 200 条记录，界面和导出文件均注明范围；这不是完整审计导出。
+- 请求页仅保留搜索、供应商/状态筛选、刷新、日志与分页，范围为最近 200 条；CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
 - 变更操作按受影响的数据域刷新，图表按需加载，界面字体随构建产物自托管，不依赖 Google Fonts CDN。
 - 流式资源上限：单个上游 SSE 帧最多 1 MiB（与网络分块大小无关），超限会终止为失败并返回流错误。关闭正文日志的普通流不保留完整回复；开启时只采集最多 1 MiB 正文前缀并显式标记截断。Responses 为完整输出、编码器状态与事件重放共用 16 MiB 保留预算，按文本/参数体积、重放副本和节点开销计费，不是固定 Token 上限或 16 MiB 纯文本额度。超限以 `failed` 结束，读取和重放都保留有界的已接收输出前缀，输出项标记为 `incomplete`，不会报告完整成功。
 
@@ -470,18 +494,20 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Area | What you can do |
 | --- | --- |
 | Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, unified multi-address channels with address failover, enablement, and groups; built-in request rewriting (static headers, regex parameter replacement, parameter defaults, system-prompt replacement) |
-| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) layered over failover (the attempt budget can be unlimited — candidates are retried in rounds until one succeeds — with a per-route override); multi-key rotation, failure cooldowns, and final upstream-model recording; route tests send one real minimal inference probe per candidate |
+| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) with failover; global or per-route attempt budgets (0 = unlimited for recoverable failures, not endless retries of unsupported endpoints); multi-key rotation, cooldowns, and final upstream-model recording; real per-candidate inference probes |
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
-| Model Plaza | Groups provider models into variant families with real channels, availability, and configured prices; one action syncs multi-source model metadata (models.dev primary + OpenRouter live-price overlay + LiteLLM price calibration; any failing source degrades gracefully with disclosed warnings, and the sync fails only when no source returns models); reference prices are labeled separately from configured prices, which are editable per model |
+| Model Plaza | Groups provider models into variant families with channels, availability, input/output and cache-read/write prices; syncs models.dev, OpenRouter and LiteLLM metadata with warnings on degraded sources; fills unset reference prices when providers or models are added without overwriting existing configuration; reference and configured prices remain distinct |
 | Client keys | Plaintext is returned only once at creation; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, and expiration; keys are editable, toggleable, and deletable; new routes auto-extend keys that already selected every route; separate opt-in MCP read/write grants |
-| Request observation and costs | Client IP, time-to-first-byte, cached-input and reasoning-output token detail, and real total latency per request; cache-read tokens can be priced separately (falling back to the input price when unset); optional body capture (off by default, capped at 1 MiB); configurable request-history retention (0 = keep forever, aged records pruned in batches with attempts and bodies); token/cost analytics aggregate real request logs |
+| Request observation and costs | In-flight requests with generated character counts, time-to-first-byte and elapsed time; terminal logs retain client IP/User-Agent, cache-read/write and reasoning tokens; separate cache prices fall back to input pricing when unset; optional body capture (off by default, 1 MiB cap); retention 0 = forever, otherwise requests, attempts and bodies are pruned in batches; startup cancels orphaned requests and refunds unsettled reservations |
+| Overview and analytics | Arrangeable dashboard with sliding/calendar/custom windows, key filters, requested/upstream-model or client rankings, live attempt chains, token activity, key quotas and receipts; separate Insights, Trends, Ranking and MCP Audit pages |
+| Outbound proxy pools | Settings → Proxy manages HTTP/HTTPS/SOCKS5/SOCKS5H nodes, subscriptions and pasted links; vmess/vless/trojan/ss run through a local sing-box sidecar; provider bindings, round-robin selection and passive health cooldowns; unavailable pools fall back to direct access, not fail-closed routing |
 | MCP server | Built-in `/mcp` Streamable HTTP endpoint with 28 management tools (18 read + 10 write): the read surface mirrors the console (providers/routes/keys/model catalog/groups/plugins/settings/proxy pools, usage/analytics/series/live routing, requests with attempt chains and recorded bodies, audit); writes cover provider/route create/edit/delete, enablement, pricing, model-name normalization rules and real route probes. Client-key auth re-checked on every request, read/write grants off by default; call audit pruned with request retention |
 | AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
 | Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes |
-| In-app updates | The Settings About tab checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
+| In-app updates | The System page checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
 | Security and persistence | SQLite configuration and observability, encrypted upstream keys and plugin secrets, HttpOnly administrator sessions, and no credential forwarding through upstream redirects |
 
 OpenAI upstreams are universal dual-endpoint: the primary API is chosen from the inbound protocol (Chat Completions or Responses), and a failed first leg tries the other endpoint once within the same provider before advancing candidates.
@@ -582,6 +608,14 @@ For remote or LAN deployment, use an HTTPS reverse proxy, set `SEPIA_TRUSTED_PRO
 
 With `SEPIA_TRUSTED_PROXY=true` the gateway resolves the real client IP from `X-Forwarded-For` (leftmost valid address, falling back to `X-Real-IP`); the recorded `client_ip` and client-key IP whitelists both use it. When disabled these headers are ignored and the TCP peer stands. Enable it only when a trusted proxy really fronts the gateway — on a directly exposed port it lets clients spoof their source address. Docker's own `-p` publishing adds no forwarding headers, so the recorded IP stays the bridge gateway address; run nginx/Caddy (or another proxy that sets `X-Forwarded-For`) in front of the container to see real addresses. **The proxy must overwrite (not append) the forwarding header**: the gateway reads the leftmost address, so a proxy that keeps a client-supplied `X-Forwarded-For` on the left (e.g. nginx's default `$proxy_add_x_forwarded_for` append semantics) lets clients spoof their source IP and bypass key IP whitelists. Use `proxy_set_header X-Forwarded-For $remote_addr;` in nginx (Caddy's `reverse_proxy` overwrites by default).
 
+### Outbound proxy pools and tunnel nodes
+
+Enable pools in Settings → Proxy, create a pool, add plain proxy nodes, subscriptions or pasted share links, then bind the pool in the provider editor. Subscriptions support raw URI, V2Ray, Clash and SIP008 formats. Unsupported protocols/transports are skipped and counted; failed or unusable feeds preserve existing nodes.
+
+vmess/vless/trojan/ss nodes use a local sing-box child process with loopback SOCKS5H inlets, resolving destination hostnames at the tunnel exit. The first enabled tunnel downloads and verifies the official binary, or you can set a local executable through `sing_box_path` on the same page. The status card shows state, ready nodes, version and path. Node credentials are encrypted; temporary plaintext startup configuration is removed once the inlets are ready.
+
+Pools cover bound-provider inference, discovery and probes, plus default-pool plugin host HTTP and in-app updates. Metadata sync and the AI service pool stay direct. A disabled master switch, missing binding, disabled pool or lack of healthy nodes falls back to direct access. **Enforce an outbound network policy separately if direct access must be forbidden.**
+
 ### Environment variables
 
 | Variable | Purpose |
@@ -616,7 +650,7 @@ The console is a PWA: when served over HTTPS (or localhost), browsers offer "Ins
 
 ### In-app updates
 
-The console's Settings → About tab shows the running gateway version, checks the latest GitHub Release, and applies updates in one click: the gateway downloads the platform `.tar.gz` archive, verifies the published `.sha256`, stages the new binary and frontend under the data directory (`<data dir>/updates/<version>/`), then restarts into the new version. The page reloads automatically once the gateway is back.
+The console's System page shows the running gateway version, checks the latest GitHub Release, and applies updates in one click: the gateway downloads the platform `.tar.gz` archive, verifies the published `.sha256`, stages the new binary and frontend under the data directory (`<data dir>/updates/<version>/`), then restarts into the new version. The page reloads once the gateway is back; a restart timeout shows an error instead of blindly reloading.
 
 - Only semver-newer releases are accepted; a failed download, checksum, or extraction never touches the existing installation.
 - Works inside Docker: the image binary is read-only, but updates stage into the `/data` volume. On startup the entrypoint binary hands off to the staged version, so updates survive container restarts. Rebuilding or upgrading to an image that already ships a newer version cleans the stale staging automatically.
@@ -630,7 +664,7 @@ The console's Settings → About tab shows the running gateway version, checks t
 
 Point clients at Sepia instead of the upstream provider and use a client key created in the console.
 
-Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.2.10`), used whenever the request does not set one explicitly.
+Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.2.10`). An outbound User-Agent set by rewrite rules or plugins takes precedence; the client's original User-Agent is recorded separately in request logs.
 
 ### OpenAI Chat Completions
 
@@ -693,7 +727,7 @@ curl http://127.0.0.1:5000/v1/embeddings \
   -d '{"model":"your-embedding-model","input":"Hello"}'
 ```
 
-Async submitted tasks are scoped to the submitting client key: video polls and Suno fetches pin the submitting provider/key and are invisible to other keys.
+Async submissions return gateway-global task IDs. Use them for video polls and Suno fetches, including batches; the gateway maps them to upstream IDs and pins the submitting provider, key and endpoint snapshot even after address edits. Tasks are scoped to the submitting client key; Suno batches require one submitting channel, and media clip IDs stay unchanged. Pre-upgrade task IDs remain pollable. If binding persistence fails after the upstream creates a task, the submission returns an error and retrying may duplicate that external action.
 
 ### MCP server (AI clients managing the gateway)
 
@@ -718,6 +752,20 @@ The gateway embeds an MCP (Model Context Protocol) server at `{gateway origin}/m
 - Providers created over MCP carry no upstream keys — add keys in the console before inference; unified multi-address editing stays console-only.
 
 ---
+
+### Plugin examples and development entry point
+
+The reference plugin lives in the separate [Sepia-plugin-examples](https://github.com/lingyuins/Sepia-plugin-examples) repository, not a submodule of this checkout. From the Sepia root:
+
+```sh
+git clone https://github.com/lingyuins/Sepia-plugin-examples.git plugin-examples
+cd plugin-examples
+rustup target add wasm32-unknown-unknown
+cargo build --locked --target wasm32-unknown-unknown --release
+node package.mjs
+```
+
+If `plugin-examples/` already exists, enter it instead of cloning again. Install the resulting `sepia-examples.zip` as an administrator on the Plugins page. Its Chinese and English READMEs cover ten events, configuration flags, RPC and host-capability boundaries. `provider.models` / `provider.fetch` deliberately return synthetic demonstration data, not a real model service. The SDK lives at `backend/plugin-sdk/`; the example pins a Git revision, and local SDK overrides are development-only files that must not be committed.
 
 <a id="development-en"></a>
 
@@ -768,7 +816,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 - Model Plaza keeps the complete catalog and paginates after filtering: 48 model families per grid page or 60 per list page. Load failures offer retry instead of presenting an empty catalog.
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
-- Request search, pagination, and CSV/JSON exports cover only the latest 200 records returned by the gateway. The UI and exported files disclose this scope; this is not a complete audit export.
+- Requests is a log-only page with search, provider/status filters, refresh and pagination over the latest 200 rows. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.
 - Mutations refresh only affected data domains, charts load on demand, and interface fonts are bundled locally without a Google Fonts CDN dependency.
 - Streaming limits: each upstream SSE frame is limited to 1 MiB, independently of network chunk size; exceeding it fails the stream with an explicit error. Ordinary streams retain no full reply when body logging is off; logging captures only a bounded 1 MiB prefix with an explicit truncation marker. Responses shares a 16 MiB retention budget across output, encoder state and replay, accounting for text/argument bytes, replay copies and node overhead—not a fixed token cap or a 16 MiB plain-text allowance. Exhaustion terminates as `failed`; retrieval and replay preserve the bounded received output prefix with output items marked `incomplete`, never a complete success.
 
