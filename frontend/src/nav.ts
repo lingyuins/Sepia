@@ -63,14 +63,27 @@ export const sidebarWidths = [216, 240, 264, 288, 320] as const
 export const minSidebarWidth = 200
 export const maxSidebarWidth = 320
 
+// The navigation chrome is independent of the colour skin: the default Sepia
+// layout is the fixed grouped sidebar, while `octopus` renders the floating
+// bottom icon strip (phones) / floating text rail (wide screens) of the
+// reference console, without groups.
+export type NavLayout = 'sepia' | 'octopus'
+
 export type NavPrefs = {
   hidden: Page[]
   order: Partial<Record<NavGroupId, Page[]>>
   folded: NavGroupId[]
   width: number
+  layout: NavLayout
 }
 
-export const defaultNavPrefs: NavPrefs = { hidden: [], order: {}, folded: [], width: 216 }
+export const defaultNavPrefs: NavPrefs = {
+  hidden: [],
+  order: {},
+  folded: [],
+  width: 216,
+  layout: 'sepia',
+}
 
 export const navPrefsKey = 'sepia.nav.v1'
 
@@ -82,6 +95,10 @@ export function isPage(value: unknown): value is Page {
 
 export function isNavGroupId(value: unknown): value is NavGroupId {
   return typeof value === 'string' && groupIds.includes(value as NavGroupId)
+}
+
+export function isNavLayout(value: unknown): value is NavLayout {
+  return value === 'sepia' || value === 'octopus'
 }
 
 export function groupOf(page: Page): NavGroupId {
@@ -128,6 +145,9 @@ export function sanitizeNavPrefs(raw: unknown): NavPrefs {
     order,
     folded,
     width: clampSidebarWidth(source.width),
+    // Old preferences (and any corrupt value) keep the Sepia sidebar: the
+    // Octopus layout is opt-in, never a silent migration.
+    layout: isNavLayout(source.layout) ? source.layout : 'sepia',
   }
 }
 
@@ -189,6 +209,12 @@ export function setPageHidden(prefs: NavPrefs, page: Page, hidden: boolean): Nav
   return { ...prefs, hidden: [...new Set(next)] }
 }
 
+// The Octopus layout has no group headings and nothing to fold: it flattens
+// every visible page in group order (respecting the per-group order).
+export function flatNavPages(prefs: NavPrefs): Page[] {
+  return visibleNav(prefs).flatMap((group) => group.pages)
+}
+
 export function movePageInGroup(prefs: NavPrefs, page: Page, delta: number): NavPrefs {
   const group = groupOf(page)
   const pages = orderedGroupPages(prefs, group)
@@ -209,6 +235,10 @@ export function toggleGroupFolded(prefs: NavPrefs, group: NavGroupId): NavPrefs 
 
 export function setSidebarWidth(prefs: NavPrefs, width: number): NavPrefs {
   return { ...prefs, width: clampSidebarWidth(width) }
+}
+
+export function setNavLayout(prefs: NavPrefs, layout: NavLayout): NavPrefs {
+  return { ...prefs, layout: isNavLayout(layout) ? layout : 'sepia' }
 }
 
 // `Analytics` was the single destination before the split into Insights /

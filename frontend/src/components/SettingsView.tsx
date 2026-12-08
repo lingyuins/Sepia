@@ -28,7 +28,7 @@ import { Dropdown } from './Dropdown'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
 import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
-import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavPrefs } from '../nav'
+import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setNavLayout, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavLayout, type NavPrefs } from '../nav'
 import { ArrowDown, ArrowUp, ChevronDown, PanelLeft } from 'lucide-react'
 import { PasskeySection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
@@ -1012,7 +1012,27 @@ export default function SettingsView() {
           {tab === 'Navigation' && (
             <section className="settings-card glass-panel">
               <h3>{t('navCustomize')}</h3>
-              <SettingRow title={t('navWidth')} description={t('navCustomizeDescription')}>
+              <SettingRow title={t('navLayout')} description={t('navLayoutDescription')}>
+                <div className="segmented" role="group" aria-label={t('navLayout')}>
+                  {(
+                    [
+                      ['sepia', 'navLayoutSepia'],
+                      ['octopus', 'navLayoutOctopus'],
+                    ] as const satisfies readonly (readonly [NavLayout, TranslationKey])[]
+                  ).map(([layout, labelKey]) => (
+                    <button
+                      key={layout}
+                      type="button"
+                      className={navPrefs.layout === layout ? 'active' : ''}
+                      aria-pressed={navPrefs.layout === layout}
+                      onClick={() => persistNav(setNavLayout(navPrefs, layout))}
+                    >
+                      {t(labelKey)}
+                    </button>
+                  ))}
+                </div>
+              </SettingRow>
+              <SettingRow title={t('navWidth')} description={t('navWidthDescription')}>
                 <SelectField
                   label={t('navWidth')}
                   value={String(navPrefs.width)}
@@ -1030,6 +1050,7 @@ export default function SettingsView() {
                       <button
                         className="icon-button"
                         type="button"
+                        disabled={navPrefs.layout === 'octopus'}
                         aria-expanded={!folded}
                         aria-label={folded ? t('navShow') : t('navFolded')}
                         onClick={() => persistNav(toggleGroupFolded(navPrefs, group.id))}

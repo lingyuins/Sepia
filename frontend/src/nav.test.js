@@ -4,6 +4,7 @@ import {
   allPages,
   clampSidebarWidth,
   defaultNavPrefs,
+  flatNavPages,
   groupOf,
   lockedPages,
   movePageInGroup,
@@ -13,6 +14,7 @@ import {
   readNavPrefs,
   resolveHashPage,
   sanitizeNavPrefs,
+  setNavLayout,
   setPageHidden,
   setSidebarWidth,
   toggleGroupFolded,
@@ -121,6 +123,63 @@ test('preferences round-trip through storage and a broken entry is ignored', () 
   assert.deepEqual(readNavPrefs(storage), prefs)
   store.set(navPrefsKey, '{not json')
   assert.deepEqual(readNavPrefs(storage), { ...defaultNavPrefs })
+})
+
+test('the navigation layout defaults to sepia and stored preferences without one keep the old experience', () => {
+  assert.equal(defaultNavPrefs.layout, 'sepia')
+  assert.equal(
+    sanitizeNavPrefs({ hidden: [], order: {}, folded: [], width: 240 }).layout,
+    'sepia',
+  )
+  assert.equal(
+    readNavPrefs({ getItem: () => JSON.stringify({ hidden: ['Keys'], width: 264 }) }).layout,
+    'sepia',
+  )
+})
+
+test('an unknown or malformed layout falls back to sepia instead of breaking the shell', () => {
+  for (const layout of ['triangles', 'Octopus', 'OCTOPUS', 42, null, {}, []]) {
+    assert.equal(sanitizeNavPrefs({ layout }).layout, 'sepia')
+  }
+  assert.equal(sanitizeNavPrefs({ layout: 'octopus' }).layout, 'octopus')
+  assert.equal(sanitizeNavPrefs({ layout: 'sepia' }).layout, 'sepia')
+})
+
+test('the octopus layout round-trips with the other preferences and its flat pages ignore folding', () => {
+  const prefs = setNavLayout(
+    toggleGroupFolded(
+      setPageHidden(movePageInGroup(defaultNavPrefs, 'Keys', -1), 'Audit', true),
+      'plugins',
+    ),
+    'octopus',
+  )
+  const store = new Map()
+  writeNavPrefs(prefs, {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+  })
+  assert.deepEqual(readNavPrefs({ getItem: (key) => store.get(key) ?? null }), prefs)
+  assert.equal(readNavPrefs({ getItem: (key) => store.get(key) ?? null }).layout, 'octopus')
+
+  // Octopus has no groups: every visible page is flattened in group order and
+  // folding a group cannot hide its pages there.
+  const expected = [
+    'Overview',
+    'Routing',
+    'Keys',
+    'Providers',
+    'Plaza',
+    'Requests',
+    'Insights',
+    'Trends',
+    'Ranking',
+    'Plugins',
+    'Settings',
+    'System',
+  ]
+  assert.deepEqual(flatNavPages(prefs), expected)
+  assert.deepEqual(flatNavPages(toggleGroupFolded(prefs, 'records')), expected)
+  assert.deepEqual(flatNavPages(setPageHidden(prefs, 'Settings', true)), expected)
 })
 
 test('a hash resolves to its page, legacy Analytics to trends and removed Pricing to the plaza, anything unknown to the overview', () => {

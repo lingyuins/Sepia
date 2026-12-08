@@ -442,6 +442,37 @@ kbd { font-family: var(--font-mono); }
 .page-footer .brand-symbol i:nth-child(3) { width: 7px; }
 .mobile-menu, .mobile-close, .mobile-overlay { display: none; }
 
+/* Octopus navigation layout (Navigation style, independent of the colour skin).
+   Wide screens get a floating rounded text rail; phones get a floating
+   horizontal icon strip with the label of the active/pressed item above it. */
+:root[data-navigation='octopus'] .sidebar { display: none; }
+:root[data-navigation='octopus'] .main-content { margin-left: calc(var(--sidebar-width, 216px) + 32px); }
+:root[data-navigation='octopus'] .mobile-menu { display: none !important; }
+.nav-octopus { position: fixed; top: 24px; bottom: 24px; left: 16px; z-index: 30; display: flex; flex-direction: column; gap: 2px; width: var(--sidebar-width, 216px); padding: 10px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); color: var(--text-secondary); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1); }
+.nav-octopus-item { display: flex; align-items: center; gap: 11px; flex-shrink: 0; width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid transparent; border-left: 2px solid transparent; border-radius: 10px; background: transparent; color: var(--text-secondary); font-size: 13.5px; font-weight: 500; text-align: left; transition: color .15s var(--ease-out), background .15s var(--ease-out), border-color .15s var(--ease-out); }
+.nav-octopus-item:hover { color: var(--text); background: var(--hover); }
+.nav-octopus-item.active { color: var(--accent); background: var(--accent-soft); border-left-color: var(--accent); }
+.nav-octopus-item svg { flex-shrink: 0; }
+.nav-octopus-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Fixed layers: a label inside the scrolling strip would be clipped on both
+   axes, so it is anchored to the button's viewport rect instead. */
+.nav-octopus-label { position: fixed; z-index: 60; transform: translate(-50%, calc(-100% - 6px)); pointer-events: none; padding: 3px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-raised); color: var(--text); font-size: 10.5px; font-weight: 500; line-height: 1.4; white-space: nowrap; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18); animation: nav-octopus-label-in .12s var(--ease-out); }
+@keyframes nav-octopus-label-in { from { opacity: 0; transform: translate(-50%, calc(-100% - 2px)); } }
+@media (max-width: 767px) {
+  :root[data-navigation='octopus'] .main-content { margin-left: 0; }
+  :root[data-navigation='octopus'] .page-content { padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
+  :root[data-navigation='octopus'] .toast { bottom: calc(76px + env(safe-area-inset-bottom, 0px)); }
+  .nav-octopus { top: auto; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); left: 50%; flex-direction: row; align-items: center; gap: 2px; width: auto; max-width: calc(100vw - 24px); height: auto; padding: 4px; overflow-x: auto; overflow-y: hidden; border-radius: 14px; transform: translateX(-50%); scrollbar-width: none; }
+  .nav-octopus::-webkit-scrollbar { display: none; }
+  .nav-octopus-item { width: 44px; min-width: 44px; min-height: 44px; padding: 0; justify-content: center; border-left-width: 1px; border-radius: 10px; }
+  .nav-octopus-item.active { border-left-color: transparent; border-color: var(--accent-border); }
+  .nav-octopus-text { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nav-octopus-item { transition: none; }
+  .nav-octopus-label { animation: none; }
+}
+
 /* Shared surfaces and controls */
 .glass-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 11px; }
 .button { min-height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; border: 1px solid transparent; border-radius: 8px; font-size: 13px; font-weight: 500; white-space: nowrap; flex-shrink: 0; transition: background .15s var(--ease-out), color .15s var(--ease-out), border-color .15s var(--ease-out), opacity .15s var(--ease-out); }
