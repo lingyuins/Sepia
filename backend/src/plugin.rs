@@ -2115,11 +2115,13 @@ mod tests {
             );
             assert!(
                 provider_fetch_payload(
-                    &provider,
-                    "secret",
+                    ProviderFetchTarget {
+                        provider: &provider,
+                        secret: "secret",
+                        model: "aa-model",
+                        protocol,
+                    },
                     &request,
-                    "aa-model",
-                    protocol,
                     &rewrite,
                     &[],
                     Some(json!({}))

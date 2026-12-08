@@ -262,14 +262,15 @@ async fn upstream_hook_body_reaches_legacy_provider_request_without_bypassing_mo
     assert_eq!(status.as_u16(), 200, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], "real reply");
-    let hits = hits.lock().unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["max_tokens"], 37);
-    assert_eq!(hits[0]["model"], "hook-model");
-    assert_eq!(hits[0]["messages"][0]["text"], "hook {text}");
-    assert_eq!(hits[0]["temperature"], 0.3);
-    assert_eq!(hits[0]["passthrough"]["custom_string"], "hook-value");
-    drop(hits);
+    {
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["max_tokens"], 37);
+        assert_eq!(hits[0]["model"], "hook-model");
+        assert_eq!(hits[0]["messages"][0]["text"], "hook {text}");
+        assert_eq!(hits[0]["temperature"], 0.3);
+        assert_eq!(hits[0]["passthrough"]["custom_string"], "hook-value");
+    }
     let request = state.store.requests().await.unwrap().remove(0);
     assert_eq!(request.status, "success");
     assert_eq!(request.requested_model, "chat");
