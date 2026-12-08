@@ -361,7 +361,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
 - 请求页的搜索、分页和 CSV/JSON 导出只覆盖网关返回的最近 200 条记录，界面和导出文件均注明范围；这不是完整审计导出。
 - 变更操作按受影响的数据域刷新，图表按需加载，界面字体随构建产物自托管，不依赖 Google Fonts CDN。
-- 流式资源上限：单个上游 SSE 帧最多 1 MiB（与网络分块大小无关），超限会终止为失败并返回流错误。关闭正文日志的普通流不保留完整回复；开启时只采集最多 1 MiB 正文前缀并显式标记截断。Responses 为完整输出、编码器状态与事件重放共用 16 MiB 保留预算（含结构开销），超限保存有界的已接收前缀并以 `failed` 结束，读取和重放不会报告完整成功。
+- 流式资源上限：单个上游 SSE 帧最多 1 MiB（与网络分块大小无关），超限会终止为失败并返回流错误。关闭正文日志的普通流不保留完整回复；开启时只采集最多 1 MiB 正文前缀并显式标记截断。Responses 为完整输出、编码器状态与事件重放共用 16 MiB 保留预算，按文本/参数体积、重放副本和节点开销计费，不是固定 Token 上限或 16 MiB 纯文本额度。超限以 `failed` 结束，读取和重放都保留有界的已接收输出前缀，输出项标记为 `incomplete`，不会报告完整成功。
 
 ### 目录结构
 
@@ -401,6 +401,7 @@ cargo test --manifest-path backend/Cargo.toml
 
 - 客户端密钥仅在创建时显示一次，数据库只保存哈希；不要将其写入前端存储、日志或提交。
 - 管理员密码使用 Argon2 哈希，会话通过 HttpOnly Cookie 保存。
+- 密码登录限制每分钟同一 IP/用户名最多 10 次、同一 IP 最多 30 次凭据错误；在途验证临时预留额度，成功或取消会释放。全局最多接纳 36 个登录请求，密码验证最多并行 4 个，其余排队；失败额度或接纳容量耗尽时返回 HTTP 429。
 - 上游密钥使用 AES-GCM 加密；桌面条目的生产主密钥默认由操作系统 Keyring（Windows 凭据管理器 / macOS 钥匙串）保护。没有持久 Keyring 且未设置 `SEPIA_MASTER_KEY` 时（如 Linux/容器），主密钥自动生成并持久化到数据目录的 `master-key` 文件（Unix 0600），重启不丢；密钥与数据同目录，需整体保护。显式 `SEPIA_MASTER_KEY` 优先且不能轮换。数据库中的加密校验标记会在监听前拒绝更换后的主密钥。
 - 网关不跟随上游重定向，避免凭据被转发到其他主机。
 - WASM 插件在 wasmtime 沙箱内执行：无 WASI，出站 HTTP 仅允许 manifest 声明的 origin，敏感请求头对插件隐藏且不可写；插件 secret 与上游密钥同样加密存储。
@@ -769,7 +770,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
 - Request search, pagination, and CSV/JSON exports cover only the latest 200 records returned by the gateway. The UI and exported files disclose this scope; this is not a complete audit export.
 - Mutations refresh only affected data domains, charts load on demand, and interface fonts are bundled locally without a Google Fonts CDN dependency.
-- Streaming limits: each upstream SSE frame is limited to 1 MiB, independently of network chunk size; exceeding it fails the stream with an explicit error. Ordinary streams retain no full reply when body logging is off; logging captures only a bounded 1 MiB prefix with an explicit truncation marker. Responses shares a 16 MiB retention budget across complete output, encoder state and replay events (including structural overhead). Exhaustion preserves a bounded received prefix and terminates as `failed`; retrieval and replay never claim a complete success.
+- Streaming limits: each upstream SSE frame is limited to 1 MiB, independently of network chunk size; exceeding it fails the stream with an explicit error. Ordinary streams retain no full reply when body logging is off; logging captures only a bounded 1 MiB prefix with an explicit truncation marker. Responses shares a 16 MiB retention budget across output, encoder state and replay, accounting for text/argument bytes, replay copies and node overhead—not a fixed token cap or a 16 MiB plain-text allowance. Exhaustion terminates as `failed`; retrieval and replay preserve the bounded received output prefix with output items marked `incomplete`, never a complete success.
 
 ### Project layout
 
@@ -809,6 +810,7 @@ Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal con
 
 - Client-key plaintext is shown only at creation; only hashes are stored. Never write keys to frontend storage, logs, or commits.
 - Administrator passwords use Argon2 hashes; sessions use HttpOnly cookies.
+- Password login allows up to 10 invalid-credential attempts per IP/username and 30 per IP per minute. In-flight verification reserves allowance temporarily; success or cancellation releases it. At most 36 login requests are admitted globally, with four password verifications running and the rest queued. Exhausted failure allowance or admission capacity returns HTTP 429.
 - Upstream keys use AES-GCM encryption. Desktop production master keys use the OS keyring (Windows Credential Manager / macOS Keychain) by default. Without a persistent keyring and without `SEPIA_MASTER_KEY` (e.g. Linux/containers), the master key is generated once and persisted to the `master-key` file in the data directory (0600 on Unix) so restarts keep working; key and data share one trust boundary and must be protected together. An explicit `SEPIA_MASTER_KEY` takes precedence and cannot be rotated. An encrypted database marker rejects a changed master key before the gateway starts listening.
 - Upstream redirects are not followed, preventing credential forwarding to another host.
 - WASM plugins run in a wasmtime sandbox: no WASI, outbound HTTP restricted to manifest-declared origins, sensitive request headers hidden and unwritable; plugin secrets are encrypted like upstream keys.
