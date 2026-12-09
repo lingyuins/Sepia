@@ -1,3 +1,4 @@
+use crate::database::DatabaseKind;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -15,6 +16,34 @@ pub struct StoredResponse {
     pub output_items: Vec<Value>,
     pub stream_events: Vec<Value>,
     pub cancel_requested: bool,
+}
+
+/// Responses a worker still owns. Terminal outcomes must never be overwritten.
+const ACTIVE_STATUSES: &str = "status IN ('queued','in_progress')";
+
+/// Merge terminal status (and an optional error object) into the stored body
+/// in Rust instead of SQL JSON functions, which are not portable across the
+/// supported databases. A missing column stays missing; a non-object body is
+/// left untouched, matching `json_set` on a scalar/array root.
+fn response_json_with_status(
+    response_json: Option<String>,
+    status: &str,
+    error: Option<Value>,
+) -> Result<Option<String>, String> {
+    let Some(response_json) = response_json else {
+        return Ok(None);
+    };
+    let mut value: Value =
+        serde_json::from_str(&response_json).map_err(|error| error.to_string())?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("status".into(), Value::String(status.into()));
+        if let Some(error) = error {
+            object.insert("error".into(), error);
+        }
+    }
+    serde_json::to_string(&value)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Result<Value, String> {
@@ -68,14 +97,31 @@ impl super::Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        // Lock before reading conversation history: cancellation and final
-        // output choose one outcome, including every conversation side effect.
-        let row = sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=? AND ((cancel_requested=0 AND status IN ('queued','in_progress')) OR (?='cancelled' AND status='cancelled')) RETURNING conversation_id,input_items_json")
-            .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).bind(status)
-            .fetch_optional(&mut *transaction).await.map_err(|error| error.to_string())?;
+        let lock = if self.pool.kind() == DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        // Cast the status placeholder: PostgreSQL cannot infer a type for a
+        // parameter compared to a bare string literal, and MySQL rejects the
+        // PostgreSQL `TEXT` cast target.
+        let cancelled_status = match self.pool.kind() {
+            DatabaseKind::MySql => "CAST(? AS CHAR)='cancelled'",
+            _ => "CAST(? AS TEXT)='cancelled'",
+        };
+        let row = sqlx::query(&format!("SELECT conversation_id,input_items_json FROM api_responses WHERE id=? AND client_key_id=? AND ((NOT cancel_requested AND status IN ('queued','in_progress')) OR ({cancelled_status} AND status='cancelled')){lock}"))
+            .bind(id).bind(client_key_id).bind(status)
+            .fetch_optional(&mut transaction).await.map_err(|error| error.to_string())?;
         let Some(row) = row else {
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
             return Ok(false);
         };
+        sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=?")
+            .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
+            .execute(&mut transaction).await.map_err(|error| error.to_string())?;
         if matches!(status, "completed" | "incomplete")
             && let Some(conversation) = row.get::<Option<String>, _>("conversation_id")
         {
@@ -119,7 +165,7 @@ impl super::Store {
                 id: row.get("id"),
                 model: row.get("model"),
                 status: row.get("status"),
-                background: row.get::<i64, _>("background") != 0,
+                background: row.get("background"),
                 conversation_id: row.get("conversation_id"),
                 previous_response_id: row.get("previous_response_id"),
                 request_json: parse("request_json")?,
@@ -131,7 +177,7 @@ impl super::Store {
                 input_items: parse_array("input_items_json")?,
                 output_items: parse_array("output_items_json")?,
                 stream_events: parse_array("stream_events_json")?,
-                cancel_requested: row.get::<i64, _>("cancel_requested") != 0,
+                cancel_requested: row.get("cancel_requested"),
             })
         })
         .transpose()
@@ -143,7 +189,7 @@ impl super::Store {
         status: &str,
         response_json: &Value,
     ) -> Result<(), String> {
-        sqlx::query("UPDATE api_responses SET status=?,response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND cancel_requested=0").bind(status).bind(response_json.to_string()).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE api_responses SET status=?,response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested").bind(status).bind(response_json.to_string()).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn response_status(
@@ -152,32 +198,161 @@ impl super::Store {
         id: &str,
         status: &str,
     ) -> Result<(), String> {
-        sqlx::query(
-            "UPDATE api_responses SET status=?,response_json=CASE WHEN response_json IS NULL THEN NULL ELSE json_set(response_json,'$.status',?) END,updated_at=? WHERE id=? AND client_key_id=? AND cancel_requested=0",
-        )
-        .bind(status)
-        .bind(status)
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(body) = self
+            .guarded_response_json(&mut transaction, client_key_id, id, "NOT cancel_requested")
+            .await?
+        {
+            let body = response_json_with_status(body, status, None)?;
+            sqlx::query("UPDATE api_responses SET status=?,response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested")
+                .bind(status).bind(body).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
+                .execute(&mut transaction).await.map_err(|error| error.to_string())?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    /// Read `response_json` for a row that satisfies `guard` while holding the
+    /// write lock the following guarded mutation relies on. SQLite's
+    /// `BEGIN IMMEDIATE` already serializes writers; the other engines take a
+    /// row lock, so a concurrent body update cannot be overwritten by stale
+    /// merged JSON.
+    async fn guarded_response_json(
+        &self,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+        client_key_id: i64,
+        id: &str,
+        guard: &str,
+    ) -> Result<Option<Option<String>>, String> {
+        let lock = if self.pool.kind() == DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        sqlx::query(&format!(
+            "SELECT response_json FROM api_responses WHERE id=? AND client_key_id=? AND {guard}{lock}"
+        ))
+        .bind(id)
+        .bind(client_key_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())
+        .map(|row| row.map(|row| row.get::<Option<String>, _>("response_json")))
+    }
+    async fn fail_active_response_tx(
+        &self,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+        client_key_id: i64,
+        id: &str,
+        guard: &str,
+    ) -> Result<(), String> {
+        let Some(response_json) = self
+            .guarded_response_json(&mut *transaction, client_key_id, id, guard)
+            .await?
+        else {
+            return Ok(());
+        };
+        let response_json = response_json_with_status(
+            response_json,
+            "failed",
+            Some(json!({"code": "server_error", "message": "Response stream disconnected"})),
+        )?;
+        // Repeat the guard inside the update: a concurrent terminal write must
+        // win over this stale worker result.
+        sqlx::query(&format!(
+            "UPDATE api_responses SET status='failed',response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND {guard}"
+        ))
+        .bind(response_json)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(id)
         .bind(client_key_id)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
     pub async fn fail_active_response(&self, client_key_id: i64, id: &str) -> Result<(), String> {
-        sqlx::query("UPDATE api_responses SET status='failed',response_json=CASE WHEN response_json IS NULL THEN NULL ELSE json_set(response_json,'$.status','failed','$.error',json('{\"code\":\"server_error\",\"message\":\"Response stream disconnected\"}')) END,updated_at=? WHERE id=? AND client_key_id=? AND cancel_requested=0 AND status IN ('queued','in_progress')")
-            .bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
-            .execute(&self.pool).await.map_err(|error| error.to_string())?;
-        Ok(())
+        let guard = format!("NOT cancel_requested AND {ACTIVE_STATUSES}");
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        match self
+            .fail_active_response_tx(&mut transaction, client_key_id, id, &guard)
+            .await
+        {
+            Ok(()) => transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
+        }
+    }
+    async fn request_response_cancel_tx(
+        &self,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+        client_key_id: i64,
+        id: &str,
+        guard: &str,
+    ) -> Result<bool, String> {
+        let Some(response_json) = self
+            .guarded_response_json(&mut *transaction, client_key_id, id, guard)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let response_json = response_json_with_status(response_json, "cancelled", None)?;
+        // TRUE keeps the boolean assignment valid on SQLite, PostgreSQL and
+        // MySQL (TINYINT(1)); the guard keeps cancellation monotonic.
+        let result = sqlx::query(&format!(
+            "UPDATE api_responses SET cancel_requested=TRUE,status='cancelled',response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND {guard}"
+        ))
+        .bind(response_json)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(id)
+        .bind(client_key_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() > 0)
     }
     pub async fn request_response_cancel(
         &self,
         client_key_id: i64,
         id: &str,
     ) -> Result<bool, String> {
-        let result = sqlx::query("UPDATE api_responses SET cancel_requested=1,status='cancelled',response_json=CASE WHEN response_json IS NULL THEN NULL ELSE json_set(response_json,'$.status','cancelled') END,updated_at=? WHERE id=? AND client_key_id=? AND background=1 AND status IN ('queued','in_progress')").bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(result.rows_affected() > 0)
+        let guard = format!("background AND {ACTIVE_STATUSES}");
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        match self
+            .request_response_cancel_tx(&mut transaction, client_key_id, id, &guard)
+            .await
+        {
+            Ok(cancelled) => {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(cancelled)
+            }
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
+        }
     }
     pub async fn create_conversation(
         &self,
@@ -188,10 +363,10 @@ impl super::Store {
         let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
         let now = chrono::Utc::now().to_rfc3339();
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         for (position, item) in items.iter().enumerate() {
             let item = conversation_item(item.clone(), &id, position as i64)?;
-            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(json!({"id":id,"object":"conversation","created_at":0,"metadata":metadata}))
@@ -250,7 +425,7 @@ impl super::Store {
     }
     async fn append_conversation_items_tx(
         &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
         client_key_id: i64,
         id: &str,
         items: &[Value],
@@ -260,7 +435,7 @@ impl super::Store {
                 .bind(chrono::Utc::now().to_rfc3339())
                 .bind(id)
                 .bind(client_key_id)
-                .execute(&mut **transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|error| error.to_string())?;
         if result.rows_affected() == 0 {
@@ -270,13 +445,13 @@ impl super::Store {
             "SELECT COALESCE(MAX(position)+1,0) FROM conversation_items WHERE conversation_id=?",
         )
         .bind(id)
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?
         .get(0);
         for (offset, item) in items.iter().enumerate() {
             let item = conversation_item(item.clone(), id, next + offset as i64)?;
-            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut **transaction).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -307,6 +482,20 @@ impl super::Store {
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
+    /// SQL expression matching a conversation item by ID, falling back to the
+    /// synthetic `item_<conversation>_<position>` ID of rows stored without
+    /// one. PostgreSQL needs an explicit text cast for the integer position;
+    /// MySQL treats `||` as logical OR unless PIPES_AS_CONCAT is enabled.
+    fn conversation_item_id_expression(&self) -> &'static str {
+        match self.pool.kind() {
+            DatabaseKind::MySql => {
+                "COALESCE(NULLIF(item_id,''),CONCAT('item_',conversation_id,'_',CAST(position AS CHAR)))"
+            }
+            _ => {
+                "COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || CAST(position AS TEXT))"
+            }
+        }
+    }
     pub async fn conversation_items(
         &self,
         client_key_id: i64,
@@ -316,9 +505,10 @@ impl super::Store {
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, String> {
         let after_position = if let Some(after) = after {
-            sqlx::query(
-                "SELECT position FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?",
-            )
+            sqlx::query(&format!(
+                "SELECT position FROM conversation_items WHERE conversation_id=? AND {}=?",
+                self.conversation_item_id_expression()
+            ))
             .bind(id)
             .bind(after)
             .fetch_optional(&self.pool)
@@ -346,13 +536,20 @@ impl super::Store {
         }
         let order = if descending { "DESC" } else { "ASC" };
         let comparison = if descending { "<" } else { ">" };
-        let query = format!(
-            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND (? IS NULL OR position {comparison} ?) ORDER BY position {order} LIMIT ?"
-        );
-        let rows = sqlx::query(&query)
-            .bind(id)
-            .bind(after_position)
-            .bind(after_position)
+        // Compose the cursor predicate instead of testing `? IS NULL`:
+        // PostgreSQL cannot infer the type of a parameter used only in
+        // `? IS NULL`.
+        let mut statement =
+            "SELECT position,item_json FROM conversation_items WHERE conversation_id=?".to_string();
+        if after_position.is_some() {
+            statement.push_str(&format!(" AND position {comparison} ?"));
+        }
+        statement.push_str(&format!(" ORDER BY position {order} LIMIT ?"));
+        let mut query = sqlx::query(&statement).bind(id);
+        if let Some(after_position) = after_position {
+            query = query.bind(after_position);
+        }
+        let rows = query
             .bind(limit.clamp(1, 101))
             .fetch_all(&self.pool)
             .await
@@ -377,9 +574,10 @@ impl super::Store {
         if self.conversation(client_key_id, id).await?.is_none() {
             return Ok(None);
         }
-        let row = sqlx::query(
-            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND {}=?",
+            self.conversation_item_id_expression()
+        ))
         .bind(id)
         .bind(item_id)
         .fetch_optional(&self.pool)
@@ -393,12 +591,15 @@ impl super::Store {
             id,
             row.get("position"),
         )?;
-        sqlx::query("DELETE FROM conversation_items WHERE conversation_id=? AND COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || position)=?")
-            .bind(id)
-            .bind(item_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(&format!(
+            "DELETE FROM conversation_items WHERE conversation_id=? AND {}=?",
+            self.conversation_item_id_expression()
+        ))
+        .bind(id)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(Some(value))
     }
 }

@@ -1,3 +1,5 @@
+# Default deployment: SQLite in the sepia-data volume.
+# Optional PostgreSQL, MySQL, and Redis examples live in deploy/.
 services:
   sepia:
     image: ghcr.io/lingyuins/sepia:latest

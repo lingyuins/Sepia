@@ -6,6 +6,8 @@ pub mod bootstrap;
 pub(crate) mod client_ip;
 pub mod controls;
 pub mod crypto;
+pub mod database;
+pub mod database_migration;
 pub mod discovery;
 pub mod events;
 pub mod lifecycle;
@@ -38,6 +40,8 @@ pub mod updates;
 pub mod webauthn;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+pub static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+pub static MYSQL_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/mysql");
 
 pub use crypto::{KeyStore, default_data_directory};
 pub use store::{

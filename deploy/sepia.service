@@ -1,0 +1,52 @@
+# Sepia AI gateway systemd unit example.
+#
+# Create the service user once, install the binary at /usr/local/bin/sepia-gateway
+# (or adjust ExecStart), then:
+#   sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
+#   sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
+#   sudo install -d -m 0750 /etc/sepia
+#   sudo install -m 0600 deploy/sepia.env.example /etc/sepia/sepia.env
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sepia
+#
+# The environment file holds secrets and must stay mode 0600.
+# Change SEPIA_DATA_DIR and StateDirectory together if you relocate data.
+
+[Unit]
+Description=Sepia AI gateway
+Documentation=https://github.com/lingyuins/Sepia
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sepia
+Group=sepia
+UMask=0077
+EnvironmentFile=/etc/sepia/sepia.env
+WorkingDirectory=/var/lib/sepia
+ExecStart=/usr/local/bin/sepia-gateway
+Restart=on-failure
+RestartSec=5s
+
+# systemd creates /var/lib/sepia owned by sepia (mode 0700) and keeps it
+# writable even with ProtectSystem=strict. The gateway also needs this
+# directory for the master-key file, staged updates and sing-box resources.
+StateDirectory=sepia
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+# Do not set MemoryDenyWriteExecute: the wasmtime plugin runtime needs it.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

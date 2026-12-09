@@ -559,7 +559,7 @@ fn match_price_meta<'a>(entries: &'a [(String, ModelMeta)], local: &str) -> Opti
 /// configured prices are never overwritten. Runs inside the caller's
 /// transaction so a provider save and its price backfill commit together.
 pub(crate) async fn backfill_channel_prices(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::DatabaseTransaction<'_>,
     entries: &[(String, ModelMeta)],
     provider_id: i64,
     models: &[String],
@@ -586,7 +586,7 @@ pub(crate) async fn backfill_channel_prices(
                 .bind(output_micros)
                 .bind(provider_id)
                 .bind(model)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
                 filled += updated.rows_affected() as usize;
@@ -603,7 +603,7 @@ pub(crate) async fn backfill_channel_prices(
                 .bind(cache_micros)
                 .bind(provider_id)
                 .bind(model)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             }
@@ -617,7 +617,7 @@ pub(crate) async fn backfill_channel_prices(
                 .bind(write_micros)
                 .bind(provider_id)
                 .bind(model)
-                .execute(&mut **tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             }
@@ -637,7 +637,7 @@ impl Store {
     ) -> Result<usize, String> {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM model_metadata")
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         for (model, meta) in entries {
@@ -658,7 +658,7 @@ impl Store {
             .bind(meta.output_price_nanos)
             .bind(meta.cache_read_price_nanos)
             .bind(meta.cache_write_price_nanos)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         }
@@ -666,12 +666,12 @@ impl Store {
             "INSERT INTO catalog_meta (key, value) VALUES ('source', ?), ('fetched_at', datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
         .bind(source)
-        .execute(&mut *transaction)
+        .execute(&mut transaction)
         .await
         .map_err(|e| e.to_string())?;
         let channels: Vec<(i64, String)> =
             sqlx::query_as("SELECT provider_id, model FROM provider_models")
-                .fetch_all(&mut *transaction)
+                .fetch_all(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         let mut by_provider: std::collections::BTreeMap<i64, Vec<String>> =
@@ -688,16 +688,18 @@ impl Store {
         Ok(filled)
     }
     pub async fn model_metadata(&self) -> Result<Vec<(String, ModelMeta)>, String> {
-        let mut connection = self.pool.acquire().await.map_err(|e| e.to_string())?;
-        Self::metadata_rows(&mut connection).await
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let rows = Self::metadata_rows(&mut transaction).await?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(rows)
     }
     /// Reads the stored reference catalog on a caller-held connection, so a
     /// provider save can backfill prices inside its own transaction.
     pub(crate) async fn metadata_rows(
-        connection: &mut sqlx::SqliteConnection,
+        connection: &mut crate::database::DatabaseTransaction<'_>,
     ) -> Result<Vec<(String, ModelMeta)>, String> {
         let rows = sqlx::query("SELECT model, source_id, base_model, display_name, description, context_length, input_modalities, output_modalities, capabilities, input_price_nanos, output_price_nanos, cache_read_price_nanos, cache_write_price_nanos FROM model_metadata ORDER BY model")
-            .fetch_all(&mut *connection)
+            .fetch_all(connection)
             .await
             .map_err(|e| e.to_string())?;
         rows.into_iter()

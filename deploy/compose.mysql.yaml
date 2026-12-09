@@ -1,0 +1,49 @@
+# Optional MySQL 8 deployment example.
+# The default root compose.yaml remains a SQLite-only single container.
+# Run from the repository root:
+#   docker compose --env-file .env -f deploy/compose.mysql.yaml up -d
+# Keep .env mode 0600 and out of Git.
+#
+# .env needs:
+#   SEPIA_MASTER_KEY=...
+#   SEPIA_DB_ROOT_PASSWORD=...   MySQL root secret (container only)
+#   SEPIA_DB_PASSWORD=...        database secret for the sepia user
+#   SEPIA_DATABASE_URL=mysql://sepia:<URL-encoded database secret>@mysql:3306/sepia
+#
+# Only port 5000 is published (loopback). MySQL has no host port and is
+# reachable only from other services in this Compose project.
+
+services:
+  sepia:
+    image: ghcr.io/lingyuins/sepia:latest
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      SEPIA_MASTER_KEY: ${SEPIA_MASTER_KEY:?set SEPIA_MASTER_KEY}
+      SEPIA_DATABASE_URL: ${SEPIA_DATABASE_URL:?set SEPIA_DATABASE_URL}
+    volumes:
+      - sepia-data:/data
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SEPIA_DB_ROOT_PASSWORD:?set SEPIA_DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: sepia
+      MYSQL_USER: sepia
+      MYSQL_PASSWORD: ${SEPIA_DB_PASSWORD:?set SEPIA_DB_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  sepia-data:
+  mysql-data:

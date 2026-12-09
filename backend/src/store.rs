@@ -5,11 +5,8 @@ use crate::{
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-};
-use std::{path::Path, str::FromStr};
+use sqlx::{Row, any::AnyPoolOptions};
+use std::path::Path;
 
 pub struct ProviderEndpointSave {
     /// Missing: legacy positional reconciliation; null: new row; value: retain id.
@@ -237,48 +234,90 @@ pub struct PluginRecord {
 }
 #[derive(Clone)]
 pub struct Store {
-    pub(crate) pool: SqlitePool,
+    pub(crate) pool: crate::database::DatabasePool,
 }
 impl Store {
+    pub async fn acquire_instance_lock(
+        &self,
+    ) -> Result<Option<crate::database::InstanceLock>, String> {
+        self.pool.acquire_instance_lock().await
+    }
     pub async fn connect(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-            .map_err(|e| e.to_string())?
-            .create_if_missing(true)
-            .foreign_keys(true)
-            // WAL keeps the console's long request/analytics reads from
-            // blocking inference writes (DELETE journal starved writers
-            // past sqlx's 5s busy_timeout -> 500 "observability unavailable").
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
-        let pool = SqlitePoolOptions::new()
+        let path = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        #[cfg(windows)]
+        let url = format!("sqlite:///{}?mode=rwc", path.trim_start_matches('/'));
+        #[cfg(not(windows))]
+        let url = format!("sqlite://{}?mode=rwc", path);
+        Self::connect_url(&url).await
+    }
+
+    pub async fn connect_url(url: &str) -> Result<Self, String> {
+        let kind = crate::database::DatabaseKind::from_url(url)?;
+        crate::database::install_drivers();
+        let pool = AnyPoolOptions::new()
             .max_connections(8)
-            .connect_with(options)
+            .after_connect(move |connection, _| {
+                Box::pin(async move {
+                    use sqlx::Executor;
+                    match kind {
+                        crate::database::DatabaseKind::Sqlite => {
+                            connection.execute("PRAGMA foreign_keys = ON").await?;
+                            connection.execute("PRAGMA journal_mode = WAL").await?;
+                            connection.execute("PRAGMA synchronous = NORMAL").await?;
+                        }
+                        crate::database::DatabaseKind::Postgres => {
+                            connection.execute("SET TIME ZONE 'UTC'").await?;
+                        }
+                        crate::database::DatabaseKind::MySql => {
+                            connection.execute("SET time_zone = '+00:00'").await?;
+                            connection
+                                .execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                                .await?;
+                            connection
+                                .execute(
+                                    "SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')",
+                                )
+                                .await?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .connect(url)
             .await
             .map_err(|e| e.to_string())?;
-        crate::MIGRATIONS
-            .run(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        let pool = crate::database::DatabasePool::new(pool, kind);
+        match kind {
+            crate::database::DatabaseKind::Sqlite => {
+                crate::MIGRATIONS
+                    .run(pool.raw())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            crate::database::DatabaseKind::Postgres => {
+                crate::POSTGRES_MIGRATIONS
+                    .run(pool.raw())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            crate::database::DatabaseKind::MySql => {
+                crate::MYSQL_MIGRATIONS
+                    .run(pool.raw())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(Self { pool })
     }
     pub async fn verify_keystore(&self, keys: &KeyStore) -> Result<(), String> {
-        let marker_table = sqlx::query(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keystore_metadata'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|error| error.to_string())?;
-        if marker_table.is_none() {
-            crate::MIGRATIONS
-                .run(&self.pool)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
         let marker = sqlx::query("SELECT nonce, ciphertext FROM keystore_metadata WHERE id = 1")
             .fetch_optional(&self.pool)
             .await
@@ -306,6 +345,7 @@ impl Store {
             }
         }
     }
+
     pub async fn initialized(&self) -> Result<bool, String> {
         Ok(sqlx::query("SELECT 1 FROM admins LIMIT 1")
             .fetch_optional(&self.pool)
@@ -331,7 +371,7 @@ impl Store {
         }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         if sqlx::query("SELECT 1 FROM admins LIMIT 1")
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut transaction)
             .await
             .map_err(|e| e.to_string())?
             .is_some()
@@ -346,7 +386,7 @@ impl Store {
         .bind(username)
         .bind(&hash)
         .bind(&created_at)
-        .execute(&mut *transaction)
+        .execute(&mut transaction)
         .await
         .map_err(|e| e.to_string())?;
         sqlx::query(
@@ -356,7 +396,7 @@ impl Store {
         .bind(&hash)
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&created_at)
-        .execute(&mut *transaction)
+        .execute(&mut transaction)
         .await
         .map_err(|e| e.to_string())?;
         transaction.commit().await.map_err(|e| e.to_string())
@@ -486,18 +526,20 @@ impl Store {
             return Err("username already exists".into());
         }
         let created_at = Utc::now().to_rfc3339();
-        let id = sqlx::query(
-            "INSERT INTO users (username, password_hash, role, webauthn_user_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, role, webauthn_user_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(username)
+            .bind(password_hash(password)?)
+            .bind(role.as_str())
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&created_at),
         )
-        .bind(username)
-        .bind(password_hash(password)?)
-        .bind(role.as_str())
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&created_at)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         Ok(User {
             id,
             username: username.into(),
@@ -506,14 +548,14 @@ impl Store {
         })
     }
     async fn last_admin_guard(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
         id: i64,
     ) -> Result<(), String> {
         let row = sqlx::query(
             "SELECT role, (SELECT COUNT(*) FROM users WHERE role = 'admin') AS admins FROM users WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("user not found")?;
@@ -534,7 +576,7 @@ impl Store {
         let result = sqlx::query("UPDATE users SET role = ? WHERE id = ?")
             .bind(role.as_str())
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
@@ -551,7 +593,7 @@ impl Store {
         let result = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(hash)
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
@@ -561,12 +603,12 @@ impl Store {
             "DELETE FROM sessions WHERE username = (SELECT username FROM users WHERE id = ?)",
         )
         .bind(id)
-        .execute(&mut *transaction)
+        .execute(&mut transaction)
         .await
         .map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM webauthn_challenges WHERE user_id = ? AND kind = 'register'")
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         transaction.commit().await.map_err(|e| e.to_string())
@@ -580,19 +622,19 @@ impl Store {
         Self::last_admin_guard(&mut transaction, id).await?;
         let username: String = sqlx::query("SELECT username FROM users WHERE id = ?")
             .bind(id)
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut transaction)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("user not found")?
             .get("username");
         sqlx::query("DELETE FROM sessions WHERE username = ?")
             .bind(&username)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         transaction.commit().await.map_err(|e| e.to_string())
@@ -699,17 +741,19 @@ impl Store {
         credential: &str,
     ) -> Result<PasskeyInfo, String> {
         let created_at = Utc::now().to_rfc3339();
-        let id = sqlx::query(
-            "INSERT INTO webauthn_credentials (user_id, name, credential, created_at) VALUES (?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO webauthn_credentials (user_id, name, credential, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(name)
+            .bind(credential)
+            .bind(&created_at),
         )
-        .bind(user_id)
-        .bind(name)
-        .bind(credential)
-        .bind(&created_at)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         Ok(PasskeyInfo {
             id,
             name: name.into(),
@@ -735,19 +779,27 @@ impl Store {
         cred_id: &[u8],
         credential: &str,
     ) -> Result<(), String> {
-        let result = sqlx::query(
-            "UPDATE webauthn_credentials SET credential = ?, last_used_at = ? WHERE user_id = ? AND json_extract(credential, '$.cred_id') = ?",
-        )
-        .bind(credential)
-        .bind(Utc::now().to_rfc3339())
-        .bind(user_id)
-        .bind(base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            cred_id,
-        ))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let expression = match self.pool.kind() {
+            crate::database::DatabaseKind::Sqlite => "json_extract(credential, '$.cred_id')",
+            crate::database::DatabaseKind::Postgres => "(credential::json ->> 'cred_id')",
+            crate::database::DatabaseKind::MySql => {
+                "JSON_UNQUOTE(JSON_EXTRACT(credential, '$.cred_id'))"
+            }
+        };
+        let statement = format!(
+            "UPDATE webauthn_credentials SET credential = ?, last_used_at = ? WHERE user_id = ? AND {expression} = ?"
+        );
+        let result = sqlx::query(&statement)
+            .bind(credential)
+            .bind(Utc::now().to_rfc3339())
+            .bind(user_id)
+            .bind(base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                cred_id,
+            ))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
             return Err("passkey not found".into());
         }
@@ -789,7 +841,7 @@ impl Store {
             "SELECT kind, user_id, state, expires_at FROM webauthn_challenges WHERE token_hash = ?",
         )
         .bind(token_hash(token))
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut transaction)
         .await
         .map_err(|e| e.to_string())?
         else {
@@ -797,7 +849,7 @@ impl Store {
         };
         sqlx::query("DELETE FROM webauthn_challenges WHERE token_hash = ?")
             .bind(token_hash(token))
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         transaction.commit().await.map_err(|e| e.to_string())?;
@@ -881,7 +933,7 @@ impl Store {
         }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES ('official', 'Official', 'Built-in provider group') ON CONFLICT(id) DO NOTHING")
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         let endpoint = input.endpoint.trim_end_matches('/');
@@ -893,38 +945,42 @@ impl Store {
             serde_json::to_string(&input.rewrite.prompt_replace).map_err(|e| e.to_string())?;
         let param_defaults =
             serde_json::to_string(&input.rewrite.param_defaults).map_err(|e| e.to_string())?;
-        let id = sqlx::query(
-            "INSERT INTO providers (name, protocol, endpoint, plugin_id, mode, headers, param_replace, prompt_replace, param_defaults, enabled, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &mut transaction,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO providers (name, protocol, endpoint, plugin_id, mode, headers, param_replace, prompt_replace, param_defaults, enabled, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(input.name)
+            .bind(input.protocol.as_str())
+            .bind(endpoint)
+            .bind(input.plugin_id)
+            .bind(input.mode)
+            .bind(headers_json)
+            .bind(param_replace)
+            .bind(prompt_replace)
+            .bind(param_defaults)
+            .bind(enabled)
+            .bind(group),
         )
-        .bind(input.name)
-        .bind(input.protocol.as_str())
-        .bind(endpoint)
-        .bind(input.plugin_id)
-        .bind(input.mode)
-        .bind(headers_json)
-        .bind(param_replace)
-        .bind(prompt_replace)
-        .bind(param_defaults)
-        .bind(enabled)
-        .bind(group)
-        .execute(&mut *transaction)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
-        let endpoint_id = sqlx::query(
-            "INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, 0)",
+        .map_err(|e| e.to_string())?;
+        let endpoint_id = crate::database::insert_id(
+            &mut transaction,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, 0)",
+            )
+            .bind(id)
+            .bind(endpoint),
         )
-        .bind(id)
-        .bind(endpoint)
-        .execute(&mut *transaction)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         for model in &input.models {
             sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
                 .bind(id)
                 .bind(model)
-                .execute(&mut *transaction)
+                .execute(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -944,7 +1000,7 @@ impl Store {
                 .bind(ciphertext)
                 .bind(provider_key_models(key_scopes, secret)?)
                 .bind(endpoint_id)
-                .execute(&mut *transaction)
+                .execute(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -1046,7 +1102,7 @@ impl Store {
     }
 
     async fn sync_provider_endpoints_tx(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
         provider_id: i64,
         endpoints: &[(Option<Option<i64>>, &str)],
     ) -> Result<Vec<ProviderEndpoint>, String> {
@@ -1057,7 +1113,7 @@ impl Store {
             "SELECT id FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id",
         )
         .bind(provider_id)
-        .fetch_all(&mut **transaction)
+        .fetch_all(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?;
         let explicit = endpoints.iter().any(|(id, _)| id.is_some());
@@ -1092,7 +1148,7 @@ impl Store {
                 .bind(endpoint)
                 .bind(index as i64)
                 .bind(id)
-                .execute(&mut **transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1100,7 +1156,7 @@ impl Store {
                     .bind(provider_id)
                     .bind(endpoint)
                     .bind(index as i64)
-                    .execute(&mut **transaction)
+                    .execute(&mut *transaction)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -1111,18 +1167,18 @@ impl Store {
             }
             sqlx::query("DELETE FROM provider_endpoints WHERE id = ?")
                 .bind(row.get::<i64, _>("id"))
-                .execute(&mut **transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE providers SET endpoint = ? WHERE id = ?")
             .bind(endpoints[0].1.trim_end_matches('/'))
             .bind(provider_id)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
         let rows = sqlx::query("SELECT id, endpoint FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id")
-            .bind(provider_id).fetch_all(&mut **transaction).await.map_err(|e| e.to_string())?;
+            .bind(provider_id).fetch_all(&mut *transaction).await.map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
             .map(|row| ProviderEndpoint {
@@ -1152,7 +1208,7 @@ impl Store {
             let stored = Self::sync_provider_endpoints_tx(&mut tx, id, &addresses).await?;
             for (entry, endpoint) in endpoints.iter().zip(stored) {
                 let existing = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND endpoint_id = ?")
-                    .bind(id).bind(endpoint.id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+                    .bind(id).bind(endpoint.id).fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
                 let mut secrets = Vec::with_capacity(existing.len());
                 for row in existing {
                     secrets.push(key_store.decrypt(
@@ -1171,7 +1227,7 @@ impl Store {
                     sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
                         .bind(id).bind(nonce).bind(ciphertext)
                         .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
-                        .bind(endpoint.id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+                        .bind(endpoint.id).execute(&mut tx).await.map_err(|e| e.to_string())?;
                     secrets.push(zeroize::Zeroizing::new(secret.clone()));
                 }
             }
@@ -1181,7 +1237,7 @@ impl Store {
                 "SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
             )
             .bind(id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
             for row in keys {
@@ -1196,7 +1252,7 @@ impl Store {
                     sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ?")
                         .bind(serde_json::to_string(models).map_err(|e| e.to_string())?)
                         .bind(row.get::<i64, _>("id"))
-                        .execute(&mut *tx)
+                        .execute(&mut tx)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -1217,16 +1273,18 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?
         .get::<i64, _>(0);
-        Ok(sqlx::query(
-            "INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, ?)",
+        crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, ?)",
+            )
+            .bind(provider_id)
+            .bind(endpoint.trim_end_matches('/'))
+            .bind(position),
         )
-        .bind(provider_id)
-        .bind(endpoint.trim_end_matches('/'))
-        .bind(position)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid())
+        .map_err(|e| e.to_string())
     }
     pub async fn add_provider_key(
         &self,
@@ -1258,18 +1316,20 @@ impl Store {
                 .map(|endpoint| endpoint.id),
         };
         let (nonce, ciphertext) = key_store.encrypt(secret)?;
-        Ok(sqlx::query(
-            "INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)",
+        crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(provider_id)
+            .bind(nonce)
+            .bind(ciphertext)
+            .bind(models.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
+            .bind(endpoint_id),
         )
-        .bind(provider_id)
-        .bind(nonce)
-        .bind(ciphertext)
-        .bind(models.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
-        .bind(endpoint_id)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid())
+        .map_err(|e| e.to_string())
     }
     /// Hard-delete one provider key. `attempts.provider_key_id` carries no
     /// foreign key and `auxiliary_tasks` uses ON DELETE SET NULL, so recorded
@@ -1291,12 +1351,12 @@ impl Store {
             "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ?",
         )
         .bind(provider_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM route_candidates WHERE provider_id = ?")
             .bind(provider_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         for route_id in affected_routes {
@@ -1305,18 +1365,18 @@ impl Store {
             )
             .bind(route_id)
             .bind(route_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE attempts SET provider_id = NULL WHERE provider_id = ?")
             .bind(provider_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let deleted = sqlx::query("DELETE FROM providers WHERE id = ?")
             .bind(provider_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?
             .rows_affected()
@@ -1533,28 +1593,30 @@ impl Store {
         }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let position = sqlx::query("SELECT COALESCE(MAX(position), -1) + 1 FROM routes")
-            .fetch_one(&mut *transaction)
+            .fetch_one(&mut transaction)
             .await
             .map_err(|e| e.to_string())?
             .get::<i64, _>(0);
-        let id = sqlx::query(
-            "INSERT INTO routes (slug, name, description, patterns, is_default, list_members, position, headers, param_replace, prompt_replace, param_defaults) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &mut transaction,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO routes (slug, name, description, patterns, is_default, list_members, position, headers, param_replace, prompt_replace, param_defaults) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&input.slug)
+            .bind(input.name)
+            .bind(input.description)
+            .bind(serde_json::to_string(&input.patterns).map_err(|e| e.to_string())?)
+            .bind(input.is_default)
+            .bind(input.list_members)
+            .bind(position)
+            .bind(serde_json::to_string(&input.rewrite.headers).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&input.rewrite.param_replace).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&input.rewrite.prompt_replace).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&input.rewrite.param_defaults).map_err(|e| e.to_string())?),
         )
-        .bind(&input.slug)
-        .bind(input.name)
-        .bind(input.description)
-        .bind(serde_json::to_string(&input.patterns).map_err(|e| e.to_string())?)
-        .bind(input.is_default)
-        .bind(input.list_members)
-        .bind(position)
-        .bind(serde_json::to_string(&input.rewrite.headers).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&input.rewrite.param_replace).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&input.rewrite.prompt_replace).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&input.rewrite.param_defaults).map_err(|e| e.to_string())?)
-        .execute(&mut *transaction)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         let candidates = if input.candidates.is_empty() {
             vec![(input.provider_id, input.model)]
         } else {
@@ -1567,7 +1629,7 @@ impl Store {
                 .copied()
                 .unwrap_or(1)
                 .clamp(1, 100);
-            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider_id).bind(model).bind(position as i64).bind(weight).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider_id).bind(model).bind(position as i64).bind(weight).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
         let updated_keys = if let Some(options) = options {
             sqlx::query(
@@ -1577,7 +1639,7 @@ impl Store {
             .bind(options.strategy)
             .bind(options.max_attempts)
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
             Self::auto_grant_route_slug_tx(&mut transaction, id, &input.slug).await?
@@ -1608,13 +1670,13 @@ impl Store {
         sqlx::query("UPDATE routes SET strategy = ? WHERE id = ?")
             .bind(strategy)
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         let candidate_ids: Vec<i64> =
             sqlx::query("SELECT id FROM route_candidates WHERE route_id = ? ORDER BY position")
                 .bind(id)
-                .fetch_all(&mut *transaction)
+                .fetch_all(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -1625,7 +1687,7 @@ impl Store {
             sqlx::query("UPDATE route_candidates SET weight = ? WHERE id = ?")
                 .bind(weight)
                 .bind(candidate_id)
-                .execute(&mut *transaction)
+                .execute(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -1700,7 +1762,13 @@ impl Store {
             .secret
             .filter(|secret| !secret.trim().is_empty())
             .unwrap_or_else(|| random_token("sk-sepia-"));
-        let id = sqlx::query("INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(token_hash(&plaintext)).bind(mask_token(&plaintext)).bind(input.name).bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?).bind(input.token_limit).bind(input.max_amount_micros).bind(input.rpm).bind(input.tpm).bind(expires_at).execute(&self.pool).await.map_err(|e| e.to_string())?.last_insert_rowid();
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query("INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(token_hash(&plaintext)).bind(mask_token(&plaintext)).bind(input.name).bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?).bind(input.token_limit).bind(input.max_amount_micros).bind(input.rpm).bind(input.tpm).bind(expires_at),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(CreatedClientKey { id, plaintext })
     }
     /// Creates a key with explicit MCP grants. `None` keeps the column default
@@ -1728,13 +1796,12 @@ impl Store {
     /// Whether a client key id exists, for read-only `key_id` scopes: a stale
     /// console filter must 404, never silently read as another key's zero.
     pub async fn client_key_exists(&self, id: i64) -> Result<bool, String> {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM client_keys WHERE id = ?)")
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        Ok(exists)
+        Ok(sqlx::query("SELECT id FROM client_keys WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some())
     }
     /// Sets the MCP grants of an existing key. `None` keeps the stored value;
     /// turning read off always drops write with it. Metadata edits through
@@ -1785,7 +1852,7 @@ impl Store {
         let stored =
             sqlx::query("SELECT expires_at, mcp_enabled, mcp_write FROM client_keys WHERE id = ?")
                 .bind(id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut transaction)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("client key not found")?;
@@ -1812,7 +1879,7 @@ impl Store {
             .bind(read)
             .bind(write)
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
         transaction.commit().await.map_err(|e| e.to_string())
@@ -1830,14 +1897,14 @@ impl Store {
         Ok(updated)
     }
     async fn auto_grant_route_slug_tx(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
         route_id: i64,
         slug: &str,
     ) -> Result<u64, String> {
         let existing: Vec<String> =
             sqlx::query("SELECT slug FROM routes WHERE enabled = 1 AND id != ?")
                 .bind(route_id)
-                .fetch_all(&mut **transaction)
+                .fetch_all(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
@@ -1847,7 +1914,7 @@ impl Store {
             return Ok(0);
         }
         let keys = sqlx::query("SELECT id, models FROM client_keys WHERE enabled = 1")
-            .fetch_all(&mut **transaction)
+            .fetch_all(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
         let mut updated = 0;
@@ -1867,7 +1934,7 @@ impl Store {
             sqlx::query("UPDATE client_keys SET models = ? WHERE id = ?")
                 .bind(serde_json::to_string(&models).map_err(|e| e.to_string())?)
                 .bind(row.get::<i64, _>("id"))
-                .execute(&mut **transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
             updated += 1;
@@ -1926,19 +1993,19 @@ impl Store {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM quota_reservations WHERE client_key_id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         // requests.client_key_id has no ON DELETE rule; detach history rows
         // explicitly so the delete is not blocked and records survive.
         sqlx::query("UPDATE requests SET client_key_id = NULL WHERE client_key_id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let removed = sqlx::query("DELETE FROM client_keys WHERE id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?
             .rows_affected();
@@ -1974,7 +2041,7 @@ impl Store {
                     id: row.get("id"),
                     name: row.get("name"),
                     version: row.get("version"),
-                    enabled: row.get::<i64, _>("enabled") != 0,
+                    enabled: row.get("enabled"),
                     status: row.get("status"),
                     manifest: serde_json::from_str(row.get("manifest"))
                         .map_err(|e| e.to_string())?,
@@ -2019,7 +2086,7 @@ impl Store {
                 .bind(&record.id)
                 .bind(&record.name)
                 .bind(&record.version)
-                .bind(record.enabled as i64)
+                .bind(record.enabled)
                 .bind(&record.status)
                 .bind(&manifest)
                 .bind(&config)
@@ -2041,7 +2108,7 @@ impl Store {
         status: &str,
     ) -> Result<(), String> {
         sqlx::query("UPDATE plugins SET enabled = ?, status = ?, updated_at = ? WHERE id = ?")
-            .bind(enabled as i64)
+            .bind(enabled)
             .bind(status)
             .bind(Utc::now().to_rfc3339())
             .bind(id)

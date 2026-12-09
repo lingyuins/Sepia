@@ -5,6 +5,10 @@ use sepia_gateway::{
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if !arguments.is_empty() {
+        return migrate_database(&arguments).await;
+    }
     let directory = std::env::var_os("SEPIA_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(default_data_directory);
@@ -53,10 +57,19 @@ async fn main() -> Result<(), String> {
                 &directory,
             )?
         };
-    let store = sepia_gateway::Store::connect(&directory.join("sepia.db"))
-        .await
-        .map_err(|error| format!("database {}: {error}", directory.display()))?;
+    let store = match std::env::var("SEPIA_DATABASE_URL") {
+        Ok(url) => sepia_gateway::Store::connect_url(&url)
+            .await
+            .map_err(|error| format!("database connection failed: {error}"))?,
+        Err(std::env::VarError::NotPresent) => {
+            sepia_gateway::Store::connect(&directory.join("sepia.db"))
+                .await
+                .map_err(|error| format!("database {}: {error}", directory.display()))?
+        }
+        Err(error) => return Err(format!("SEPIA_DATABASE_URL: {error}")),
+    };
     store.verify_keystore(&keys).await?;
+    let _database_guard = store.acquire_instance_lock().await?;
     // A previous process may have died mid-request (crash, kill, self-update
     // exec): its pending/routing rows would spin forever on the live log.
     match store.recover_orphaned_requests().await {
@@ -93,6 +106,9 @@ async fn main() -> Result<(), String> {
     }
     println!("Sepia gateway listening on http://{address}");
     let events = sepia_gateway::events::Events::new();
+    if let Ok(url) = std::env::var("SEPIA_REDIS_URL") {
+        events.attach_redis(&url, store.clone(), snapshots.clone());
+    }
     // Retention sweep: run once at startup, then hourly. `body_retention_days`
     // is read fresh each pass (0/unset keeps history forever).
     {
@@ -200,6 +216,37 @@ async fn main() -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+async fn migrate_database(arguments: &[String]) -> Result<(), String> {
+    if arguments.len() != 3 || arguments[0] != "migrate-database" || arguments[1] != "--source" {
+        return Err("usage: sepia-gateway migrate-database --source <sqlite-path>".into());
+    }
+    let source = std::path::absolute(&arguments[2]).map_err(|error| error.to_string())?;
+    let url = std::env::var("SEPIA_DATABASE_URL").map_err(|_| "SEPIA_DATABASE_URL is required")?;
+    if sepia_gateway::database::DatabaseKind::from_url(&url)?
+        != sepia_gateway::database::DatabaseKind::Postgres
+    {
+        return Err("migration destination must be PostgreSQL".into());
+    }
+    let directory = std::env::var_os("SEPIA_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_data_directory);
+    let keys = KeyStore::existing_production(
+        std::env::var("SEPIA_MASTER_KEY").ok().as_deref(),
+        &directory,
+    )?;
+    sepia_gateway::database_migration::verify_source_key(&source, &keys).await?;
+    let target = sepia_gateway::Store::connect_url(&url).await?;
+    let _guard = target.acquire_instance_lock().await?;
+    let summary =
+        sepia_gateway::database_migration::migrate_sqlite_to_postgres(&source, &target).await?;
+    target.verify_keystore(&keys).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?
+    );
+    Ok(())
 }
 
 /// Waits for the process that spawned this one during a Windows in-app update

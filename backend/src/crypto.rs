@@ -99,6 +99,22 @@ impl KeyStore {
                 .map_err(|_| "invalid master key".to_string())?,
         ))
     }
+    /// Migration must never generate a replacement for a missing original key.
+    pub fn existing_production(encoded: Option<&str>, directory: &Path) -> Result<Self, String> {
+        if let Some(encoded) = encoded {
+            return Self::production_with_override(Some(encoded), directory);
+        }
+        let path = directory.join("master-key");
+        let encoded = if path.is_file() {
+            std::fs::read_to_string(path).map_err(|error| error.to_string())?
+        } else {
+            keyring::Entry::new("dev.sepia.gateway", "master-key")
+                .map_err(|error| error.to_string())?
+                .get_password()
+                .map_err(|_| "original master key unavailable")?
+        };
+        Self::production_with_override(Some(encoded.trim()), directory)
+    }
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new_from_slice(&*self.master).expect("32 byte key")
     }

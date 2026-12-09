@@ -1,4 +1,5 @@
 use crate::Store;
+use crate::database::DatabaseKind;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use sqlx::Row;
@@ -13,8 +14,8 @@ const NUMERIC_SETTINGS: &[(&str, u64)] = &[
 /// Analytics/usage periods share one window contract: `[from, to)` UTC
 /// boundaries in the SAME `CUTOFF_FORMAT` shape `requests.created_at` uses, so
 /// the SQL predicates are plain lexicographic comparisons against bound
-/// values. `bucket` is the strftime format both `analytics.series` and
-/// `usage/series` group by (hourly for spans ≤ 24 hours, daily otherwise);
+/// values. `bucket_seconds` is the bucket size shared by both `analytics.series`
+/// and `usage/series` (hourly for spans ≤ 24 hours, daily otherwise);
 /// `previous` is the immediately preceding comparison window — the equal
 /// length span for sliding/custom windows, the same calendar segment before
 /// it for calendar periods (`today` compares against yesterday, not against
@@ -23,11 +24,8 @@ pub(crate) struct PeriodWindow {
     pub from: Option<String>,
     pub to: Option<String>,
     pub previous: Option<(String, String)>,
-    pub bucket: &'static str,
     pub bucket_seconds: i64,
 }
-const HOUR_BUCKET: &str = "%Y-%m-%dT%H:00:00Z";
-const DAY_BUCKET: &str = "%Y-%m-%dT00:00:00Z";
 fn cutoff(time: DateTime<Utc>) -> String {
     // Round UP to the next whole second: `begin_request` writes fractional
     // RFC3339 (`…31.123+00:00`), which sorts AFTER a same-second whole
@@ -66,18 +64,12 @@ fn at_midnight(date: NaiveDate) -> DateTime<Utc> {
     Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
 }
 /// Sliding window ending now, with the preceding equal-length comparison span.
-fn sliding(
-    now: DateTime<Utc>,
-    span: Duration,
-    bucket: &'static str,
-    bucket_seconds: i64,
-) -> PeriodWindow {
+fn sliding(now: DateTime<Utc>, span: Duration, bucket_seconds: i64) -> PeriodWindow {
     let from = now - span;
     PeriodWindow {
         from: Some(cutoff_floor(from)),
         to: Some(cutoff(now)),
         previous: Some((cutoff_floor(from - span), cutoff_floor(from))),
-        bucket,
         bucket_seconds,
     }
 }
@@ -92,7 +84,6 @@ fn bounded(
         from: Some(cutoff_floor(from)),
         to: Some(cutoff(to)),
         previous: previous.map(|(a, b)| (cutoff_floor(a), cutoff_floor(b))),
-        bucket: if hourly { HOUR_BUCKET } else { DAY_BUCKET },
         bucket_seconds: if hourly { 3600 } else { 86400 },
     }
 }
@@ -128,10 +119,10 @@ pub(crate) fn period_window(
     }
     let today = day_start(now);
     match period {
-        "24 hours" => Ok(sliding(now, Duration::hours(24), HOUR_BUCKET, 3600)),
-        "7 days" => Ok(sliding(now, Duration::days(7), DAY_BUCKET, 86400)),
-        "30 days" => Ok(sliding(now, Duration::days(30), DAY_BUCKET, 86400)),
-        "90 days" => Ok(sliding(now, Duration::days(90), DAY_BUCKET, 86400)),
+        "24 hours" => Ok(sliding(now, Duration::hours(24), 3600)),
+        "7 days" => Ok(sliding(now, Duration::days(7), 86400)),
+        "30 days" => Ok(sliding(now, Duration::days(30), 86400)),
+        "90 days" => Ok(sliding(now, Duration::days(90), 86400)),
         "today" => Ok(bounded(
             today,
             now,
@@ -183,7 +174,6 @@ pub(crate) fn period_window(
             from: None,
             to: None,
             previous: None,
-            bucket: DAY_BUCKET,
             bucket_seconds: 86400,
         }),
         _ => Err("unsupported analytics period".into()),
@@ -233,9 +223,9 @@ fn concat_predicates(fixed: &[&str], rest: &[String]) -> Vec<String> {
 /// to the column side only, so a TEXT bind against `client_key_id INTEGER`
 /// would compare `3 = '3'` as false and silently zero every key filter.
 fn bind_strings<'q>(
-    mut query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
     values: &'q [String],
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
     for value in values {
         match value.parse::<i64>() {
             Ok(number) => query = query.bind(number),
@@ -243,6 +233,46 @@ fn bind_strings<'q>(
         }
     }
     query
+}
+/// Portable hour/day bucket key for an RFC3339 `created_at` TEXT column.
+/// chrono's `to_rfc3339` always starts with `YYYY-MM-DDTHH:MM:SS`, so a
+/// prefix plus a fixed suffix yields EXACTLY the keys `strftime` produced
+/// (`%Y-%m-%dT%H:00:00Z` / `%Y-%m-%dT00:00:00Z`) without any per-driver
+/// date parsing. `||` is concatenation on SQLite and PostgreSQL; MySQL needs
+/// `CONCAT` (`||` is logical OR there unless PIPES_AS_CONCAT is set).
+fn bucket_key(kind: DatabaseKind, column: &str, bucket_seconds: i64) -> String {
+    let (prefix_len, suffix) = if bucket_seconds == 3600 {
+        (13, ":00:00Z")
+    } else {
+        (10, "T00:00:00Z")
+    };
+    match kind {
+        DatabaseKind::MySql => format!("CONCAT(SUBSTR({column}, 1, {prefix_len}), '{suffix}')"),
+        DatabaseKind::Sqlite | DatabaseKind::Postgres => {
+            format!("SUBSTR({column}, 1, {prefix_len}) || '{suffix}'")
+        }
+    }
+}
+/// `SUM(...)` aggregate guaranteed to decode as `i64`. MySQL widens integer
+/// sums to DECIMAL and PostgreSQL sums a `BIGINT` column to NUMERIC; sqlx's
+/// Any driver cannot decode either binary format into `i64`, so non-SQLite
+/// dialects pin the result back to an integer. SQLite's sum stays untouched.
+fn int_sum(kind: DatabaseKind, expression: &str) -> String {
+    match kind {
+        DatabaseKind::Sqlite => format!("COALESCE(SUM({expression}), 0)"),
+        DatabaseKind::Postgres => format!("CAST(COALESCE(SUM({expression}), 0) AS BIGINT)"),
+        DatabaseKind::MySql => format!("CAST(COALESCE(SUM({expression}), 0) AS SIGNED)"),
+    }
+}
+/// `AVG(...)` aggregate guaranteed to decode as `f64`. PostgreSQL averages
+/// integers into NUMERIC and MySQL into DECIMAL; sqlx's Any driver cannot
+/// decode either into `f64`, so non-SQLite dialects cast to a double.
+fn avg_f64(kind: DatabaseKind, expression: &str) -> String {
+    match kind {
+        DatabaseKind::Sqlite => format!("AVG({expression})"),
+        DatabaseKind::Postgres => format!("CAST(AVG({expression}) AS DOUBLE PRECISION)"),
+        DatabaseKind::MySql => format!("CAST(AVG({expression}) AS DOUBLE)"),
+    }
 }
 /// The `window` echo every period-scoped response carries so the console reads
 /// the actual boundaries instead of re-deriving them from the period string.
@@ -346,7 +376,7 @@ impl Store {
                     .bind(crate::normalize::PREFIXES_KEY)
                     .bind(crate::normalize::SUFFIXES_KEY)
                     .bind(crate::normalize::MAPPINGS_KEY)
-                    .fetch_all(&mut *tx)
+                    .fetch_all(&mut tx)
                     .await
                     .map_err(|e| e.to_string())?;
             let mut merged = std::collections::HashMap::new();
@@ -367,7 +397,7 @@ impl Store {
             sqlx::query("INSERT INTO workspace_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
                 .bind(key)
                 .bind(value.to_string())
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -496,24 +526,50 @@ impl Store {
         // `PRICED_GATE`) but resolves the row by the serving attempt's
         // provider + upstream model, while `model_cost` bills by model name
         // across channels — same gate, different row selection.
+        // PostgreSQL cannot sum booleans and MySQL widens integer sums, so the
+        // boolean aggregates are explicit CASE expressions and every integer
+        // sum is pinned by `int_sum`; `avg_f64` pins the means for the same
+        // sqlx Any decoding reason.
+        let kind = self.pool.kind();
+        let bucket = bucket_key(kind, "r.created_at", window.bucket_seconds);
+        let sum = |expression: &str| int_sum(kind, expression);
+        let avg = |expression: &str| avg_f64(kind, expression);
+        let success = "CASE WHEN r.status = 'success' THEN 1 ELSE 0 END";
+        let priced_exists = crate::quota::PRICED_EXISTS;
         let totals_measures = format!(
-            "COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms, COALESCE(AVG(CASE WHEN r.status = 'success' THEN r.latency_ms END), 0.0) successful_latency_ms, COALESCE(SUM({PRICED_EXISTS}), 0) priced_requests, COALESCE(SUM(NOT {PRICED_EXISTS}), 0) unpriced_requests",
-            PRICED_EXISTS = crate::quota::PRICED_EXISTS
+            "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros, {successful} successful, COALESCE({latency_ms}, 0.0) latency_ms, COALESCE({successful_latency_ms}, 0.0) successful_latency_ms, {priced_requests} priced_requests, {unpriced_requests} unpriced_requests",
+            input_tokens = sum("r.input_tokens"),
+            output_tokens = sum("r.output_tokens"),
+            cost_micros = sum("r.cost_micros"),
+            successful = sum(success),
+            latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
+            successful_latency_ms = avg("CASE WHEN r.status = 'success' THEN r.latency_ms END"),
+            priced_requests = sum(&format!("CASE WHEN {priced_exists} THEN 1 ELSE 0 END")),
+            unpriced_requests = sum(&format!(
+                "CASE WHEN NOT ({priced_exists}) THEN 1 ELSE 0 END"
+            )),
         );
         let totals_sql = format!(
             "SELECT {totals_measures} FROM requests r{}",
             where_clause(&predicates)
         );
         let series_sql = format!(
-            "SELECT strftime(?, r.created_at) time, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.cost_micros), 0) cost_micros, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
-            where_clause(&predicates)
+            "SELECT {bucket} time, COUNT(*) requests, {successful} successful, {cost_micros} cost_micros, {tokens} tokens, COALESCE({latency_ms}, 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
+            where_clause(&predicates),
+            successful = sum(success),
+            cost_micros = sum("r.cost_micros"),
+            tokens = sum("r.input_tokens + r.output_tokens"),
+            latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
         );
         // Non-Gemini inbound requests store an empty `requests.model`; resolve it to
         // the final successful attempt's upstream model. Only successful requests are
         // counted: cancelled/failed records (often with no upstream attempt at all)
-        // used to collapse into one large unnamed bar in the model chart.
+        // used to collapse into one large unnamed bar in the model chart. The
+        // non-empty filter is a per-row predicate (the identity precedes grouping)
+        // because PostgreSQL does not resolve output aliases inside HAVING.
+        let served_model = format!("COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, r.model)");
         let by_model_sql = format!(
-            "SELECT COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, r.model) AS resolved_model, COUNT(*) requests FROM requests r WHERE r.status = 'success'{} GROUP BY resolved_model HAVING resolved_model != '' ORDER BY requests DESC",
+            "SELECT {served_model} AS resolved_model, COUNT(*) requests FROM requests r WHERE r.status = 'success'{} AND {served_model} != '' GROUP BY resolved_model ORDER BY requests DESC",
             and_clause(&predicates)
         );
         // Provider health keeps failed attempts (they are the failure signal behind
@@ -530,16 +586,19 @@ impl Store {
             &predicates,
         );
         let by_provider_sql = format!(
-            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, COALESCE(SUM(r.status = 'success'), 0) successful_attempts, COALESCE(AVG(a.latency_ms), 0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY a.provider_id",
-            where_clause(&provider_predicates)
+            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, {successful_attempts} successful_attempts, COALESCE({latency_ms}, 0.0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY a.provider_id",
+            where_clause(&provider_predicates),
+            successful_attempts = sum(success),
+            latency_ms = avg("a.latency_ms"),
         );
         // Per-provider trend rows use exactly the `series` bucket keys; empty
         // buckets are omitted (the console zero-fills them client-side).
         // `successful_attempts` counts attempts of requests that finally
         // succeeded, so each bar can carry its own success rate.
         let by_provider_series_sql = format!(
-            "SELECT strftime(?, r.created_at) time, a.provider_id, COUNT(*) attempts, COALESCE(SUM(r.status = 'success'), 0) successful_attempts FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY time, a.provider_id ORDER BY time, a.provider_id",
-            where_clause(&provider_predicates)
+            "SELECT {bucket} time, a.provider_id, COUNT(*) attempts, {successful_attempts} successful_attempts FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY time, a.provider_id ORDER BY time, a.provider_id",
+            where_clause(&provider_predicates),
+            successful_attempts = sum(success),
         );
         // Route performance must be aggregated over the whole window instead of the
         // newest request page, so routes whose recent traffic fell out of that page
@@ -547,10 +606,13 @@ impl Store {
         let route_predicates =
             concat_predicates(&["r.route IS NOT NULL", "r.route != ''"], &predicates);
         let by_route_sql = format!(
-            "SELECT r.route, COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(AVG(CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END), 0.0) latency_ms FROM requests r{} GROUP BY r.route ORDER BY requests DESC",
-            where_clause(&route_predicates)
+            "SELECT r.route, COUNT(*) requests, {successful} successful, {tokens} tokens, COALESCE({latency_ms}, 0.0) latency_ms FROM requests r{} GROUP BY r.route ORDER BY requests DESC",
+            where_clause(&route_predicates),
+            successful = sum(success),
+            tokens = sum("r.input_tokens + r.output_tokens"),
+            latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
         );
-        let read_totals = |row: &sqlx::sqlite::SqliteRow| {
+        let read_totals = |row: &sqlx::any::AnyRow| {
             serde_json::json!({
                 "requests": row.get::<i64, _>("requests"),
                 "input_tokens": row.get::<i64, _>("input_tokens"),
@@ -596,25 +658,26 @@ impl Store {
             }
             None => serde_json::Value::Null,
         };
-        let series = bind_strings(sqlx::query(&series_sql).bind(window.bucket), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let series = bind_strings(sqlx::query(&series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         let by_model = bind_strings(sqlx::query(&by_model_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
         let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql).bind(window.bucket), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
+        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
         let by_route = bind_strings(sqlx::query(&by_route_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         // Coverage is gateway-wide (never period- or key-scoped): it answers
         // "has this gateway ever served traffic" and gives the `all` window a
         // start for RPM/TPM without a second `period=all` fetch.
         let coverage = sqlx::query(
-            "SELECT COUNT(*) > 0 has_usage, MIN(created_at) first_request_at, MAX(created_at) latest_request_at FROM requests",
+            "SELECT COUNT(*) has_requests, MIN(created_at) first_request_at, MAX(created_at) latest_request_at FROM requests",
         )
         .fetch_one(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
+        let has_usage = coverage.get::<i64, _>("has_requests") > 0;
         let mut response = totals;
         response["previous_totals"] = previous_totals;
         response["window"] = window_json(&window);
         response["coverage"] = serde_json::json!({
-            "has_usage": coverage.get::<bool, _>("has_usage"),
+            "has_usage": has_usage,
             "first_request_at": coverage.get::<Option<String>, _>("first_request_at"),
             "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
         });
@@ -658,24 +721,39 @@ impl Store {
             binds.push(key_id.to_string());
         }
         let filters = and_clause(&predicates);
+        let kind = self.pool.kind();
+        let sum = |expression: &str| int_sum(kind, expression);
+        let avg = |expression: &str| avg_f64(kind, expression);
         // TTFT averages successful requests only (failed/cancelled rows carry
         // no or partial first-byte timing); `last_active` is the newest
         // request timestamp in the window.
-        let measures = "COUNT(*) requests, COALESCE(SUM(r.status = 'success'), 0) successful, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros, AVG(CASE WHEN r.status = 'success' THEN r.first_byte_ms END) avg_first_byte_ms, MAX(r.created_at) last_active";
+        let measures = format!(
+            "COUNT(*) requests, {successful} successful, {input_tokens} input_tokens, {output_tokens} output_tokens, {cached_tokens} cached_tokens, {reasoning_tokens} reasoning_tokens, {cost_micros} cost_micros, {avg_first_byte_ms} avg_first_byte_ms, MAX(r.created_at) last_active",
+            successful = sum("CASE WHEN r.status = 'success' THEN 1 ELSE 0 END"),
+            input_tokens = sum("r.input_tokens"),
+            output_tokens = sum("r.output_tokens"),
+            cached_tokens = sum("r.cached_tokens"),
+            reasoning_tokens = sum("r.reasoning_tokens"),
+            cost_micros = sum("r.cost_micros"),
+            avg_first_byte_ms = avg("CASE WHEN r.status = 'success' THEN r.first_byte_ms END"),
+        );
         let joins = format!(
             "FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER}"
         );
-        // The identity expression is repeated literally instead of aliased:
-        // SQLite resolves `GROUP BY <alias>` to a same-named SOURCE COLUMN
-        // first, and `providers.group_id` exists — aliasing the model group as
-        // `group_id` would silently regroup every row by the channel group.
+        // The identity expression is selected under a dedicated alias and
+        // grouped via that alias: SQLite resolves `GROUP BY <alias>` against a
+        // same-named SOURCE COLUMN first, so the alias deliberately avoids the
+        // source names (`providers.group_id` exists). PostgreSQL and MySQL
+        // cannot group a display-only joined column either, so the label alias
+        // joins the grouping list; identity stays the group key, so equal
+        // display names never merge.
         let groups_sql = format!(
-            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{filters} GROUP BY {group_expr} ORDER BY requests DESC, label"
+            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{filters} GROUP BY group_value, label ORDER BY requests DESC, label"
         );
         let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{filters}");
         let groups = bind_strings(sqlx::query(&groups_sql), &binds);
         let totals = bind_strings(sqlx::query(&totals_sql), &binds);
-        let read = |row: &sqlx::sqlite::SqliteRow| {
+        let read = |row: &sqlx::any::AnyRow| {
             serde_json::json!({
                 "requests": row.get::<i64, _>("requests"),
                 "successful": row.get::<i64, _>("successful"),
@@ -716,7 +794,10 @@ impl Store {
             // `group_by=model`), so the receipt needs one request, not two
             // flat lists. Cancelled requests stay excluded, like the row.
             let models_sql = format!(
-                "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}) AS resolved_model, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') != ''{filters} GROUP BY r.client_key_id, resolved_model ORDER BY requests DESC, resolved_model"
+                "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}) AS resolved_model, COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') != ''{filters} GROUP BY r.client_key_id, resolved_model ORDER BY requests DESC, resolved_model",
+                input_tokens = sum("r.input_tokens"),
+                output_tokens = sum("r.output_tokens"),
+                cost_micros = sum("r.cost_micros"),
             );
             let rows = bind_strings(sqlx::query(&models_sql), &binds)
                 .fetch_all(&self.pool)
@@ -781,10 +862,18 @@ impl Store {
             binds.push(key_id.to_string());
         }
         let filters = and_clause(&predicates);
+        let kind = self.pool.kind();
+        let sum = |expression: &str| int_sum(kind, expression);
+        let bucket = bucket_key(kind, "r.created_at", window.bucket_seconds);
         let sql = format!(
-            "SELECT strftime(?, r.created_at) time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens, COALESCE(SUM(r.reasoning_tokens), 0) reasoning_tokens, COALESCE(SUM(r.cost_micros), 0) cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{filters} GROUP BY time, {group_expr} ORDER BY time, requests DESC, label"
+            "SELECT {bucket} time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cached_tokens} cached_tokens, {reasoning_tokens} reasoning_tokens, {cost_micros} cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{filters} GROUP BY time, group_value, label ORDER BY time, requests DESC, label",
+            input_tokens = sum("r.input_tokens"),
+            output_tokens = sum("r.output_tokens"),
+            cached_tokens = sum("r.cached_tokens"),
+            reasoning_tokens = sum("r.reasoning_tokens"),
+            cost_micros = sum("r.cost_micros"),
         );
-        let query = bind_strings(sqlx::query(&sql).bind(window.bucket), &binds);
+        let query = bind_strings(sqlx::query(&sql), &binds);
         let series = query
             .fetch_all(&self.pool)
             .await
@@ -828,14 +917,24 @@ impl Store {
     /// window; `cache_rate` is cached/input clamped to 1. Cancelled requests
     /// are excluded, matching the other usage surfaces.
     pub async fn usage_live(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
-        let modifier = format!("-{window_seconds} seconds");
-        let rows = sqlx::query(&format!(
-            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, COUNT(*) requests, COALESCE(SUM(r.input_tokens + r.output_tokens), 0) tokens, COALESCE(SUM(r.output_tokens), 0) output_tokens, COALESCE(SUM(r.input_tokens), 0) input_tokens, COALESCE(SUM(r.cached_tokens), 0) cached_tokens FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND r.created_at >= strftime('{CUTOFF_FORMAT}', 'now', ?) GROUP BY r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') ORDER BY requests DESC"
-        ))
-        .bind(&modifier)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let kind = self.pool.kind();
+        let sum = |expression: &str| int_sum(kind, expression);
+        // Rust-computed `[cutoff, now)` lower bound: identical to the old
+        // `strftime(…, 'now', '-N seconds')` floor-to-second cutoff, without
+        // the SQLite-only modifier syntax.
+        let cutoff = cutoff_floor(Utc::now() - Duration::seconds(window_seconds));
+        let sql = format!(
+            "SELECT r.client_key_id, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') AS served_model, COUNT(*) requests, {tokens} tokens, {output_tokens} output_tokens, {input_tokens} input_tokens, {cached_tokens} cached_tokens FROM requests r WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND r.created_at >= ? GROUP BY r.client_key_id, served_model ORDER BY requests DESC",
+            tokens = sum("r.input_tokens + r.output_tokens"),
+            output_tokens = sum("r.output_tokens"),
+            input_tokens = sum("r.input_tokens"),
+            cached_tokens = sum("r.cached_tokens"),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(&cutoff)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
         let groups = rows
             .iter()
             .map(|row| {
@@ -844,7 +943,7 @@ impl Store {
                 let cached = row.get::<i64, _>("cached_tokens");
                 serde_json::json!({
                     "key_id": row.get::<Option<i64>, _>("client_key_id"),
-                    "model": row.get::<String, _>("model"),
+                    "model": row.get::<String, _>("served_model"),
                     "requests": row.get::<i64, _>("requests"),
                     "tokens": row.get::<i64, _>("tokens"),
                     "input_tokens": input,
@@ -860,19 +959,41 @@ impl Store {
         }))
     }
     /// Per-request routing records for the live routing graph: every request
-    /// whose END time (`created_at + latency_ms`, computed in SQL so the
-    /// cutoff stays DST/format-safe) falls inside the last `window_seconds`,
-    /// each with its full ordered attempt chain (provider, upstream key,
-    /// per-hop outcome). Cancelled requests stay excluded like `usage_live`.
+    /// whose END time (`created_at + latency_ms`) falls inside the last
+    /// `window_seconds`, each with its full ordered attempt chain (provider,
+    /// upstream key, per-hop outcome). The lower bound is the same UTC cutoff
+    /// `usage_live` uses; the end-time comparison is dialect-specific (SQLite
+    /// `strftime`, PostgreSQL/MySQL epoch milliseconds). Cancelled requests
+    /// stay excluded like `usage_live`.
     pub async fn usage_routing(&self, window_seconds: i64) -> Result<serde_json::Value, String> {
-        let modifier = format!("-{window_seconds} seconds");
-        let rows = sqlx::query(&format!(
-            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status, r.user_agent FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= strftime('{CUTOFF_FORMAT}', 'now', ?) ORDER BY r.created_at DESC"
-        ))
-        .bind(&modifier)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let kind = self.pool.kind();
+        let cutoff_at = Utc::now() - Duration::seconds(window_seconds);
+        let cutoff = cutoff_floor(cutoff_at);
+        // The window test is on the request's END time (`created_at +
+        // latency_ms`). SQLite keeps its native expression; PostgreSQL/MySQL
+        // compare epoch milliseconds (the same instant, no TEXT arithmetic).
+        let ends_inside_window = match kind {
+            DatabaseKind::Sqlite => format!(
+                "strftime('{CUTOFF_FORMAT}', r.created_at, '+' || (r.latency_ms / 1000.0) || ' seconds') >= ?"
+            ),
+            DatabaseKind::Postgres => {
+                "EXTRACT(EPOCH FROM r.created_at::timestamptz) * 1000 + r.latency_ms >= ?".to_string()
+            }
+            DatabaseKind::MySql => "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', STR_TO_DATE(SUBSTR(r.created_at, 1, 19), '%Y-%m-%dT%H:%i:%s')) * 1000 + r.latency_ms >= ?".to_string(),
+        };
+        let sql = format!(
+            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status, r.user_agent FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND {ends_inside_window} ORDER BY r.created_at DESC"
+        );
+        let query = sqlx::query(&sql);
+        let query = if kind == DatabaseKind::Sqlite {
+            query.bind(cutoff)
+        } else {
+            query.bind(cutoff_at.timestamp_millis())
+        };
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut records = Vec::new();
         for row in &rows {
             let id: String = row.get("id");
@@ -920,14 +1041,33 @@ impl Store {
         let window = period_window(period, from, to)?;
         let (predicates, binds) = window_predicates(&window, "created_at");
         let filters = and_clause(&predicates);
+        let kind = self.pool.kind();
+        let sum = |expression: &str| int_sum(kind, expression);
+        // Quota periods are written from chrono (`%Y%m%d`, `%Y%m%d%H%M`), so
+        // the read side computes the same UTC keys instead of `strftime(…,
+        // 'now')`; one clock read keeps every row on one instant.
+        let now = Utc::now();
+        let day = now.format("%Y%m%d").to_string();
+        let minute_period = now.format("%Y%m%d%H%M").to_string();
         let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM client_keys ORDER BY id")
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        let token_limit_sql = format!(
+            "SELECT {} FROM quota_usage WHERE client_key_id = ?",
+            int_sum(kind, "tokens")
+        );
+        let amount_sql = format!(
+            "SELECT {} FROM quota_usage WHERE client_key_id = ? AND period = ?",
+            int_sum(kind, "amount_micros")
+        );
         let mut keys = Vec::new();
         for id in ids {
             let usage_sql = format!(
-                "SELECT COUNT(*) requests, COALESCE(SUM(status = 'success'), 0) successful, COALESCE(SUM(input_tokens + output_tokens), 0) tokens, COALESCE(SUM(cost_micros), 0) cost_micros FROM requests WHERE status NOT IN ('pending', 'routing') AND client_key_id = ?{filters}"
+                "SELECT COUNT(*) requests, {successful} successful, {tokens} tokens, {cost_micros} cost_micros FROM requests WHERE status NOT IN ('pending', 'routing') AND client_key_id = ?{filters}",
+                successful = sum("CASE WHEN status = 'success' THEN 1 ELSE 0 END"),
+                tokens = sum("input_tokens + output_tokens"),
+                cost_micros = sum("cost_micros"),
             );
             let mut usage = sqlx::query(&usage_sql).bind(id);
             for value in &binds {
@@ -937,24 +1077,22 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            let token_limit_used: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(tokens), 0) FROM quota_usage WHERE client_key_id = ?",
-            )
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            let amount_used_today_micros: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(amount_micros), 0) FROM quota_usage WHERE client_key_id = ? AND period = strftime('%Y%m%d', 'now')",
-            )
-            .bind(id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+            let token_limit_used: i64 = sqlx::query_scalar(&token_limit_sql)
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            let amount_used_today_micros: i64 = sqlx::query_scalar(&amount_sql)
+                .bind(id)
+                .bind(&day)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
             let minute = sqlx::query(
-                "SELECT COALESCE(requests, 0) requests, COALESCE(tokens, 0) tokens FROM quota_usage WHERE client_key_id = ? AND period = strftime('%Y%m%d%H%M', 'now')",
+                "SELECT COALESCE(requests, 0) requests, COALESCE(tokens, 0) tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
             )
             .bind(id)
+            .bind(&minute_period)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

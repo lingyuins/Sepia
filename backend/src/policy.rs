@@ -51,17 +51,16 @@ impl Store {
             if *id == ALL_ROUTES_GROUP_ID {
                 continue;
             }
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_groups WHERE id = ?)")
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if !exists {
+            let exists = sqlx::query("SELECT id FROM model_groups WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            if exists.is_none() {
                 return Err("model group not found".into());
             }
         }
-        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut tx).await.map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -202,15 +201,16 @@ impl Store {
         members: &[String],
     ) -> Result<ModelGroup, String> {
         Self::validate_model_group(name, members)?;
-        let id =
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
             sqlx::query("INSERT INTO model_groups (name, description, members) VALUES (?, ?, ?)")
                 .bind(name.trim())
                 .bind(description.trim())
-                .bind(serde_json::to_string(members).map_err(|e| e.to_string())?)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?
-                .last_insert_rowid();
+                .bind(serde_json::to_string(members).map_err(|e| e.to_string())?),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         self.model_groups()
             .await?
             .into_iter()
@@ -257,7 +257,7 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         let rows = sqlx::query("SELECT client_key_id, model_groups FROM client_key_policies")
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         for row in rows {
@@ -269,7 +269,7 @@ impl Store {
         }
         let result = sqlx::query("DELETE FROM model_groups WHERE id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {

@@ -1,0 +1,47 @@
+# Optional PostgreSQL deployment example.
+# The default root compose.yaml remains a SQLite-only single container.
+# Run from the repository root:
+#   docker compose --env-file .env -f deploy/compose.postgres.yaml up -d
+# Keep .env mode 0600 and out of Git.
+#
+# .env needs:
+#   SEPIA_MASTER_KEY=...
+#   SEPIA_DB_PASSWORD=...        raw database secret for the postgres container
+#   SEPIA_DATABASE_URL=postgres://sepia:<URL-encoded database secret>@postgres:5432/sepia
+#
+# Only port 5000 is published (loopback). PostgreSQL has no host port and is
+# reachable only from other services in this Compose project.
+
+services:
+  sepia:
+    image: ghcr.io/lingyuins/sepia:latest
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      SEPIA_MASTER_KEY: ${SEPIA_MASTER_KEY:?set SEPIA_MASTER_KEY}
+      SEPIA_DATABASE_URL: ${SEPIA_DATABASE_URL:?set SEPIA_DATABASE_URL}
+    volumes:
+      - sepia-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sepia
+      POSTGRES_PASSWORD: ${SEPIA_DB_PASSWORD:?set SEPIA_DB_PASSWORD}
+      POSTGRES_DB: sepia
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sepia -d sepia"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  sepia-data:
+  postgres-data:

@@ -195,22 +195,24 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?
             .get::<i64, _>(0);
-        let id = sqlx::query("INSERT INTO ai_pool_services (name, endpoint, nonce, ciphertext, model, models, timeout_seconds, concurrency, enabled, provider_id, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(input.name.trim())
-            .bind(endpoint)
-            .bind(nonce)
-            .bind(ciphertext)
-            .bind(input.model.trim())
-            .bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?)
-            .bind(input.timeout_seconds)
-            .bind(input.concurrency)
-            .bind(input.enabled)
-            .bind(input.provider_id)
-            .bind(position)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .last_insert_rowid();
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query("INSERT INTO ai_pool_services (name, endpoint, nonce, ciphertext, model, models, timeout_seconds, concurrency, enabled, provider_id, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind(input.name.trim())
+                .bind(endpoint)
+                .bind(nonce)
+                .bind(ciphertext)
+                .bind(input.model.trim())
+                .bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?)
+                .bind(input.timeout_seconds)
+                .bind(input.concurrency)
+                .bind(input.enabled)
+                .bind(input.provider_id)
+                .bind(position),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         self.ai_pool_services()
             .await?
             .into_iter()

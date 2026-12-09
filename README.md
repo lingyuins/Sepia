@@ -47,7 +47,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 
 用它为个人或小团队共享已授权的模型访问、切换供应商而无需重新配置每个客户端，或通过 Web 控制台运营私有的多模型服务。上游支持 OpenAI、Anthropic、Google Gemini 及其他兼容服务。
 
-仓库包含可运行的 React 18 + TypeScript 控制台、Rust/Axum 网关、SQLite 持久化及协议集成测试。没有预置供应商、演示请求或虚构监控数据。本地 WASM 插件运行时已实现（wasmtime 沙箱），插件通过本地 `.zip` 包安装；没有公共插件市场或自动更新。网关还内置 MCP 服务器（Streamable HTTP），AI 客户端可凭 Sepia 签发的客户端密钥直接管理供应商与路由、查询 Token 用量。
+仓库包含可运行的 React 18 + TypeScript 控制台、Rust/Axum 网关、默认 SQLite（可选 PostgreSQL/MySQL 8）持久化及协议集成测试。没有预置供应商、演示请求或虚构监控数据。本地 WASM 插件运行时已实现（wasmtime 沙箱），插件通过本地 `.zip` 包安装；没有公共插件市场或自动更新。网关还内置 MCP 服务器（Streamable HTTP），AI 客户端可凭 Sepia 签发的客户端密钥直接管理供应商与路由、查询 Token 用量。
 
 > [!IMPORTANT]
 > 请合法获取上游 API 密钥、账号与模型服务权限，并遵守上游服务条款及所在司法辖区的法律法规。将本项目用于面向公众的生成式 AI 服务时，需自行完成相应的备案、许可、内容安全与日志留存等义务。
@@ -75,7 +75,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
 | 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题；设置 → 导航可独立切换 Sepia 分组侧栏或 Octopus 浮动导航（窄屏图标底栏、宽屏文字侧栏），保留隐藏与排序偏好 |
 | 应用内更新 | 「系统」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
-| 安全与持久化 | SQLite 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
+| 安全与持久化 | SQLite / PostgreSQL / MySQL 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
 OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions 或 Responses，首腿失败在同一供应商内换另一端点一次后再推进候选。
 
@@ -189,7 +189,9 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 
 | 变量 | 用途 |
 | --- | --- |
-| `SEPIA_DATA_DIR` | SQLite、初始化令牌文件和开发密钥文件所在目录 |
+| `SEPIA_DATA_DIR` | 默认 SQLite 数据库、初始化令牌、主密钥文件、更新暂存与 sing-box 资源所在目录 |
+| `SEPIA_DATABASE_URL` | 可选数据库 URL：`sqlite://…`、`postgres://…` / `postgresql://…`、`mysql://…`（MySQL 8）；缺省使用 `SEPIA_DATA_DIR/sepia.db`；无法解析、scheme 不受支持或连接失败时启动失败，不回退 SQLite |
+| `SEPIA_REDIS_URL` | 可选 `redis://` 连接，仅用于跨实例控制台变更提示的尽力 Pub/Sub 转发；不可达只记录日志并继续，不是持久存储，也不参与启动、推理、配额或结算 |
 | `SEPIA_LISTEN` | 网关监听地址，默认 `127.0.0.1:5000` |
 | `SEPIA_BOOTSTRAP_TOKEN` | 为自动化部署显式指定一次性初始化令牌 |
 | `SEPIA_MASTER_KEY` | Base64 编码 32 字节生产主密钥；优先于 OS Keyring 与数据目录密钥文件，不能轮换；容器可选（缺省时自动生成并持久化到数据目录 `master-key`） |
@@ -203,6 +205,76 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 | `SEPIA_LITELLM_SOURCE` | LiteLLM 价格校准表，默认 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`；只填充其他源缺失的价格/上下文，不覆盖已有值（无前缀键的厂商官方价优先于 azure/ 等前缀条目）；设为空字符串可禁用 |
 | `SEPIA_UPDATE_SOURCE` | 应用内更新的 Release 检查源（GitHub `releases/latest` API 地址），默认 `https://api.github.com/repos/lingyuins/Sepia/releases/latest` |
 | `SEPIA_GITHUB_TOKEN` | 可选的 GitHub 令牌，提高更新检查的 API 速率限制；仅用于读取 Release 信息 |
+
+### 数据库后端、Redis 与数据迁移
+
+默认使用 SQLite，数据库文件为 `<SEPIA_DATA_DIR>/sepia.db`，不需要额外数据库服务。需要外部数据库时设置 `SEPIA_DATABASE_URL`，网关按 URL scheme 选择驱动；此时 `SEPIA_DATA_DIR` 仍保存主密钥、更新暂存与 sing-box 等非数据库资源：
+
+| 后端 | URL 示例 | 说明 |
+| --- | --- | --- |
+| SQLite（默认） | `sqlite:///var/lib/sepia/sepia.db?mode=rwc` | 绝对路径使用三个斜杠；`mode=rwc` 允许创建缺失文件；不设置变量时使用数据目录默认文件 |
+| PostgreSQL | `postgres://sepia:<密码>@db.example.com:5432/sepia` | 同时接受 `postgresql://` |
+| MySQL 8 | `mysql://sepia:<密码>@db.example.com:3306/sepia` | 按 MySQL 8 连接语法配置 |
+
+- 首次启动会自动执行编译进二进制的版本化迁移；数据库账号需要在该库建表、建索引和读写数据的权限。离线导入要求目标 PostgreSQL 库没有业务数据。
+- URL 中的用户名和密码必须按 URL 规则做百分号编码：`@` 写成 `%40`，`:` 写成 `%3A`，`/` 写成 `%2F`，`?` 写成 `%3F`，`#` 写成 `%23`，`%` 写成 `%25`。把完整 URL 保存在权限 `0600`、不进入 Git 的环境文件中，不要写进 shell 历史或命令行参数；容器部署时应使用文件或密钥注入，不要提交 `.env`。
+- TLS/SSL 参数按驱动与数据库的官方语法追加在 URL 查询串中（例如 PostgreSQL 的 `sslmode`）。生产环境应要求 TLS 并限制数据库只接受来自网关的地址。
+- 数据库**失败关闭**：启动时 URL 无法解析、scheme 不受支持或连接失败，网关在开始监听前退出；不会回退 SQLite，也没有内存或临时文件兜底。运行中数据库不可用时，鉴权、请求接纳、配额预留与结算等依赖持久化的事实返回错误而不是继续放行。
+
+**同一数据库只允许一个活动网关。** 启动顺序是连接数据库并运行迁移、校验主密钥标记、取得数据库级咨询锁（advisory lock）、恢复上次中断的孤儿请求。锁保证同一 SQL 数据库只有一个活动实例；不要用多个网关副本共享同一数据库做水平扩展或负载均衡——配额预留、在途请求、SSE、登录限流、路由统计与 tunnel 监管都保存在单个进程内，第二个实例会破坏请求账务并读到过期快照。SQLite 文件同样只应由一个网关进程使用。
+
+**Redis 是可选的尽力通知通道，不是数据库。** 设置 `SEPIA_REDIS_URL=redis://127.0.0.1:6379/0` 只会让控制台变更提示通过 Pub/Sub 转发给其他实例；这不改变「同一数据库只允许一个活动网关」的约束，也不构成集群或水平扩展支持。它不保存凭据、配额、配置、推理数据或请求记录，也不能用于备份。Pub/Sub 最多投递一次，断线期间的通知会丢失，订阅端会重新读取 SQL 数据库并每 30 秒重新对齐配置快照。Redis 不可达或地址无效时只记录日志（不打印可能含密码的地址）并继续本地模式，不影响启动、推理、配额和结算，请求路径也不会等待 Redis。单网关部署无需 Redis。
+
+**离线迁移（仅 SQLite → PostgreSQL）。** 不支持在线迁移，也不支持 PostgreSQL/MySQL 反向迁移到 SQLite；唯一受支持的切换是停机导入：
+
+1. 停止旧网关（Docker 或 systemd），确认没有进程继续写库。
+2. 备份源库。停止后复制 `sepia.db`、`sepia.db-wal` 与 `sepia.db-shm`，或执行 `sqlite3 /path/sepia.db ".backup '/backup/sepia.db'"`。只复制主文件会漏掉仍留在 WAL 中的已提交数据。
+3. 准备**空** PostgreSQL 数据库，设置目标 `SEPIA_DATABASE_URL`，并授予建表与读写权限。
+4. 保持原主密钥完全不变：使用同一个 `SEPIA_MASTER_KEY`，或同一个数据目录里的 `master-key` 文件。换钥会让导入后的加密凭据与插件密钥无法解密。
+5. 执行迁移命令；目标 PostgreSQL 由 `SEPIA_DATABASE_URL` 指定：
+
+   ```sh
+   SEPIA_DATA_DIR=/path/to/old-data \
+   SEPIA_DATABASE_URL='postgres://…' \
+   sepia-gateway migrate-database --source /path/sepia.db
+   ```
+
+   未设置 `SEPIA_MASTER_KEY` 时命令读取已有的 `SEPIA_DATA_DIR/master-key`，或当前用户 OS Keyring 中的原密钥；缺失时拒绝，不生成新密钥。
+6. 命令先验证原主密钥，再校验源库 `integrity_check`、外键与表结构，要求目标库无业务数据，在单个 PostgreSQL 事务中复制全部表并推进自增序列，并打印每张表的行数。把报告与源库逐表核对（至少 `requests`、`attempts`、`request_bodies`、配额与供应商相关表），不一致就不要切流。
+7. 用同一主密钥启动新网关，验证控制台登录、供应商密钥可解密、配置可编辑、真实推理成功且请求日志写入新库。
+8. 回滚只在切换前安全：新 PostgreSQL 尚未接收任何业务写入时，可以停新网关并改回旧 SQLite。一旦新库已产生请求或配置变更，旧 SQLite 已不是完整事实，直接切回会丢失这些数据；必须先把新库数据导出并对账，仓库不提供自动反向迁移。
+
+**备份与恢复。** 可恢复的备份由三部分组成：数据库的 SQL 转储或一致性备份（SQLite `.backup`、`pg_dump`、`mysqldump`）、原始主密钥（`SEPIA_MASTER_KEY` 或数据目录中的 `master-key`，必须成对保存且不能更换）、以及数据目录中的非数据库资源（初始化令牌、更新暂存、sing-box 等；供应商、路由、密钥与插件数据都在数据库里）。转储中保留的是加密后的密文，没有主密钥无法恢复。恢复旧二进制前先核对它的迁移版本：新版迁移过的数据库可能无法被旧版启动或读取，应使用与备份同期的发布版本，或先在数据库副本上验证。
+
+**部署示例。** 根目录 `compose.yaml` 是默认 SQLite 单容器，不启动任何外部服务。按需使用独立示例：
+
+| 文件 | 用途 |
+| --- | --- |
+| `deploy/compose.postgres.yaml` | 网关 + PostgreSQL；数据库不发布主机端口，仅经 Compose 内部网络访问 |
+| `deploy/compose.mysql.yaml` | 网关 + MySQL 8；同样不发布数据库端口 |
+| `deploy/compose.redis.yaml` | 叠加到任一 Compose 示例，增加内部 Redis，不发布 6379，也不作为网关启动依赖 |
+| `deploy/sepia.service`、`deploy/sepia.env.example` | systemd 运行示例，含最小权限、专用用户与 `0600` 环境文件 |
+
+Compose 示例需要 `.env` 中的 `SEPIA_MASTER_KEY`、`SEPIA_DB_PASSWORD`（MySQL 另需 `SEPIA_DB_ROOT_PASSWORD`）和完整 `SEPIA_DATABASE_URL`（密码按 URL 编码）。例如：
+
+```sh
+docker compose --env-file .env -f deploy/compose.postgres.yaml up -d
+docker compose --env-file .env -f deploy/compose.mysql.yaml up -d
+docker compose --env-file .env -f deploy/compose.postgres.yaml -f deploy/compose.redis.yaml up -d
+```
+
+systemd 示例默认以 `sepia` 用户运行、数据目录 `/var/lib/sepia`、监听 `127.0.0.1:5000`，数据库与 Redis 可指向本机或远程服务；环境文件按 `deploy/sepia.env.example` 安装为 `0600`，不要提交真实密钥。安装示例（用户、二进制路径与数据目录可按需调整）：
+
+```sh
+sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
+sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
+sudo install -d -m 0750 /etc/sepia
+sudo install -m 0600 deploy/sepia.env.example /etc/sepia/sepia.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now sepia
+```
+
+Compose 中的 `postgres:16-alpine` 与 `mysql:8.0` 镜像标签仅作配置起点。真实服务回归通过 `SEPIA_TEST_POSTGRES_URL`、`SEPIA_TEST_MYSQL_URL` 和 `SEPIA_TEST_REDIS_URL` 显式启用；未配置时输出跳过原因，不能视作已验证相应服务。切换前仍应在目标环境演练备份恢复与真实推理。
 
 ### 生产模式（源码运行）
 
@@ -350,7 +422,7 @@ node package.mjs
 | --- | --- |
 | 控制台 | React 18、TypeScript、Vite、Recharts、Headless UI、Lucide |
 | 网关 | Rust stable、Axum、Tokio、Reqwest、wasmtime |
-| 数据 | SQLite、SQLx、版本化迁移 |
+| 数据 | SQLite（默认）、PostgreSQL、MySQL 8、SQLx、版本化迁移 |
 | 安全 | AES-GCM、Argon2、SHA-256、操作系统 Keyring、HttpOnly Cookie、WASM 沙箱 |
 
 - Node.js 22.18+（推荐 Node.js 24）与 npm
@@ -399,12 +471,13 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 | --- | --- |
 | `frontend/` | React 控制台、样式、测试与 Vite 配置 |
 | `backend/` | Rust 网关与集成测试 |
-| `backend/migrations/` | SQLite 版本化迁移（编译进发布二进制） |
+| `backend/migrations/` | SQLite、PostgreSQL、MySQL 版本化迁移（编译进发布二进制） |
 | `backend/plugin-sdk/` | no_std WASM 插件 SDK（wasm32-unknown-unknown） |
 | `plugin-examples/` | 示例插件源码（独立仓库；本地检出目录不纳入本仓库跟踪） |
 | `sepia-octopus-receive/` | Octopus 备份导入插件源码（独立仓库；本地检出目录不纳入本仓库跟踪） |
 | `Dockerfile` | 双架构、非 root 容器构建 |
-| `compose.yaml` | 本机回环端口与命名卷部署 |
+| `compose.yaml` | 本机回环端口与命名卷部署（默认 SQLite） |
+| `deploy/` | PostgreSQL、MySQL、Redis 独立 Compose 示例与 systemd 服务单元 |
 | `scripts/` | 原生包打包与解压启动检查 |
 | `.github/workflows/` | 唯一验证、构建与发布 workflow |
 | `start.cmd` | Windows 开发启动脚本 |
@@ -486,7 +559,7 @@ Sepia is a self-hosted multi-provider AI gateway. Connect upstream model service
 
 Use it to share authorized model access across a small team, switch providers without configuring every client again, or operate a private multi-model service with a web console. Upstreams include OpenAI, Anthropic, Google Gemini, and other compatible services.
 
-The repository contains a working React 18 + TypeScript console, a Rust/Axum gateway, SQLite persistence, and protocol integration tests. It does not seed providers, demo requests, or fabricated monitoring data. A local WASM plugin runtime is implemented (wasmtime sandbox); plugins install from local `.zip` packages. There is no public plugin marketplace or plugin auto-update; the gateway itself supports in-app self-update. A built-in MCP server (Streamable HTTP) lets AI clients manage providers and routes and query token usage with Sepia-issued client keys.
+The repository contains a working React 18 + TypeScript console, a Rust/Axum gateway, SQLite by default (PostgreSQL or MySQL 8 through `SEPIA_DATABASE_URL`), and protocol integration tests. It does not seed providers, demo requests, or fabricated monitoring data. A local WASM plugin runtime is implemented (wasmtime sandbox); plugins install from local `.zip` packages. There is no public plugin marketplace or plugin auto-update; the gateway itself supports in-app self-update. A built-in MCP server (Streamable HTTP) lets AI clients manage providers and routes and query token usage with Sepia-issued client keys.
 
 > [!IMPORTANT]
 > Obtain upstream API keys, accounts, and model-service permissions lawfully, and comply with upstream terms of service and the laws of your jurisdiction. When operating this project as a public generative AI service, you are responsible for any required filing, licensing, content-safety, and log-retention obligations.
@@ -628,7 +701,9 @@ Pools cover bound-provider inference, discovery and probes, plus default-pool pl
 
 | Variable | Purpose |
 | --- | --- |
-| `SEPIA_DATA_DIR` | Directory for SQLite, bootstrap-token files, and development key files |
+| `SEPIA_DATA_DIR` | Directory for the default SQLite database, bootstrap token, master-key file, staged updates, and sing-box resources |
+| `SEPIA_DATABASE_URL` | Optional database URL: `sqlite://…`, `postgres://…` / `postgresql://…`, or `mysql://…` (MySQL 8); unset uses `SEPIA_DATA_DIR/sepia.db`; an unparseable URL, unsupported scheme, or failed connection aborts startup without falling back to SQLite |
+| `SEPIA_REDIS_URL` | Optional `redis://` connection used only for best-effort cross-instance console hints; unreachable Redis logs and continues, and is not durable storage or part of startup, inference, quotas, or settlement |
 | `SEPIA_LISTEN` | Listen address; defaults to `127.0.0.1:5000` |
 | `SEPIA_BOOTSTRAP_TOKEN` | Explicit one-time bootstrap token for automation |
 | `SEPIA_MASTER_KEY` | Base64-encoded 32-byte production master key; takes precedence over the OS keyring and the data-directory key file and cannot be rotated; optional in containers (auto-generated and persisted to `master-key` in the data directory when unset) |
@@ -642,6 +717,76 @@ Pools cover bound-provider inference, discovery and probes, plus default-pool pl
 | `SEPIA_LITELLM_SOURCE` | LiteLLM price-calibration table; defaults to `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`; fills only prices/contexts missing from other sources and never overwrites them (unprefixed vendor-official keys win over azure/-style prefixed duplicates); set to an empty string to disable |
 | `SEPIA_UPDATE_SOURCE` | In-app update release-check source (GitHub `releases/latest` API URL); defaults to `https://api.github.com/repos/lingyuins/Sepia/releases/latest` |
 | `SEPIA_GITHUB_TOKEN` | Optional GitHub token to raise the update-check API rate limit; only used to read release information |
+
+### Database backends, Redis, and data migration
+
+SQLite is the default: the database lives at `<SEPIA_DATA_DIR>/sepia.db` and needs no server. Set `SEPIA_DATABASE_URL` to use an external database; the URL scheme selects the driver, while `SEPIA_DATA_DIR` still holds the master key, staged updates, sing-box, and other non-database resources:
+
+| Backend | URL example | Notes |
+| --- | --- | --- |
+| SQLite (default) | `sqlite:///var/lib/sepia/sepia.db?mode=rwc` | Absolute paths use three slashes; `mode=rwc` creates a missing file; leaving the variable unset uses the data-directory file |
+| PostgreSQL | `postgres://sepia:<database secret>@db.example.com:5432/sepia` | `postgresql://` is also accepted |
+| MySQL 8 | `mysql://sepia:<database secret>@db.example.com:3306/sepia` | Configure the connection string for MySQL 8 |
+
+- The gateway runs the embedded versioned migrations on first startup; the database account needs permission to create tables and indexes and to read and write data in that database. An offline import target must contain no application rows.
+- Percent-encode the username and database secret in the URL: `@` as `%40`, `:` as `%3A`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, and `%` as `%25`. Keep the complete URL in a mode-`0600` environment file that is excluded from Git; never put it in shell history or command-line arguments. Container deployments should inject it from a file or secret store rather than committing `.env`.
+- Add TLS settings using the driver's and database's own URL syntax (for example PostgreSQL `sslmode`). Production deployments should require TLS and restrict database access to the gateway.
+- The database **fails closed**. At startup, an unparseable URL, unsupported scheme, or failed connection exits before the gateway listens; there is no SQLite fallback and no in-memory or temporary-file substitute. If the database fails at runtime, authentication, request admission, quota reservation, and settlement return errors instead of proceeding without persistence.
+
+**Exactly one active gateway per database.** Startup connects and migrates the database, verifies the master-key marker, takes a database-level advisory lock, and only then recovers orphaned requests. The lock ensures a single active instance per SQL database. Do not run multiple gateway replicas against one database for horizontal scaling or load balancing: quota reservations, in-flight requests, SSE, login throttling, routing statistics, and the tunnel supervisor live in one process, and a second instance would corrupt request accounting and operate on stale snapshots. A SQLite database file must likewise be used by only one gateway process.
+
+**Redis is an optional best-effort notification channel, never a database.** Setting `SEPIA_REDIS_URL=redis://127.0.0.1:6379/0` forwards console change hints to other instances over Pub/Sub. This does not change the one-active-gateway-per-database rule and is not cluster or horizontal-scaling support. It stores no credentials, quotas, configuration, inference data, or request records, and cannot serve as a backup. Pub/Sub is at most once, so notifications during an outage are lost; subscribers re-read the SQL database and re-align configuration snapshots every 30 seconds. An unreachable or invalid Redis URL is logged (without printing the URL, which may contain the database secret) and the gateway continues in local-only mode. Redis never affects startup, inference, quotas, or settlement, and request paths never wait on it. A single-gateway deployment does not need Redis.
+
+**Offline migration is supported only from SQLite to PostgreSQL.** Online migration is not supported, and PostgreSQL or MySQL cannot be migrated back to SQLite. The only supported switch is a stop-the-world import:
+
+1. Stop the old gateway (Docker or systemd) and confirm no process is writing the database.
+2. Back up the source. After stopping, copy `sepia.db`, `sepia.db-wal`, and `sepia.db-shm`, or run `sqlite3 /path/sepia.db ".backup '/backup/sepia.db'"`. Copying only the main file loses committed pages still in the WAL.
+3. Prepare an **empty** PostgreSQL database, set the target `SEPIA_DATABASE_URL`, and grant schema and data permissions.
+4. Keep the master key exactly the same: reuse the same `SEPIA_MASTER_KEY`, or the `master-key` file in the same data directory. Changing the key makes imported encrypted credentials and plugin secrets undecryptable.
+5. Run the migration command; the target PostgreSQL database comes from `SEPIA_DATABASE_URL`:
+
+   ```sh
+   SEPIA_DATA_DIR=/path/to/old-data \
+   SEPIA_DATABASE_URL='postgres://…' \
+   sepia-gateway migrate-database --source /path/sepia.db
+   ```
+
+   Without `SEPIA_MASTER_KEY`, the command reads the existing `SEPIA_DATA_DIR/master-key` or the current user's original OS-keyring entry. A missing key is rejected, never replaced.
+6. The command verifies the original master key, validates the source `integrity_check`, foreign keys, and schema, requires an empty destination, copies every table and advances identity sequences inside one PostgreSQL transaction, and prints each table's row count. Compare that report with the source database table by table (at least `requests`, `attempts`, `request_bodies`, quota tables, and provider tables); do not cut over if they differ.
+7. Start the new gateway with the same master key and verify console sign-in, decryptable provider keys, editable configuration, real inference, and request logging into the new database.
+8. Rollback is safe only before cutover. If the new PostgreSQL database has received no traffic or configuration writes, stop the new gateway and switch back to the old SQLite file. Once the new database has accepted requests or configuration changes, the old SQLite file is no longer complete; switching back loses those writes. Reconcile or export the new data first — there is no automatic reverse migration.
+
+**Backups and restores.** A recoverable backup has three parts: a SQL dump or consistent database backup (SQLite `.backup`, `pg_dump`, or `mysqldump`), the original master key (`SEPIA_MASTER_KEY` or the data-directory `master-key`, kept as a pair and never rotated), and non-database resources in the data directory (bootstrap token, staged updates, sing-box, and similar). Providers, routes, keys, and plugin data live in the database. Dumps retain ciphertext only; without the original master key they cannot be restored. Before restoring an older binary, check its migration version: a database migrated by a newer version may not start on or be readable by the older binary. Use the release matching the backup, or test the restore against a database copy first.
+
+**Deployment examples.** The root `compose.yaml` is the default SQLite single-container deployment and starts no external services. Use the standalone examples as needed:
+
+| File | Purpose |
+| --- | --- |
+| `deploy/compose.postgres.yaml` | Gateway plus PostgreSQL; the database publishes no host port and is reachable only on the Compose network |
+| `deploy/compose.mysql.yaml` | Gateway plus MySQL 8; likewise exposes no database port |
+| `deploy/compose.redis.yaml` | Overlay for any Compose example; adds an internal Redis with no published 6379 and no gateway startup dependency |
+| `deploy/sepia.service`, `deploy/sepia.env.example` | systemd example with least privilege, a dedicated user, and a `0600` environment file |
+
+The Compose examples read `SEPIA_MASTER_KEY`, `SEPIA_DB_PASSWORD` (MySQL also needs `SEPIA_DB_ROOT_PASSWORD`), and a complete `SEPIA_DATABASE_URL` (with the database secret percent-encoded) from `.env`. For example:
+
+```sh
+docker compose --env-file .env -f deploy/compose.postgres.yaml up -d
+docker compose --env-file .env -f deploy/compose.mysql.yaml up -d
+docker compose --env-file .env -f deploy/compose.postgres.yaml -f deploy/compose.redis.yaml up -d
+```
+
+The systemd example runs as user `sepia` with data in `/var/lib/sepia`, listens on `127.0.0.1:5000`, and can point at local or remote database and Redis servers; install `deploy/sepia.env.example` as a `0600` environment file and never commit real secrets. Installation example (adjust the user, binary path, and data directory as needed):
+
+```sh
+sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
+sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
+sudo install -d -m 0750 /etc/sepia
+sudo install -m 0600 deploy/sepia.env.example /etc/sepia/sepia.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now sepia
+```
+
+The `postgres:16-alpine` and `mysql:8.0` image tags are configuration starting points only. Real-service tests require `SEPIA_TEST_POSTGRES_URL`, `SEPIA_TEST_MYSQL_URL`, and `SEPIA_TEST_REDIS_URL`; missing settings print explicit skip notices, not evidence of service verification. Rehearse backup/restore and real inference in the target environment before switching.
 
 ### Production from source
 
@@ -789,7 +934,7 @@ If `plugin-examples/` already exists, enter it instead of cloning again. Install
 | --- | --- |
 | Console | React 18, TypeScript, Vite, Recharts, Headless UI, Lucide |
 | Gateway | Rust stable, Axum, Tokio, Reqwest, wasmtime |
-| Data | SQLite, SQLx, versioned migrations |
+| Data | SQLite (default), PostgreSQL, MySQL 8, SQLx, versioned migrations |
 | Security | AES-GCM, Argon2, SHA-256, OS keyring, HttpOnly cookies, WASM sandbox |
 
 - Node.js 22.18+ (Node.js 24 recommended) and npm
@@ -838,12 +983,13 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 | --- | --- |
 | `frontend/` | React console, styles, tests, and Vite configuration |
 | `backend/` | Rust gateway and integration tests |
-| `backend/migrations/` | Versioned SQLite migrations embedded in release binaries |
+| `backend/migrations/` | Versioned SQLite, PostgreSQL, and MySQL migrations embedded in release binaries |
 | `backend/plugin-sdk/` | no_std WASM plugin SDK (wasm32-unknown-unknown) |
 | `plugin-examples/` | Example plugin sources (separate repository; a local checkout is not tracked here) |
 | `sepia-octopus-receive/` | Octopus backup-import plugin sources (separate repository; a local checkout is not tracked here) |
 | `Dockerfile` | Multi-architecture non-root container build |
-| `compose.yaml` | Loopback-only port and named-volume deployment |
+| `compose.yaml` | Loopback-only, named-volume deployment (SQLite by default) |
+| `deploy/` | Standalone PostgreSQL, MySQL, and Redis Compose examples plus a systemd unit |
 | `scripts/` | Native archive packaging and extracted-startup checks |
 | `.github/workflows/` | Single verification, build, and release workflow |
 | `start.cmd` | Windows development launcher |

@@ -1,0 +1,24 @@
+# Optional Redis overlay, applied on top of compose.yaml or one of the
+# database examples (run from the repository root):
+#
+#   docker compose --env-file .env -f deploy/compose.postgres.yaml -f deploy/compose.redis.yaml up -d
+#
+# Redis carries only best-effort console refresh hints: no credentials,
+# quotas, configuration, inference data or backups. It is deliberately
+# non-persistent here and publishes no host port. Do not add it as a
+# dependency of the gateway; an unreachable Redis is logged and ignored.
+
+services:
+  sepia:
+    environment:
+      SEPIA_REDIS_URL: redis://redis:6379/0
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped

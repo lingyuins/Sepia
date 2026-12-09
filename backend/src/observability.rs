@@ -160,8 +160,7 @@ impl Store {
             output_tokens,
             latency_ms,
         } = attempt;
-        let row = sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339()).fetch_one(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(row.get("id"))
+        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
     }
     /// Overwrites the streaming placeholder with the terminal attempt outcome;
     /// the row keeps its id, so attempt ordering and per-request attempt counts
@@ -460,7 +459,7 @@ impl Store {
             for id in &ids {
                 query = query.bind(id);
             }
-            query.execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            query.execute(&mut tx).await.map_err(|e| e.to_string())?;
             let attempts_sql = format!(
                 "UPDATE attempts SET status = 'cancelled' WHERE status = 'streaming' AND request_id IN ({placeholders})"
             );
@@ -468,7 +467,7 @@ impl Store {
             for id in &ids {
                 query = query.bind(id);
             }
-            query.execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            query.execute(&mut tx).await.map_err(|e| e.to_string())?;
             tx.commit().await.map_err(|e| e.to_string())?;
             recovered += ids.len() as u64;
             if ids.len() < 100 {
@@ -514,7 +513,7 @@ impl Store {
                 cached_tokens: row.get("cached_tokens"),
                 cache_write_tokens: row.get("cache_write_tokens"),
                 reasoning_tokens: row.get("reasoning_tokens"),
-                has_body: row.get::<i64, _>("has_body") != 0,
+                has_body: row.get("has_body"),
                 errors: Vec::new(),
             })
             .collect();

@@ -1,3 +1,6 @@
+use sqlx::Row;
+use std::collections::HashSet;
+
 use crate::{ProviderProtocol, Store};
 
 pub struct RouteUpdate<'a> {
@@ -52,7 +55,7 @@ impl Store {
     }
 
     pub(crate) async fn update_provider_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
         input: ProviderUpdate<'_>,
     ) -> Result<(), String> {
         let ProviderUpdate {
@@ -84,17 +87,38 @@ impl Store {
         .bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?)
         .bind(proxy_pool_id)
         .bind(id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         let mut added: Vec<String> = Vec::new();
         for model in models {
-            let inserted = sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut **tx).await.map_err(|e| e.to_string())?;
+            let inserted = sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut *tx).await.map_err(|e| e.to_string())?;
             if inserted.rows_affected() > 0 {
                 added.push(model.clone());
             }
         }
-        sqlx::query("DELETE FROM provider_models WHERE provider_id = ? AND model NOT IN (SELECT value FROM json_each(?))").bind(id).bind(serde_json::to_string(models).map_err(|e| e.to_string())?).execute(&mut **tx).await.map_err(|e| e.to_string())?;
+        // Pruning is resolved against the stored rows in Rust instead of a
+        // JSON table function, so the same statement works on every supported
+        // dialect. Membership is exact string equality, which is what the
+        // previous SQLite `NOT IN` comparison did.
+        let keep: HashSet<&str> = models.iter().map(String::as_str).collect();
+        let stored_models: Vec<String> =
+            sqlx::query_scalar("SELECT model FROM provider_models WHERE provider_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        for model in &stored_models {
+            if keep.contains(model.as_str()) {
+                continue;
+            }
+            sqlx::query("DELETE FROM provider_models WHERE provider_id = ? AND model = ?")
+                .bind(id)
+                .bind(model)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         // Only NEWLY added models backfill reference prices from the stored
         // catalog: an existing channel keeps every stored price, including
         // cache columns an operator explicitly cleared to 0.
@@ -108,30 +132,45 @@ impl Store {
         // route candidates, then remove only the affected routes left without
         // any candidate. Pre-existing empty routes (update_route accepts an
         // empty candidate list) are unrelated to this save and stay untouched.
-        let models_json = serde_json::to_string(models).map_err(|e| e.to_string())?;
-        let affected: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ? AND model NOT IN (SELECT value FROM json_each(?))",
-        )
-        .bind(id)
-        .bind(&models_json)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        sqlx::query(
-            "DELETE FROM route_candidates WHERE provider_id = ? AND model NOT IN (SELECT value FROM json_each(?))",
-        )
-        .bind(id)
-        .bind(&models_json)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        let mut affected: Vec<i64> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        let candidates =
+            sqlx::query("SELECT route_id, model FROM route_candidates WHERE provider_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        for row in candidates {
+            let model: String = row.get("model");
+            if keep.contains(model.as_str()) {
+                continue;
+            }
+            let route_id: i64 = row.get("route_id");
+            if !affected.contains(&route_id) {
+                affected.push(route_id);
+            }
+            if !removed.contains(&model) {
+                removed.push(model);
+            }
+        }
+        // Deleting by (provider, model) instead of by the collected row ids
+        // keeps one statement per removed model and prunes every visible row
+        // still holding that model.
+        for model in &removed {
+            sqlx::query("DELETE FROM route_candidates WHERE provider_id = ? AND model = ?")
+                .bind(id)
+                .bind(model.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         for route_id in affected {
             sqlx::query(
                 "DELETE FROM routes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM route_candidates WHERE route_id = ?)",
             )
             .bind(route_id)
             .bind(route_id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         }
@@ -209,7 +248,7 @@ impl Store {
         let stored: Option<StoredRoute> = if strategy.is_none() || weights.is_none() {
             let strategy: String = sqlx::query_scalar("SELECT strategy FROM routes WHERE id = ?")
                 .bind(id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("unknown route")?;
@@ -217,7 +256,7 @@ impl Store {
                 "SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ?",
             )
             .bind(id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
             Some((strategy, rows))
@@ -230,10 +269,10 @@ impl Store {
                 .map(|(strategy, _)| strategy.as_str())
                 .unwrap_or("priority")
         });
-        sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, enabled = ?, strategy = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?").bind(slug).bind(name).bind(description).bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?).bind(is_default).bind(list_members).bind(enabled).bind(strategy).bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?).bind(id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, enabled = ?, strategy = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?").bind(slug).bind(name).bind(description).bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?).bind(is_default).bind(list_members).bind(enabled).bind(strategy).bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?).bind(id).execute(&mut tx).await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM route_candidates WHERE route_id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         for (position, (provider, model)) in candidates.iter().enumerate() {
@@ -251,7 +290,7 @@ impl Store {
                     .unwrap_or(1),
             }
             .clamp(1, 100);
-            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider).bind(model).bind(position as i64).bind(weight).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider).bind(model).bind(position as i64).bind(weight).execute(&mut tx).await.map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())

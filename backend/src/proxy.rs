@@ -27,12 +27,12 @@ pub const SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 /// listener stays open through the caller's configuration write, then is
 /// released immediately before sing-box binds it.
 async fn reserve_tunnel_port(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::DatabaseTransaction<'_>,
     entry_id: i64,
 ) -> Result<(i64, std::net::TcpListener), String> {
     let result = sqlx::query("UPDATE proxy_entries SET local_port = local_port WHERE id = ?")
         .bind(entry_id)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
     if result.rows_affected() == 0 {
@@ -41,14 +41,14 @@ async fn reserve_tunnel_port(
     let current: Option<i64> =
         sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
             .bind(entry_id)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
     let used: std::collections::HashSet<i64> = sqlx::query_scalar(
         "SELECT local_port FROM proxy_entries WHERE local_port IS NOT NULL AND id != ?",
     )
     .bind(entry_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| e.to_string())?
     .into_iter()
@@ -66,7 +66,7 @@ async fn reserve_tunnel_port(
         sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
             .bind(port)
             .bind(entry_id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         return Ok((port, listener));
@@ -75,7 +75,7 @@ async fn reserve_tunnel_port(
 }
 
 async fn assign_tunnel_port(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::DatabaseTransaction<'_>,
     entry_id: i64,
 ) -> Result<(), String> {
     reserve_tunnel_port(tx, entry_id).await?;
@@ -329,16 +329,18 @@ impl Store {
             return Err("proxy pool name required".into());
         }
         validate_pool_policy(fail_threshold, cooldown_seconds)?;
-        let id = sqlx::query(
-            "INSERT INTO proxy_pools (name, fail_threshold, cooldown_seconds) VALUES (?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO proxy_pools (name, fail_threshold, cooldown_seconds) VALUES (?, ?, ?)",
+            )
+            .bind(name)
+            .bind(fail_threshold)
+            .bind(cooldown_seconds),
         )
-        .bind(name)
-        .bind(fail_threshold)
-        .bind(cooldown_seconds)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         self.proxy_pool(id)
             .await?
             .ok_or_else(|| "proxy pool not found".into())
@@ -395,12 +397,12 @@ impl Store {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE providers SET proxy_pool_id = NULL WHERE proxy_pool_id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let result = sqlx::query("DELETE FROM proxy_pools WHERE id = ?")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
@@ -460,22 +462,24 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let id = sqlx::query(
-            "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, secret_nonce, \
-             secret_ciphertext, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, secret_nonce, \
+                 secret_ciphertext, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(pool_id)
+            .bind(scheme)
+            .bind(host.trim())
+            .bind(port)
+            .bind(username)
+            .bind(nonce)
+            .bind(ciphertext)
+            .bind(position),
         )
-        .bind(pool_id)
-        .bind(scheme)
-        .bind(host.trim())
-        .bind(port)
-        .bind(username)
-        .bind(nonce)
-        .bind(ciphertext)
-        .bind(position)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         self.proxy_entry(pool_id, id).await
     }
 
@@ -661,28 +665,30 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let id = sqlx::query(
-            "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
-             tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
-             VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
+                 tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
+                 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?)",
+            )
+            .bind(pool_id)
+            .bind(&node.scheme)
+            .bind(&node.host)
+            .bind(node.port)
+            .bind(nonce)
+            .bind(ciphertext)
+            .bind(if subscription_id.is_some() {
+                "subscription"
+            } else {
+                "static"
+            })
+            .bind(subscription_id)
+            .bind(position),
         )
-        .bind(pool_id)
-        .bind(&node.scheme)
-        .bind(&node.host)
-        .bind(node.port)
-        .bind(nonce)
-        .bind(ciphertext)
-        .bind(if subscription_id.is_some() {
-            "subscription"
-        } else {
-            "static"
-        })
-        .bind(subscription_id)
-        .bind(position)
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         self.ensure_tunnel_port(id).await?;
         self.proxy_entry(pool_id, id).await
     }
@@ -931,20 +937,22 @@ impl Store {
         validate_subscription_url(url)?;
         crate::proxy_feed::validate_format(format)?;
         validate_refresh_seconds(refresh_seconds)?;
-        let id = sqlx::query(
-            "INSERT INTO proxy_subscriptions (pool_id, url, format, refresh_seconds, enabled, generation) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+        let id = crate::database::insert_id(
+            &self.pool,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO proxy_subscriptions (pool_id, url, format, refresh_seconds, enabled, generation) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(pool_id)
+            .bind(url)
+            .bind(format)
+            .bind(refresh_seconds)
+            .bind(enabled)
+            .bind(uuid::Uuid::new_v4().to_string()),
         )
-        .bind(pool_id)
-        .bind(url)
-        .bind(format)
-        .bind(refresh_seconds)
-        .bind(enabled)
-        .bind(uuid::Uuid::new_v4().to_string())
-        .execute(&self.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .last_insert_rowid();
+        .map_err(|e| e.to_string())?;
         self.proxy_subscription(pool_id, id).await
     }
 
@@ -997,13 +1005,13 @@ impl Store {
         sqlx::query("DELETE FROM proxy_entries WHERE subscription_id = ? AND pool_id = ?")
             .bind(subscription_id)
             .bind(pool_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let result = sqlx::query("DELETE FROM proxy_subscriptions WHERE id = ? AND pool_id = ?")
             .bind(subscription_id)
             .bind(pool_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
@@ -1190,7 +1198,7 @@ impl Store {
         // Acquire the writer before establishing any WAL read snapshot.
         sqlx::query("UPDATE proxy_subscriptions SET enabled = enabled WHERE id = ?")
             .bind(subscription.id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let exists: Option<i64> = sqlx::query_scalar(
@@ -1198,7 +1206,7 @@ impl Store {
         )
         .bind(subscription.id)
         .bind(&subscription.generation)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         if exists.is_none() {
@@ -1210,7 +1218,7 @@ impl Store {
              FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
         )
         .bind(subscription.pool_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         let existing = rows.into_iter().map(proxy_entry_from_row);
@@ -1238,7 +1246,7 @@ impl Store {
             "SELECT COALESCE(MAX(position), -1) + 1 FROM proxy_entries WHERE pool_id = ?",
         )
         .bind(subscription.pool_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         let mut imported = 0usize;
@@ -1255,27 +1263,29 @@ impl Store {
                     .bind(nonce)
                     .bind(ciphertext)
                     .bind(entry.id)
-                    .execute(&mut *tx)
+                    .execute(&mut tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 } else {
-                    let id = sqlx::query(
-                        "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
-                         tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
-                         VALUES (?, ?, ?, ?, '', ?, ?, 'subscription', ?, ?)",
+                    let id = crate::database::insert_id(
+                        &mut tx,
+                        self.pool.kind(),
+                        sqlx::query(
+                            "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
+                             tunnel_nonce, tunnel_ciphertext, source, subscription_id, position) \
+                             VALUES (?, ?, ?, ?, '', ?, ?, 'subscription', ?, ?)",
+                        )
+                        .bind(subscription.pool_id)
+                        .bind(&node.scheme)
+                        .bind(&node.host)
+                        .bind(node.port)
+                        .bind(nonce)
+                        .bind(ciphertext)
+                        .bind(subscription.id)
+                        .bind(position),
                     )
-                    .bind(subscription.pool_id)
-                    .bind(&node.scheme)
-                    .bind(&node.host)
-                    .bind(node.port)
-                    .bind(nonce)
-                    .bind(ciphertext)
-                    .bind(subscription.id)
-                    .bind(position)
-                    .execute(&mut *tx)
                     .await
-                    .map_err(|e| e.to_string())?
-                    .last_insert_rowid();
+                    .map_err(|e| e.to_string())?;
                     position += 1;
                     assign_tunnel_port(&mut tx, id).await?;
                 }
@@ -1295,7 +1305,7 @@ impl Store {
                 .bind(nonce)
                 .bind(ciphertext)
                 .bind(entry.id)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1313,7 +1323,7 @@ impl Store {
                 .bind(ciphertext)
                 .bind(subscription.id)
                 .bind(position)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
                 position += 1;
@@ -1323,7 +1333,7 @@ impl Store {
         for entry in owned.values() {
             sqlx::query("DELETE FROM proxy_entries WHERE id = ?")
                 .bind(entry.id)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -1336,7 +1346,7 @@ impl Store {
         .bind(skipped)
         .bind(subscription.id)
         .bind(&subscription.generation)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
@@ -1618,7 +1628,7 @@ fn validate_refresh_seconds(refresh_seconds: i64) -> Result<(), String> {
     }
 }
 
-fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> ProxySubscription {
+fn subscription_from_row(row: sqlx::any::AnyRow) -> ProxySubscription {
     let url: String = row.get("url");
     ProxySubscription {
         id: row.get("id"),
@@ -1636,7 +1646,7 @@ fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> ProxySubscription {
     }
 }
 
-fn proxy_entry_from_row(row: sqlx::sqlite::SqliteRow) -> ProxyEntry {
+fn proxy_entry_from_row(row: sqlx::any::AnyRow) -> ProxyEntry {
     let nonce: Option<String> = row.get("secret_nonce");
     let ciphertext: Option<String> = row.get("secret_ciphertext");
     ProxyEntry {
