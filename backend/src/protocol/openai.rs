@@ -361,6 +361,9 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         .map(|text| json!({"role":"system","content":text}))
         .collect::<Vec<_>>();
     messages.extend(request.messages.iter().flat_map(|message| {
+        if message.responses_reasoning.is_some() {
+            return Vec::new();
+        }
         let mut output = Vec::new();
         let mut ordinary = Vec::new();
         let flush_ordinary = |ordinary: &mut Vec<&ContentBlock>, output: &mut Vec<Value>| {

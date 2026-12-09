@@ -1160,3 +1160,106 @@ async fn failed_conversation_commit_never_publishes_response_success() {
         );
     }
 }
+
+#[tokio::test]
+async fn reasoning_input_survives_native_replay_and_chat_fallback_for_json_and_sse() {
+    use axum::response::IntoResponse;
+    use std::sync::{Arc, Mutex};
+    for native in [true, false] {
+        for stream in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured = seen.clone();
+            let upstream = Router::new().route(
+                if native { "/v1/responses" } else { "/v1/chat/completions" },
+                post(move |Json(body): Json<Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        let streaming = body["stream"] == true;
+                        captured.lock().unwrap().push(body);
+                        let response = if native {
+                            json!({"id":"resp_upstream","status":"completed","model":"upstream-model","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"sunny"}]}],"usage":{"input_tokens":4,"output_tokens":2}})
+                        } else {
+                            reply("sunny").0
+                        };
+                        if !streaming {
+                            return Json(response).into_response();
+                        }
+                        let frames = if native {
+                            format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"sunny\"}}\n\ndata: {}\n\n", json!({"type":"response.completed","response":response}))
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"sunny\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_string()
+                        };
+                        ([("content-type", "text/event-stream")], frames).into_response()
+                    }
+                }),
+            );
+            let (address, store, key, _directory) = gateway(upstream).await;
+            let client = reqwest::Client::new();
+            let reasoning = json!({"id":"rs_replay","type":"reasoning","summary":[{"type":"summary_text","text":"private summary"}],"encrypted_content":"opaque-state"});
+            let input = json!([
+                {"role":"user","content":"Weather?"},
+                reasoning,
+                {"type":"function_call","call_id":"call_weather","name":"weather","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_weather","output":"sunny"},
+                {"role":"user","content":"Continue"}
+            ]);
+            let response = client
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({"model":"chat","input":input,"stream":stream}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+            let response: Value = if stream {
+                let events = response_events(&response.text().await.unwrap());
+                assert_eq!(events.last().unwrap()["type"], "response.completed");
+                events.last().unwrap()["response"].clone()
+            } else {
+                response.json().await.unwrap()
+            };
+            assert_eq!(response["output"][0]["content"][0]["text"], "sunny");
+            let id = response["id"].as_str().unwrap();
+            let items: Value = client
+                .get(format!(
+                    "http://{address}/v1/responses/{id}/input_items?order=asc"
+                ))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(items["data"], input);
+            let next = client
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({"previous_response_id":id,"input":"Next"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(next.status(), 200, "{}", next.text().await.unwrap());
+            assert_eq!(
+                next.json::<Value>().await.unwrap()["output"][0]["content"][0]["text"],
+                "sunny"
+            );
+            assert_eq!(store.requests().await.unwrap().len(), 2);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            for body in seen.iter() {
+                if native {
+                    assert_eq!(body["input"][1], reasoning);
+                    assert_eq!(body["input"][2]["call_id"], "call_weather");
+                    assert_eq!(body["input"][3]["output"], "sunny");
+                } else {
+                    assert!(!body.to_string().contains("private summary"));
+                    assert!(!body.to_string().contains("opaque-state"));
+                    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_weather");
+                    assert_eq!(body["messages"][2]["tool_call_id"], "call_weather");
+                    assert_eq!(body["messages"][2]["content"], "sunny");
+                }
+            }
+        }
+    }
+}

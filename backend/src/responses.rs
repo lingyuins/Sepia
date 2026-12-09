@@ -65,6 +65,8 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
         messages.push(json!({"role":"system","content":instructions}));
     }
     let mut input_items = Vec::new();
+    let mut reasoning_items = Vec::new();
+    let mut message_index = 0;
     match root.get("input").unwrap_or(&Value::Array(Vec::new())) {
         Value::String(input) => {
             messages.push(json!({"role":"user","content":input}));
@@ -78,6 +80,18 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                     .and_then(Value::as_str)
                     .unwrap_or("message");
                 match kind {
+                    "reasoning" => {
+                        if item
+                            .get("encrypted_content")
+                            .is_some_and(|content| !content.is_null() && !content.is_string())
+                        {
+                            return Err("reasoning encrypted_content must be a string".into());
+                        }
+                        // Keep the opaque native item in its original position;
+                        // never promote its summary or ciphertext to chat text.
+                        reasoning_items.push((message_index, value.clone()));
+                        messages.push(json!({"role":"assistant","content":null}));
+                    }
                     "message" => {
                         let role = item
                             .get("role")
@@ -134,6 +148,14 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                     _ => return Err(format!("unsupported_feature: input item {kind}")),
                 }
                 input_items.push(value.clone());
+                if kind != "message"
+                    || !matches!(
+                        item.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    )
+                {
+                    message_index += 1;
+                }
             }
         }
         _ => return Err("input must be a string or item array".into()),
@@ -179,7 +201,10 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
             .cloned()
             .unwrap_or(Value::Null),
     );
-    let request = decode_chat_request(Protocol::OpenAI, Value::Object(chat), None)?;
+    let mut request = decode_chat_request(Protocol::OpenAI, Value::Object(chat), None)?;
+    for (index, item) in reasoning_items {
+        request.messages[index].responses_reasoning = Some(item);
+    }
     let tools = root
         .get("tools")
         .and_then(Value::as_array)

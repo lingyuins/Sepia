@@ -255,6 +255,8 @@ curl http://127.0.0.1:5000/v1/responses \
 
 非后台 `store:false` 响应不能被后续读取；后台响应会保留轮询所需状态。响应 JSON 不包含 SDK 客户端便利属性 `output_text`。
 
+历史 `input` 数组支持 `type: "reasoning"` 项（含 `encrypted_content`）：转发到 Responses 上游时保留原项及顺序；回退到 Chat Completions、Anthropic 或 Gemini 时省略这类专有项，不把推理摘要或密文转成聊天正文。周围的消息、工具调用和结果保持原有顺序。
+
 ### Anthropic Messages
 
 ```sh
@@ -689,6 +691,8 @@ curl http://127.0.0.1:5000/v1/responses \
 ```
 
 A non-background `store:false` response cannot be retrieved later. Background responses retain the state required for polling. Response JSON does not include the SDK convenience property `output_text`.
+
+History `input` arrays accept `type: "reasoning"` items, including `encrypted_content`. Native Responses upstreams receive these items in their original order. Chat Completions, Anthropic, and Gemini fallbacks omit these Responses-only items rather than turn reasoning summaries or ciphertext into chat text; surrounding messages, tool calls, and results retain their order.
 
 ### Anthropic Messages
 

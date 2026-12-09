@@ -544,6 +544,7 @@ mod tests {
             role: crate::protocol::Role::User,
             text: "0123456789ab".into(),
             content: vec![],
+            responses_reasoning: None,
         };
         assert_eq!(estimate_tokens(Some("abcd"), &[message]), 4);
         assert_eq!(estimate_tokens(None, &[]), 1);

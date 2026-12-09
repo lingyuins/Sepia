@@ -91,6 +91,11 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         }
     };
     for message in &request.messages {
+        if let Some(item) = &message.responses_reasoning {
+            flush(&mut pending_text, &mut input);
+            input.push(item.clone());
+            continue;
+        }
         for block in &message.content {
             match block {
                 ContentBlock::ToolCall {

@@ -329,7 +329,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         config.insert("stopSequences".into(), json!(request.stop));
     }
-    let mut value = json!({"contents":request.messages.iter().map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
+    let mut value = json!({"contents":request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
     if let Some(text) = &request.system {
         value["systemInstruction"] = json!({"parts":[{"text":text}]});
     }

@@ -282,7 +282,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
-    let messages = request.messages.iter().map(|message| json!({"role":anthropic_role(message.role),"content":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>();
+    let messages = request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":anthropic_role(message.role),"content":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>();
     let mut value = json!({"model":model,"messages":messages,"max_tokens":request.max_tokens.unwrap_or(1024),"stream":request.stream});
     let map = value.as_object_mut().unwrap();
     if let Some(text) = &request.system {

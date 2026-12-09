@@ -74,6 +74,9 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub content: Vec<ContentBlock>,
+    /// Opaque Responses reasoning replay item. Kept separate from visible text
+    /// and tool content; only the Responses request encoder forwards it.
+    pub responses_reasoning: Option<Value>,
 }
 
 impl Message {
@@ -83,6 +86,7 @@ impl Message {
             role,
             content: vec![ContentBlock::Text(text.clone())],
             text,
+            responses_reasoning: None,
         }
     }
     pub fn with_content(role: Role, content: Vec<ContentBlock>) -> Self {
@@ -94,6 +98,7 @@ impl Message {
             role,
             text,
             content,
+            responses_reasoning: None,
         }
     }
 }

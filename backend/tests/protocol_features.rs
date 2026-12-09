@@ -445,3 +445,59 @@ fn anthropic_text_documents_encode_real_base64_without_changing_bytes() {
         assert_eq!(reparsed.messages[0].content, request.messages[0].content);
     }
 }
+
+#[test]
+fn responses_reasoning_replay_keeps_native_order_without_becoming_chat_text() {
+    let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"private summary"}],"encrypted_content":"opaque-state"});
+    let input = json!([
+        {"role":"user","content":"Weather?"},
+        {"role":"developer","content":"Keep reasoning private"},
+        reasoning,
+        {"type":"function_call","call_id":"call_weather","name":"weather","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_weather","output":"sunny"},
+        {"type":"reasoning","id":"rs_2","summary":[]},
+        {"role":"assistant","content":[{"type":"output_text","text":"It is sunny"}]},
+        {"role":"user","content":"Continue"},
+        {"type":"reasoning","id":"rs_3","summary":[]}
+    ]);
+    let (request, context) = sepia_gateway::responses::decode_request_with_context(json!({
+        "model":"chat", "instructions":"Be helpful", "input":input
+    }))
+    .unwrap();
+    assert_eq!(context.input_items, input.as_array().unwrap().clone());
+    let native = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+    assert_eq!(native["instructions"], "Be helpful\nKeep reasoning private");
+    assert_eq!(native["input"][1], reasoning);
+    assert_eq!(native["input"][2]["call_id"], "call_weather");
+    assert_eq!(native["input"][3]["output"], "sunny");
+    assert_eq!(native["input"][4]["id"], "rs_2");
+    assert_eq!(native["input"][5]["content"][0]["text"], "It is sunny");
+    assert_eq!(native["input"][6]["content"][0]["text"], "Continue");
+    assert_eq!(native["input"][7]["id"], "rs_3");
+    for protocol in [Protocol::OpenAI, Protocol::Anthropic, Protocol::Gemini] {
+        let wire = encode_request(protocol, &request, "upstream").unwrap();
+        assert!(
+            !wire.to_string().contains("private summary"),
+            "{protocol:?}: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("opaque-state"),
+            "{protocol:?}: {wire}"
+        );
+        let decoded = decode_request(protocol, wire, Some("upstream")).unwrap();
+        assert_eq!(decoded.messages.len(), 5, "{protocol:?}");
+        assert_eq!(decoded.messages.last().unwrap().text, "Continue");
+    }
+    assert!(
+        sepia_gateway::responses::decode_request(
+            json!({"model":"chat","input":[{"type":"unknown_item"}]})
+        )
+        .is_err()
+    );
+    assert!(
+        sepia_gateway::responses::decode_request(json!({
+            "model":"chat", "input":[{"type":"reasoning","summary":[],"encrypted_content":42}]
+        }))
+        .is_err()
+    );
+}
