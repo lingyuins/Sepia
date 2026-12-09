@@ -7,7 +7,7 @@ import { DialogActions, Modal, SectionHeading, StatusDot, StatusText } from '../
 import { Dropdown } from '../components/Dropdown'
 
 export function ProvidersView() {
-  const { providers, notify, routes, channelGroups, run } = useWorkspace()
+  const { providers, notify, routes, channelGroups, run, session } = useWorkspace()
   const t = useTranslation()
 
   const groupLabel = (id: string) =>
@@ -31,6 +31,7 @@ export function ProvidersView() {
   const [editing, setEditing] = useState<Provider | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [deleting, setDeleting] = useState<Provider | null>(null)
+  const [removing, setRemoving] = useState(false)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('All')
   const [groupFilter, setGroupFilter] = useState('all')
@@ -85,16 +86,21 @@ export function ProvidersView() {
     )
   }
 
-  const remove = async () => {
-    if (!deleting) return
-    await run(() =>
-      api(`/api/v1/providers/${deleting.id}/enabled`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled: false }),
-      }), ['providers', 'routes'],
-    )
-    notify(t('providerDisconnected', { name: deleting.name }))
-    setDeleting(null)
+  const removeProvider = async () => {
+    if (!deleting || removing) return
+    setRemoving(true)
+    try {
+      await run(() =>
+        api(`/api/v1/providers/${deleting.id}`, { method: 'DELETE' }), ['providers', 'routes'],
+      )
+      notify(t('providerRemoved', { name: deleting.name }))
+      setDeleting(null)
+      setEditing(null)
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRemoving(false)
+    }
   }
 
   const enabledCount = providers.filter((p) => p.enabled).length
@@ -234,6 +240,16 @@ export function ProvidersView() {
                       <div className="row-actions">
                         <button
                           type="button"
+                          className="icon-button danger-icon"
+                          aria-label={t('removeNamed', { name: provider.name })}
+                          title={t('removeProvider')}
+                          disabled={!session?.can_edit}
+                          onClick={() => setDeleting(provider)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                        <button
+                          type="button"
                           role="switch"
                           aria-checked={provider.enabled}
                           aria-label={t('toggleNamed', { name: provider.name })}
@@ -339,7 +355,7 @@ export function ProvidersView() {
           ).models
         }
         onDelete={
-          editing
+          editing && session?.can_edit
             ? () => {
                 setDeleting(editing)
                 setDialogOpen(false)
@@ -350,9 +366,9 @@ export function ProvidersView() {
 
       <Modal
         open={!!deleting}
-        onClose={() => setDeleting(null)}
-        title={t('disconnectNamed', { name: deleting?.name || '' })}
-        description={t('disconnectWarning')}
+        onClose={() => { if (!removing) setDeleting(null) }}
+        title={t('removeNamed', { name: deleting?.name || '' })}
+        description={t('removeProviderWarning')}
       >
         <div className="delete-warning">
           <Trash2 size={17} />
@@ -367,12 +383,13 @@ export function ProvidersView() {
         <form
           onSubmit={(e) => {
             e.preventDefault()
-            void remove()
+            void removeProvider()
           }}
         >
           <DialogActions
-            onClose={() => setDeleting(null)}
-            label={t('confirmDisconnect')}
+            onClose={() => { if (!removing) setDeleting(null) }}
+            label={removing ? t('loading') : t('confirmRemoveProvider')}
+            disabled={removing}
             danger
           />
         </form>

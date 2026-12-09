@@ -1942,6 +1942,16 @@ async fn delete_provider_key(
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+async fn delete_provider(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.delete_provider(id).await {
+        Ok(true) => {
+            let _ = state.snapshots.refresh(&state.store).await;
+            Json(json!({"deleted": true})).into_response()
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "provider not found"),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
 async fn set_price(State(state): State<AppState>, Json(input): Json<PriceInput>) -> Response {
     match state
         .store
@@ -2647,7 +2657,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/providers", get(providers).post(create_provider))
         .route("/events", get(events))
         .route("/providers/test", post(preview_provider_models))
-        .route("/providers/{id}", axum::routing::put(update_provider))
+        .route(
+            "/providers/{id}",
+            axum::routing::put(update_provider).delete(delete_provider),
+        )
         .route("/routes/{id}", axum::routing::put(update_route))
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/probe", post(probe_provider))

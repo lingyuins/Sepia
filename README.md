@@ -79,6 +79,8 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 
 OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions 或 Responses，首腿失败在同一供应商内换另一端点一次后再推进候选。
 
+供应商列表的移除按钮会先要求确认，再永久删除该供应商、上游凭证、模型目录与异步任务绑定；相关路由候选一并移除，仅删除因此失去全部候选的路由。请求、尝试与已记录正文保留。仅想临时停用时请使用启停开关；永久删除不可撤销。
+
 当前不支持多候选输出、自动供应商同步、会话亲和、公共插件市场/插件自动更新或任意供应商内置工具的通用转换；插件策略钩子仍在内置策略之前重排/排除候选。网关本体的应用内更新已支持（见「应用内更新」）。
 
 <a id="protocols"></a>
@@ -509,6 +511,8 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes; Settings → Navigation independently switches between the Sepia grouped sidebar and Octopus floating navigation (bottom icons on narrow screens, a text rail on wide screens), preserving hidden destinations and ordering |
 | In-app updates | The System page checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
 | Security and persistence | SQLite configuration and observability, encrypted upstream keys and plugin secrets, HttpOnly administrator sessions, and no credential forwarding through upstream redirects |
+
+The provider list offers a confirmed permanent removal: it deletes the provider, upstream credentials, model catalog and async task bindings, removes its route candidates, and deletes only routes left empty by that removal. Requests, attempts and captured bodies are retained. Use the enable/disable switch for a temporary pause; permanent removal cannot be undone.
 
 OpenAI upstreams are universal dual-endpoint: the primary API is chosen from the inbound protocol (Chat Completions or Responses), and a failed first leg tries the other endpoint once within the same provider before advancing candidates.
 

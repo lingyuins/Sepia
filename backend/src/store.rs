@@ -1283,6 +1283,47 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(result.rows_affected() > 0)
     }
+    /// Removes a provider's configuration and candidates atomically. Only
+    /// affected routes left empty are deleted; request/attempt history survives.
+    pub async fn delete_provider(&self, provider_id: i64) -> Result<bool, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let affected_routes: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ?",
+        )
+        .bind(provider_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM route_candidates WHERE provider_id = ?")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for route_id in affected_routes {
+            sqlx::query(
+                "DELETE FROM routes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM route_candidates WHERE route_id = ?)",
+            )
+            .bind(route_id)
+            .bind(route_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        sqlx::query("UPDATE attempts SET provider_id = NULL WHERE provider_id = ?")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let deleted = sqlx::query("DELETE FROM providers WHERE id = ?")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected()
+            > 0;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
     pub async fn provider_keys(&self, provider_id: i64) -> Result<Vec<ProviderKeyInfo>, String> {
         let rows = sqlx::query("SELECT id, models, endpoint_id FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id").bind(provider_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         rows.into_iter()

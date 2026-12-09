@@ -383,7 +383,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <RewriteEditor value={rewrite} onChange={setRewrite} />
       <div className="switch-row"><span>{t('enableProvider')}</span><Toggle label={t('enableProvider')} checked={enabled} onChange={() => setEnabled(!enabled)} /></div>
       <DialogActions onClose={onClose} label={provider ? t('saveProvider') : t('connectProvider')} disabled={busy} />
-      {provider && onDelete && <button type="button" className="dialog-danger-link" onClick={onDelete}>{t('disconnectProvider')}</button>}
+      {provider && onDelete && <button type="button" className="dialog-danger-link" onClick={onDelete}>{t('removeProvider')}</button>}
     </form>
   </Modal>}
   <Modal open={fetchOpen} onClose={() => setFetchOpen(false)} title={t('fetchModels')} description={t('fetchModelsHint')} size="nested-dialog fetch-models-dialog">
