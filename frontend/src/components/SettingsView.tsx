@@ -23,7 +23,7 @@ import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { mergeSettingsDraft } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
-import { DialogActions, Field, Modal, Toggle, SectionHeading } from '../components/UI'
+import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
 import { Dropdown } from './Dropdown'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
 import { validateNormalizeRules } from '../model-normalize'
@@ -85,17 +85,19 @@ const serverSettingsKeys: (keyof Settings)[] = [
 function SettingRow({
   title,
   description,
+  descriptionTip = false,
   children,
 }: {
   title: string
   description: string
+  descriptionTip?: boolean
   children: React.ReactNode
 }) {
   return (
     <div className="setting-row">
       <div>
-        <h4>{title}</h4>
-        <p>{description}</p>
+        <h4>{title}{descriptionTip && <InfoTip text={description} />}</h4>
+        {!descriptionTip && <p>{description}</p>}
       </div>
       <div className="setting-control">{children}</div>
     </div>
@@ -1012,7 +1014,7 @@ export default function SettingsView() {
           {tab === 'Navigation' && (
             <section className="settings-card glass-panel">
               <h3>{t('navCustomize')}</h3>
-              <SettingRow title={t('navLayout')} description={t('navLayoutDescription')}>
+              <SettingRow title={t('navLayout')} description={t('navLayoutDescription')} descriptionTip>
                 <div className="segmented" role="group" aria-label={t('navLayout')}>
                   {(
                     [
@@ -1032,7 +1034,7 @@ export default function SettingsView() {
                   ))}
                 </div>
               </SettingRow>
-              <SettingRow title={t('navWidth')} description={t('navWidthDescription')}>
+              <SettingRow title={t('navWidth')} description={t('navWidthDescription')} descriptionTip>
                 <SelectField
                   label={t('navWidth')}
                   value={String(navPrefs.width)}
