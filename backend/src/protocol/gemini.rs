@@ -310,6 +310,7 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
         } => {
             json!({"functionResponse":{"id":call_id,"name":name,"response":if let Ok(value) = serde_json::from_str::<Value>(content) { if value.get("result").is_some() { value } else { json!({"result":value}) } } else { json!({"result":content}) }}})
         }
+        ContentBlock::AnthropicThinking(_) => Value::Null,
     }
 }
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
@@ -329,7 +330,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         config.insert("stopSequences".into(), json!(request.stop));
     }
-    let mut value = json!({"contents":request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
+    let mut value = json!({"contents":request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().filter(|block| !matches!(block, ContentBlock::AnthropicThinking(_))).map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
     if let Some(text) = &request.system {
         value["systemInstruction"] = json!({"parts":[{"text":text}]});
     }
@@ -413,7 +414,7 @@ fn native_usage(input: u64, output: u64, cached: u64, reasoning: u64) -> Value {
         "totalTokenCount":input + output})
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
-    json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],
+    json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().filter(|block| !matches!(block, ContentBlock::AnthropicThinking(_))).map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],
         "usageMetadata":native_usage(response.input_tokens, response.output_tokens, response.cached_tokens, response.reasoning_tokens)})
 }
 #[derive(Default)]
@@ -454,6 +455,7 @@ impl Encoder {
             match event {
             StreamEvent::Start { .. } | StreamEvent::Usage { .. } | StreamEvent::Stop(_) => {}
             StreamEvent::Delta(text) => output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}]}))),
+            StreamEvent::Content(ContentBlock::AnthropicThinking(_)) => {}
             StreamEvent::Content(block) => output.push((None, json!({"candidates":[{"content":{"role":"model","parts":[content_block_value(block)]}}]}))),
             StreamEvent::ToolCallStart { index, id, name } => { self.calls.insert(*index, (id.clone(), name.clone(), String::new())); }
             StreamEvent::ToolCallDelta { index, arguments } => { if let Some(call) = self.calls.get_mut(index) { call.2.push_str(arguments); } }

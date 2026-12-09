@@ -54,8 +54,9 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+    /// Opaque Anthropic thinking blocks are forwarded only to Anthropic peers.
+    AnthropicThinking(Value),
 }
-
 impl ContentBlock {
     pub fn text(value: impl Into<String>) -> Self {
         Self::Text(value.into())

@@ -60,6 +60,9 @@ fn input_part(block: &ContentBlock) -> Result<Value, String> {
         ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
             Err("tool items are encoded as standalone input items".into())
         }
+        ContentBlock::AnthropicThinking(_) => {
+            Err("Anthropic thinking blocks are omitted from Responses inputs".into())
+        }
     }
 }
 
@@ -98,6 +101,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         }
         for block in &message.content {
             match block {
+                ContentBlock::AnthropicThinking(_) => continue,
                 ContentBlock::ToolCall {
                     id,
                     name,

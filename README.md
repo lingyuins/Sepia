@@ -269,6 +269,8 @@ curl http://127.0.0.1:5000/v1/messages \
 
 `GET /v1/models` 使用 `x-api-key` 时可省略版本头；`POST /v1/messages` 仍要求 `2023-06-01`。
 
+Anthropic `thinking` 与 `redacted_thinking` 内容块在请求历史和 JSON 响应中按原样保留给 Anthropic 客户端/上游；流式 thinking 与 signature delta 在块结束时重组为同一原生块。转发到 OpenAI、Responses 或 Gemini 时省略这些专有块，不将推理文本或签名泄漏为正文。
+
 ### Gemini
 
 ```sh
@@ -705,6 +707,8 @@ curl http://127.0.0.1:5000/v1/messages \
 ```
 
 `GET /v1/models` with `x-api-key` may omit the version header. `POST /v1/messages` requires `2023-06-01`.
+
+Anthropic `thinking` and `redacted_thinking` blocks are preserved verbatim in Anthropic request history and JSON responses. Streaming thinking/signature deltas are reassembled into the native block at block end. OpenAI, Responses, and Gemini conversions omit these Anthropic-only blocks instead of exposing reasoning text or signatures as ordinary content.
 
 ### Gemini
 

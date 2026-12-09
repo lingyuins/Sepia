@@ -1,6 +1,6 @@
 use sepia_gateway::protocol::{
-    ContentBlock, Protocol, StreamEvent, ToolChoice, decode_request, decode_response, decode_sse,
-    encode_request, encode_response, encode_sse,
+    ContentBlock, Protocol, SseDecoder, StreamEvent, ToolChoice, decode_request, decode_response,
+    decode_sse, encode_request, encode_response, encode_sse,
 };
 use serde_json::{Value, json};
 
@@ -500,4 +500,122 @@ fn responses_reasoning_replay_keeps_native_order_without_becoming_chat_text() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn anthropic_thinking_content_blocks_are_supported_in_requests_and_responses() {
+    let thinking =
+        json!({"type":"thinking","thinking":"private reasoning","signature":"opaque-signature"});
+    let redacted = json!({"type":"redacted_thinking","data":"opaque-redacted"});
+    let request = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"alias","max_tokens":64,"messages":[
+            {"role":"assistant","content":[thinking.clone(),redacted.clone()]}
+        ]}),
+        None,
+    )
+    .unwrap();
+    let native_request = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(
+        native_request["messages"][0]["content"],
+        json!([thinking.clone(), redacted.clone()])
+    );
+    for protocol in [
+        Protocol::OpenAI,
+        Protocol::Gemini,
+        Protocol::OpenAIResponses,
+    ] {
+        let wire = encode_request(protocol, &request, "upstream").unwrap();
+        assert!(
+            !wire.to_string().contains("private reasoning"),
+            "{protocol:?}: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("opaque-signature"),
+            "{protocol:?}: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("opaque-redacted"),
+            "{protocol:?}: {wire}"
+        );
+    }
+
+    let response = decode_response(Protocol::Anthropic, json!({
+        "id":"msg_1","model":"upstream","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":3},
+        "content":[{"type":"text","text":"Answer"},thinking,redacted]
+    })).unwrap();
+    let native_response = encode_response(Protocol::Anthropic, &response);
+    assert_eq!(native_response["content"][1], thinking);
+    assert_eq!(native_response["content"][2], redacted);
+    for protocol in [
+        Protocol::OpenAI,
+        Protocol::Gemini,
+        Protocol::OpenAIResponses,
+    ] {
+        let wire = encode_response(protocol, &response);
+        assert!(
+            !wire.to_string().contains("private reasoning"),
+            "{protocol:?}: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("opaque-signature"),
+            "{protocol:?}: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("opaque-redacted"),
+            "{protocol:?}: {wire}"
+        );
+    }
+}
+#[test]
+fn anthropic_sse_thinking_deltas_are_supported() {
+    let mut decoder = SseDecoder::new(Protocol::Anthropic);
+    let start = decoder.decode("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n").unwrap();
+    assert!(start.is_empty());
+    let think = decoder.decode("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"private reasoning\"}}\n\n").unwrap();
+    assert!(think.is_empty());
+    let signature = decoder.decode("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"opaque-signature\"}}\n\n").unwrap();
+    assert!(signature.is_empty());
+    let events = decoder
+        .decode(
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        )
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![StreamEvent::Content(ContentBlock::AnthropicThinking(
+            json!({
+                "type":"thinking","thinking":"private reasoning","signature":"opaque-signature"
+            })
+        ))]
+    );
+    let native = encode_sse(Protocol::Anthropic, &events);
+    assert!(native.contains("opaque-signature"));
+    for protocol in [
+        Protocol::OpenAI,
+        Protocol::Gemini,
+        Protocol::OpenAIResponses,
+    ] {
+        let wire = encode_sse(protocol, &events);
+        assert!(!wire.contains("private reasoning"), "{protocol:?}: {wire}");
+        assert!(!wire.contains("opaque-signature"), "{protocol:?}: {wire}");
+    }
+    let redacted = decoder.decode("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-redacted\"}}\n\n").unwrap();
+    assert_eq!(
+        redacted,
+        vec![StreamEvent::Content(ContentBlock::AnthropicThinking(
+            json!({
+                "type":"redacted_thinking","data":"opaque-redacted"
+            })
+        ))]
+    );
+    assert!(!encode_sse(Protocol::Anthropic, &redacted).is_empty());
+    for protocol in [
+        Protocol::OpenAI,
+        Protocol::Gemini,
+        Protocol::OpenAIResponses,
+    ] {
+        let wire = encode_sse(protocol, &redacted);
+        assert!(!wire.contains("opaque-redacted"), "{protocol:?}: {wire}");
+    }
 }

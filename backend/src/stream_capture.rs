@@ -68,6 +68,7 @@ fn block_bytes(block: &ContentBlock) -> usize {
             filename,
             file_id,
         } => opt(url) + opt(data) + opt(media_type) + opt(filename) + opt(file_id),
+        ContentBlock::AnthropicThinking(value) => value.to_string().len(),
     }
 }
 pub(crate) fn event_bytes(event: &StreamEvent) -> usize {
@@ -91,6 +92,9 @@ pub(crate) fn response_state_bytes(event: &StreamEvent) -> usize {
         StreamEvent::Content(ContentBlock::Text(text)) => (text.len(), 256),
         StreamEvent::ToolCallStart { id, name, .. } => (id.len() + name.len(), 256),
         StreamEvent::Content(block @ ContentBlock::ToolCall { .. }) => (block_bytes(block), 256),
+        StreamEvent::Content(block @ ContentBlock::AnthropicThinking(_)) => {
+            (block_bytes(block), 256)
+        }
         _ => (0, 0),
     };
     payload.saturating_mul(3).saturating_add(node)

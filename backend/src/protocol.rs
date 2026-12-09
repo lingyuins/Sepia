@@ -11,6 +11,7 @@ pub use model::*;
 #[derive(Default)]
 pub struct AnthropicState {
     indices: std::collections::HashMap<usize, Option<(String, String)>>,
+    thinking: std::collections::HashMap<usize, (Value, String, String)>,
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,

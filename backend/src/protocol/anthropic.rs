@@ -97,6 +97,7 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 .unwrap_or_else(|| json!({}))
                 .to_string(),
         }),
+        "thinking" | "redacted_thinking" => Ok(ContentBlock::AnthropicThinking(value.clone())),
         "tool_result" => {
             let content = match part.get("content") {
                 Some(Value::String(value)) => value.clone(),
@@ -276,6 +277,7 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
         } => {
             json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error})
         }
+        ContentBlock::AnthropicThinking(value) => value.clone(),
     }
 }
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
@@ -528,6 +530,28 @@ pub fn decode_sse(
                         .insert(index, Some((id.clone(), name.clone())));
                     output.push(StreamEvent::ToolCallStart { index, id, name });
                 }
+                Some("thinking") => {
+                    let mut native = Value::Object(block.clone());
+                    let thinking = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let signature = block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    native["thinking"] = String::new().into();
+                    native["signature"] = String::new().into();
+                    state.thinking.insert(index, (native, thinking, signature));
+                }
+                Some("redacted_thinking") => {
+                    state.indices.insert(index, None);
+                    output.push(StreamEvent::Content(ContentBlock::AnthropicThinking(
+                        Value::Object(block.clone()),
+                    )));
+                }
                 _ => {
                     output.push(StreamEvent::Content(content_block(&Value::Object(
                         block.clone(),
@@ -538,21 +562,33 @@ pub fn decode_sse(
         Some("content_block_delta") => {
             let index = root.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             let delta = object(root.get("delta").ok_or("missing content delta")?)?;
-            match delta.get("type").and_then(Value::as_str) {
-                None if delta.get("text").and_then(Value::as_str).is_some() => {
-                    output.push(StreamEvent::Delta(text(delta.get("text"))?))
+            if let Some((_, thinking, signature)) = state.thinking.get_mut(&index) {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("thinking_delta") => thinking.push_str(&text(delta.get("thinking"))?),
+                    Some("signature_delta") => signature.push_str(&text(delta.get("signature"))?),
+                    _ => return Err("unsupported content delta".into()),
                 }
-                Some("text_delta") => output.push(StreamEvent::Delta(text(delta.get("text"))?)),
-                Some("input_json_delta") => output.push(StreamEvent::ToolCallDelta {
-                    index,
-                    arguments: text(delta.get("partial_json"))?,
-                }),
-                _ => return Err("unsupported content delta".into()),
+            } else {
+                match delta.get("type").and_then(Value::as_str) {
+                    None if delta.get("text").and_then(Value::as_str).is_some() => {
+                        output.push(StreamEvent::Delta(text(delta.get("text"))?))
+                    }
+                    Some("text_delta") => output.push(StreamEvent::Delta(text(delta.get("text"))?)),
+                    Some("input_json_delta") => output.push(StreamEvent::ToolCallDelta {
+                        index,
+                        arguments: text(delta.get("partial_json"))?,
+                    }),
+                    _ => return Err("unsupported content delta".into()),
+                }
             }
         }
         Some("content_block_stop") => {
             let index = root.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if state
+            if let Some((mut block, thinking, signature)) = state.thinking.remove(&index) {
+                block["thinking"] = thinking.into();
+                block["signature"] = signature.into();
+                output.push(StreamEvent::Content(ContentBlock::AnthropicThinking(block)));
+            } else if state
                 .indices
                 .remove(&index)
                 .is_some_and(|call| call.is_some())

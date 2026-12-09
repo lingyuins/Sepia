@@ -133,6 +133,10 @@ async fn assert_anthropic_stream_is_converted_to_openai_sse(line_ending: &str) {
     let separator = format!("{line_ending}{line_ending}");
     let wire = [
         format!("event: message_start{line_ending}data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"model\":\"upstream-model\"}}}}"),
+        format!("event: content_block_start{line_ending}data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}"),
+        format!("event: content_block_delta{line_ending}data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"private reasoning\"}}}}"),
+        format!("event: content_block_delta{line_ending}data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"opaque-signature\"}}}}"),
+        format!("event: content_block_stop{line_ending}data: {{\"type\":\"content_block_stop\",\"index\":0}}"),
         format!("event: content_block_delta{line_ending}data: {{\"type\":\"content_block_delta\",\"delta\":{{\"text\":\"streamed\"}}}}"),
         format!("event: message_delta{line_ending}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":2,\"output_tokens\":1}}}}"),
         format!("event: message_stop{line_ending}data: {{\"type\":\"message_stop\"}}"),
@@ -191,6 +195,8 @@ async fn assert_anthropic_stream_is_converted_to_openai_sse(line_ending: &str) {
     let text = response.text().await.unwrap();
     assert!(text.contains("streamed"), "{text}");
     assert!(text.contains("data: [DONE]"), "{text}");
+    assert!(!text.contains("private reasoning"), "{text}");
+    assert!(!text.contains("opaque-signature"), "{text}");
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");

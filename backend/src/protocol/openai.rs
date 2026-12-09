@@ -349,6 +349,7 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             arguments,
         } => json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
         ContentBlock::ToolResult { content, .. } => json!({"type":"text","text":content}),
+        ContentBlock::AnthropicThinking(_) => Value::Null,
     }
 }
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
@@ -382,6 +383,9 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             ordinary.clear();
         };
         for block in &message.content {
+            if matches!(block, ContentBlock::AnthropicThinking(_)) {
+                continue;
+            }
             if let ContentBlock::ToolResult { call_id, content, .. } = block {
                 flush_ordinary(&mut ordinary, &mut output);
                 output.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
@@ -490,11 +494,15 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             }
         })
         .collect();
-    let has_media = response
-        .content
-        .iter()
-        .any(|block| !matches!(block, ContentBlock::Text(_) | ContentBlock::ToolCall { .. }));
-    let mut message = json!({"role":"assistant","content":if has_media { Value::Array(response.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall { .. })).map(content_block_value).collect()) } else { Value::String(response.text.clone()) }});
+    let has_media = response.content.iter().any(|block| {
+        !matches!(
+            block,
+            ContentBlock::Text(_)
+                | ContentBlock::ToolCall { .. }
+                | ContentBlock::AnthropicThinking(_)
+        )
+    });
+    let mut message = json!({"role":"assistant","content":if has_media { Value::Array(response.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::AnthropicThinking(_))).map(content_block_value).collect()) } else { Value::String(response.text.clone()) }});
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
         if response.text.is_empty() && !has_media {
@@ -512,6 +520,7 @@ pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> 
             StreamEvent::Content(block) => match block {
                 ContentBlock::Text(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
                 ContentBlock::ToolCall { id, name, arguments } => vec![(None, chunk(json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))],
+                ContentBlock::AnthropicThinking(_) => Vec::new(),
                 _ => vec![(None, chunk(json!({"content":[content_block_value(block)]}), Value::Null))],
             },
             StreamEvent::ToolCallStart { index, id, name } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}), Value::Null))],
