@@ -4,6 +4,7 @@ import App from './App'
 import { clearLegacyOnboarding } from './onboarding'
 import { WorkspaceProvider } from './workspace'
 import { GatewayGate } from './components/GatewayGate'
+import { DatabaseTransition } from './components/DatabaseTransition'
 import { WorkspaceToastProvider } from './components/WorkspaceToast'
 import '@fontsource-variable/manrope'
 import '@fontsource-variable/dm-sans'
@@ -23,7 +24,10 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <WorkspaceToastProvider>
-      <WorkspaceProvider><GatewayGate><App /></GatewayGate></WorkspaceProvider>
+      <WorkspaceProvider>
+        <GatewayGate><App /></GatewayGate>
+        <DatabaseTransition />
+      </WorkspaceProvider>
     </WorkspaceToastProvider>
   </React.StrictMode>,
 )

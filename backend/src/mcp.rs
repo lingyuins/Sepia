@@ -294,6 +294,14 @@ impl McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // RMCP owns the session task independently of its HTTP response stream.
+        // Hold activity through the tool and audit writes, not idle SSE lifetime.
+        let Some(_activity) = self.state.maintenance().try_activity() else {
+            return Ok(CallToolResult::structured_error(
+                json!({"error": "database maintenance in progress"}),
+            )
+            .into());
+        };
         let name = request.name.to_string();
         let entry = self.tools.iter().find(|entry| entry.name == name);
         let arguments = Value::Object(request.arguments.unwrap_or_default());

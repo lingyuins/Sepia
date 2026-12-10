@@ -151,8 +151,10 @@ impl Drop for RequestGuard {
         let reservation = self.reservation.clone();
         let events = self.events.clone();
         let observer = self.observer.take();
+        let activity = store.maintenance().track();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let _activity = activity;
                 match store.settle_quota(&reservation, 0).await {
                     Ok(true) => {}
                     Ok(false) if store.request_key_deleted(&request_id).await == Ok(true) => {}

@@ -190,7 +190,7 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 | 变量 | 用途 |
 | --- | --- |
 | `SEPIA_DATA_DIR` | 默认 SQLite 数据库、初始化令牌、主密钥文件、更新暂存与 sing-box 资源所在目录 |
-| `SEPIA_DATABASE_URL` | 可选数据库 URL：`sqlite://…`、`postgres://…` / `postgresql://…`、`mysql://…`（MySQL 8）；缺省使用 `SEPIA_DATA_DIR/sepia.db`；无法解析、scheme 不受支持或连接失败时启动失败，不回退 SQLite |
+| `SEPIA_DATABASE_URL` | 首次数据库 URL：`sqlite://…`、`postgres://…` / `postgresql://…`、`mysql://…`（MySQL 8）；缺省使用 `SEPIA_DATA_DIR/sepia.db`。设置页保存的连接优先，`--reset-database-config` 后重新使用此变量或默认 SQLite |
 | `SEPIA_REDIS_URL` | 可选 `redis://` 连接，仅用于跨实例控制台变更提示的尽力 Pub/Sub 转发；不可达只记录日志并继续，不是持久存储，也不参与启动、推理、配额或结算 |
 | `SEPIA_LISTEN` | 网关监听地址，默认 `127.0.0.1:5000` |
 | `SEPIA_BOOTSTRAP_TOKEN` | 为自动化部署显式指定一次性初始化令牌 |
@@ -208,7 +208,7 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 
 ### 数据库后端、Redis 与数据迁移
 
-默认使用 SQLite，数据库文件为 `<SEPIA_DATA_DIR>/sepia.db`，不需要额外数据库服务。需要外部数据库时设置 `SEPIA_DATABASE_URL`，网关按 URL scheme 选择驱动；此时 `SEPIA_DATA_DIR` 仍保存主密钥、更新暂存与 sing-box 等非数据库资源：
+默认使用 SQLite，数据库文件为 `<SEPIA_DATA_DIR>/sepia.db`，不需要额外数据库服务。首次可用 `SEPIA_DATABASE_URL` 指定外部后端；管理员也可在「设置 → 数据库」中测试并切换连接。控制台保存的连接优先于环境变量，重启与容器重建后继续生效；`SEPIA_DATA_DIR` 必须持久化且可写，它还保存主密钥、切换状态、更新暂存与 sing-box 等资源：
 
 | 后端 | URL 示例 | 说明 |
 | --- | --- | --- |
@@ -221,11 +221,36 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 - TLS/SSL 参数按驱动与数据库的官方语法追加在 URL 查询串中（例如 PostgreSQL 的 `sslmode`）。生产环境应要求 TLS 并限制数据库只接受来自网关的地址。
 - 数据库**失败关闭**：启动时 URL 无法解析、scheme 不受支持或连接失败，网关在开始监听前退出；不会回退 SQLite，也没有内存或临时文件兜底。运行中数据库不可用时，鉴权、请求接纳、配额预留与结算等依赖持久化的事实返回错误而不是继续放行。
 
-**同一数据库只允许一个活动网关。** 启动顺序是连接数据库并运行迁移、校验主密钥标记、取得数据库级咨询锁（advisory lock）、恢复上次中断的孤儿请求。锁保证同一 SQL 数据库只有一个活动实例；不要用多个网关副本共享同一数据库做水平扩展或负载均衡——配额预留、在途请求、SSE、登录限流、路由统计与 tunnel 监管都保存在单个进程内，第二个实例会破坏请求账务并读到过期快照。SQLite 文件同样只应由一个网关进程使用。
+**同一数据库只允许一个活动网关。** 启动先以原始连接取得远端数据库咨询锁并校验已有主密钥标记，再执行版本迁移、加载配置与恢复孤儿请求；锁连接丢失时停止网关。不要用多个网关副本共享同一数据库做水平扩展或负载均衡——配额预留、在途请求、SSE、登录限流、路由统计与 tunnel 监管都保存在单个进程内，第二个实例会破坏请求账务并读到过期快照。SQLite 文件同样只应由一个网关进程使用。
 
 **Redis 是可选的尽力通知通道，不是数据库。** 设置 `SEPIA_REDIS_URL=redis://127.0.0.1:6379/0` 只会让控制台变更提示通过 Pub/Sub 转发给其他实例；这不改变「同一数据库只允许一个活动网关」的约束，也不构成集群或水平扩展支持。它不保存凭据、配额、配置、推理数据或请求记录，也不能用于备份。Pub/Sub 最多投递一次，断线期间的通知会丢失，订阅端会重新读取 SQL 数据库并每 30 秒重新对齐配置快照。Redis 不可达或地址无效时只记录日志（不打印可能含密码的地址）并继续本地模式，不影响启动、推理、配额和结算，请求路径也不会等待 Redis。单网关部署无需 Redis。
 
-**离线迁移（仅 SQLite → PostgreSQL）。** 不支持在线迁移，也不支持 PostgreSQL/MySQL 反向迁移到 SQLite；唯一受支持的切换是停机导入：
+**在设置中切换。** 「设置 → 数据库」仅管理员可用，支持 SQLite、PostgreSQL 和 MySQL 8：
+
+1. 选择后端并输入连接 URL；SQLite 只接受数据目录内的文件名。先测试连接：预检只读取 schema、迁移记录、主密钥标记和权限，不创建目标文件、不执行迁移、不写业务数据。
+2. 选择「仅连接」或「迁移数据」。仅连接不复制任何数据，已有库必须能由当前主密钥解密；空库会展示一次性初始化令牌，保存并确认后才能切换。自动迁移仅支持 SQLite → 空 PostgreSQL，包含历史、正文、凭据、插件及其他全部业务表；MySQL 只支持直接连接，不支持自动导入。
+3. 确认后网关暂停新请求与后台写入，最多等待在途请求 60 秒；未排空则取消切换并继续服务旧库。迁移过程显示阶段和逐表进度，不删除旧库，也不自动清理迁移失败的目标 schema。
+4. 网关自动重启当前版本，浏览器跟踪脱敏状态并自动重连。新库启动验证失败时自动恢复之前的连接并重启一次；旧库也无法启动时停止重试，需按下方方式恢复。连接新库后按该库的账号登录；空库使用之前保存的令牌初始化管理员。
+
+连接 URL 不会由 API 回显，也不保存在浏览器；本机配置与切换文件受 Unix `0600` / Windows 当前用户 ACL 保护。备份数据目录时同样按密钥文件保护。切换配置与应用更新互斥；数据目录只读时不能从控制台切换。
+
+**Docker 与 systemd 恢复。** 容器无需修改环境变量即可通过设置切换；目标数据库必须能从容器网络访问（容器里的 `localhost` 不是宿主机），且 `/data` 持久卷和原主密钥不能更换。若切换与自动回退都失败，先停止网关，再运行 `--reset-database-config` 清除控制台连接并恢复环境变量/默认 SQLite，然后重新启动。该命令不删除数据库：
+
+```sh
+# Compose：用同一服务配置和数据卷执行恢复，然后启动服务
+docker compose stop sepia
+docker compose run --rm --no-deps sepia --reset-database-config
+docker compose up -d sepia
+
+# systemd：使用原环境与数据目录，以 sepia 用户执行同一参数
+sudo systemctl stop sepia
+sudo -u sepia env SEPIA_DATA_DIR=/var/lib/sepia /usr/local/bin/sepia-gateway --reset-database-config
+sudo systemctl start sepia
+```
+
+使用独立 Compose 文件时，为以上各条命令加上原来的 `--env-file` / `-f` 参数。重置只恢复连接选择，不会把新库写入的数据复制回旧库；切回前必须备份并对账。
+
+**离线迁移（仅 SQLite → PostgreSQL）。** 除设置页的停写迁移外，也可手动停机导入；不支持在线迁移、SQLite → MySQL 或 PostgreSQL/MySQL 反向迁移：
 
 1. 停止旧网关（Docker 或 systemd），确认没有进程继续写库。
 2. 备份源库。停止后复制 `sepia.db`、`sepia.db-wal` 与 `sepia.db-shm`，或执行 `sqlite3 /path/sepia.db ".backup '/backup/sepia.db'"`。只复制主文件会漏掉仍留在 WAL 中的已提交数据。

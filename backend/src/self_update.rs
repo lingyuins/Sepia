@@ -364,8 +364,10 @@ pub fn schedule_restart(
     data_directory: PathBuf,
     tunnels: crate::tunnel::TunnelSupervisor,
     proxies: crate::proxy::ProxyRuntime,
+    operation: crate::maintenance::OperationGuard,
 ) {
     tokio::spawn(async move {
+        let _operation = operation;
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         if let Some((binary, frontend)) = handoff_target(&data_directory) {
@@ -652,6 +654,12 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
     let Ok(_guard) = APPLY_LOCK.try_lock() else {
         return error(StatusCode::CONFLICT, "an update is already in progress");
     };
+    let Ok(operation) = state.maintenance().try_operation() else {
+        return error(
+            StatusCode::CONFLICT,
+            "a database switch or update is already in progress",
+        );
+    };
     let client = match github_client() {
         Ok(client) => client,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -706,6 +714,7 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
         state.data_directory.clone(),
         state.tunnels.clone(),
         state.proxies.clone(),
+        operation,
     );
     Json(json!({"version": version, "restarting": true})).into_response()
 }

@@ -321,6 +321,26 @@ async fn backend_contract(backend: Backend) {
         .verify_keystore(&keys)
         .await
         .expect("the same master key must decrypt the persisted marker");
+    let config_directory = tempfile::tempdir().unwrap();
+    let config = match &backend {
+        Backend::Sqlite(directory) => sepia_gateway::db_settings::DatabaseConfig {
+            kind: DatabaseKind::Sqlite,
+            url: format!("sqlite://{}", directory.path().join(SQLITE_FILE).display()),
+        },
+        Backend::Server(url) => sepia_gateway::db_settings::DatabaseConfig {
+            kind: DatabaseKind::from_url(url).unwrap(),
+            url: url.clone(),
+        },
+    };
+    assert!(
+        sepia_gateway::db_settings::verify_existing_keystore(
+            &config,
+            config_directory.path(),
+            &keys,
+        )
+        .await
+        .expect("raw startup inspection must decode the persisted marker")
+    );
     let other_keys_directory = tempfile::tempdir().unwrap();
     let other_keys = KeyStore::at(&other_keys_directory.path().join("master-key")).unwrap();
     assert!(

@@ -1,175 +1,222 @@
 use sepia_gateway::{
-    KeyStore, default_data_directory,
+    KeyStore,
+    db_settings::{self, TransitionPhase},
+    default_data_directory,
     server::{AppState, app},
 };
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let directory = std::env::var_os("SEPIA_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_directory);
+    let directory = std::path::absolute(directory).map_err(|_| "data directory is invalid")?;
+    if arguments.as_slice() == ["--reset-database-config"] {
+        return db_settings::reset_config(&directory);
+    }
     if !arguments.is_empty() {
         return migrate_database(&arguments).await;
     }
-    let directory = std::env::var_os("SEPIA_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(default_data_directory);
-    // Resolve once against the launch directory, before handoff or chdir.
-    // Every database, key and staged-update path must retain this anchor.
-    let directory = std::path::absolute(&directory)
-        .map_err(|error| format!("data directory {}: {error}", directory.display()))?;
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("data directory {}: {error}", directory.display()))?;
-    // An in-app update restart on Windows spawns this process while the parent
-    // still holds the listen port, so wait for the parent to exit before
-    // touching the database or the port.
+    std::fs::create_dir_all(&directory).map_err(|_| "data directory is unavailable")?;
     await_handoff_parent();
-    // A staged in-app update lives in the data directory, so it also takes
-    // effect after container restarts where the image binary is read-only.
-    if let Some((binary, frontend)) = sepia_gateway::self_update::handoff_target(&directory) {
-        println!("Handing off to staged update {}", binary.display());
-        return sepia_gateway::self_update::restart_process(&binary, &frontend, &directory);
+    let mut transition = db_settings::read_transition(&directory)?;
+    if transition
+        .as_ref()
+        .is_some_and(|record| record.phase == TransitionPhase::FailedStopped)
+    {
+        eprintln!("database rollback stopped; run --reset-database-config to recover");
+        std::future::pending::<()>().await;
     }
-    let frontend_directory = if let Some(directory) = std::env::var_os("SEPIA_FRONTEND_DIR") {
-        std::path::PathBuf::from(directory)
+    let switching = transition.as_ref().is_some_and(|record| {
+        matches!(
+            record.phase,
+            TransitionPhase::Draining
+                | TransitionPhase::Migrating
+                | TransitionPhase::Restarting
+                | TransitionPhase::Starting
+        )
+    });
+    let frontend = frontend_directory()?;
+    if !switching
+        && let Some((binary, assets)) = sepia_gateway::self_update::handoff_target(&directory)
+    {
+        return sepia_gateway::self_update::restart_process(&binary, &assets, &directory);
+    }
+    if let Some(record) = transition.as_mut() {
+        if matches!(
+            record.phase,
+            TransitionPhase::Draining | TransitionPhase::Migrating
+        ) {
+            db_settings::restore_config(&directory, &record.previous)?;
+            record.rollback_attempted = true;
+        }
+        if switching {
+            db_settings::update_transition(
+                &directory,
+                record,
+                TransitionPhase::Starting,
+                "validating database startup",
+            )?;
+        }
+    }
+    std::env::set_current_dir(&directory).map_err(|_| "data directory is unavailable")?;
+    let startup = if switching {
+        match tokio::time::timeout(
+            Duration::from_secs(60),
+            start_gateway(&directory, &frontend, true),
+        )
+        .await
+        {
+            Ok(Ok(startup)) => startup,
+            Ok(Err(message)) => {
+                return recover_database_transition(&directory, &frontend, &message);
+            }
+            Err(_) => {
+                return recover_database_transition(
+                    &directory,
+                    &frontend,
+                    "database startup validation timed out",
+                );
+            }
+        }
     } else {
-        let working_directory =
-            std::env::current_dir().map_err(|error| format!("working directory: {error}"))?;
-        let local = working_directory.join("frontend/dist");
+        start_gateway(&directory, &frontend, false).await?
+    };
+    if let Some(record) = transition.as_mut()
+        && switching
+    {
+        let (phase, message) = if record.rollback_attempted {
+            (
+                TransitionPhase::Failed,
+                "the previous database was restored and is serving",
+            )
+        } else {
+            (TransitionPhase::Complete, "the selected database is ready")
+        };
+        if db_settings::update_transition(&directory, record, phase, message).is_err() {
+            drop(startup);
+            return recover_database_transition(
+                &directory,
+                &frontend,
+                "startup status could not be committed",
+            );
+        }
+    }
+    let Startup {
+        listener,
+        state,
+        _database_guard,
+        _epoch_ticker,
+    } = startup;
+    start_background(&state);
+    println!(
+        "Sepia gateway listening on http://{}",
+        listener
+            .local_addr()
+            .map_err(|_| "listen address unavailable")?
+    );
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|_| "gateway listener failed".into())
+}
+
+fn frontend_directory() -> Result<PathBuf, String> {
+    let directory = if let Some(directory) = std::env::var_os("SEPIA_FRONTEND_DIR") {
+        PathBuf::from(directory)
+    } else {
+        let local = std::env::current_dir()
+            .map_err(|_| "working directory unavailable")?
+            .join("frontend/dist");
         if local.is_dir() {
             local
         } else {
             std::env::current_exe()
-                .map_err(|error| format!("executable path: {error}"))?
+                .map_err(|_| "executable path unavailable")?
                 .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or("cannot locate packaged frontend directory")?
+                .and_then(Path::parent)
+                .ok_or("packaged frontend directory unavailable")?
                 .join("frontend/dist")
         }
     };
-    std::env::set_current_dir(&directory)
-        .map_err(|error| format!("data directory {}: {error}", directory.display()))?;
+    std::path::absolute(directory).map_err(|_| "frontend path is invalid".into())
+}
+
+struct Startup {
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    _database_guard: Option<db_settings::DatabaseLock>,
+    _epoch_ticker: tokio::task::JoinHandle<()>,
+}
+
+async fn start_gateway(
+    directory: &Path,
+    frontend: &Path,
+    switching: bool,
+) -> Result<Startup, String> {
     let keys =
         if cfg!(debug_assertions) && std::env::var_os("SEPIA_DEV_INSECURE_KEYSTORE").is_some() {
-            KeyStore::at(&directory.join("development-master-key"))
-                .map_err(|error| format!("development keystore: {error}"))?
+            KeyStore::at(&directory.join("development-master-key"))?
         } else {
             KeyStore::production_with_override(
                 std::env::var("SEPIA_MASTER_KEY").ok().as_deref(),
-                &directory,
+                directory,
             )?
         };
-    let store = match std::env::var("SEPIA_DATABASE_URL") {
-        Ok(url) => sepia_gateway::Store::connect_url(&url)
-            .await
-            .map_err(|error| format!("database connection failed: {error}"))?,
-        Err(std::env::VarError::NotPresent) => {
-            sepia_gateway::Store::connect(&directory.join("sepia.db"))
-                .await
-                .map_err(|error| format!("database {}: {error}", directory.display()))?
-        }
-        Err(error) => return Err(format!("SEPIA_DATABASE_URL: {error}")),
-    };
+    let config = db_settings::effective_config(directory)?;
+    if switching {
+        db_settings::preflight(&config, directory, &keys, "connect").await?;
+    }
+    let database_guard = db_settings::acquire_instance_lock_raw(&config, directory).await?;
+    db_settings::verify_existing_keystore(&config, directory, &keys).await?;
+    let store = sepia_gateway::Store::connect_url(&db_settings::resolve_url(&config, directory)?)
+        .await
+        .map_err(|_| "database connection or schema initialization failed")?;
     store.verify_keystore(&keys).await?;
-    let _database_guard = store.acquire_instance_lock().await?;
-    // A previous process may have died mid-request (crash, kill, self-update
-    // exec): its pending/routing rows would spin forever on the live log.
-    match store.recover_orphaned_requests().await {
-        Ok(0) => {}
-        Ok(recovered) => println!("Recovered {recovered} interrupted request(s) as cancelled"),
-        Err(message) => eprintln!("orphaned request recovery failed: {message}"),
+    store
+        .recover_orphaned_requests()
+        .await
+        .map_err(|_| "orphaned request recovery failed")?;
+    let snapshots = std::sync::Arc::new(
+        sepia_gateway::snapshot::Snapshots::load(&store)
+            .await
+            .map_err(|_| "configuration snapshot failed")?,
+    );
+    let mut runtime = sepia_gateway::plugin::PluginRuntime::new()?;
+    runtime
+        .reload(&store)
+        .await
+        .map_err(|_| "plugin state loading failed")?;
+    let bootstrap_token = std::fs::read_to_string(sepia_gateway::bootstrap::token_path(directory))
+        .ok()
+        .or_else(|| std::env::var("SEPIA_BOOTSTRAP_TOKEN").ok())
+        .unwrap_or_else(|| sepia_gateway::crypto::random_token("sepia_bootstrap_"));
+    if !store.initialized().await? {
+        db_settings::write_private_file(
+            &sepia_gateway::bootstrap::token_path(directory),
+            bootstrap_token.as_bytes(),
+        )?;
+    } else {
+        let _ = sepia_gateway::bootstrap::remove_token(directory).await;
     }
     let address = std::env::var("SEPIA_LISTEN").unwrap_or_else(|_| "127.0.0.1:5000".into());
     let non_loopback = !address.starts_with("127.0.0.1:") && !address.starts_with("[::1]:");
     let trusted_proxy = std::env::var("SEPIA_TRUSTED_PROXY").ok().as_deref() == Some("true");
-    let secure_cookie = non_loopback
-        && !(address == "0.0.0.0:5000"
-            && std::env::var("SEPIA_HTTP_LOOPBACK_COOKIE").ok().as_deref() == Some("true"));
     if non_loopback && !trusted_proxy {
         return Err("non-loopback listen requires SEPIA_TRUSTED_PROXY=true".into());
     }
+    let secure_cookie = non_loopback
+        && !(address == "0.0.0.0:5000"
+            && std::env::var("SEPIA_HTTP_LOOPBACK_COOKIE").ok().as_deref() == Some("true"));
     let listener = tokio::net::TcpListener::bind(&address)
         .await
-        .map_err(|e| e.to_string())?;
-    let snapshots = std::sync::Arc::new(
-        sepia_gateway::snapshot::Snapshots::load(&store)
-            .await
-            .map_err(|error| format!("configuration snapshot: {error}"))?,
-    );
-    let mut plugin_runtime = sepia_gateway::plugin::PluginRuntime::new()?;
-    plugin_runtime.reload(&store).await?;
-    let _epoch_ticker = plugin_runtime.spawn_epoch_ticker();
-    let plugins = sepia_gateway::plugin::shared(plugin_runtime);
-    let bootstrap_token = std::env::var("SEPIA_BOOTSTRAP_TOKEN")
-        .unwrap_or_else(|_| sepia_gateway::crypto::random_token("sepia_bootstrap_"));
-    if !store.initialized().await? {
-        sepia_gateway::bootstrap::ensure_token(&store, &directory, &bootstrap_token).await?;
-        println!("Bootstrap token: {bootstrap_token}");
-    }
-    println!("Sepia gateway listening on http://{address}");
-    let events = sepia_gateway::events::Events::new();
-    if let Ok(url) = std::env::var("SEPIA_REDIS_URL") {
-        events.attach_redis(&url, store.clone(), snapshots.clone());
-    }
-    // Retention sweep: run once at startup, then hourly. `body_retention_days`
-    // is read fresh each pass (0/unset keeps history forever).
-    {
-        let store = store.clone();
-        let events = events.clone();
-        tokio::spawn(async move {
-            loop {
-                if let Err(message) = store.enforce_retention(&events).await {
-                    eprintln!("retention sweep failed: {message}");
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            }
-        });
-    }
-    // One runtime shared by the sweep and AppState so pruning hits the same
-    // client cache the serving path uses.
-    let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
-    // Proxy subscription sweep: enabled feeds refresh on their own
-    // `refresh_seconds` cadence (checked every 60 s). A changed entry set
-    // publishes the pool domains so consoles reload without polling.
-    {
-        let store = store.clone();
-        let keys = keys.clone();
-        let events = events.clone();
-        let proxies = proxies.clone();
-        tokio::spawn(async move {
-            let client = match sepia_gateway::proxy_feed::feed_client() {
-                Ok(client) => client,
-                Err(message) => {
-                    eprintln!("proxy subscription client: {message}");
-                    return;
-                }
-            };
-            loop {
-                match store.due_proxy_subscriptions().await {
-                    Ok(due) => {
-                        for subscription in due {
-                            let before = pool_entry_fingerprint(&store, subscription.pool_id).await;
-                            if let Err(message) = store
-                                .refresh_proxy_subscription(subscription.id, &client, &keys)
-                                .await
-                            {
-                                eprintln!("proxy subscription sweep failed: {message}");
-                                continue;
-                            }
-                            let after = pool_entry_fingerprint(&store, subscription.pool_id).await;
-                            if before != after {
-                                events.publish(&["providers", "routes"]);
-                            }
-                        }
-                    }
-                    Err(message) => eprintln!("proxy subscription sweep failed: {message}"),
-                }
-                // Deleted entries must not leave cached clients behind.
-                if let Ok(ids) = store.proxy_entry_ids().await {
-                    proxies.prune_clients(&ids);
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            }
-        });
-    }
+        .map_err(|_| "gateway listen address unavailable")?;
+    let epoch_ticker = runtime.spawn_epoch_ticker();
     let state = AppState {
         store,
         keys,
@@ -178,8 +225,8 @@ async fn main() -> Result<(), String> {
             sepia_gateway::relay::protected_http_client(snapshots.get().connect_timeout_seconds)?,
         ))),
         bootstrap_token,
-        data_directory: directory,
-        frontend_directory,
+        data_directory: directory.to_owned(),
+        frontend_directory: frontend.to_owned(),
         snapshots,
         ai_concurrency: Default::default(),
         password_login_limiter: Default::default(),
@@ -192,17 +239,76 @@ async fn main() -> Result<(), String> {
             .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_LITELLM_SOURCE.into()),
         openrouter_source: std::env::var("SEPIA_OPENROUTER_SOURCE")
             .unwrap_or_else(|_| sepia_gateway::metadata::DEFAULT_OPENROUTER_SOURCE.into()),
-        plugins,
+        plugins: sepia_gateway::plugin::shared(runtime),
         routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
-        proxies: proxies.clone(),
+        proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
         tunnels: sepia_gateway::tunnel::shared(),
-        events,
+        events: Default::default(),
         live: sepia_gateway::live::LiveRequests::new(),
         response_tasks: Default::default(),
     };
-    // sing-box sidecar sweep: keeps the local tunnel inlets in sync with the
-    // enabled tunnel entries (spawn/respawn/restart on spec change, download
-    // the binary on first use). No tunnel entries = no child process.
+    Ok(Startup {
+        listener,
+        state,
+        _database_guard: database_guard,
+        _epoch_ticker: epoch_ticker,
+    })
+}
+
+fn recover_database_transition(
+    directory: &Path,
+    frontend: &Path,
+    _message: &str,
+) -> Result<(), String> {
+    let Some(mut record) = db_settings::read_transition(directory)? else {
+        return Err("database startup failed".into());
+    };
+    if !matches!(
+        record.phase,
+        TransitionPhase::Starting | TransitionPhase::Restarting
+    ) {
+        return Err("database startup failed".into());
+    }
+    if record.rollback_attempted {
+        db_settings::update_transition(
+            directory,
+            &mut record,
+            TransitionPhase::FailedStopped,
+            "the previous database could not start; use --reset-database-config",
+        )?;
+        return Err("database rollback stopped; use --reset-database-config".into());
+    }
+    db_settings::restore_config(directory, &record.previous)?;
+    record.rollback_attempted = true;
+    record.attempt = record.attempt.saturating_add(1);
+    db_settings::update_transition(
+        directory,
+        &mut record,
+        TransitionPhase::Restarting,
+        "target startup failed; restoring the previous database",
+    )?;
+    let _ = std::fs::remove_file(sepia_gateway::bootstrap::token_path(directory));
+    let binary = std::env::current_exe().map_err(|_| "current executable unavailable")?;
+    sepia_gateway::self_update::restart_process(&binary, frontend, directory)
+}
+
+fn start_background(state: &AppState) {
+    if let Ok(url) = std::env::var("SEPIA_REDIS_URL") {
+        state
+            .events
+            .attach_redis(&url, state.store.clone(), state.snapshots.clone());
+    }
+    let store = state.store.clone();
+    let events = state.events.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(message) = store.enforce_retention(&events).await {
+                eprintln!("retention sweep failed: {message}");
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    let state = state.clone();
     sepia_gateway::tunnel::spawn_sweep(
         state.tunnels.clone(),
         state.store.clone(),
@@ -210,12 +316,39 @@ async fn main() -> Result<(), String> {
         state.proxies.clone(),
         state.data_directory.clone(),
     );
-    axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    tokio::spawn(async move {
+        let Ok(client) = sepia_gateway::proxy_feed::feed_client() else {
+            return;
+        };
+        loop {
+            if let Some(activity) = state.maintenance().try_activity() {
+                if let Ok(due) = state.store.due_proxy_subscriptions().await {
+                    for subscription in due {
+                        let before =
+                            pool_entry_fingerprint(&state.store, subscription.pool_id).await;
+                        if let Err(message) = state
+                            .store
+                            .refresh_proxy_subscription(subscription.id, &client, &state.keys)
+                            .await
+                        {
+                            eprintln!("proxy subscription sweep failed: {message}");
+                            continue;
+                        }
+                        if before
+                            != pool_entry_fingerprint(&state.store, subscription.pool_id).await
+                        {
+                            state.events.publish(&["providers", "routes"]);
+                        }
+                    }
+                }
+                if let Ok(ids) = state.store.proxy_entry_ids().await {
+                    state.proxies.prune_clients(&ids);
+                }
+                drop(activity);
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
 }
 
 async fn migrate_database(arguments: &[String]) -> Result<(), String> {

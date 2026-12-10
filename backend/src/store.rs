@@ -242,6 +242,9 @@ impl Store {
     ) -> Result<Option<crate::database::InstanceLock>, String> {
         self.pool.acquire_instance_lock().await
     }
+    pub fn maintenance(&self) -> crate::maintenance::Maintenance {
+        self.pool.maintenance().clone()
+    }
     pub async fn connect(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)

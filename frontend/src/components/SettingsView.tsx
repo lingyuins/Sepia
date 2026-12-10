@@ -4,6 +4,7 @@ import {
   Check,
   Cloud,
   Copy,
+  Database,
   Download,
   HardDrive,
   Monitor,
@@ -33,6 +34,7 @@ import { ArrowDown, ArrowUp, ChevronDown, PanelLeft } from 'lucide-react'
 import { PasskeySection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
 import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
+import { DatabaseSection } from './DatabaseSection'
 
 type SettingsTab =
   | 'General'
@@ -43,6 +45,7 @@ type SettingsTab =
   | 'Appearance'
   | 'Security'
   | 'Navigation'
+  | 'Database'
 
 const tabs = [
   { name: 'General', icon: Settings2, key: 'general', description: 'generalDescription' },
@@ -58,6 +61,8 @@ const tabs = [
   { name: 'Appearance', icon: Sun, key: 'appearance', description: 'appearanceDescription' },
   { name: 'Security', icon: ShieldCheck, key: 'security', description: 'securityDescription' },
   { name: 'Navigation', icon: PanelLeft, key: 'navCustomize', description: 'navCustomizeDescription' },
+  // The ninth destination is the approved admin-only database exception.
+  { name: 'Database', icon: Database, key: 'database', description: 'databaseDescription' },
 ] as const
 
 const serverSettingsKeys: (keyof Settings)[] = [
@@ -512,7 +517,7 @@ export default function SettingsView() {
 
       <div className="settings-layout">
         <nav className="settings-nav glass-panel" aria-label={t('settings')}>
-          {tabs.map(({ name, icon: Icon, key }) => (
+          {tabs.filter((item) => item.name !== 'Database' || isAdmin).map(({ name, icon: Icon, key }) => (
             <button
               type="button"
               key={name}
@@ -1109,6 +1114,12 @@ export default function SettingsView() {
                 {t('navReset')}
               </button>
             </section>
+          )}
+
+          {tab === 'Database' && (
+            isAdmin
+              ? <DatabaseSection />
+              : <p className="setting-note">{t('settingsAdminOnly')}</p>
           )}
 
           {tab === 'Security' && (

@@ -190,7 +190,9 @@ pub async fn create_response(
                 tasks: state.response_tasks.clone(),
                 id: id.clone(),
             };
+            let activity = state.maintenance().track();
             let task = tokio::spawn(async move {
+                let _activity = activity;
                 let _cleanup = cleanup;
                 let _ = background_state
                     .store

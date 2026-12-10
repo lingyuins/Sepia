@@ -2029,3 +2029,111 @@ async fn http_and_mcp_route_probes_keep_unified_address_keys_together() {
     assert!(gateway.store.requests().await.unwrap().is_empty());
     db.close().await;
 }
+
+#[tokio::test]
+async fn maintenance_ignores_idle_mcp_streams_but_drains_disconnected_tools() {
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::{Notify, Semaphore};
+    let mut gateway = McpGateway::start().await;
+    let key = gateway
+        .store
+        .create_client_key_with_mcp(key_input("maintenance"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&key.plaintext).await;
+    let idle = gateway
+        .client
+        .get(format!("http://{}/mcp", gateway.address))
+        .bearer_auth(&key.plaintext)
+        .header("accept", "text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .header("mcp-session-id", &gateway.session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idle.status(), 200);
+    let maintenance = gateway.store.maintenance().clone();
+    let freeze = maintenance
+        .enter(Duration::from_millis(100))
+        .await
+        .expect("an idle MCP GET must not keep the gateway busy");
+    let (status, _) = gateway.post(&key.plaintext, json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_routes","arguments":{}}})).await;
+    assert_eq!(status, 503);
+    assert!(gateway.store.mcp_audit(10).await.unwrap().is_empty());
+    drop(freeze);
+    drop(idle);
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let signalled = started.clone();
+    let permitted = release.clone();
+    let upstream = tokio::spawn(axum::serve(listener, axum::Router::new().fallback(axum::routing::post(move || {
+        let started = signalled.clone(); let release = permitted.clone();
+        async move {
+            started.notify_one();
+            let _permit = release.acquire().await.unwrap();
+            axum::Json(json!({"id":"probe","model":"m1","choices":[{"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}))
+        }
+    }))).into_future());
+    let provider = gateway
+        .store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "draining probe".into(),
+                protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                endpoint,
+                models: vec!["m1".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "probe-secret",
+            &[],
+            &sepia_gateway::KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let route = gateway
+        .store
+        .create_route(sepia_gateway::NewRoute {
+            slug: "draining".into(),
+            name: "draining".into(),
+            description: String::new(),
+            patterns: vec!["draining".into()],
+            provider_id: provider.id,
+            model: "m1".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "m1".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let response = gateway.client.post(format!("http://{}/mcp", gateway.address))
+        .bearer_auth(&key.plaintext)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .header("mcp-session-id", &gateway.session)
+        .json(&json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"test_route","arguments":{"id":route.id}}}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    drop(response);
+    assert!(
+        maintenance.enter(Duration::from_millis(30)).await.is_err(),
+        "disconnected session work must still drain"
+    );
+    release.add_permits(1);
+    let freeze = maintenance.enter(Duration::from_secs(3)).await.unwrap();
+    let audit = gateway.store.mcp_audit(10).await.unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].tool, "test_route");
+    assert!(audit[0].ok);
+    drop(freeze);
+    upstream.abort();
+}

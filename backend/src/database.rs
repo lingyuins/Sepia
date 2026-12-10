@@ -5,10 +5,12 @@ use regex::Regex;
 use sqlx::Either;
 use sqlx::{Any, AnyPool, Executor};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DatabaseKind {
     Sqlite,
     Postgres,
+    #[serde(rename = "mysql", alias = "my_sql")]
     MySql,
 }
 
@@ -36,6 +38,7 @@ pub fn install_drivers() {
 pub struct DatabasePool {
     pool: AnyPool,
     kind: DatabaseKind,
+    maintenance: crate::maintenance::Maintenance,
 }
 
 impl fmt::Debug for DatabasePool {
@@ -49,11 +52,18 @@ impl fmt::Debug for DatabasePool {
 
 impl DatabasePool {
     pub fn new(pool: AnyPool, kind: DatabaseKind) -> Self {
-        Self { pool, kind }
+        Self {
+            pool,
+            kind,
+            maintenance: Default::default(),
+        }
     }
 
     pub fn kind(&self) -> DatabaseKind {
         self.kind
+    }
+    pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
+        &self.maintenance
     }
 
     pub fn raw(&self) -> &AnyPool {
@@ -230,7 +240,7 @@ fn rewrite_postgres_sql(sql: &str) -> String {
         .into_owned()
 }
 
-fn normalize_row(
+pub(crate) fn normalize_row(
     mut row: sqlx::any::AnyRow,
     kind: DatabaseKind,
 ) -> Result<sqlx::any::AnyRow, sqlx::Error> {

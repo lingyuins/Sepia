@@ -1303,7 +1303,9 @@ pub async fn rewrite_response(
 /// Completion observation is fire-and-forget and never affects the request.
 pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
     let state = state.clone();
+    let activity = state.maintenance().track();
     tokio::spawn(async move {
+        let _activity = activity;
         let records = subscribers(&state.store, "relay.completed").await;
         if records.is_empty() {
             return;

@@ -483,6 +483,8 @@ async fn auth(
                 let admin_only = path.starts_with("/users")
                     || path.starts_with("/settings")
                     || path.starts_with("/update")
+                    || path == "/database"
+                    || path.starts_with("/database/")
                     || path.starts_with("/ai/pool")
                     || path == "/keys"
                     || path.starts_with("/keys/")
@@ -2655,6 +2657,16 @@ async fn events(
 pub fn router(state: AppState) -> Router<AppState> {
     let protected = Router::new()
         .route("/providers", get(providers).post(create_provider))
+        .route(
+            "/database",
+            get(crate::database_admin::database_status)
+                .post(crate::database_admin::database_switch),
+        )
+        .route("/database/test", post(crate::database_admin::database_test))
+        .route(
+            "/database/prepare",
+            post(crate::database_admin::database_prepare),
+        )
         .route("/events", get(events))
         .route("/providers/test", post(preview_provider_models))
         .route(
@@ -2772,6 +2784,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/auth/status", get(status))
         .route("/auth/bootstrap", post(bootstrap))
         .route("/auth/login", post(login))
+        .route(
+            "/database-transition/{id}",
+            get(crate::database_admin::database_transition_status),
+        )
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
         .route("/version", get(crate::self_update::version))

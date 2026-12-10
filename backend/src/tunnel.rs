@@ -105,6 +105,9 @@ impl TunnelSupervisor {
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
     ) {
+        let Some(_activity) = store.maintenance().try_activity() else {
+            return;
+        };
         // Terminal state: after shutdown() nothing may respawn. Checked at
         // entry AND again inside the spawn lock (a shutdown racing an
         // in-flight reconcile must win before the child is installed).
@@ -371,6 +374,12 @@ impl TunnelSupervisor {
         self.set_status("running", "");
     }
 
+    /// Reversible pause for a database switch. Maintenance has already drained
+    /// reconcile, so the sweep remains alive but cannot allocate/write/spawn.
+    pub async fn pause(&self) {
+        self.stop_child().await;
+        self.inner.lock().unwrap().ready.clear();
+    }
     /// Stop the sidecar and clear its runtime bookkeeping. Public so the
     /// self-update restart path can kill the child BEFORE exec/exit — neither
     /// runs destructors, and a surviving sing-box would hold the inlet ports

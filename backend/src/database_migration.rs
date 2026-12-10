@@ -166,12 +166,25 @@ pub async fn migrate_sqlite_to_postgres(
     source_path: &Path,
     target: &Store,
 ) -> Result<ImportSummary, String> {
+    migrate_sqlite_to_postgres_with_progress(source_path, target, |_, _, _| {}).await
+}
+
+/// Progress-aware migration used by the settings switch. Callback indices are
+/// one-based and emitted after each table has been copied in the same atomic
+/// import transaction.
+pub async fn migrate_sqlite_to_postgres_with_progress<F>(
+    source_path: &Path,
+    target: &Store,
+    on_table: F,
+) -> Result<ImportSummary, String>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
     if target.pool.kind() != DatabaseKind::Postgres {
         return Err("SQLite import requires a PostgreSQL destination database".into());
     }
-
     let source = open_source(source_path).await?;
-    let result = run_import(&source, target).await;
+    let result = run_import(&source, target, on_table).await;
     source.close().await;
     result
 }
@@ -207,7 +220,14 @@ async fn open_source(path: &Path) -> Result<SqlitePool, String> {
         .map_err(|error| format!("cannot open SQLite source database: {error}"))
 }
 
-async fn run_import(source: &SqlitePool, target: &Store) -> Result<ImportSummary, String> {
+async fn run_import<F>(
+    source: &SqlitePool,
+    target: &Store,
+    on_table: F,
+) -> Result<ImportSummary, String>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
     // One pooled connection and one read transaction: integrity, schema and
     // data all observe the same SQLite snapshot even while a stray writer is
     // attached.
@@ -234,7 +254,7 @@ async fn run_import(source: &SqlitePool, target: &Store) -> Result<ImportSummary
         let _ = transaction.rollback().await;
         return Err(error);
     }
-    let summary = match copy_tables(&mut snapshot, &schema, &mut transaction).await {
+    let summary = match copy_tables(&mut snapshot, &schema, &mut transaction, on_table).await {
         Ok(summary) => summary,
         Err(error) => {
             let _ = transaction.rollback().await;
@@ -527,11 +547,15 @@ async fn ensure_destination_empty(transaction: &mut DatabaseTransaction<'_>) -> 
     Ok(())
 }
 
-async fn copy_tables(
+async fn copy_tables<F>(
     source: &mut SqliteConnection,
     schema: &BTreeMap<String, Vec<SourceColumn>>,
     transaction: &mut DatabaseTransaction<'_>,
-) -> Result<ImportSummary, String> {
+    mut on_table: F,
+) -> Result<ImportSummary, String>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
     let mut tables = Vec::with_capacity(IMPORT_TABLE_ORDER.len());
     let mut total_rows = 0u64;
     for table in IMPORT_TABLE_ORDER {
@@ -544,6 +568,7 @@ async fn copy_tables(
             table: (*table).to_string(),
             rows,
         });
+        on_table(table, tables.len(), IMPORT_TABLE_ORDER.len());
     }
     Ok(ImportSummary { tables, total_rows })
 }

@@ -60,6 +60,9 @@ pub struct AppState {
     pub response_tasks: crate::response_api::ResponseTasks,
 }
 impl AppState {
+    pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
+        self.store.pool.maintenance()
+    }
     /// The shared outbound client, rebuilt only when the configured TCP
     /// connect budget changes. Cheap to call per attempt.
     pub fn http(&self) -> reqwest::Client {
@@ -184,6 +187,10 @@ pub fn app(state: AppState) -> Router {
                 tower_http::services::ServeFile::new(state.frontend_directory.join("index.html")),
             ),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::maintenance::gate,
+        ))
         .with_state(state)
 }
 pub fn error(status: StatusCode, message: impl Into<String>) -> Response {

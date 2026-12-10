@@ -419,6 +419,9 @@ impl Store {
     /// Background retention sweep: reads `body_retention_days` (0/unset keeps
     /// forever), prunes in batches and notifies open consoles when rows went.
     pub async fn enforce_retention(&self, events: &crate::events::Events) -> Result<u64, String> {
+        let Some(_activity) = self.maintenance().try_activity() else {
+            return Ok(0);
+        };
         let days = self
             .settings()
             .await?
