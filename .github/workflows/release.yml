@@ -233,7 +233,12 @@ jobs:
               echo 'Container accepted a changed master key' >&2
               exit 1
             fi
-            docker logs "$container" 2>&1 | grep -F 'master key cannot decrypt existing credentials' >/dev/null
+            docker logs "$container" >"$RUNNER_TEMP/wrong-key.log" 2>&1
+            if ! grep -F 'master key cannot decrypt existing database credentials' "$RUNNER_TEMP/wrong-key.log" >/dev/null; then
+              cat "$RUNNER_TEMP/wrong-key.log" >&2
+              echo 'Container stopped without the expected master-key rejection' >&2
+              exit 1
+            fi
             docker rm "$container" >/dev/null
             container=
           else
