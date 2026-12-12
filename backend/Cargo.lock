@@ -3491,7 +3491,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-gateway"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "aes-gcm 0.10.3",
  "arc-swap",
