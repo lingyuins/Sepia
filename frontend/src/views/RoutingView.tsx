@@ -299,10 +299,16 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
         <div className="route-group-patterns">
           <div className="route-group-label-row">
             <span className="route-group-label">{t('matchPatterns')}<InfoTip text={t('patternHint')} /></span>
-            <button type="button" className="button secondary compact" onClick={() => setModelGroupsOpen(true)}>
-              <Layers size={13} />
-              {t('modelGroupManage')}
-            </button>
+            <div className="route-pattern-actions">
+              <button type="button" className="button secondary compact" onClick={() => setModelGroupsOpen(true)}>
+                <Layers size={13} />
+                {t('modelGroupManage')}
+              </button>
+              <button type="button" className="button secondary compact" onClick={addPattern}>
+                <Plus size={13} />
+                {t('addPattern')}
+              </button>
+            </div>
           </div>
           <div className="pattern-input-row">
             <input
@@ -318,10 +324,6 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               placeholder={t('patternPlaceholder')}
               aria-label={t('patternPlaceholder')}
             />
-            <button type="button" className="button secondary" onClick={addPattern}>
-              <Plus size={13} />
-              {t('addPattern')}
-            </button>
           </div>
           {!!patterns.length && (
             <div className="model-chip-list">
