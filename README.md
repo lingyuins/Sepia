@@ -489,6 +489,8 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 - 模型广场保留完整目录数据，网格每页显示 48 个模型家族、列表每页显示 60 个；搜索和筛选后再分页。加载失败提供重试，不会把失败响应显示为空目录。
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
 - 请求页仅保留搜索、供应商/状态筛选、刷新、日志与分页，范围为最近 200 条；CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
+- 文本推理在向客户端打开流之前遇到上游 HTTP 错误，会在剩余尝试预算内继续其他端点与候选；预算按实际上游尝试计数，不是模型数，双端点和密钥轮换也会消耗次数。预算耗尽会记录明确原因，未尝试的候选不代表失效；已打开的流不会中途切换模型。0 表示对可恢复失败继续轮询，全部为终止类错误时仍会结束。
+- 请求详情按顺序显示实际尝试的渠道、模型、结果和错误。已保存的请求/响应正文默认折叠，展开才读取；大正文只渲染有限预览，复制和下载保留完整已记录内容（不恢复服务端已截断的部分）。
 - 变更操作按受影响的数据域刷新，图表按需加载，界面字体随构建产物自托管，不依赖 Google Fonts CDN。
 - 流式资源上限：单个上游 SSE 帧最多 1 MiB（与网络分块大小无关），超限会终止为失败并返回流错误。关闭正文日志的普通流不保留完整回复；开启时只采集最多 1 MiB 正文前缀并显式标记截断。Responses 为完整输出、编码器状态与事件重放共用 16 MiB 保留预算，按文本/参数体积、重放副本和节点开销计费，不是固定 Token 上限或 16 MiB 纯文本额度。超限以 `failed` 结束，读取和重放都保留有界的已接收输出前缀，输出项标记为 `incomplete`，不会报告完整成功。
 
@@ -1003,6 +1005,8 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 - Model Plaza keeps the complete catalog and paginates after filtering: 48 model families per grid page or 60 per list page. Load failures offer retry instead of presenting an empty catalog.
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
 - Requests is a log-only page with search, provider/status filters, refresh and pagination over the latest 200 rows. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.
+- Before opening the downstream stream, text inference continues through other endpoints and candidates after upstream HTTP errors while the attempt budget remains. The budget counts upstream attempts, not models: alternate endpoints and key rotation consume it too. Exhaustion is recorded explicitly; untried candidates are not failed candidates. An open stream never switches models midway. Zero repeats recoverable failures, but an all-terminal-error round still ends.
+- Request details show the actual ordered attempts with provider, model, outcome and error. Recorded request/response bodies start collapsed and load only when expanded. Large bodies render a bounded preview; copying and downloading retain the full recorded content, not any portion already truncated by the server.
 - Mutations refresh only affected data domains, charts load on demand, and interface fonts are bundled locally without a Google Fonts CDN dependency.
 - Streaming limits: each upstream SSE frame is limited to 1 MiB, independently of network chunk size; exceeding it fails the stream with an explicit error. Ordinary streams retain no full reply when body logging is off; logging captures only a bounded 1 MiB prefix with an explicit truncation marker. Responses shares a 16 MiB retention budget across output, encoder state and replay, accounting for text/argument bytes, replay copies and node overhead—not a fixed token cap or a 16 MiB plain-text allowance. Exhaustion terminates as `failed`; retrieval and replay preserve the bounded received output prefix with output items marked `incomplete`, never a complete success.
 

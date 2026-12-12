@@ -727,6 +727,10 @@ pub async fn relay(
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
+    // Some(remaining) only when the attempt-budget check itself stopped the
+    // walk: attempts_used/max_attempts explain why those candidates were never
+    // contacted, so the failure is not reported as an unhealthy channel set.
+    let mut budget_stopped = None;
     // 0 = unlimited: walk every candidate in rounds until one succeeds. A
     // per-route override (if set) wins over the gateway setting.
     let max_attempts = route
@@ -740,7 +744,9 @@ pub async fn relay(
         // terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
         // end the request even in unlimited mode instead of looping forever.
         let mut retryable_failure = false;
-        'candidates: for (provider_id, model) in &candidates {
+        'candidates: for (candidate_index, (provider_id, model)) in candidates.iter().enumerate() {
+            let last_candidate = candidate_index + 1 == candidates.len();
+            let attempts_before_candidate = attempts_used;
             let Some(provider) = providers
                 .iter()
                 .find(|provider| provider.id == *provider_id)
@@ -792,6 +798,11 @@ pub async fn relay(
                             return error(StatusCode::CONFLICT, "response was cancelled");
                         }
                         if max_attempts != 0 && attempts_used >= max_attempts {
+                            budget_stopped = Some(
+                                candidates.len()
+                                    - candidate_index
+                                    - usize::from(attempts_used > attempts_before_candidate),
+                            );
                             break 'candidates;
                         }
                         let (key_id, secret) = {
@@ -1104,10 +1115,14 @@ pub async fn relay(
                             let status = response.status();
                             // 407 counts as retryable ONLY when the attempt went
                             // through a pool entry (proxy-auth fault → rotate
-                            // nodes). A direct upstream's own 407 keeps the
-                            // original terminal semantics.
+                            // nodes). A direct upstream's own 407 earns no extra
+                            // round.
+                            // 529 is the upstream "site is overloaded" status: it
+                            // describes the moment, not the candidate, so it earns
+                            // another round like the 5xx family.
                             let retry = status == StatusCode::TOO_MANY_REQUESTS
                                 || status == StatusCode::REQUEST_TIMEOUT
+                                || status.as_u16() == 529
                                 || (selection.entry_id.is_some()
                                     && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED)
                                 || matches!(status.as_u16(), 500 | 502 | 503 | 504)
@@ -1124,6 +1139,7 @@ pub async fn relay(
                                     status: if retry
                                         || !last_leg
                                         || !last_address
+                                        || !last_candidate
                                         || endpoint_unsupported
                                     {
                                         "retry"
@@ -1166,16 +1182,19 @@ pub async fn relay(
                                 }
                                 continue 'addresses;
                             }
-                            // An unsupported endpoint often surfaces as 404/405/501; try
-                            // the other leg, then later candidates, before failing terminally.
+                            // A rejection such as 400/422 describes this
+                            // candidate/model pair, not the whole route: try the
+                            // other leg, the provider's other addresses, then
+                            // later candidates before failing the request. It is
+                            // deterministic for the pair, so it never justifies
+                            // an extra round in unlimited mode.
                             if !last_leg {
                                 continue 'legs;
                             }
                             if endpoint_unsupported {
                                 continue 'addresses;
                             }
-                            let _ = guard.complete("failed", 0, 0, 0).await;
-                            return error(StatusCode::BAD_GATEWAY, "upstream request failed");
+                            continue 'candidates;
                         }
                         if request.stream {
                             let start = StreamEvent::Start {
@@ -1484,11 +1503,45 @@ pub async fn relay(
         let _ = guard.complete("quota_denied", 0, 0, 0).await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
+    if let Some(remaining) = budget_stopped {
+        // The request-level row has no provider on purpose: no channel failed
+        // here, the configured budget ran out before those candidates were
+        // contacted. It carries only counters and the requested model.
+        let detail = if remaining > 0 {
+            format!("{remaining} candidate(s) were not tried")
+        } else {
+            "the last candidate was not fully tried".to_string()
+        };
+        let message = format!(
+            "attempt budget exhausted: {attempts_used} of {max_attempts} attempts used; {detail}"
+        );
+        record_attempt(
+            &state,
+            crate::observability::NewAttempt {
+                request_id: &request_id,
+                provider_id: None,
+                provider_key_id: None,
+                model: &request.model,
+                status: "failed",
+                error: Some(&message),
+                input_tokens: 0,
+                output_tokens: 0,
+                latency_ms: 0,
+            },
+        )
+        .await;
+        let _ = guard.complete("failed", 0, 0, 0).await;
+        return error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
     let _ = guard.complete("failed", 0, 0, 0).await;
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no upstream candidate available",
-    )
+    // Every candidate that could produce an attempt did so and failed; the
+    // upstreams answered, so this must not read as "all channels unavailable".
+    let message = if attempts_used == 0 {
+        "no upstream attempt could be started".to_string()
+    } else {
+        format!("all {attempts_used} upstream attempt(s) failed")
+    };
+    error(StatusCode::SERVICE_UNAVAILABLE, message)
 }
 /// Attempt records are observability: a write failure is logged and the
 /// request continues, exactly like the streaming path. Returning 500 here

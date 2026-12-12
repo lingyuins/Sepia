@@ -1665,10 +1665,11 @@ async fn pool_407_rotates_to_the_next_node() {
     assert_eq!(live_hits.0.lock().unwrap().len(), 1);
 }
 
-/// A direct upstream's own 407 keeps the terminal 502 semantics (the retry
-/// gate is pool-entry-only); it must never be retried as a proxy fault.
+/// A direct upstream's own 407 is terminal per endpoint (the retry gate is
+/// pool-entry-only): the walk still advances the remaining dual-endpoint leg
+/// once, then fails the request. It must never be retried as a proxy fault.
 #[tokio::test]
-async fn direct_upstream_407_is_terminal_not_retried() {
+async fn direct_upstream_407_is_not_retried_as_a_proxy_fault() {
     let hits = Hits::default();
     let handler = any(
         move |State(hits): State<Hits>, request: axum::extract::Request| async move {
@@ -1702,11 +1703,11 @@ async fn direct_upstream_407_is_terminal_not_retried() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 502, "direct 407 is terminal");
+    assert_eq!(response.status(), 503, "a direct 407 earns no extra round");
     // Two calls are the PRE-EXISTING dual-endpoint legs (Chat then Responses):
-    // a direct 407 is not in the retry set, but a non-last leg still advances
+    // a direct 407 is not in the retry set, so a non-last leg still advances
     // to the other endpoint. It must never enter the 407 proxy-fault retry
-    // loop (budget 4 would allow more rounds); the final leg terminates 502.
+    // loop (budget 4 would allow more rounds); the exhausted walk then ends.
     assert_eq!(hits.0.lock().unwrap().len(), 2);
 }
 

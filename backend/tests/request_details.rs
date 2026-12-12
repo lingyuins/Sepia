@@ -202,8 +202,9 @@ async fn records_ip_first_byte_and_token_details_without_bodies_by_default() {
 
 #[tokio::test]
 async fn failed_requests_keep_the_requested_model_and_all_attempt_errors() {
-    // Upstream that always answers 529: the request fails on every leg, so the
-    // stored model cannot be resolved from a successful attempt. Both legs
+    // Upstream that always answers 529: 529 is a recoverable overload status,
+    // so the bounded round walks both legs and then fails the request (503)
+    // without a successful attempt to resolve the stored model from. Both legs
     // fail with DISTINCT endpoint labels, so both errors show on the one row.
     let upstream = serve(Router::new().fallback(any(|| async {
         axum::response::Response::builder()
@@ -218,7 +219,7 @@ async fn failed_requests_keep_the_requested_model_and_all_attempt_errors() {
     let (store, key, _directory) = seeded("details-failed.db", upstream).await;
     let address = gateway(&store).await;
     let response = chat(address, &key, false, "hi").await;
-    assert_eq!(response.status(), 502);
+    assert_eq!(response.status(), 503);
     let requests = store.requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     let record = &requests[0];

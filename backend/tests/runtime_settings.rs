@@ -5,6 +5,8 @@ use sepia_gateway::{
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
 async fn serve(router: Router) -> SocketAddr {
@@ -204,8 +206,17 @@ async fn unlimited_attempts_retry_in_rounds_until_the_upstream_recovers() {
     assert_eq!(response.status(), 503);
     let requests = store.requests().await.unwrap();
     let attempts = store.attempts(&requests[0].id).await.unwrap();
-    assert_eq!(attempts.len(), 1);
+    // One real attempt, then the budget check stops the walk before the second
+    // leg. The extra row is request-level (no provider): it says the budget ran
+    // out instead of blaming a channel that was never contacted.
+    assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0].status, "retry");
+    assert!(attempts[0].provider_id.is_some());
+    assert_eq!(attempts[1].provider_id, None);
+    assert_eq!(attempts[1].status, "failed");
+    let reason = attempts[1].error.as_deref().unwrap();
+    assert!(reason.contains("attempt budget exhausted"), "{reason}");
+    assert!(reason.contains("1 of 1"), "{reason}");
     // Clearing the override returns to the gateway's unlimited budget.
     store.set_route_max_attempts(route.id, None).await.unwrap();
     assert_eq!(
@@ -296,6 +307,106 @@ async fn store_with_two_candidates(
         .unwrap()
         .plaintext;
     (store, key, directory)
+}
+
+/// One OpenAI provider per upstream, listed in the order given. The default
+/// `priority` strategy keeps that order, so tests can rely on the walk.
+async fn store_with_http_candidates(
+    db: &str,
+    upstreams: &[(&str, SocketAddr)],
+) -> (Store, String, tempfile::TempDir, i64) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join(db)).await.unwrap();
+    let keys = KeyStore::testing();
+    let mut ids = Vec::new();
+    for (name, address) in upstreams {
+        ids.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: (*name).into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("http://{address}"),
+                        models: vec!["upstream-model".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "upstream-secret",
+                    &[],
+                    &keys,
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let route = store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: ids[0],
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: ids
+                .iter()
+                .map(|id| (*id, "upstream-model".to_string()))
+                .collect(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    (store, key, directory, route.id)
+}
+
+/// An upstream answering every request with one HTTP status.
+async fn status_upstream(status: u16) -> SocketAddr {
+    serve(Router::new().fallback(post(move || async move {
+        (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            axum::Json(json!({"error":{"message":format!("upstream {status}")}})),
+        )
+            .into_response()
+    })))
+    .await
+}
+
+/// Same, but counts requests and answers 200 with a chat reply, so a test can
+/// prove whether an upstream was contacted at all.
+async fn counted_upstream(status: u16, hits: Arc<AtomicUsize>) -> SocketAddr {
+    serve(Router::new().fallback(post(move || {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            if status == 200 {
+                axum::Json(chat_reply()).into_response()
+            } else {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(json!({"error":{"message":format!("upstream {status}")}})),
+                )
+                    .into_response()
+            }
+        }
+    })))
+    .await
 }
 
 #[tokio::test]
@@ -587,6 +698,296 @@ async fn candidate_without_an_eligible_key_fails_over_and_logs_the_skip() {
     assert_eq!(skipped.len(), 2, "both legs logged: {attempts:?}");
     assert!(skipped.iter().all(|a| a.status == "failed"));
     assert_eq!(attempts.last().unwrap().status, "success");
+}
+
+/// A client-visible rejection (400/422), an overload (529) and an auth
+/// rejection (403) all describe one candidate/endpoint pair. They must hand
+/// the request to the next candidate instead of ending it after the first
+/// provider with a bare 502.
+#[tokio::test]
+async fn terminal_http_responses_advance_to_a_later_candidate() {
+    let bad_request = status_upstream(400).await;
+    let unprocessable = status_upstream(422).await;
+    let overloaded = status_upstream(529).await;
+    let forbidden = status_upstream(403).await;
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let healthy = counted_upstream(200, healthy_hits.clone()).await;
+    let (store, key, _directory, route) = store_with_http_candidates(
+        "terminal-failover.db",
+        &[
+            ("bad-request", bad_request),
+            ("unprocessable", unprocessable),
+            ("overloaded", overloaded),
+            ("forbidden", forbidden),
+            ("healthy", healthy),
+        ],
+    )
+    .await;
+    // Two OpenAI legs per failing candidate (Chat then Responses): four failed
+    // candidates consume 8 attempts, the healthy candidate's first leg is 9.
+    store.set_route_max_attempts(route, Some(9)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "success");
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.last().unwrap().status, "success");
+    let errors: Vec<&str> = attempts
+        .iter()
+        .filter_map(|attempt| attempt.error.as_deref())
+        .collect();
+    for status in ["400", "422", "529", "403"] {
+        let seen = errors
+            .iter()
+            .filter(|error| error.contains(&format!("upstream HTTP {status}")))
+            .count();
+        assert_eq!(seen, 2, "both legs of the {status} candidate: {attempts:?}");
+    }
+    // Every row belongs to a real candidate; the budget was not why the walk
+    // moved on.
+    assert!(attempts.iter().all(|attempt| attempt.provider_id.is_some()));
+}
+
+/// 400 and 422 are deterministic for their pair, so they still advance under a
+/// finite attempt budget instead of failing the request at the first provider.
+#[tokio::test]
+async fn terminal_400_and_422_advance_within_a_finite_budget() {
+    let bad_request = status_upstream(400).await;
+    let unprocessable = status_upstream(422).await;
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let healthy = counted_upstream(200, healthy_hits.clone()).await;
+    let (store, key, _directory, route) = store_with_http_candidates(
+        "terminal-finite.db",
+        &[
+            ("bad-request", bad_request),
+            ("unprocessable", unprocessable),
+            ("healthy", healthy),
+        ],
+    )
+    .await;
+    // 2 attempts for the 400 provider + 2 for the 422 provider + 1 success.
+    store.set_route_max_attempts(route, Some(5)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.last().unwrap().status, "success");
+    let errors: Vec<&str> = attempts
+        .iter()
+        .filter_map(|attempt| attempt.error.as_deref())
+        .collect();
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.contains("upstream HTTP 400"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.contains("upstream HTTP 422"))
+            .count(),
+        2
+    );
+}
+
+/// An explicit low limit must stop the walk, never silently probe a healthy
+/// later candidate, and the persisted reason must disclose the budget rather
+/// than blaming a channel.
+#[tokio::test]
+async fn explicit_low_budget_stops_before_a_healthy_candidate() {
+    let failing_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let failing = counted_upstream(500, failing_hits.clone()).await;
+    let healthy = counted_upstream(200, healthy_hits.clone()).await;
+    let (store, key, _directory, route) = store_with_http_candidates(
+        "budget-stop.db",
+        &[("failing", failing), ("healthy", healthy)],
+    )
+    .await;
+    store.set_route_max_attempts(route, Some(1)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let failure = response.json::<Value>().await.unwrap();
+    let message = failure["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("attempt budget exhausted"),
+        "the response must name the budget, not a channel set: {message}"
+    );
+    assert_eq!(failing_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        healthy_hits.load(Ordering::SeqCst),
+        0,
+        "a healthy later candidate must not be contacted past the budget"
+    );
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "failed");
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, "retry");
+    assert!(attempts[0].provider_id.is_some());
+    // Request-level row: no provider is blamed and no key/secret is present.
+    assert_eq!(attempts[1].provider_id, None);
+    assert_eq!(attempts[1].provider_key_id, None);
+    assert_eq!(attempts[1].status, "failed");
+    let reason = attempts[1].error.as_deref().unwrap();
+    assert!(reason.contains("attempt budget exhausted"), "{reason}");
+    assert!(reason.contains("1 of 1"), "{reason}");
+    assert!(reason.contains("1 candidate(s) were not tried"), "{reason}");
+
+    // Exhausting the budget exactly between candidates must still count the
+    // untouched current candidate, not claim it was partially attempted.
+    store.set_route_max_attempts(route, Some(2)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let failure = response.json::<Value>().await.unwrap();
+    let message = failure["error"]["message"].as_str().unwrap();
+    assert!(message.contains("2 of 2"), "{message}");
+    assert!(
+        message.contains("1 candidate(s) were not tried"),
+        "{message}"
+    );
+    assert_eq!(failing_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 0);
+}
+
+/// Unlimited mode (0) must still end after one all-terminal round: 400/422
+/// never justify another round, so no 5s sleep and no repeated walk.
+#[tokio::test]
+async fn unlimited_mode_ends_after_one_all_terminal_round() {
+    let bad_request = status_upstream(400).await;
+    let unprocessable = status_upstream(422).await;
+    let (store, key, _directory, _route) = store_with_http_candidates(
+        "unlimited-terminal.db",
+        &[
+            ("bad-request", bad_request),
+            ("unprocessable", unprocessable),
+        ],
+    )
+    .await;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "an all-terminal round must not wait for the next round, took {:?}",
+        started.elapsed()
+    );
+    let failure = response.json::<Value>().await.unwrap();
+    let message = failure["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("upstream attempt(s) failed"),
+        "the failure must report the attempts, not unavailable channels: {message}"
+    );
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "failed");
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 4, "two legs per candidate: {attempts:?}");
+    let statuses: Vec<_> = attempts
+        .iter()
+        .map(|attempt| attempt.status.as_str())
+        .collect();
+    assert_eq!(statuses, ["retry", "retry", "retry", "failed"]);
+    assert!(attempts.iter().all(|attempt| attempt.provider_id.is_some()));
+}
+
+/// 529 means "overloaded right now", so a bounded run must not burn its last
+/// candidate on it: unlimited mode retries after the inter-round pause.
+#[tokio::test]
+async fn unlimited_mode_retries_a_529_overload_round() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let overloaded = serve(Router::new().fallback(post(move || {
+        let counter = counter.clone();
+        async move {
+            if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                (
+                    axum::http::StatusCode::from_u16(529).unwrap(),
+                    axum::Json(json!({"type":"error","error":{"type":"overloaded_error"}})),
+                )
+                    .into_response()
+            } else {
+                axum::Json(chat_reply()).into_response()
+            }
+        }
+    })))
+    .await;
+    let (store, key, _directory, _route) =
+        store_with_http_candidates("unlimited-529.db", &[("overloaded", overloaded)]).await;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(5),
+        "the 529 round must pause before retrying, took {:?}",
+        started.elapsed()
+    );
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    let statuses: Vec<_> = attempts
+        .iter()
+        .map(|attempt| attempt.status.as_str())
+        .collect();
+    assert_eq!(statuses, ["retry", "retry", "success"]);
 }
 
 #[tokio::test]
