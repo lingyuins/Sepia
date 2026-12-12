@@ -248,7 +248,7 @@ export default function SettingsView() {
     // Attempts allow 0 (unlimited retries); the other budgets start at 1.
     const retries = Number(nextSettings.retries)
     if (
-      !Number.isInteger(retries) || retries < 0 || retries > 16 ||
+      !Number.isInteger(retries) || retries < 0 || retries > 64 ||
       numericRanges.some(([key, max]) => {
         const value = Number(nextSettings[key])
         return !Number.isInteger(value) || value < 1 || value > max

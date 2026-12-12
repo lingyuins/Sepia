@@ -75,8 +75,8 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub content: Vec<ContentBlock>,
-    /// Opaque Responses reasoning replay item. Kept separate from visible text
-    /// and tool content; only the Responses request encoder forwards it.
+    /// Opaque native Responses replay item (reasoning or an unknown item type).
+    /// Kept separate from chat content; only the Responses encoder forwards it.
     pub responses_reasoning: Option<Value>,
 }
 

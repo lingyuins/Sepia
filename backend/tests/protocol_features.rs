@@ -503,9 +503,9 @@ fn responses_reasoning_replay_keeps_native_order_without_becoming_chat_text() {
         2,
         "unknown items stay in the replay record"
     );
-    assert_eq!(tolerant.0.messages.len(), 1);
+    assert_eq!(tolerant.0.messages.len(), 2);
     assert_eq!(
-        tolerant.0.messages[0].role,
+        tolerant.0.messages[1].role,
         sepia_gateway::protocol::Role::User
     );
     assert!(
@@ -665,5 +665,47 @@ fn anthropic_sse_thinking_deltas_are_supported() {
     ] {
         let wire = encode_sse(protocol, &redacted);
         assert!(!wire.contains("opaque-redacted"), "{protocol:?}: {wire}");
+    }
+}
+
+#[test]
+fn responses_unknown_items_preserve_native_order_without_corrupting_reasoning() {
+    let unknown = json!({"type":"future_item","id":"future-1","payload":{"text":"opaque"}});
+    let reasoning = json!({"type":"reasoning","id":"rs-1","encrypted_content":"ciphertext"});
+    for input in [
+        json!([unknown, reasoning, {"role":"user","content":"hello"}]),
+        json!([{"role":"system","content":"instructions"}, unknown, {"role":"user","content":"hello"}, reasoning]),
+        json!([unknown]),
+    ] {
+        let (request, context) = sepia_gateway::responses::decode_request_with_context(json!({
+            "model":"chat", "input":input
+        }))
+        .unwrap();
+        assert_eq!(context.input_items, input.as_array().unwrap().clone());
+        let native = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+        let native_items = native["input"].as_array().unwrap();
+        let opaque_ids: Vec<_> = native_items
+            .iter()
+            .filter_map(|item| item.get("id"))
+            .collect();
+        let expected_ids: Vec<_> = input
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("id"))
+            .collect();
+        assert_eq!(opaque_ids, expected_ids);
+        assert_eq!(
+            native_items.iter().find(|item| item["id"] == "future-1"),
+            Some(&unknown)
+        );
+        for protocol in [Protocol::OpenAI, Protocol::Anthropic, Protocol::Gemini] {
+            let wire = encode_request(protocol, &request, "upstream").unwrap();
+            assert!(!wire.to_string().contains("opaque"), "{protocol:?}: {wire}");
+            assert!(
+                !wire.to_string().contains("ciphertext"),
+                "{protocol:?}: {wire}"
+            );
+        }
     }
 }

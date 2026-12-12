@@ -193,6 +193,7 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 | `SEPIA_DATABASE_URL` | 首次数据库 URL：`sqlite://…`、`postgres://…` / `postgresql://…`、`mysql://…`（MySQL 8）；缺省使用 `SEPIA_DATA_DIR/sepia.db`。设置页保存的连接优先，`--reset-database-config` 后重新使用此变量或默认 SQLite |
 | `SEPIA_REDIS_URL` | 可选 `redis://` 连接，仅用于跨实例控制台变更提示的尽力 Pub/Sub 转发；不可达只记录日志并继续，不是持久存储，也不参与启动、推理、配额或结算 |
 | `SEPIA_LISTEN` | 网关监听地址，默认 `127.0.0.1:5000` |
+| `SEPIA_MAX_BODY_MIB` | HTTP 请求体上限，默认 32 MiB，范围 1–512；反向代理的请求体限制仍需单独配置 |
 | `SEPIA_BOOTSTRAP_TOKEN` | 为自动化部署显式指定一次性初始化令牌 |
 | `SEPIA_MASTER_KEY` | Base64 编码 32 字节生产主密钥；优先于 OS Keyring 与数据目录密钥文件，不能轮换；容器可选（缺省时自动生成并持久化到数据目录 `master-key`） |
 | `SEPIA_FRONTEND_DIR` | 可选的控制台构建目录绝对路径；容器已设置 |
@@ -730,6 +731,7 @@ Pools cover bound-provider inference, discovery and probes, plus default-pool pl
 | `SEPIA_DATABASE_URL` | Optional database URL: `sqlite://…`, `postgres://…` / `postgresql://…`, or `mysql://…` (MySQL 8); unset uses `SEPIA_DATA_DIR/sepia.db`; an unparseable URL, unsupported scheme, or failed connection aborts startup without falling back to SQLite |
 | `SEPIA_REDIS_URL` | Optional `redis://` connection used only for best-effort cross-instance console hints; unreachable Redis logs and continues, and is not durable storage or part of startup, inference, quotas, or settlement |
 | `SEPIA_LISTEN` | Listen address; defaults to `127.0.0.1:5000` |
+| `SEPIA_MAX_BODY_MIB` | HTTP request-body cap in MiB; defaults to 32, clamped to 1–512; configure reverse-proxy limits separately |
 | `SEPIA_BOOTSTRAP_TOKEN` | Explicit one-time bootstrap token for automation |
 | `SEPIA_MASTER_KEY` | Base64-encoded 32-byte production master key; takes precedence over the OS keyring and the data-directory key file and cannot be rotated; optional in containers (auto-generated and persisted to `master-key` in the data directory when unset) |
 | `SEPIA_FRONTEND_DIR` | Optional absolute path to the built console; set in the container image |

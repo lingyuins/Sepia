@@ -149,10 +149,12 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                     "item_reference" => {
                         return Err("item_reference must be resolved before decoding".into());
                     }
-                    // Unknown items (a future reasoning variant, a part the
-                    // gateway cannot chat-ify) stay in `input_items` for replay
-                    // but contribute no chat message instead of failing 400.
-                    _ => {}
+                    // Preserve native items only for Responses upstreams, using
+                    // the same ordered opaque-message path as reasoning.
+                    _ => {
+                        reasoning_items.push((message_index, value.clone()));
+                        messages.push(json!({"role":"assistant","content":null}));
+                    }
                 }
                 input_items.push(value.clone());
                 if kind != "message"

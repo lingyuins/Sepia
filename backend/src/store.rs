@@ -142,7 +142,7 @@ pub struct Route {
     /// Built-in candidate ordering algorithm (see `crate::strategy`).
     pub strategy: String,
     /// Per-route attempt-budget override: None inherits the gateway setting,
-    /// Some(0) retries all candidates in rounds until success, Some(1-16) is a
+    /// Some(0) retries all candidates in rounds until success, Some(1-64) is a
     /// fixed budget for this route only.
     pub max_attempts: Option<i64>,
     /// Per-candidate weights, parallel to `candidates`; default 1.

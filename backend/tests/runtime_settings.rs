@@ -588,3 +588,53 @@ async fn candidate_without_an_eligible_key_fails_over_and_logs_the_skip() {
     assert!(skipped.iter().all(|a| a.status == "failed"));
     assert_eq!(attempts.last().unwrap().status, "success");
 }
+
+#[tokio::test]
+async fn inference_json_accepts_more_than_the_extractor_default_but_enforces_the_outer_cap() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("body-limit.db"))
+        .await
+        .unwrap();
+    let router = app(AppState::for_testing(store).await).layer(axum::Extension(
+        axum::extract::ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap()),
+    ));
+    let payload =
+        json!({"model":"chat","messages":[{"role":"user","content":"x".repeat(3 * 1024 * 1024)}]})
+            .to_string();
+    for path in [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1beta/models/chat:generateContent",
+        "/v1/models/chat:generateContent",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("anthropic-version", "2023-06-01")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Missing credentials must reach authentication, not fail JSON extraction.
+        assert_eq!(response.status(), 401, "{path}");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("content-length", (513 * 1024 * 1024).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 413, "{path}");
+    }
+}

@@ -195,6 +195,7 @@ pub fn app(state: AppState) -> Router {
         .merge(crate::mcp::router(state.clone()))
         .nest("/api/v1", crate::admin::router(state.clone()))
         .layer(CompressionLayer::new().gzip(true))
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             body_limit_bytes(),
         ))

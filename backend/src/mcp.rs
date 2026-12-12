@@ -902,7 +902,7 @@ fn definitions() -> Vec<McpTool> {
                     "patterns": strings("Glob match patterns; defaults to [slug]"),
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"], "description": "Candidate ordering; defaults to priority"},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100 (weighted strategy); must match candidates"},
-                    "max_attempts": {"type": "integer", "description": "Attempt budget 1-16; 0 = retry all candidates in rounds until one succeeds; omit to use the gateway setting"},
+                    "max_attempts": {"type": "integer", "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; omit to use the gateway setting"},
                     "list_members": boolean("List member models in /v1/models; defaults to false"),
                     "enabled": boolean("Defaults to true")
                 }),
@@ -987,7 +987,7 @@ fn definitions() -> Vec<McpTool> {
                     "candidates": {"type": "array", "items": {"type": "array"}, "description": "Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"},
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"},
-                    "max_attempts": {"type": ["integer", "null"], "description": "Attempt budget 1-16; 0 = retry all candidates in rounds until one succeeds; null clears the override (inherit the gateway setting); omit to keep"}
+                    "max_attempts": {"type": ["integer", "null"], "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; null clears the override (inherit the gateway setting); omit to keep"}
                 }),
                 &["id"],
             ),
