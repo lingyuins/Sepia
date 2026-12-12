@@ -66,7 +66,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
 | 模型广场 | 按变体家族聚合各供应商模型，展示渠道、可用性、输入/输出及缓存读写价格；同步 models.dev、OpenRouter、LiteLLM 多源元数据，单源失败降级并提示；新建供应商或新增模型时自动回填未配置的参考价，已有配置不被覆盖；参考价与配置价分开标注 |
-| 客户端密钥 | 明文仅在创建时返回一次；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；新建路由自动扩展已全选路由的密钥；可单独授予 MCP 读/写访问 |
+| 客户端密钥 | 可自定义或自动生成；新密钥经验证器动态码验证后可复制；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；可单独授予 MCP 读/写访问 |
 | 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
 | 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
 | 出站代理池 | 设置 → 代理管理 HTTP/HTTPS/SOCKS5/SOCKS5H 节点、订阅与粘贴导入；vmess/vless/trojan/ss 通过本地 sing-box 边车转发；供应商绑定、轮询与被动健康冷却，无可用节点时回退直连（不是强制代理或断网保护） |
@@ -130,7 +130,7 @@ docker pull lingyuins/sepia:latest
 
 1. 在控制台添加供应商：填写上游地址与 API 密钥，用「获取模型」批量检测并勾选可用模型，保存；已保存供应商可另用「推理测试」验证真实推理链路。上游地址可直接填原始域名（如 `https://api.example.com`），也可填带版本号的地址（如 `https://api.example.com/v1`）——网关会自动补全各协议的路径（Gemini 亦接受 `…/v1beta`）。
 2. 创建路由：按顺序选择候选模型，启用路由；可用路由测试逐候选验证连通性。
-3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。明文仅显示一次。
+3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。可填完整自定义密钥；留空自动生成。要复制新密钥，先在「设置 → 安全」绑定验证器，再从密钥列表使用 6 位动态码验证后复制。
 4. 将客户端基础地址指向 `http://127.0.0.1:5000/v1`，使用 **Sepia 签发的客户端密钥**（不是上游密钥）。
 
 在 shell 中设置 `SEPIA_CLIENT_KEY` 后，先列出该密钥可用的模型：
@@ -532,7 +532,7 @@ cargo test --manifest-path backend/Cargo.toml
 
 ## 安全说明
 
-- 客户端密钥仅在创建时显示一次，数据库只保存哈希；不要将其写入前端存储、日志或提交。
+- 客户端密钥仍用哈希鉴权；新密钥另以网关主密钥加密保存，创建及列表 API 不返回明文。仅管理员可使用验证器 App 的一次性 6 位动态码复制，绑定及复制不改变登录流程。升级前的密钥继续有效，但只有哈希，不能从列表复制。请分别保护数据库与主密钥，并妥善备份验证器；不要将密钥写入前端存储、日志或提交。
 - 管理员密码使用 Argon2 哈希，会话通过 HttpOnly Cookie 保存。
 - 密码登录限制每分钟同一 IP/用户名最多 10 次、同一 IP 最多 30 次凭据错误；在途验证临时预留额度，成功或取消会释放。全局最多接纳 36 个登录请求，密码验证最多并行 4 个，其余排队；失败额度或接纳容量耗尽时返回 HTTP 429。
 - 上游密钥使用 AES-GCM 加密；桌面条目的生产主密钥默认由操作系统 Keyring（Windows 凭据管理器 / macOS 钥匙串）保护。没有持久 Keyring 且未设置 `SEPIA_MASTER_KEY` 时（如 Linux/容器），主密钥自动生成并持久化到数据目录的 `master-key` 文件（Unix 0600），重启不丢；密钥与数据同目录，需整体保护。显式 `SEPIA_MASTER_KEY` 优先且不能轮换。数据库中的加密校验标记会在监听前拒绝更换后的主密钥。
@@ -608,7 +608,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
 | Model Plaza | Groups provider models into variant families with channels, availability, input/output and cache-read/write prices; syncs models.dev, OpenRouter and LiteLLM metadata with warnings on degraded sources; fills unset reference prices when providers or models are added without overwriting existing configuration; reference and configured prices remain distinct |
-| Client keys | Plaintext is returned only once at creation; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, and expiration; keys are editable, toggleable, and deletable; new routes auto-extend keys that already selected every route; separate opt-in MCP read/write grants |
+| Client keys | Custom or generated; copy new keys after authenticator verification; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, and expiration; keys are editable, toggleable, and deletable; new routes auto-extend keys that already selected every route; separate opt-in MCP read/write grants |
 | Request observation and costs | In-flight requests with generated character counts, time-to-first-byte and elapsed time; terminal logs retain client IP/User-Agent, cache-read/write and reasoning tokens; separate cache prices fall back to input pricing when unset; optional body capture (off by default, 1 MiB cap); retention 0 = forever, otherwise requests, attempts and bodies are pruned in batches; startup cancels orphaned requests and refunds unsettled reservations |
 | Overview and analytics | Arrangeable dashboard with sliding/calendar/custom windows, key filters, requested/upstream-model or client rankings, live attempt chains, token activity, key quotas and receipts; separate Insights, Trends, Ranking and MCP Audit pages |
 | Outbound proxy pools | Settings → Proxy manages HTTP/HTTPS/SOCKS5/SOCKS5H nodes, subscriptions and pasted links; vmess/vless/trojan/ss run through a local sing-box sidecar; provider bindings, round-robin selection and passive health cooldowns; unavailable pools fall back to direct access, not fail-closed routing |
@@ -672,7 +672,7 @@ docker pull lingyuins/sepia:latest
 
 1. Add a provider in the console: enter the upstream endpoint and API key, use "Fetch models" to detect every key's catalog and check the models to add, then save; saved providers also offer an "Inference test" that probes real inference independently of catalog discovery. The endpoint accepts the raw host (`https://api.example.com`) or the versioned base (`https://api.example.com/v1`) — the gateway completes each protocol's path automatically (Gemini also accepts `…/v1beta`).
 2. Create a route: select ordered candidate models and enable it; the route test verifies each candidate with a real probe.
-3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Plaintext is shown only once.
+3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Leave the secret blank to generate one, or enter a custom value. Enroll an authenticator in Settings → Security, then use a six-digit code to copy a new key from the list.
 4. Point your client's base URL at `http://127.0.0.1:5000/v1` and use the **Sepia-issued client key** (not the upstream key).
 
 Set `SEPIA_CLIENT_KEY` in your shell, then list the models accessible to it:
@@ -1049,7 +1049,7 @@ Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal con
 
 ## Security notes
 
-- Client-key plaintext is shown only at creation; only hashes are stored. Never write keys to frontend storage, logs, or commits.
+- Client keys still authenticate by hash. New keys may be custom or generated, and are also encrypted with the gateway master key. Create and list responses never contain plaintext. Administrators enroll an authenticator under Settings → Security, then provide a fresh six-digit code to copy a key. This does not change login. Pre-upgrade keys remain valid but cannot be recovered. Protect the database and master key separately, back up the authenticator, and never write keys to frontend storage, logs, or commits.
 - Administrator passwords use Argon2 hashes; sessions use HttpOnly cookies.
 - Password login allows up to 10 invalid-credential attempts per IP/username and 30 per IP per minute. In-flight verification reserves allowance temporarily; success or cancellation releases it. At most 36 login requests are admitted globally, with four password verifications running and the rest queued. Exhausted failure allowance or admission capacity returns HTTP 429.
 - Upstream keys use AES-GCM encryption. Desktop production master keys use the OS keyring (Windows Credential Manager / macOS Keychain) by default. Without a persistent keyring and without `SEPIA_MASTER_KEY` (e.g. Linux/containers), the master key is generated once and persisted to the `master-key` file in the data directory (0600 on Unix) so restarts keep working; key and data share one trust boundary and must be protected together. An explicit `SEPIA_MASTER_KEY` takes precedence and cannot be rotated. An encrypted database marker rejects a changed master key before the gateway starts listening.

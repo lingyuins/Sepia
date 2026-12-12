@@ -38,6 +38,7 @@ pub mod snapshot;
 pub mod store;
 pub mod strategy;
 pub(crate) mod stream_capture;
+pub(crate) mod totp;
 pub mod tunnel;
 pub mod updates;
 pub mod webauthn;
@@ -56,7 +57,8 @@ pub use store::{
 pub struct ClientKey {
     pub id: i64,
     /// Masked display hint (first 10 + … + last 4 characters), written once
-    /// at creation; NULL for keys created before the hint existed. Never the
+    /// at creation for hash-only keys; NULL for copyable keys (revealed in
+    /// full instead) and for keys created before the hint existed. Never the
     /// full plaintext and not reversible.
     pub token_hint: Option<String>,
     pub name: String,
@@ -71,4 +73,8 @@ pub struct ClientKey {
     pub mcp_enabled: bool,
     /// MCP write grant; requires `mcp_enabled`.
     pub mcp_write: bool,
+    /// Whether the plaintext is retained (encrypted at rest) so an admin can
+    /// reveal it again after a second factor. False for legacy hash-only keys
+    /// and for rows whose copy columns are missing.
+    pub copyable: bool,
 }

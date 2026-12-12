@@ -344,7 +344,7 @@ pub struct KeyInput {
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::COOKIE)?
         .to_str()
@@ -416,6 +416,33 @@ async fn login(
         }
     }
 }
+
+pub(crate) async fn verify_current_password(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: std::net::IpAddr,
+    username: &str,
+    password: &str,
+) -> Result<(), StatusCode> {
+    let ip = crate::client_ip::client_ip(headers, peer, state.trusted_proxy);
+    let limiter = state.password_login_limiter.clone();
+    let Some(mut permit) = limiter.acquire(ip, username).await else {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    };
+    match state
+        .store
+        .verify_console_password_bounded(username, password, permit.take_verification())
+        .await
+    {
+        Ok((UserRole::Admin, _)) => Ok(()),
+        Ok(_) => Err(StatusCode::FORBIDDEN),
+        Err(message) if message == "invalid credentials" => {
+            permit.retain_failure();
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = session_cookie(&headers) {
         let _ = state.store.logout(token).await;
@@ -482,6 +509,7 @@ async fn auth(
                 let path = raw.strip_prefix("/api/v1").unwrap_or(raw);
                 let admin_only = path.starts_with("/users")
                     || path.starts_with("/settings")
+                    || path.starts_with("/auth/totp/")
                     || path.starts_with("/update")
                     || path == "/database"
                     || path.starts_with("/database/")
@@ -1417,14 +1445,14 @@ pub(crate) async fn client_keys_value(state: &AppState) -> Result<Vec<Value>, St
     let mut records = Vec::new();
     for key in keys {
         let policy = state.store.client_policy(key.id).await?;
-        records.push(json!({"id":key.id,"name":key.name,"token_hint":key.token_hint,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
+        records.push(json!({"id":key.id,"name":key.name,"token_hint":key.token_hint,"copyable":key.copyable,"models":key.models,"token_limit":key.token_limit,"max_amount_micros":key.max_amount_micros,"rpm":key.rpm,"tpm":key.tpm,"expires_at":key.expires_at,"enabled":key.enabled,"mcp_enabled":key.mcp_enabled,"mcp_write":key.mcp_write,"model_groups":policy.model_groups,"ip_whitelist":policy.ip_whitelist,"model_quotas":policy.model_quotas,"allowed_groups":policy.allowed_groups,"excluded_providers":policy.excluded_providers}));
     }
     Ok(records)
 }
 async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) -> Response {
     match state
         .store
-        .create_client_key_with_mcp(
+        .create_copyable_client_key(
             UpsertClientKey {
                 name: input.name,
                 models: input.models,
@@ -1437,10 +1465,11 @@ async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) 
             },
             input.mcp_enabled,
             input.mcp_write,
+            &state.keys,
         )
         .await
     {
-        Ok(key) => Json(json!({"id":key.id,"plaintext":key.plaintext})).into_response(),
+        Ok(id) => Json(json!({"id":id})).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -2582,6 +2611,9 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path == "/requests" && method == axum::http::Method::DELETE {
         return Some(crate::events::REQUESTS_CHANGED);
     }
+    if path.starts_with("/keys/") && path.ends_with("/copy") {
+        return None;
+    }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
     // `/routes/{id}/test` and subscription refreshes only probe upstreams.
     if path.ends_with("/test") || path.ends_with("/probe") || path.ends_with("/refresh") {
@@ -2700,6 +2732,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(routes).post(create_route).delete(delete_all_routes),
         )
         .route("/keys", get(keys).post(create_key))
+        .route("/keys/{id}/copy", post(crate::totp::copy))
+        .route("/auth/totp", get(crate::totp::status))
+        .route("/auth/totp/start", post(crate::totp::start))
+        .route("/auth/totp/confirm", post(crate::totp::confirm))
         .route(
             "/keys/{id}",
             axum::routing::put(update_key).delete(delete_key),

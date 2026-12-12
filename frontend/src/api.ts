@@ -13,7 +13,7 @@ export type ApiRequest = { id: string; protocol: string; model: string; requeste
 export type ApiLiveRequest = { request_id: string; input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; output_chars?: number }
 export type ApiLiveRequests = { requests: ApiLiveRequest[] }
 export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
-export type ApiClientKey = { id: number; name: string; token_hint?: string | null; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
+export type ApiClientKey = { id: number; name: string; token_hint?: string | null; copyable?: boolean; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
 export type ApiGroup = { id: string; name: string; description: string }
 export type ApiModelGroup = { id: number; name: string; description: string; members: string[]; created_at: string; updated_at: string }
 export type ApiPlugin = { id: string; name: string; version: string; enabled: boolean; status: string; description: string; events: string[]; permissions: string[]; priority: number; has_ui: boolean; ui_title: string; config_schema: Record<string, unknown>; config: Record<string, unknown>; sha256: string; installed_at: string; updated_at: string }
@@ -189,6 +189,14 @@ export function keyInput(policy: KeyPolicy, original?: ApiClientKey) {
     ? original.expires_at
     : policy.expiresAt ? new Date(policy.expiresAt).toISOString() : null
   return { name: policy.name, models: policy.models, token_limit: policy.tokenLimit || 0, max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000), rpm: policy.rpm, tpm: policy.tpm, expires_at: expiresAt, mcp_enabled: policy.mcpEnabled === true, mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true }
+}
+// Creation is the only request that may carry key material. Metadata edits
+// reuse `keyInput`, which never emits `secret`, even when the original key is
+// hash-only and its plaintext is unknown. A blank custom value omits `secret`
+// so the gateway generates random key material.
+export function keyCreateInput(policy: KeyPolicy) {
+  const input = keyInput(policy)
+  return policy.customValue ? { ...input, secret: policy.customValue } : input
 }
 // Prefills the edit dialog from a stored key. Scope entries are split back
 // into the two independent selections by the current route catalog; entries

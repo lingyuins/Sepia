@@ -1169,6 +1169,8 @@ kbd { font-family: var(--font-mono); }
 .passkey-add-row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
 .passkey-add-row .field { flex: 1; min-width: 0; }
 .passkey-add-row .button { flex-shrink: 0; white-space: nowrap; }
+.key-legacy-copy { display: inline-flex; align-items: center; padding: 6px; color: var(--text-muted); }
+.totp-seed { display: block; padding: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-recessed); color: var(--text); font-size: 14px; letter-spacing: 0.08em; word-break: break-all; user-select: all; }
 .user-row .dropdown-field.compact { flex: 0 0 auto; width: 150px; min-width: 0; margin: 0; }
 .user-create-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 150px auto; gap: 10px; align-items: center; margin-top: 18px; }
 .user-create-form .dropdown-field { margin: 0; }

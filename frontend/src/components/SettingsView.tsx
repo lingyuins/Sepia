@@ -31,7 +31,7 @@ import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
 import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setNavLayout, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavLayout, type NavPrefs } from '../nav'
 import { ArrowDown, ArrowUp, ChevronDown, PanelLeft } from 'lucide-react'
-import { PasskeySection, UserManagementSection } from './UserSecurity'
+import { PasskeySection, TotpSection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
 import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
 import { DatabaseSection } from './DatabaseSection'
@@ -1124,6 +1124,7 @@ export default function SettingsView() {
 
           {tab === 'Security' && (
             <>
+              {isAdmin && <TotpSection />}
               {isAdmin && <UserManagementSection />}
               <PasskeySection />
               <section className="settings-card glass-panel">

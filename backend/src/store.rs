@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, any::AnyPoolOptions};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 pub struct ProviderEndpointSave {
     /// Missing: legacy positional reconciliation; null: new row; value: retain id.
@@ -150,7 +151,7 @@ pub struct Route {
     /// Built-in outbound request rewriting; overrides the provider's rules.
     pub rewrite: crate::rewrite::RewriteConfig,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpsertClientKey {
     pub name: String,
     pub models: Vec<String>,
@@ -160,6 +161,22 @@ pub struct UpsertClientKey {
     pub tpm: i64,
     pub expires_at: Option<String>,
     pub secret: Option<String>,
+}
+/// The struct may be logged, so the secret is never shown by `Debug`.
+impl std::fmt::Debug for UpsertClientKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UpsertClientKey")
+            .field("name", &self.name)
+            .field("models", &self.models)
+            .field("token_limit", &self.token_limit)
+            .field("max_amount_micros", &self.max_amount_micros)
+            .field("rpm", &self.rpm)
+            .field("tpm", &self.tpm)
+            .field("expires_at", &self.expires_at)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelGroup {
@@ -418,12 +435,16 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.login_bounded(username, password, permit).await
     }
-    pub(crate) async fn login_bounded(
+    /// Verifies a console password inside the caller's blocking permit and
+    /// returns the role plus the stored hash. It has no session side effect, so
+    /// second-factor enrollment can re-check the current password without
+    /// minting another session; `login_bounded` builds the session from it.
+    pub(crate) async fn verify_console_password_bounded(
         &self,
         username: &str,
         password: &str,
         permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<(String, UserRole), String> {
+    ) -> Result<(UserRole, String), String> {
         let row = sqlx::query("SELECT password_hash, role FROM users WHERE username = ?")
             .bind(username)
             .fetch_optional(&self.pool)
@@ -431,10 +452,10 @@ impl Store {
             .map_err(|e| e.to_string())?
             .ok_or("invalid credentials")?;
         let hash: String = row.get("password_hash");
-        let password = password.to_owned();
-        let verified = tokio::task::spawn_blocking(move || {
+        let candidate = password.to_owned();
+        let (verified, hash) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            verify_password(&hash, &password)
+            (verify_password(&hash, &candidate), hash)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -442,11 +463,19 @@ impl Store {
             return Err("invalid credentials".into());
         }
         let role = UserRole::parse(&row.get::<String, _>("role"))?;
-        Ok((
-            self.login_token_for_password(username, row.get("password_hash"))
-                .await?,
-            role,
-        ))
+        Ok((role, hash))
+    }
+    pub(crate) async fn login_bounded(
+        &self,
+        username: &str,
+        password: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(String, UserRole), String> {
+        let (role, hash) = self
+            .verify_console_password_bounded(username, password, permit)
+            .await?;
+        let token = self.login_token_for_password(username, &hash).await?;
+        Ok((token, role))
     }
     async fn login_token_for_password(&self, username: &str, hash: &str) -> Result<String, String> {
         let token = random_token("sepia_session_");
@@ -1796,6 +1825,76 @@ impl Store {
         }
         Ok(created)
     }
+    /// Creates a key whose plaintext is retained, encrypted at rest, so an
+    /// administrator can reveal it again after a second factor. A blank or
+    /// omitted secret is generated server-side. Hash, grants and ciphertext
+    /// are written by one INSERT, so a key never exists with only half its
+    /// state; the partial display hint stays NULL because this key can be
+    /// revealed in full. Returns only the new id; the plaintext is only
+    /// available through `copyable_client_key`. A duplicate secret is reported
+    /// without echoing the secret or the database constraint text.
+    pub async fn create_copyable_client_key(
+        &self,
+        input: UpsertClientKey,
+        mcp_enabled: Option<bool>,
+        mcp_write: Option<bool>,
+        keys: &KeyStore,
+    ) -> Result<i64, String> {
+        let (read, write) = resolved_mcp_grants(mcp_enabled, mcp_write, false, false)?;
+        let expires_at = validated_expiration(input.expires_at.as_deref())?;
+        let plaintext = match validated_client_secret(input.secret.as_deref())? {
+            Some(secret) => secret,
+            None => random_token("sk-sepia-"),
+        };
+        let (nonce, ciphertext) = keys.encrypt(&plaintext)?;
+        let query = sqlx::query(
+            "INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, mcp_enabled, mcp_write, client_key_nonce, client_key_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash(&plaintext))
+        // A copyable key is revealed in full, so it never needs a partial
+        // display hint; legacy rows keep the hint they already have.
+        .bind(Option::<String>::None)
+        .bind(input.name)
+        .bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?)
+        .bind(input.token_limit)
+        .bind(input.max_amount_micros)
+        .bind(input.rpm)
+        .bind(input.tpm)
+        .bind(expires_at)
+        .bind(read)
+        .bind(write)
+        .bind(nonce)
+        .bind(ciphertext);
+        crate::database::insert_id(&self.pool, self.pool.kind(), query)
+            .await
+            .map_err(|error| {
+                if is_unique_violation(&error) {
+                    "client key secret is already in use".to_string()
+                } else {
+                    error.to_string()
+                }
+            })
+    }
+    /// Reveals a copyable key's plaintext for a fresh second-factor check.
+    /// `None` means the row keeps no reversible secret (legacy hash-only keys
+    /// and unknown ids). The ciphertext is bound to its row by re-hashing the
+    /// decrypted plaintext and comparing it with the stored hash, so a swapped
+    /// or tampered blob fails instead of returning another key's secret.
+    pub async fn copyable_client_key(
+        &self,
+        id: i64,
+        keys: &KeyStore,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        let Some(row) = sqlx::query("SELECT token_hash, client_key_nonce, client_key_ciphertext FROM client_keys WHERE id = ? AND client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL").bind(id).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None) };
+        let nonce: String = row.get("client_key_nonce");
+        let ciphertext: String = row.get("client_key_ciphertext");
+        let secret = keys.decrypt(&nonce, &ciphertext)?;
+        let stored_hash: String = row.get("token_hash");
+        if token_hash(secret.as_str()) != stored_hash {
+            return Err("stored client key secret does not belong to this key".into());
+        }
+        Ok(Some(secret))
+    }
     /// Whether a client key id exists, for read-only `key_id` scopes: a stale
     /// console filter must 404, never silently read as another key's zero.
     pub async fn client_key_exists(&self, id: i64) -> Result<bool, String> {
@@ -1945,7 +2044,7 @@ impl Store {
         Ok(updated)
     }
     pub async fn authenticate_client(&self, token: &str) -> Result<Option<ClientKey>, String> {
-        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys WHERE token_hash = ? AND enabled = 1").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
+        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys WHERE token_hash = ? AND enabled = 1").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
         if row
             .get::<Option<String>, _>("expires_at")
             .map(|v| DateTime::parse_from_rfc3339(&v).map(|d| d < Utc::now()))
@@ -1978,6 +2077,7 @@ impl Store {
             enabled: row.get("enabled"),
             mcp_enabled: row.get("mcp_enabled"),
             mcp_write: row.get("mcp_write"),
+            copyable: row.get::<i64, _>("copyable") != 0,
         }))
     }
     pub async fn revoke_client_key(&self, id: i64) -> Result<(), String> {
@@ -2016,7 +2116,7 @@ impl Store {
         Ok(removed > 0)
     }
     pub async fn client_keys(&self) -> Result<Vec<ClientKey>, String> {
-        let rows = sqlx::query("SELECT id, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT id, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
                 Ok(ClientKey {
@@ -2032,6 +2132,7 @@ impl Store {
                     enabled: row.get("enabled"),
                     mcp_enabled: row.get("mcp_enabled"),
                     mcp_write: row.get("mcp_write"),
+                    copyable: row.get::<i64, _>("copyable") != 0,
                 })
             })
             .collect()
@@ -2261,6 +2362,50 @@ fn mask_token(plaintext: &str) -> String {
     let head: String = chars[..10].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}…{tail}")
+}
+
+/// Bounds for a caller-supplied client-key secret. Server-generated secrets are
+/// not constrained, but anything a person types must stay copy-pasteable ASCII
+/// and long enough to be meaningful.
+const CLIENT_SECRET_MIN_LEN: usize = 16;
+const CLIENT_SECRET_MAX_LEN: usize = 256;
+
+/// Validates a caller-supplied client-key secret. `None` means blank or
+/// omitted, so the caller generates one server-side. A supplied secret is not
+/// trimmed: whitespace is simply outside the accepted alphabet.
+fn validated_client_secret(secret: Option<&str>) -> Result<Option<String>, String> {
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    if secret.trim().is_empty() {
+        return Ok(None);
+    }
+    if !secret.is_ascii() {
+        return Err("client key secret must be ASCII".into());
+    }
+    if !(CLIENT_SECRET_MIN_LEN..=CLIENT_SECRET_MAX_LEN).contains(&secret.len()) {
+        return Err(format!(
+            "client key secret must be {CLIENT_SECRET_MIN_LEN} to {CLIENT_SECRET_MAX_LEN} characters"
+        ));
+    }
+    let body = secret.strip_suffix('=').unwrap_or(secret);
+    let accepted = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'-')
+    };
+    if !body.bytes().all(accepted) {
+        return Err(
+            "client key secret may only contain letters, digits and . _ ~ + / - with an optional trailing ="
+                .into(),
+        );
+    }
+    Ok(Some(secret.to_string()))
+}
+
+/// A duplicate token hash is reported without echoing the database error (which
+/// names the unique constraint) or the secret itself.
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("unique") || message.contains("duplicate")
 }
 
 fn validated_expiration(value: Option<&str>) -> Result<Option<String>, String> {

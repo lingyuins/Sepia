@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { keyEditDraft, keyInput, policyInput } from './api.ts'
+import { keyCreateInput, keyEditDraft, keyInput, policyInput } from './api.ts'
 import { parseKeyPolicy } from './key-policy.ts'
 
 process.env.TZ = 'UTC'
@@ -49,6 +49,13 @@ test('restores limits, quotas, whitelist and minute-precision expiry', () => {
   assert.deepEqual(JSON.parse(draft.modelQuotas), { 'gpt-4o': { rpm: 5, tpm: 50000 } })
   assert.equal(draft.ipWhitelist, '10.0.0.1, 192.168.0.0/16')
   assert.equal(draft.expiresAt, '2099-01-01T00:00')
+})
+
+test('metadata updates never carry key material for hash-only keys', () => {
+  const draft = keyEditDraft({ ...stored, copyable: false, token_hint: null }, ['smart-route'], new Map([[2, 'Upstream B']]))
+  const policy = parseKeyPolicy({ ...draft, customValue: 'abcdefghijklmnop' })
+  assert.equal('secret' in keyInput(policy, stored), false)
+  assert.equal(keyCreateInput(policy).secret, 'abcdefghijklmnop')
 })
 
 test('an edited key round-trips to the same wire metadata', () => {

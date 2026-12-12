@@ -63,6 +63,14 @@ function validNetwork(value: string) {
   return /^\d+$/.test(prefix) && Number(prefix) <= (version === 4 ? 32 : 128)
 }
 
+// A custom client secret must be a complete bearer token the operator can hand
+// to a client as-is: 16–256 characters from the RFC 6750 token charset, plus
+// an optional trailing base64 padding '=' (counted in the gateway's total).
+// Blank means "let the gateway generate one", so it is valid here.
+const customKeyPattern = /^[A-Za-z0-9._~+\/-]+=?$/
+function validCustomKey(value: string) {
+  return value === '' || (value.length >= 16 && value.length <= 256 && customKeyPattern.test(value))
+}
 export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   const { routeModels, providerModels, ...rest } = draft
   const quotas = draft.modelQuotas.trim() ? JSON.parse(draft.modelQuotas) : {}
@@ -72,14 +80,15 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   }
   const ipWhitelist = draft.ipWhitelist.split(',').map((entry) => entry.trim()).filter(Boolean)
   if (ipWhitelist.some((entry) => !validNetwork(entry))) throw new Error('Invalid IP whitelist')
-  if (/\s/.test(draft.customValue.trim())) throw new Error('Invalid custom key')
+  const customValue = draft.customValue.trim()
+  if (!validCustomKey(customValue)) throw new Error('Invalid custom key')
   if (draft.expiresAt && !Number.isFinite(Date.parse(draft.expiresAt))) throw new Error('Invalid expiration date')
   const mcpEnabled = draft.mcpEnabled === true
   return {
     ...rest,
     models: [...new Set([...routeModels, ...providerModels])],
     name: draft.name.trim(),
-    customValue: draft.customValue.trim(),
+    customValue,
     maxAmount: draft.maxAmount.trim() ? nonNegative(draft.maxAmount, 'maximum amount') : null,
     tokenLimit: parseTokenLimit(draft.tokenLimit),
     rpm: nonNegative(draft.rpm, 'RPM'),

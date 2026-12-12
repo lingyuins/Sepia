@@ -147,6 +147,164 @@ export function PasskeySection() {
   )
 }
 
+export function TotpSection() {
+  const { notify } = useWorkspace()
+  const t = useTranslation()
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [password, setPassword] = useState('')
+  const [secret, setSecret] = useState('')
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    api<{ enabled: boolean }>('/api/v1/auth/totp')
+      .then((result) => {
+        if (alive) setEnabled(result.enabled)
+      })
+      .catch((cause) => {
+        if (alive) setError(cause instanceof Error ? cause.message : String(cause))
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const start = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api<{ secret: string }>('/api/v1/auth/totp/start', {
+        method: 'POST',
+        body: JSON.stringify({ password: password }),
+      })
+      setSecret(result.secret)
+      setPassword('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const confirm = async () => {
+    if (busy) return
+    if (!/^\d{6}$/.test(code.trim())) {
+      setError(t('totpCodeInvalid'))
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api<{ enabled: boolean }>('/api/v1/auth/totp/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      })
+      setEnabled(result.enabled === true)
+      setSecret('')
+      setCode('')
+      notify(t('totpEnabled'))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="settings-card glass-panel">
+      <div className="settings-card-title">
+        <div>
+          <h3>{t('totpTitle')}</h3>
+          <p>{t('totpDescription')}</p>
+        </div>
+        <ShieldCheck size={18} />
+      </div>
+      {enabled === null && !error && <p className="setting-note">{t('loading')}</p>}
+      {enabled === null && error && <p className="key-policy-error" role="alert">{error}</p>}
+      {enabled === true && (
+        <div className="api-key-row">
+          <span className="key-icon">
+            <ShieldCheck size={17} />
+          </span>
+          <div>
+            <strong>{t('totpEnabled')}</strong>
+            <span>{t('totpEnabledNote')}</span>
+          </div>
+        </div>
+      )}
+      {enabled === false && secret !== '' && (
+        <>
+          <p className="setting-note">{t('totpSetupInstructions')}</p>
+          <div className="key-policy-field">
+            <span>{t('totpSeedLabel')}</span>
+            <code className="mono totp-seed">{secret}</code>
+            <small>{t('totpSeedHint')}</small>
+          </div>
+          <div>
+            <label className="key-policy-field">
+              <span>{t('totpCode')}</span>
+              <input
+                className="field"
+                value={code}
+                onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    void confirm()
+                  }
+                }}
+                placeholder={t('totpCodePlaceholder')}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                disabled={busy}
+              />
+              <small>{t('totpConfirmHint')}</small>
+            </label>
+            {error && <p className="key-policy-error" role="alert">{error}</p>}
+            <div className="settings-bottom">
+              <span>{t('totpManualCompat')}</span>
+              <button type="button" onClick={confirm} className="button primary" disabled={busy}>
+                {busy ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <ShieldCheck size={14} />}
+                {busy ? t('totpConfirming') : t('totpConfirm')}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+      {enabled === false && secret === '' && (
+        <>
+          <div className="passkey-add-row">
+            <input
+              className="field"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder={t('totpPasswordPlaceholder')}
+              aria-label={t('totpPasswordLabel')}
+              autoComplete="current-password"
+              disabled={busy}
+            />
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => void start()}
+              disabled={busy || password.trim() === ''}
+            >
+              {busy ? <LoaderCircle className="gateway-setup-spinner" size={14} /> : <ShieldCheck size={14} />}
+              {busy ? t('totpStarting') : t('totpStart')}
+            </button>
+          </div>
+          {error && <p className="key-policy-error" role="alert">{error}</p>}
+        </>
+      )}
+    </section>
+  )
+}
+
 export function UserManagementSection() {
   const { session, notify, checkGateway, logout } = useWorkspace()
   const t = useTranslation()

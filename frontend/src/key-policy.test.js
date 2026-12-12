@@ -46,11 +46,23 @@ test('validates IPv4, IPv6 and CIDR whitelist entries', () => {
   assert.throws(() => parseKeyPolicy({ ...defaults, ipWhitelist: '999.0.0.1' }), /IP/)
 })
 
-test('normalizes custom keys and expiry dates', () => {
-  const policy = parseKeyPolicy({ ...defaults, customValue: '  sk-custom-bot  ', expiresAt: '2027-12-31T00:00' })
-  assert.equal(policy.customValue, 'sk-custom-bot')
+test('accepts only complete bearer tokens as a custom secret', () => {
+  const value = 'Abcdefghijklmnop-._~+/='
+  const policy = parseKeyPolicy({ ...defaults, customValue: `  ${value}  `, expiresAt: '2027-12-31T00:00' })
+  assert.equal(policy.customValue, value)
   assert.equal(policy.expiresAt, '2027-12-31T00:00')
-  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'contains spaces' }), /custom key/)
+  assert.equal(parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(256) }).customValue.length, 256)
+  assert.equal(parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(255) + '=' }).customValue.length, 256)
+  assert.equal(parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(15) + '=' }).customValue.endsWith('='), true)
+  // Shorter than 16, longer than 256, whitespace, or a misplaced '=' are rejected.
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(15) }), /custom key/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(257) }), /custom key/)
+  // The optional trailing '=' counts toward the 256-character total.
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(256) + '=' }), /custom key/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(8) + ' ' + 'b'.repeat(8) }), /custom key/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(16) + '=b' }), /custom key/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(16) + '==' }), /custom key/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, customValue: 'a'.repeat(15) + '!' }), /custom key/)
 })
 
 test('merges the two scope selections into one deduplicated wire model list', () => {

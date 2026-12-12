@@ -65,11 +65,24 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "users",
     "webauthn_credentials",
     "webauthn_challenges",
+    "admin_totp",
     "plugins",
     "plugin_kv",
     "plugin_secrets",
     "ai_pool_services",
     "mcp_audit",
+];
+
+/// Tables an older source database may predate. A destination always has them
+/// after its own migrations, so a source without the table imports zero rows.
+const OPTIONAL_TABLES: &[&str] = &["admin_totp"];
+
+/// Destination columns added after older source databases were created. They
+/// are nullable, so an old source imports NULL for them instead of failing the
+/// schema preflight.
+const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
+    ("client_keys", "client_key_nonce"),
+    ("client_keys", "client_key_ciphertext"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
@@ -326,7 +339,7 @@ async fn validate_schema(
         }
     }
     for table in IMPORT_TABLE_ORDER {
-        if !present.contains(*table) {
+        if !present.contains(*table) && !is_optional_table(table) {
             issues.push(format!("source is missing table \"{table}\""));
         }
     }
@@ -375,6 +388,9 @@ async fn validate_schema(
             ));
         }
         for extra in target_names.difference(&source_names) {
+            if is_added_nullable_column(table, extra) {
+                continue;
+            }
             issues.push(format!(
                 "destination table \"{table}\" has extra column \"{extra}\" with no source data"
             ));
@@ -559,10 +575,17 @@ where
     let mut tables = Vec::with_capacity(IMPORT_TABLE_ORDER.len());
     let mut total_rows = 0u64;
     for table in IMPORT_TABLE_ORDER {
-        let columns = schema
-            .get(*table)
-            .ok_or_else(|| format!("source schema for table \"{table}\" is unavailable"))?;
-        let rows = copy_table(&mut *source, table, columns, transaction).await?;
+        let rows = match schema.get(*table) {
+            Some(columns) => copy_table(&mut *source, table, columns, transaction).await?,
+            // A source that predates the table has nothing to copy; the
+            // destination's own migrations already created it empty.
+            None if is_optional_table(table) => 0,
+            None => {
+                return Err(format!(
+                    "source schema for table \"{table}\" is unavailable"
+                ));
+            }
+        };
         total_rows += rows;
         tables.push(TableImport {
             table: (*table).to_string(),
@@ -737,6 +760,16 @@ async fn reset_identity_sequences(transaction: &mut DatabaseTransaction<'_>) -> 
 
 fn is_boolean_column(table: &str, column: &str) -> bool {
     BOOLEAN_COLUMNS
+        .iter()
+        .any(|(known_table, known_column)| *known_table == table && *known_column == column)
+}
+
+fn is_optional_table(table: &str) -> bool {
+    OPTIONAL_TABLES.contains(&table)
+}
+
+fn is_added_nullable_column(table: &str, column: &str) -> bool {
+    ADDED_NULLABLE_COLUMNS
         .iter()
         .any(|(known_table, known_column)| *known_table == table && *known_column == column)
 }

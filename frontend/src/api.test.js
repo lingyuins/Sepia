@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, apiClient, keyInput, policyInput, mapProvider, mapRequest, mapRoute, providerInput, routeInput, keyScopeChanges } from './api.ts'
+import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapRequest, mapRoute, providerInput, routeInput, keyScopeChanges } from './api.ts'
 import { scopedModels } from './key-models.ts'
 
 const remoteProvider = { id: 7, name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], key_count: 2, enabled: true, group_id: 'official' }
@@ -168,9 +168,14 @@ test('address identity survives removal and single conversion; new draft ids sta
   assert.deepEqual(wire.endpoints[1].key_models, [{ secret: 'new-key', models: ['local-model'] }])
 })
 
-test('serializes key creation and policy without accepting a client-generated secret', () => {
+test('sends key material only on creation, never on metadata updates', () => {
   const policy = { name: 'CI', customValue: 'sk-client-value', maxAmount: 12.5, tokenLimit: 5000, rpm: 60, tpm: 10000, modelQuotas: { chat: { rpm: 10, tpm: 500 } }, ipWhitelist: ['127.0.0.1'], expiresAt: '2026-12-01', models: ['chat'], allowedGroups: ['official'], modelGroups: [3], excludedProviders: ['7'], enabled: true, mcpEnabled: false, mcpWrite: false }
-  assert.deepEqual(keyInput(policy), { name: 'CI', models: ['chat'], token_limit: 5000, max_amount_micros: 12500000, rpm: 60, tpm: 10000, expires_at: '2026-12-01T00:00:00.000Z', mcp_enabled: false, mcp_write: false })
+  const metadata = { name: 'CI', models: ['chat'], token_limit: 5000, max_amount_micros: 12500000, rpm: 60, tpm: 10000, expires_at: '2026-12-01T00:00:00.000Z', mcp_enabled: false, mcp_write: false }
+  // PUT /keys/{id} reuses this shape for keys whose plaintext is unknown: it must never carry a secret.
+  assert.deepEqual(keyInput(policy), metadata)
+  assert.deepEqual(keyCreateInput(policy), { ...metadata, secret: 'sk-client-value' })
+  // A blank custom value lets the gateway generate the secret.
+  assert.deepEqual(keyCreateInput({ ...policy, customValue: '' }), metadata)
   assert.deepEqual(policyInput(policy, [mapProvider(remoteProvider)]), { ip_whitelist: ['127.0.0.1'], model_quotas: { chat: { rpm: 10, tpm: 500 } }, allowed_groups: ['official'], model_groups: [3], excluded_providers: [7] })
 })
 

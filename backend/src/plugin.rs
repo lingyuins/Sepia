@@ -959,6 +959,13 @@ async fn host_admin(
     {
         return Err("invalid admin path".into());
     }
+    let resource = path.strip_prefix("/api/v1").unwrap_or(path);
+    if resource == "/auth/totp"
+        || resource.starts_with("/auth/totp/")
+        || (resource.starts_with("/keys/") && resource.ends_with("/copy"))
+    {
+        return Err("key copy and authenticator setup are console-only".into());
+    }
     let method = payload
         .get("method")
         .and_then(Value::as_str)

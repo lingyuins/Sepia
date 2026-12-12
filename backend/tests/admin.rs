@@ -155,10 +155,13 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         .await
         .unwrap();
     assert_eq!(providers[0]["protocol"], "anthropic");
-    let created = client.post(url("/api/v1/keys")).header("cookie", &cookie).json(&json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0})).send().await.unwrap();
+    let secret = "client-test-custom-credential";
+    let created = client.post(url("/api/v1/keys")).header("cookie", &cookie).json(&json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":secret})).send().await.unwrap();
     assert_eq!(created.status(), 200);
     let body: Value = created.json().await.unwrap();
-    assert!(body["plaintext"].as_str().unwrap().starts_with("sk-sepia-"));
+    assert_eq!(body.as_object().unwrap().len(), 1);
+    assert!(body["id"].is_i64());
+    assert!(store.authenticate_client(secret).await.unwrap().is_some());
     let list = client
         .get(url("/api/v1/keys"))
         .header("cookie", &cookie)
@@ -170,6 +173,8 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         .unwrap();
     assert!(list[0].get("plaintext").is_none());
     assert!(list[0].get("token_hash").is_none());
+    assert_eq!(list[0]["copyable"], true);
+    assert_eq!(list[0]["token_hint"], Value::Null);
     let revoked = client
         .post(url(&format!("/api/v1/keys/{}/revoke", body["id"])))
         .header("cookie", &cookie)
@@ -177,13 +182,7 @@ async fn management_requires_session_and_client_secret_is_returned_once() {
         .await
         .unwrap();
     assert_eq!(revoked.status(), 200);
-    assert!(
-        store
-            .authenticate_client(body["plaintext"].as_str().unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(store.authenticate_client(secret).await.unwrap().is_none());
     let requests = client
         .get(url("/api/v1/requests"))
         .header("cookie", &cookie)
@@ -1147,7 +1146,7 @@ async fn client_key_update_edits_metadata_and_preserves_secret() {
     let created: Value = client
         .post(url("/api/v1/keys"))
         .header("cookie", &cookie)
-        .json(&json!({"name":"before","models":["m"],"token_limit":0,"max_amount_micros":0,"rpm":10,"tpm":0}))
+        .json(&json!({"name":"before","models":["m"],"token_limit":0,"max_amount_micros":0,"rpm":10,"tpm":0,"secret":"client-metadata-test-credential"}))
         .send()
         .await
         .unwrap()
@@ -1155,7 +1154,7 @@ async fn client_key_update_edits_metadata_and_preserves_secret() {
         .await
         .unwrap();
     let id = created["id"].as_i64().unwrap();
-    let plaintext = created["plaintext"].as_str().unwrap().to_string();
+    let plaintext = "client-metadata-test-credential".to_string();
     let policy = client
         .post(url(&format!("/api/v1/keys/{id}/policy")))
         .header("cookie", &cookie)
@@ -1363,7 +1362,7 @@ async fn client_key_delete_removes_key_policy_and_reservations() {
     let created: Value = client
         .post(url("/api/v1/keys"))
         .header("cookie", &cookie)
-        .json(&json!({"name":"doomed","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0}))
+        .json(&json!({"name":"doomed","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":"client-deletion-test-credential"}))
         .send()
         .await
         .unwrap()
@@ -1371,7 +1370,7 @@ async fn client_key_delete_removes_key_policy_and_reservations() {
         .await
         .unwrap();
     let id = created["id"].as_i64().unwrap();
-    let plaintext = created["plaintext"].as_str().unwrap().to_string();
+    let plaintext = "client-deletion-test-credential".to_string();
     let policy = client
         .post(url(&format!("/api/v1/keys/{id}/policy")))
         .header("cookie", &cookie)
@@ -1900,7 +1899,7 @@ async fn single_address_save_updates_the_inference_endpoint_and_key_removal_pers
 }
 
 #[tokio::test]
-async fn client_key_creation_stores_a_masked_token_hint() {
+async fn client_key_creation_does_not_disclose_generated_secret_or_hint() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("key-hint.db"))
         .await
@@ -1949,7 +1948,7 @@ async fn client_key_creation_stores_a_masked_token_hint() {
         .json()
         .await
         .unwrap();
-    let plaintext = created["plaintext"].as_str().unwrap().to_string();
+    assert!(created.get("plaintext").is_none());
     let id = created["id"].as_i64().unwrap();
     let list: Value = client
         .get(url("/api/v1/keys"))
@@ -1966,24 +1965,10 @@ async fn client_key_creation_stores_a_masked_token_hint() {
         .iter()
         .find(|key| key["id"] == id)
         .unwrap();
-    let hint = row["token_hint"].as_str().unwrap();
-    assert_ne!(hint, plaintext);
-    assert!(hint.starts_with("sk-sepia-"));
-    let tail: String = plaintext
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    assert!(hint.ends_with(&tail));
-    assert!(hint.chars().count() <= 15);
-    assert!(hint.contains('…'));
-    // The full plaintext never reaches the list surface.
+    assert_eq!(row["copyable"], true);
+    assert_eq!(row["token_hint"], Value::Null);
     assert!(row.get("plaintext").is_none());
     assert!(row.get("token_hash").is_none());
-    // Metadata edits never touch the hint.
     let updated = client
         .put(url(&format!("/api/v1/keys/{id}")))
         .header("cookie", &cookie)
@@ -2007,11 +1992,8 @@ async fn client_key_creation_stores_a_masked_token_hint() {
         .iter()
         .find(|key| key["id"] == id)
         .unwrap();
-    assert_eq!(row["token_hint"], hint);
-    // The hint is not reversible: the stored row carries no plaintext.
-    let stored = store.client_keys().await.unwrap();
-    let stored = stored.iter().find(|key| key.id == id).unwrap();
-    assert_eq!(stored.token_hint.as_deref(), Some(hint));
+    assert_eq!(row["copyable"], true);
+    assert_eq!(row["token_hint"], Value::Null);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Copy, Eye, EyeOff, KeyRound, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
+import { Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
-import { api, keyEditDraft, keyInput, policyInput } from '../api'
+import { api, keyCreateInput, keyEditDraft, keyInput, policyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
 import { LiveRefreshCoalescer } from '../live-refresh'
@@ -14,7 +14,8 @@ import {
   type UsageResponse,
 } from '../usage'
 import { DialogActions, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
-import KeyPolicyDialog, { type PreviewKey } from '../components/KeyPolicyDialog'
+import KeyPolicyDialog from '../components/KeyPolicyDialog'
+import KeyCopyDialog from '../components/KeyCopyDialog'
 
 type KeyUsage = { requests: number; tokens: number; cost: number }
 
@@ -26,9 +27,7 @@ export function KeysView() {
   const t = useTranslation()
   const locale = useLocale()
   const isAdmin = session?.role === 'admin'
-  const [revealed, setRevealed] = useState<number | null>(null)
-  const [copied, setCopied] = useState<number | null>(null)
-  const [createdKey, setCreatedKey] = useState<PreviewKey | null>(null)
+  const [copyingKeyId, setCopyingKeyId] = useState<number | null>(null)
   const [newKeyOpen, setNewKeyOpen] = useState(false)
   const [editingKeyId, setEditingKeyId] = useState<number | null>(null)
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
@@ -102,9 +101,9 @@ export function KeysView() {
 
   const createKey = async (policy: KeyPolicy) => {
     const created = await run(() =>
-      api<{ id: number; plaintext: string }>('/api/v1/keys', {
+      api<{ id: number }>('/api/v1/keys', {
         method: 'POST',
-        body: JSON.stringify(keyInput(policy)),
+        body: JSON.stringify(keyCreateInput(policy)),
       }), ['keys'],
     )
     try {
@@ -128,8 +127,6 @@ export function KeysView() {
         }), ['keys'],
       )
     }
-    setCreatedKey({ ...policy, id: created.id, value: created.plaintext, created: t('justNow') })
-    setRevealed(created.id)
     setNewKeyOpen(false)
     notify(t('keyGenerated'))
   }
@@ -178,20 +175,9 @@ export function KeysView() {
           body: JSON.stringify({ enabled }),
         }), ['keys'],
       )
-      if (!enabled && createdKey?.id === id) setCreatedKey(null)
       notify(t(enabled ? 'keyEnabledNotice' : 'keyDisabledNotice'))
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
-    }
-  }
-
-  const copy = async (id: number, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopied(id)
-      setTimeout(() => setCopied(null), 1500)
-    } catch {
-      notify(t('clipboardUnavailable'))
     }
   }
 
@@ -231,7 +217,6 @@ export function KeysView() {
             </thead>
             <tbody>
               {clientKeys.map((key) => {
-                const value = createdKey?.id === key.id ? createdKey.value : ''
                 const traffic = usage[key.id]
                 const limits = quota[key.id]
                 // A limit of 0 means "no limit", so the used counter stands
@@ -252,29 +237,22 @@ export function KeysView() {
                         </span>
                         <div>
                           <strong>{key.name}</strong>
-                          <code className="mono">
-                            {value && revealed === key.id ? value : key.token_hint ?? 'sk-sepia-••••••••'}
-                          </code>
                         </div>
-                        {value && (
+                        {isAdmin && key.copyable && (
                           <button
                             type="button"
                             className="icon-button"
-                            onClick={() => setRevealed(revealed === key.id ? null : key.id)}
-                            aria-label={revealed === key.id ? t('hideApiKey') : t('showApiKey')}
+                            onClick={() => setCopyingKeyId(key.id)}
+                            aria-label={t('copyApiKey')}
+                            title={t('copyApiKey')}
                           >
-                            {revealed === key.id ? <EyeOff size={15} /> : <Eye size={15} />}
+                            <Copy size={15} />
                           </button>
                         )}
-                        {value && (
-                          <button
-                            type="button"
-                            className="icon-button"
-                            onClick={() => copy(key.id, value)}
-                            aria-label={t('copyApiKey')}
-                          >
-                            {copied === key.id ? <Check size={15} /> : <Copy size={15} />}
-                          </button>
+                        {isAdmin && !key.copyable && (
+                          <span className="key-legacy-copy" title={t('keyNotCopyable')} aria-label={t('keyNotCopyable')}>
+                            <Lock size={13} />
+                          </span>
                         )}
                       </div>
                     </td>
@@ -364,6 +342,17 @@ export function KeysView() {
         initial={editingDraft}
       />
 
+      <KeyCopyDialog
+        open={copyingKeyId !== null}
+        keyId={copyingKeyId}
+        keyName={clientKeys.find((key) => key.id === copyingKeyId)?.name ?? ''}
+        onClose={() => setCopyingKeyId(null)}
+        onCopied={() => {
+          setCopyingKeyId(null)
+          notify(t('copiedApiKey'))
+        }}
+      />
+
       <Modal
         open={deletingKeyId !== null}
         onClose={() => setDeletingKeyId(null)}
@@ -379,7 +368,6 @@ export function KeysView() {
             setDeletingKeyId(null)
             run(() => api(`/api/v1/keys/${id}`, { method: 'DELETE' }), ['keys'])
               .then(() => {
-                if (createdKey?.id === id) setCreatedKey(null)
                 notify(t('keyDeletedNotice'))
               })
               .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))

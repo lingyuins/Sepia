@@ -5,7 +5,6 @@ import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Modal, Toggle } from './UI'
 
-export type PreviewKey = KeyPolicy & { id: number; value: string; created: string }
 function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; hint?: string; required?: boolean }) {
   return <label className="key-policy-field"><span>{label}</span><input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />{hint && <small>{hint}</small>}</label>
 }
@@ -53,11 +52,15 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
       try { await onCreate(policy); setDraft(emptyDraft()) }
       catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
       finally { setBusy(false) }
-    } catch {
-      // Parse failures live on the limits fields; show them even when the
-      // section was collapsed so the error is not hidden.
-      setLimitsOpen(true)
-      setError(t('keyPolicyError'))
+    } catch (cause) {
+      if (cause instanceof Error && cause.message === 'Invalid custom key') {
+        setError(t('keyCustomValueInvalid'))
+      } else {
+        // Parse failures live on the limits fields; show them even when the
+        // section was collapsed so the error is not hidden.
+        setLimitsOpen(true)
+        setError(t('keyPolicyError'))
+      }
     }
   }
   const groupLabel = (id: string, fallback: string) => id === 'official' ? t('officialChannels') : id === 'free' ? t('freeChannels') : id === 'team' ? t('teamChannels') : fallback
@@ -69,6 +72,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           <h3>{t('keyIdentity')}</h3>
           <div className="key-policy-grid">
             <KeyField label={t('keyPolicyName')} value={draft.name} onChange={(value) => update('name', value)} placeholder={t('keyPolicyNamePlaceholder')} required />
+            {!initial && <KeyField label={t('keyCustomValue')} value={draft.customValue} onChange={(value) => update('customValue', value)} placeholder={t('keyCustomValuePlaceholder')} type="password" hint={t('keyCustomValueHint')} />}
           </div>
         </section>
         <section className={`key-policy-section key-limits-section ${limitsOpen ? 'expanded' : ''}`}>
