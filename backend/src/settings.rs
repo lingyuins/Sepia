@@ -415,6 +415,9 @@ impl Store {
             "max_attempts",
             "retry_after_cap_seconds",
             "log_bodies",
+            "retry_empty_stream",
+            "anthropic_fake_stream",
+            "normalize_text_tool_calls",
             "body_retention_days",
             "model_normalize_router_prefixes",
             "model_normalize_functional_suffixes",
@@ -462,8 +465,15 @@ impl Store {
         }
         // The MCP switch is a plain boolean: a string like "false" must never be
         // read back as truthy by the server-side check.
-        if key == "mcp_server_enabled" && !value.is_boolean() {
-            return Err("mcp_server_enabled must be a boolean".into());
+        if matches!(
+            key,
+            "mcp_server_enabled"
+                | "retry_empty_stream"
+                | "anthropic_fake_stream"
+                | "normalize_text_tool_calls"
+        ) && !value.is_boolean()
+        {
+            return Err(format!("{key} must be a boolean"));
         }
         if key == "proxy_pool_enabled" && !value.is_boolean() {
             return Err("proxy_pool_enabled must be a boolean".into());

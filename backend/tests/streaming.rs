@@ -119,6 +119,82 @@ async fn failed_first_candidate_fails_over_and_records_attempts() {
     assert_eq!(attempts[1].status, "retry");
     assert_eq!(attempts[2].status, "success");
 }
+
+#[tokio::test]
+async fn stream_body_disconnect_before_output_fails_over() {
+    let failed = serve(Router::new().fallback(post(|| async {
+        let chunks = async_stream::stream! {
+            yield Ok(": connected\n\n");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            yield Err(std::io::Error::other("upstream disconnected"));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(chunks),
+        )
+    })))
+    .await;
+    let success = serve(Router::new().fallback(post(|| async {
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("stream-retry.db"))
+        .await
+        .unwrap();
+    let first = provider(&store, "broken", ProviderProtocol::OpenAI, failed).await;
+    let second = provider(&store, "working", ProviderProtocol::OpenAI, success).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: first,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![
+                (first, "upstream-model".into()),
+                (second, "upstream-model".into()),
+            ],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key.plaintext)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("recovered"), "{body}");
+    assert!(!body.contains("server_error"), "{body}");
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.first().unwrap().status, "retry");
+    assert_eq!(attempts.last().unwrap().status, "success");
+}
 #[tokio::test]
 async fn anthropic_stream_is_converted_to_openai_sse() {
     assert_anthropic_stream_is_converted_to_openai_sse("\n").await;

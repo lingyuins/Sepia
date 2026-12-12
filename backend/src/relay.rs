@@ -367,8 +367,6 @@ pub struct StreamContext {
     /// Inflight slot held for the whole stream; dropped at stream end or on
     /// client disconnect (the stream is dropped mid-flight).
     pub inflight: Option<crate::strategy::InflightGuard>,
-    /// Maximum gap between upstream SSE chunks before the stream is failed.
-    pub stream_idle_seconds: u64,
     pub log_bodies: bool,
     pub inbound_protocol: Protocol,
     pub response_context: Option<crate::responses::ResponseContext>,
@@ -419,10 +417,220 @@ impl Drop for ResponseGuard {
     }
 }
 
-pub fn stream_response(
-    inbound: crate::server::InboundProtocol,
-    outbound: Protocol,
+pub(crate) type StreamFeed =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<StreamEvent>, String>> + Send>>;
+
+fn text_tool_call(
+    text: &str,
+    tools: &[crate::protocol::Tool],
+    allowed_tools: &[String],
+    choice: crate::protocol::ToolChoice,
+) -> Option<crate::protocol::ContentBlock> {
+    if choice == crate::protocol::ToolChoice::None {
+        return None;
+    }
+    let payload = text
+        .trim()
+        .strip_prefix("<tool_call>")?
+        .strip_suffix("</tool_call>")?;
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let name = value.get("name")?.as_str()?;
+    if !tools.iter().any(|tool| tool.name == name)
+        || (!allowed_tools.is_empty() && !allowed_tools.iter().any(|allowed| allowed == name))
+    {
+        return None;
+    }
+    let arguments = value.get("arguments")?;
+    arguments.as_object()?;
+    Some(crate::protocol::ContentBlock::ToolCall {
+        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+        name: name.into(),
+        arguments: arguments.to_string(),
+    })
+}
+
+pub(crate) fn normalize_text_response(response: &mut ChatResponse, request: &ChatRequest) {
+    use crate::protocol::{ContentBlock, FinishReason};
+    if response.finish_reason != FinishReason::Stop
+        || !response
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text(_)))
+    {
+        return;
+    }
+    if let Some(call) = text_tool_call(
+        &response.text,
+        &request.tools,
+        &request.allowed_tools,
+        request.tool_choice,
+    ) {
+        response.text.clear();
+        response.content = vec![call];
+        response.finish_reason = FinishReason::ToolUse;
+    }
+}
+
+pub(crate) fn normalize_text_stream(
+    mut feed: StreamFeed,
+    tools: Vec<crate::protocol::Tool>,
+    allowed_tools: Vec<String>,
+    choice: crate::protocol::ToolChoice,
+) -> StreamFeed {
+    use crate::protocol::{ContentBlock, FinishReason};
+    use StreamEvent::*;
+    const TAG: &str = "<tool_call>";
+    const LIMIT: usize = 64 * 1024;
+    Box::pin(async_stream::stream! {
+        let mut pending = Vec::new();
+        let mut text = String::new();
+        let mut eligible = true;
+        let mut stopped = false;
+        while let Some(result) = feed.next().await {
+            if !eligible { yield result; continue; }
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
+            };
+            for event in &batch {
+                match event {
+                    Delta(part) | Content(ContentBlock::Text(part)) => {
+                        if text.len().saturating_add(part.len()) > LIMIT { eligible = false; break; }
+                        text.push_str(part);
+                        let prefix = text.trim_start();
+                        if !TAG.starts_with(prefix) && !prefix.starts_with(TAG) { eligible = false; break; }
+                    }
+                    Stop(FinishReason::Stop) => stopped = true,
+                    Start { .. } | Usage { .. } => {}
+                    _ => { eligible = false; break; }
+                }
+            }
+            if !eligible || pending.len() >= 256 {
+                eligible = false;
+                for batch in std::mem::take(&mut pending) { yield Ok(batch); }
+                yield Ok(batch);
+            } else {
+                pending.push(batch);
+            }
+        }
+        if eligible && stopped && let Some(call) = text_tool_call(&text, &tools, &allowed_tools, choice) {
+            let mut events: Vec<_> = pending.into_iter().flatten().filter(|event| matches!(event, Usage { .. })).collect();
+            events.push(Content(call));
+            events.push(Stop(FinishReason::ToolUse));
+            yield Ok(events);
+        } else {
+            for batch in pending { yield Ok(batch); }
+        }
+    })
+}
+
+pub(crate) async fn anthropic_replay(
+    mut response: reqwest::Response,
+    state: &crate::server::AppState,
+    model: &str,
+) -> Result<StreamFeed, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("upstream body error: {error}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
+            return Err("Anthropic fake-stream body exceeds 16 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid upstream JSON: {error}"))?;
+    let value = crate::plugin::rewrite_response(state, model, &value).await?;
+    let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)?;
+    let mut events: Vec<_> = decoded
+        .content
+        .into_iter()
+        .map(StreamEvent::Content)
+        .collect();
+    events.push(StreamEvent::Usage {
+        input_tokens: decoded.input_tokens,
+        output_tokens: decoded.output_tokens,
+        cached_tokens: decoded.cached_tokens,
+        cache_write_tokens: decoded.cache_write_tokens,
+        reasoning_tokens: decoded.reasoning_tokens,
+    });
+    events.push(StreamEvent::Stop(decoded.finish_reason));
+    Ok(Box::pin(futures_util::stream::iter([Ok(events)])))
+}
+
+pub(crate) fn upstream_events(
     response: reqwest::Response,
+    protocol: Protocol,
+    idle: u64,
+) -> StreamFeed {
+    Box::pin(async_stream::try_stream! {
+        let mut bytes = response.bytes_stream();
+        let mut buffer = crate::stream_capture::FrameBuffer::default();
+        let mut decoder = SseDecoder::new(protocol);
+        loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(idle), bytes.next())
+                .await.map_err(|_| "upstream stream idle timeout".to_string())?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
+            let mut remaining = chunk.as_ref();
+            while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
+                let events = decoder.decode(&frame).map_err(|error| format!("upstream stream decode error: {error}"))?;
+                if !events.is_empty() { yield events; }
+            }
+        }
+    })
+}
+
+pub(crate) async fn admit_stream(
+    mut feed: StreamFeed,
+    deadline: u64,
+    retry_empty: bool,
+) -> Result<StreamFeed, String> {
+    use StreamEvent::*;
+    let mut usage = None;
+    let mut stop = None;
+    let first = tokio::time::timeout(std::time::Duration::from_secs(deadline), async {
+        while let Some(batch) = feed.next().await {
+            let batch = batch?;
+            if batch.iter().any(|event| match event {
+                Delta(text) | Content(crate::protocol::ContentBlock::Text(text)) => {
+                    !text.trim().is_empty()
+                }
+                Content(_) | ToolCallStart { .. } | ToolCallDelta { .. } => true,
+                _ => false,
+            }) {
+                return Ok(batch);
+            }
+            for event in batch {
+                match event {
+                    Usage { .. } => usage = Some(event),
+                    Stop(_) => stop = Some(event),
+                    _ => {}
+                }
+            }
+        }
+        if retry_empty || stop.is_none() {
+            Err("upstream stream ended without text, reasoning or tool calls".to_owned())
+        } else {
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|_| "upstream timed out before producing stream output".to_owned())??;
+    let prefix = usage.into_iter().chain(stop).chain(first).collect();
+    Ok(Box::pin(
+        futures_util::stream::iter([Ok(prefix)]).chain(feed),
+    ))
+}
+
+pub(crate) fn stream_response(
+    inbound: crate::server::InboundProtocol,
+    mut feed: StreamFeed,
     start: StreamEvent,
     mut context: StreamContext,
 ) -> Response<Body> {
@@ -444,7 +652,6 @@ pub fn stream_response(
         // Dropped at stream end AND on client disconnect: the live snapshot
         // must never outlive the stream it describes.
         let _live_guard = crate::live::LiveGuard::new(context.live.clone(), context.request_id.clone());
-        let mut buffer = crate::stream_capture::FrameBuffer::default();
         let is_responses = inbound == crate::server::InboundProtocol::OpenAIResponses;
         let response_budget = is_responses.then(crate::stream_capture::ResponseBudget::new);
         let mut responses = match inbound {
@@ -471,7 +678,6 @@ pub fn stream_response(
         if initial_retained { yield Ok::<_, Infallible>(initial); }
         let mut capture = crate::stream_capture::ContentCapture::new(context.log_bodies);
         let mut terminal_reason = None;
-        let mut bytes = response.bytes_stream();
         let mut stopped = false;
         let mut terminal = None;
         let mut usage = (0, 0, 0, 0, 0);
@@ -481,26 +687,9 @@ pub fn stream_response(
         let mut live_dirty = false;
         let mut failed = !initial_retained;
         let mut failure_reason: Option<String> = (!initial_retained).then(|| crate::stream_capture::RETENTION_ERROR.into());
-        let mut decoder = SseDecoder::new(outbound);
-        loop {
-            if failed { break; }
-            let chunk = match tokio::time::timeout(std::time::Duration::from_secs(context.stream_idle_seconds), bytes.next()).await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(_) => { failed = true; failure_reason = Some("upstream stream idle timeout".into()); break; },
-            };
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => { failed = true; failure_reason = Some(format!("upstream stream error: {error}")); break; },
-            };
-            let mut remaining = chunk.as_ref();
-            loop {
-                let frame = match buffer.next(&mut remaining) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(error) => { failed = true; failure_reason = Some(error.into()); break; }
-                };
-                match decoder.decode(&frame) {
+        while !failed {
+            let Some(batch) = feed.next().await else { break };
+                match batch {
                     Ok(decoded) => {
                         let events: Vec<_> = decoded.into_iter().filter(|event| !matches!(event, StreamEvent::Start { .. })).collect();
                         let (stops, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| matches!(event, StreamEvent::Stop(_)));
@@ -540,10 +729,8 @@ pub fn stream_response(
                         for event in &events { capture.record(event); }
                         yield Ok(encoded);
                     },
-                    Err(error) => { failed = true; failure_reason = Some(format!("upstream stream decode error: {error}")); break; },
+                    Err(error) => { failed = true; failure_reason = Some(error); break; },
                 }
-            }
-            if failed { break; }
         }
         let mut terminal_output = String::new();
         if !failed {

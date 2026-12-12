@@ -900,6 +900,12 @@ pub async fn relay(
                         // stats and quotas keep the original candidate model.
                         let rewrite = crate::rewrite::merge(&provider.rewrite, &route.rewrite);
                         let mut rewritten_request = request.clone();
+                        let fake_stream = request.stream
+                            && *protocol == Protocol::Anthropic
+                            && snapshot.anthropic_fake_stream;
+                        if fake_stream {
+                            rewritten_request.stream = false;
+                        }
                         crate::rewrite::apply_prompt(
                             &mut rewritten_request,
                             &rewrite.prompt_replace,
@@ -948,7 +954,7 @@ pub async fn relay(
                             Some(rewritten) => rewritten,
                             None => crate::rewrite::effective_model(&encoded_body, model),
                         };
-                        let (out_body, plugin_headers) = match crate::plugin::rewrite_upstream(
+                        let (mut out_body, plugin_headers) = match crate::plugin::rewrite_upstream(
                             &state,
                             &target,
                             model,
@@ -981,6 +987,9 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
+                        if fake_stream && let Some(body) = out_body.as_object_mut() {
+                            body.insert("stream".into(), false.into());
+                        }
                         let out_headers = crate::rewrite::merge_headers(
                             crate::rewrite::header_pairs(&rewrite),
                             plugin_headers,
@@ -1208,6 +1217,66 @@ pub async fn relay(
                             continue 'candidates;
                         }
                         if request.stream {
+                            let feed = async {
+                                let mut feed = if fake_stream {
+                                    crate::relay::anthropic_replay(response, &state, model).await?
+                                } else {
+                                    crate::relay::upstream_events(
+                                        response,
+                                        *protocol,
+                                        snapshot.stream_idle_timeout_seconds,
+                                    )
+                                };
+                                if snapshot.normalize_text_tool_calls && !request.tools.is_empty() {
+                                    feed = crate::relay::normalize_text_stream(
+                                        feed,
+                                        request.tools.clone(),
+                                        request.allowed_tools.clone(),
+                                        request.tool_choice,
+                                    );
+                                }
+                                crate::relay::admit_stream(
+                                    feed,
+                                    snapshot.first_byte_timeout_seconds,
+                                    snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
+                                )
+                                .await
+                            }
+                            .await;
+                            let feed = match feed {
+                                Ok(feed) => feed,
+                                Err(message) => {
+                                    retryable_failure = true;
+                                    state.routing_stats.record(
+                                        route.id,
+                                        provider.id,
+                                        model,
+                                        false,
+                                        first_byte_ms,
+                                    );
+                                    record_attempt(
+                                        &state,
+                                        crate::observability::NewAttempt {
+                                            request_id: &request_id,
+                                            provider_id: Some(provider.id),
+                                            provider_key_id: Some(key_id),
+                                            model,
+                                            status: "retry",
+                                            error: Some(&format!("{message} ({endpoint})")),
+                                            input_tokens: 0,
+                                            output_tokens: 0,
+                                            latency_ms: attempt_started.elapsed().as_millis()
+                                                as i64,
+                                        },
+                                    )
+                                    .await;
+                                    if !last_leg {
+                                        continue 'legs;
+                                    }
+                                    continue 'addresses;
+                                }
+                            };
+                            let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
                             let start = StreamEvent::Start {
                                 id: request_id.clone(),
                                 model: request.model.clone(),
@@ -1248,8 +1317,7 @@ pub async fn relay(
                             state.announce_request();
                             let stream = stream_response(
                                 inbound,
-                                *protocol,
-                                response,
+                                feed,
                                 start,
                                 crate::relay::StreamContext {
                                     store: state.store.clone(),
@@ -1266,7 +1334,6 @@ pub async fn relay(
                                     started,
                                     first_byte_ms,
                                     inflight: Some(inflight),
-                                    stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
                                     log_bodies: snapshot.log_bodies,
                                     inbound_protocol,
                                     response_context,
@@ -1326,7 +1393,7 @@ pub async fn relay(
                                     return error(StatusCode::BAD_GATEWAY, message);
                                 }
                             };
-                        let decoded: ChatResponse = match decode_response(*protocol, value) {
+                        let mut decoded: ChatResponse = match decode_response(*protocol, value) {
                             Ok(response) => response,
                             Err(message) => {
                                 retryable_failure = true;
@@ -1363,6 +1430,9 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
+                        if snapshot.normalize_text_tool_calls {
+                            crate::relay::normalize_text_response(&mut decoded, &request);
+                        }
                         // Success telemetry only after the body decoded: headers alone
                         // must not mark the candidate healthy or sticky.
                         state.routing_stats.record(
