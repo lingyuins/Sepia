@@ -1,9 +1,9 @@
 import { useState } from 'react'
-import { Globe2, Pencil, Plus, Search, Trash2 } from 'lucide-react'
+import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Provider } from '../workspace'
 import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
-import { DialogActions, Modal, SectionHeading, StatusDot, StatusText } from '../components/UI'
+import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 
 export function ProvidersView() {
@@ -127,133 +127,113 @@ export function ProvidersView() {
         }
       />
 
-      <div className="provider-overview glass-panel">
-        <span className="provider-overview-icon" aria-hidden="true">
-          <Globe2 size={19} />
-        </span>
-        <div className="tabular">
-          <strong>
-            {enabledCount} {t('providersConnected')}
-          </strong>
-          <span>
-            {totalModels} {t('modelsAvailable')}
+      <section className="management-panel glass-panel">
+        <div className="toolbar-row provider-toolbar">
+          <label className="search-field">
+            <Search size={15} />
+            <input
+              type="search"
+              aria-label={t('findProvider')}
+              placeholder={t('findProvider')}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <Dropdown
+            className="filter-select"
+            variant="compact"
+            icon={<Filter size={14} />}
+            label={t('allGroups')}
+            value={groupFilter}
+            options={[
+              { value: 'all', label: t('allGroups') },
+              ...channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id) })),
+            ]}
+            onChange={setGroupFilter}
+          />
+          <div className="filter-tabs">
+            {['All', 'Active', 'Paused'].map((item) => (
+              <button
+                type="button"
+                key={item}
+                aria-pressed={filter === item}
+                className={filter === item ? 'active' : ''}
+                onClick={() => setFilter(item)}
+              >
+                {item === 'All' ? t('all') : item === 'Active' ? t('active') : t('pausedFilter')}
+              </button>
+            ))}
+          </div>
+          <span className="toolbar-count tabular">
+            {enabledCount > 0 && <StatusDot />}
+            {t('providerSummary', { enabled: enabledCount, total: providers.length, models: totalModels })}
           </span>
         </div>
-        <span className="provider-overview-status">
-          {enabledCount > 0 && <StatusDot />}
-          <StatusText tone={enabledCount > 0 ? 'positive' : 'neutral'}>
-            {enabledCount > 0
-              ? t('readyNext')
-              : providers.length
-                ? t('gatewayPaused')
-                : t('noProvidersConfigured')}
-          </StatusText>
-        </span>
-      </div>
 
-      <div className="list-toolbar provider-toolbar">
-        <div className="search-field">
-          <Search size={15} />
-          <input
-            aria-label={t('findProvider')}
-            placeholder={t('findProvider')}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-        <div className="filter-tabs">
-          {['All', 'Active', t('paused')].map((item) => (
-            <button
-              type="button"
-              key={item}
-              className={filter === item ? 'active' : ''}
-              onClick={() => setFilter(item)}
-            >
-              {item === 'All' ? t('all') : item === 'Active' ? t('active') : t('pausedFilter')}
-            </button>
-          ))}
-        </div>
-        <Dropdown
-          className="filter-select"
-          variant="compact"
-          label={t('allGroups')}
-          value={groupFilter}
-          options={[
-            { value: 'all', label: t('allGroups') },
-            ...channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id) })),
-          ]}
-          onChange={setGroupFilter}
-        />
-      </div>
-
-      {filtered.length ? (
-        <>
-          <div className="table-scroll">
-            <table className="overview-table providers-table">
+        {filtered.length ? (
+            <table className="management-table providers-table">
               <thead>
                 <tr>
-                  <th>{t('channelColumn')}</th>
-                  <th>{t('protocol')}</th>
-                  <th>{t('endpointColumn')}</th>
+                  <th className="provider-identity">{t('channelColumn')}</th>
+                  <th className="provider-connection">{t('providerConnection')}</th>
                   <th>{t('modelsColumn')}</th>
                   <th>{t('keysColumn')}</th>
                   <th>{t('requestCount')}</th>
                   <th>{t('attempts')}</th>
-                  <th>{t('successRate')}</th>
-                  <th>{t('avgLatency')}</th>
-                  <th>{t('status')}</th>
-                  <th>{t('actions')}</th>
+                  <th className="provider-success">{t('successRate')}</th>
+                  <th className="provider-latency">{t('avgLatency')}</th>
+                  <th className="management-actions">{t('actions')}</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((provider) => (
                   <tr key={provider.id} className={provider.enabled ? '' : 'is-disabled'}>
-                    <td>
+                    <td className="provider-identity">
                       <div className="overview-channel">
                         <ProviderMark {...provider} />
                         <div>
-                          <strong>{provider.name}</strong>
-                          <span className="muted">{groupLabel(provider.group)}</span>
+                          <strong title={provider.name}>{provider.name}</strong>
+                          <div className="management-meta">
+                            <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
+                              {provider.enabled ? t('enabled') : t('paused')}
+                            </StatusText>
+                            <span title={groupLabel(provider.group)}>{groupLabel(provider.group)}</span>
+                          </div>
                         </div>
                       </div>
                     </td>
-                    <td>
-                      <span className="overview-type-badge">{protocolLabel(provider.type)}</span>
+                    <td className="provider-connection">
+                      {protocolLabel(provider.type)}
+                      <code className="provider-endpoint" title={provider.endpoint}>
+                        {provider.endpoint || '—'}
+                      </code>
                     </td>
-                    <td className="mono provider-endpoint" title={provider.endpoint}>
-                      {provider.endpoint || '—'}
-                    </td>
-                    <td className="tabular">{provider.models}</td>
-                    <td className="tabular">{provider.keyCount ?? 0}</td>
-                    <td className="tabular">{provider.requests}</td>
-                    <td className="tabular">{provider.attempts}</td>
-                    <td className="tabular">{provider.success}</td>
-                    <td className="tabular">
+                    <td data-label={t('modelsColumn')}>{provider.models}</td>
+                    <td data-label={t('keysColumn')}>{provider.keyCount ?? 0}</td>
+                    <td data-label={t('requestCount')}>{provider.requests}</td>
+                    <td data-label={t('attempts')}>{provider.attempts}</td>
+                    <td data-label={t('successRate')}>{provider.success}</td>
+                    <td data-label={t('avgLatency')}>
                       {provider.latency ? `${provider.latency} ms` : '—'}
                     </td>
-                    <td>
-                      <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
-                        {provider.enabled ? t('operational') : t('paused')}
-                      </StatusText>
-                    </td>
-                    <td>
+                    <td className="management-actions">
                       <div className="row-actions">
                         <button
                           type="button"
-                          className="icon-button danger-icon"
-                          aria-label={t('removeNamed', { name: provider.name })}
-                          title={t('removeProvider')}
-                          disabled={!session?.can_edit}
-                          onClick={() => setDeleting(provider)}
+                          className="icon-button"
+                          aria-label={t('editNamed', { name: provider.name })}
+                          title={t('editNamed', { name: provider.name })}
+                          onClick={() => {
+                            setEditing(provider)
+                            setDialogOpen(true)
+                          }}
                         >
-                          <Trash2 size={14} />
+                          <Pencil size={15} />
                         </button>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={provider.enabled}
-                          aria-label={t('toggleNamed', { name: provider.name })}
-                          onClick={() =>
+                        <Toggle
+                          checked={provider.enabled}
+                          label={t('toggleNamed', { name: provider.name })}
+                          onChange={() =>
                             run(() =>
                               api(`/api/v1/providers/${provider.id}/enabled`, {
                                 method: 'POST',
@@ -263,20 +243,16 @@ export function ProvidersView() {
                               notify(cause instanceof Error ? cause.message : String(cause)),
                             )
                           }
-                          className={`toggle ${provider.enabled ? 'enabled' : ''}`}
-                        >
-                          <span />
-                        </button>
+                        />
                         <button
                           type="button"
-                          className="icon-button"
-                          aria-label={t('manage')}
-                          onClick={() => {
-                            setEditing(provider)
-                            setDialogOpen(true)
-                          }}
+                          className="icon-button danger-icon"
+                          aria-label={t('removeNamed', { name: provider.name })}
+                          title={t('removeProvider')}
+                          disabled={!session?.can_edit}
+                          onClick={() => setDeleting(provider)}
                         >
-                          <Pencil size={14} />
+                          <Trash2 size={15} />
                         </button>
                       </div>
                     </td>
@@ -284,51 +260,28 @@ export function ProvidersView() {
                 ))}
               </tbody>
             </table>
+        ) : providers.length === 0 ? (
+          <div className="empty-state">
+            <strong>{t('noProvidersConfigured')}</strong>
+            <p>{t('noProvidersConfiguredHint')}</p>
           </div>
-          <button
-            type="button"
-            className="provider-table-foot"
-            onClick={() => {
-              setEditing(null)
-              setDialogOpen(true)
-            }}
-          >
-            <Plus size={15} />
-            {t('bringProvider')}
-          </button>
-        </>
-      ) : providers.length === 0 ? (
-        <div className="empty-state glass-panel">
-          <strong>{t('noProvidersConfigured')}</strong>
-          <p>{t('noProvidersConfiguredHint')}</p>
-          <button
-            type="button"
-            className="button primary"
-            onClick={() => {
-              setEditing(null)
-              setDialogOpen(true)
-            }}
-          >
-            <Plus size={15} />
-            {t('addProvider')}
-          </button>
-        </div>
-      ) : (
-        <div className="empty-state glass-panel">
-          {t('noProviderMatch')}
-          <button
-            type="button"
-            className="button text-button"
-            onClick={() => {
-              setQuery('')
-              setFilter('All')
-              setGroupFilter('all')
-            }}
-          >
-            {t('clearFilters')}
-          </button>
-        </div>
-      )}
+        ) : (
+          <div className="empty-state">
+            {t('noProviderMatch')}
+            <button
+              type="button"
+              className="button text-button"
+              onClick={() => {
+                setQuery('')
+                setFilter('All')
+                setGroupFilter('all')
+              }}
+            >
+              {t('clearFilters')}
+            </button>
+          </div>
+        )}
+      </section>
 
       <ProviderDialog
         key={editing?.id || 'new'}

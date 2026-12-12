@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
+import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api, keyCreateInput, keyEditDraft, keyInput, policyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
@@ -197,107 +197,97 @@ export function KeysView() {
         }
       />
 
-      <section className="settings-card glass-panel">
-        <div className="table-scroll">
-          <table className="requests-table overview-table">
+      <section className="management-panel glass-panel">
+        {clientKeys.length > 0 && (
+          <table className="management-table keys-table">
             <thead>
               <tr>
-                <th>{t('keyName')}</th>
-                <th>{t('status')}</th>
-                <th>{t('keyModelsHeader')}</th>
-                <th>{t('rateLimits')}</th>
-                <th>{t('keyQuotaTokens')}</th>
-                <th>{t('keyQuotaAmount')}</th>
-                <th>{t('requests24h')}</th>
-                <th>{t('tokens24h')}</th>
-                <th>{t('cost24h')}</th>
-                <th>{t('expires')}</th>
-                <th aria-label={t('actions')} />
+                <th className="key-identity">{t('keyName')}</th>
+                <th className="key-rates">{t('rateLimits')}</th>
+                <th>{t('keyUsageLimits')}</th>
+                <th className="key-traffic">{t('last24h')}</th>
+                {isAdmin && <th className="management-actions">{t('actions')}</th>}
               </tr>
             </thead>
             <tbody>
               {clientKeys.map((key) => {
                 const traffic = usage[key.id]
                 const limits = quota[key.id]
-                // A limit of 0 means "no limit", so the used counter stands
-                // alone instead of rendering `12/0 RPM`. Without counters only
-                // the configured limits exist and an unlimited one is omitted,
-                // exactly like the overview key card.
-                const rateCell = limits
-                  ? `${key.rpm > 0 ? `${formatCount(limits.rpm_used, locale)}/${key.rpm}` : formatCount(limits.rpm_used, locale)} RPM · ${key.tpm > 0 ? `${formatCount(limits.tpm_used, locale)}/${key.tpm}` : formatCount(limits.tpm_used, locale)} TPM`
-                  : [key.rpm > 0 ? `${key.rpm} RPM` : '', key.tpm > 0 ? `${key.tpm} TPM` : '']
-                      .filter(Boolean)
-                      .join(' · ') || '—'
+                const rate = (used: number | undefined, limit: number) => {
+                  if (used === undefined) return limit > 0 ? formatCount(limit, locale) : '—'
+                  return limit > 0 ? `${formatCount(used, locale)} / ${formatCount(limit, locale)}` : formatCount(used, locale)
+                }
                 return (
                   <tr key={key.id} className={key.enabled ? '' : 'is-disabled'}>
-                    <td>
+                    <td className="key-identity">
                       <div className="key-cell">
-                        <span className="key-icon">
-                          <KeyRound size={15} />
-                        </span>
+                        <span className="key-icon"><KeyRound size={16} /></span>
                         <div>
-                          <strong>{key.name}</strong>
+                          <div className="key-name">
+                            <strong title={key.name}>{key.name}</strong>
+                            {isAdmin && (key.copyable ? (
+                              <button
+                                type="button"
+                                className="icon-button"
+                                onClick={() => setCopyingKeyId(key.id)}
+                                aria-label={t('copyApiKey')}
+                                title={t('copyApiKey')}
+                              >
+                                <Copy size={15} />
+                              </button>
+                            ) : (
+                              <span className="key-legacy-copy" title={t('keyNotCopyable')} aria-label={t('keyNotCopyable')}>
+                                <Lock size={13} />
+                              </span>
+                            ))}
+                          </div>
+                          <div className="management-meta">
+                            <StatusText tone={key.enabled ? 'positive' : 'warning'}>
+                              {key.enabled ? t('enabled') : t('disabled')}
+                            </StatusText>
+                            {key.mcp_enabled && <span className="key-mcp">{key.mcp_write ? t('mcpBadgeWrite') : t('mcpBadgeRead')}</span>}
+                            <span>{t('modelsCount', { count: key.models.length })}</span>
+                          </div>
+                          <div className="key-expiry" title={t('expires')}>
+                            <Clock3 size={12} />
+                            {key.expires_at ? formatRequestDateTime(key.expires_at, locale) : t('neverExpires')}
+                          </div>
                         </div>
-                        {isAdmin && key.copyable && (
-                          <button
-                            type="button"
-                            className="icon-button"
-                            onClick={() => setCopyingKeyId(key.id)}
-                            aria-label={t('copyApiKey')}
-                            title={t('copyApiKey')}
-                          >
-                            <Copy size={15} />
-                          </button>
-                        )}
-                        {isAdmin && !key.copyable && (
-                          <span className="key-legacy-copy" title={t('keyNotCopyable')} aria-label={t('keyNotCopyable')}>
-                            <Lock size={13} />
-                          </span>
-                        )}
                       </div>
                     </td>
-                    <td>
-                      <StatusText tone={key.enabled ? 'positive' : 'warning'}>
-                        {key.enabled ? t('enabled') : t('disabled')}
-                      </StatusText>
-                      {key.mcp_enabled && (
-                        <StatusText tone="positive">
-                          {key.mcp_write ? t('mcpBadgeWrite') : t('mcpBadgeRead')}
-                        </StatusText>
-                      )}
+                    <td className="key-rates" data-label={t('rateLimits')}>
+                      <dl className="key-metrics">
+                        <dt>RPM</dt><dd>{rate(limits?.rpm_used, key.rpm)}</dd>
+                        <dt>TPM</dt><dd>{rate(limits?.tpm_used, key.tpm)}</dd>
+                      </dl>
                     </td>
-                    <td className="tabular">{key.models.length}</td>
-                    <td className="tabular">{rateCell}</td>
-                    <td className="tabular">
-                      {limits
-                        ? key.token_limit > 0
-                          ? `${formatCount(limits.token_limit_used, locale)} / ${formatCount(key.token_limit, locale)}`
-                          : formatCount(limits.token_limit_used, locale)
-                        : '—'}
+                    <td className="key-quotas" data-label={t('keyUsageLimits')}>
+                      <dl className="key-metrics">
+                        <dt>{t('keyQuotaTokens')}</dt>
+                        <dd>{limits ? rate(limits.token_limit_used, key.token_limit) : '—'}</dd>
+                        <dt>{t('keyQuotaAmount')}</dt>
+                        <dd>
+                          {limits ? formatCostMicros(limits.amount_used_today_micros) : '—'}
+                          {limits && key.max_amount_micros > 0 && ` / ${formatCostMicros(key.max_amount_micros)}`}
+                        </dd>
+                      </dl>
                     </td>
-                    <td className="tabular">
-                      {limits
-                        ? key.max_amount_micros > 0
-                          ? `${formatCostMicros(limits.amount_used_today_micros)} / ${formatCostMicros(key.max_amount_micros)}`
-                          : formatCostMicros(limits.amount_used_today_micros)
-                        : '—'}
+                    <td className="key-traffic" data-label={t('last24h')}>
+                      <dl className="key-metrics">
+                        <dt>{t('requestCount')}</dt><dd>{traffic ? formatCount(traffic.requests, locale) : '—'}</dd>
+                        <dt>{t('tokens')}</dt><dd>{traffic ? formatCount(traffic.tokens, locale) : '—'}</dd>
+                        <dt>{t('cost')}</dt><dd>{traffic ? formatCostMicros(traffic.cost) : '—'}</dd>
+                      </dl>
                     </td>
-                    <td className="tabular strong">
-                      {traffic ? formatCount(traffic.requests, locale) : '—'}
-                    </td>
-                    <td className="tabular">{traffic ? formatCount(traffic.tokens, locale) : '—'}</td>
-                    <td className="tabular">{traffic ? formatCostMicros(traffic.cost) : '—'}</td>
-                    <td className="tabular">
-                      {key.expires_at ? formatRequestDateTime(key.expires_at, locale) : t('neverExpires')}
-                    </td>
-                    <td>
-                      {isAdmin && (
+                    {isAdmin && (
+                      <td className="management-actions">
                         <div className="row-actions">
                           <button
                             type="button"
                             className="icon-button"
                             onClick={() => setEditingKeyId(key.id)}
                             aria-label={t('editNamed', { name: key.name })}
+                            title={t('editNamed', { name: key.name })}
                           >
                             <Pencil size={15} />
                           </button>
@@ -311,18 +301,19 @@ export function KeysView() {
                             className="icon-button danger-icon"
                             onClick={() => setDeletingKeyId(key.id)}
                             aria-label={t('deleteNamed', { name: key.name })}
+                            title={t('deleteNamed', { name: key.name })}
                           >
                             <Trash2 size={15} />
                           </button>
                         </div>
-                      )}
-                    </td>
+                      </td>
+                    )}
                   </tr>
                 )
               })}
             </tbody>
           </table>
-        </div>
+        )}
 
         {clientKeys.length === 0 && <div className="empty-state">{t('noPreviewKeys')}</div>}
         {(usageFailed || quotaFailed) && <p className="setting-note">{t('usageUnavailable')}</p>}

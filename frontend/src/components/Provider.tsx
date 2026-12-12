@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Activity, AlertCircle, Check, Copy, Play, Plus, RefreshCw, Search, Settings2, X } from 'lucide-react'
-import { DialogActions, Field, Modal, Toggle } from './UI'
+import { Activity, AlertCircle, Check, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
+import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
 import { protocolOf, useTranslation, useWorkspace, type ChannelGroup, type ProtocolType, type Provider, type ProviderEndpoint } from '../workspace'
@@ -308,16 +308,58 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const renderKeys = (endpointId: number) => {
     const keys = keyDrafts.filter((key) => key.endpointId === endpointId)
     return <div className="key-input-list">{keys.map((key, index) => <div className="key-input-item" key={key.id}>
-      <div className="key-input-row"><input className="field" type="password" value={key.value} onChange={(event) => updateKey(key.id, event.target.value)} placeholder={key.configured ? t('notStored') : t('apiKeyPlaceholder')} aria-label={t('apiKeyNumber', { number: index + 1 })} autoComplete="new-password" /><button type="button" className="icon-button" disabled={keys.length === 1} onClick={() => removeKey(key.id)} aria-label={t('removeApiKey', { number: index + 1 })}><X size={14} /></button></div>
+      <div className="key-input-row">
+        <input
+          className="field"
+          type="password"
+          value={key.value}
+          onChange={(event) => updateKey(key.id, event.target.value)}
+          placeholder={key.configured ? t('keepStoredKey') : t('apiKeyPlaceholder')}
+          aria-label={t('apiKeyNumber', { number: index + 1 })}
+          autoComplete="new-password"
+        />
+        <button type="button" className="icon-button" disabled={keys.length === 1} onClick={() => removeKey(key.id)} aria-label={t('removeApiKey', { number: index + 1 })}>
+          <X size={14} />
+        </button>
+      </div>
       {key.models === null
         ? <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
         : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setModelSettingsOpen(true)}>{t('keyModelsEdit')}</button></small>}
       {key.error && !key.check && <small className="key-scope-error">{key.error}</small>}
     </div>)}</div>
   }
-  return <>{!groupOpen && !modelSettingsOpen && !fetchOpen && <Modal open={open} onClose={onClose} title={provider ? t('manageProvider', { name: provider.name }) : t('connectProviderTitle')} description={t('providerDialogSubtitle')} size="channel-dialog">
-    <form onSubmit={submit}>
-      <div className="channel-section-title"><span className="channel-section-icon"><Check size={14} /></span><h3>{t('basicInformation')}</h3></div>
+  const keyLabel = (
+    <span className="field-label">
+      {t('apiKeys')}
+      <InfoTip text={`${t('multipleKeysHint')} ${t('keyScopeHint')}`} />
+    </span>
+  )
+  const testDrafts = mode === 'single' ? keyDrafts : firstKeys
+  const testButton = (
+    <button
+      type="button"
+      className="button text-button"
+      disabled={busy || !endpoint.trim() || (!provider && !testDrafts.some((key) => key.value.trim()))}
+      onClick={testKeys}
+    >
+      <Play size={13} />{testing ? t('keyTesting') : t('testKeys')}
+    </button>
+  )
+  const addKeyButton = (endpointId: number) => (
+    <button type="button" className="button text-button" onClick={() => addKey(endpointId)}>
+      <Plus size={14} />{t('addKey')}
+    </button>
+  )
+  return <>{!groupOpen && !modelSettingsOpen && !fetchOpen && <Modal open={open} onClose={onClose} title={provider ? t('manageProvider', { name: provider.name }) : t('connectProviderTitle')} description={t('providerDialogSubtitle')} descriptionTip size="channel-dialog">
+    <form className="channel-form" onSubmit={submit}>
+      <div className="channel-scroll">
+      <div className="channel-section-title">
+        <h3>{t('basicInformation')}</h3>
+        <label className="channel-enabled">
+          {t('enableProvider')}
+          <Toggle label={t('enableProvider')} checked={enabled} onChange={() => setEnabled(!enabled)} />
+        </label>
+      </div>
       <div className="channel-fields">
         <Field label={t('channelName')} value={name} onChange={setName} required placeholder={t('channelNamePlaceholder')} />
         <Dropdown label={t('providerType')} value={type} options={protocolOptions} onChange={changeType} />
@@ -325,37 +367,54 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         <Dropdown label={t('channelMode')} value={mode} options={[{ value: 'single', label: t('singleChannel'), description: t('singleChannelHint') }, { value: 'unified', label: t('unifiedChannel'), description: t('unifiedChannelHint') }]} onChange={(value) => setMode(value as 'single' | 'unified')} />
         <Dropdown label={t('proxyPoolBinding')} value={proxyPoolId === null ? 'direct' : String(proxyPoolId)} options={[{ value: 'direct', label: t('proxyPoolDirect'), description: t('proxyPoolDirectHint') }, ...proxyPools.map((pool) => ({ value: String(pool.id), label: pool.name, description: t('proxyPoolEntryCount', { count: pool.entry_count }) }))]} onChange={(value) => setProxyPoolId(value === 'direct' ? null : Number(value))} />
       </div>
-      {mode === 'single' && <div className="channel-connection-fields">
-        <div className="key-manager">
-          <div className="key-manager-heading"><span className="field-label">{t('apiKeys')}</span><div className="key-manager-actions"><button type="button" className="button text-button" disabled={busy || !endpoint.trim() || (!provider && !keyDrafts.some((key) => key.value.trim()))} onClick={testKeys}><Play size={12} />{testing ? t('keyTesting') : t('testKeys')}</button>{provider && <button type="button" className="button text-button" disabled={busy || !models.length} onClick={probeKeys}><Activity size={12} />{probing ? t('keyProbing') : t('probeKeys')}</button>}<button type="button" className="button text-button" onClick={() => addKey(firstEndpoint.id)}><Plus size={12} />{t('addKey')}</button></div></div>
-          {renderKeys(firstEndpoint.id)}
-          {checkResults.length > 0 && <div className="key-test-panel">
-            <div className={`key-test-panel-head ${checkPassed ? 'pass' : 'fail'}`}>{checkPassed ? <Check size={14} /> : <X size={14} />}<strong>{checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
-            {checkResults.map(({ key, check, endpoint: address }) => <div className="key-test-row" key={key.id}>
-              <div className="key-test-row-top"><code>{address.replace(/\/+$/, '')}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${check.ok ? 'pass' : 'fail'}`}>{check.ok ? <Check size={12} /> : <X size={12} />}{check.latency_ms} ms · {check.ok ? t('testPassed') : t('testFailed')}</span></div>
-              <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
-            </div>)}
-          </div>}
-          {probeResults.length > 0 && <div className="key-test-panel">
-            <div className={`key-test-panel-head ${probePassed ? 'pass' : 'fail'}`}>{probePassed ? <Check size={14} /> : <X size={14} />}<strong>{probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
-            {probeResults.map(({ key, probe }) => <div className="key-test-row" key={key.id}>
-              <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
-              <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
-            </div>)}
-          </div>}
-          <small className="field-hint">{t('multipleKeysHint')} {t('keyScopeHint')}</small>
-        </div>
-        <Field label={t('baseUrl')} type="url" value={firstEndpoint.endpoint} onChange={(value) => updateEndpoint(firstEndpoint.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
-      </div>}
-      {mode === 'unified' && <div className="unified-endpoints">
-        <div className="key-manager-heading"><span className="field-label">{t('unifiedAddresses')}</span><div className="key-manager-actions"><button type="button" className="button text-button" disabled={busy || !endpoint.trim() || (!provider && !firstKeys.some((key) => key.value.trim()))} onClick={testKeys}><Play size={12} />{testing ? t('keyTesting') : t('testKeys')}</button><button type="button" className="button text-button" onClick={addEndpoint}><Plus size={12} />{t('addEndpoint')}</button></div></div>
-        <small className="field-hint">{t('unifiedChannelHint')}</small>
-        {endpointDrafts.map((entry, addressIndex) => <section className="unified-endpoint-card" key={entry.id}>
-          <div className="unified-endpoint-head"><strong>{t('endpointNumber', { number: addressIndex + 1 })}</strong><button type="button" className="icon-button" disabled={endpointDrafts.length === 1} onClick={() => removeEndpoint(entry.id)} aria-label={t('removeEndpoint', { number: addressIndex + 1 })}><X size={14} /></button></div>
-          <Field label={t('baseUrl')} type="url" value={entry.endpoint} onChange={(value) => updateEndpoint(entry.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
-          <div className="key-manager-heading"><span className="field-label">{t('apiKeys')}</span><button type="button" className="button text-button" onClick={() => addKey(entry.id)}><Plus size={12} />{t('addKey')}</button></div>
-          {renderKeys(entry.id)}
-        </section>)}
+      <section className="channel-connections">
+        {mode === 'unified' && (
+          <div className="channel-section-title">
+            <h3>{t('unifiedAddresses')}<InfoTip text={t('unifiedChannelHint')} /></h3>
+            <div className="key-manager-actions">
+              {testButton}
+              <button type="button" className="button text-button" onClick={addEndpoint}>
+                <Plus size={14} />{t('addEndpoint')}
+              </button>
+            </div>
+          </div>
+        )}
+        {(mode === 'unified' ? endpointDrafts : [firstEndpoint]).map((entry, addressIndex) => (
+          <div className={mode === 'unified' ? 'unified-endpoint-card' : undefined} key={entry.id}>
+            {mode === 'unified' && (
+              <div className="unified-endpoint-head">
+                <strong>{t('endpointNumber', { number: addressIndex + 1 })}</strong>
+                <button
+                  type="button"
+                  className="icon-button"
+                  disabled={endpointDrafts.length === 1}
+                  onClick={() => removeEndpoint(entry.id)}
+                  aria-label={t('removeEndpoint', { number: addressIndex + 1 })}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
+            <div className="channel-connection-fields">
+              <Field label={t('baseUrl')} type="url" value={entry.endpoint} onChange={(value) => updateEndpoint(entry.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
+              <div className="key-manager">
+                <div className="key-manager-heading">
+                  {keyLabel}
+                  <div className="key-manager-actions">
+                    {mode === 'single' && testButton}
+                    {mode === 'single' && provider && (
+                      <button type="button" className="button text-button" disabled={busy || !models.length} onClick={probeKeys}>
+                        <Activity size={13} />{probing ? t('keyProbing') : t('probeKeys')}
+                      </button>
+                    )}
+                    {addKeyButton(entry.id)}
+                  </div>
+                </div>
+                {renderKeys(entry.id)}
+              </div>
+            </div>
+          </div>
+        ))}
         {checkResults.length > 0 && <div className="key-test-panel">
           <div className={`key-test-panel-head ${checkPassed ? 'pass' : 'fail'}`}>{checkPassed ? <Check size={14} /> : <X size={14} />}<strong>{checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
           {checkResults.map(({ key, check, endpoint: address }) => <div className="key-test-row" key={key.id}>
@@ -363,27 +422,43 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
           </div>)}
         </div>}
-        <small className="field-hint">{t('multipleKeysHint')} {t('keyScopeHint')}</small>
-      </div>}
+        {mode === 'single' && probeResults.length > 0 && <div className="key-test-panel">
+          <div className={`key-test-panel-head ${probePassed ? 'pass' : 'fail'}`}>{probePassed ? <Check size={14} /> : <X size={14} />}<strong>{probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
+          {probeResults.map(({ key, probe }) => <div className="key-test-row" key={key.id}>
+            <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
+            <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
+          </div>)}
+        </div>}
+      </section>
       <section className="model-manager">
-        <div className="channel-section-title"><span className="channel-section-icon"><Settings2 size={14} /></span><h3>{t('modelManagement')}</h3><span className="model-count">{models.length} {t('models')}</span></div>
+        <div className="channel-section-title">
+          <h3>{t('modelManagement')}<span className="model-count tabular">{models.length}</span></h3>
+          <button type="button" className="button text-button" disabled={!models.length} onClick={clearModels}>{t('clear')}</button>
+        </div>
         <div className="model-toolbar">
           <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
           <button type="button" className="button secondary" disabled={busy} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
-          <button type="button" className="button secondary" onClick={() => setModelSettingsOpen(true)}><Settings2 size={13} />{t('keyModelsTitle')}</button>
-          <button type="button" className="button secondary" disabled={!models.length} onClick={clearModels}>{t('clear')}</button>
+          <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setModelSettingsOpen(true)}><Settings2 size={13} />{t('keyModelScope')}</button>
         </div>
         <div className={`model-chip-list ${models.length ? '' : 'is-empty'}`}>
-          {models.map((model) => <span className="model-chip" key={model}><code>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
+          {models.map((model) => <span className="model-chip" key={model}><code title={model}>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
           {!models.length && <span>{t('noModelsConfigured')}</span>}
         </div>
         {fetchFailed && models.length > 0 && <small className="setting-note"><AlertCircle size={13} />{t('savedModelsNote')}</small>}
       </section>
       <RewriteEditor value={rewrite} onChange={setRewrite} />
-      <div className="switch-row"><span>{t('enableProvider')}</span><Toggle label={t('enableProvider')} checked={enabled} onChange={() => setEnabled(!enabled)} /></div>
-      <DialogActions onClose={onClose} label={provider ? t('saveProvider') : t('connectProvider')} disabled={busy} />
-      {provider && onDelete && <button type="button" className="dialog-danger-link" onClick={onDelete}>{t('removeProvider')}</button>}
+      </div>
+      <DialogActions
+        onClose={onClose}
+        label={provider ? t('saveProvider') : t('connectProvider')}
+        disabled={busy}
+        leading={provider && onDelete && (
+          <button type="button" className="icon-button danger-icon" onClick={onDelete} aria-label={t('removeProvider')} title={t('removeProvider')}>
+            <Trash2 size={16} />
+          </button>
+        )}
+      />
     </form>
   </Modal>}
   <Modal open={fetchOpen} onClose={() => setFetchOpen(false)} title={t('fetchModels')} description={t('fetchModelsHint')} size="nested-dialog fetch-models-dialog">

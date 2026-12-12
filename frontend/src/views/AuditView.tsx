@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Filter, RefreshCw, Search } from 'lucide-react'
+import { CheckCircle2, ChevronRight, Filter, RefreshCw, Search, XCircle } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -73,44 +73,47 @@ export function AuditView() {
         title={t('audit')}
         description={t('auditSubtitle')}
         action={
-          <button type="button" className="button" onClick={() => void load()}>
-            <RefreshCw size={15} />
+          <button type="button" className="button secondary" disabled={state === 'loading'} onClick={() => void load()}>
+            <RefreshCw size={15} className={state === 'loading' ? 'spin' : ''} />
             {t('refresh')}
           </button>
         }
       />
 
-      <div className="toolbar-row glass-panel">
-        <label className="search-field">
-          <Search size={15} />
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t('auditSearchPlaceholder')}
-            aria-label={t('auditSearchPlaceholder')}
+      <section className="management-panel glass-panel">
+        <div className="toolbar-row audit-toolbar">
+          <label className="search-field">
+            <Search size={15} />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t('auditSearchPlaceholder')}
+              aria-label={t('auditSearchPlaceholder')}
+            />
+          </label>
+          <Dropdown
+            className="filter-select audit-tool-select"
+            variant="compact"
+            icon={<Filter size={14} />}
+            label={t('auditTool')}
+            value={tool}
+            options={[
+              { value: 'all', label: t('auditAllTools') },
+              ...tools.map((name) => ({ value: name, label: name })),
+            ]}
+            onChange={setTool}
           />
-        </label>
-        <Dropdown
-          className="filter-select audit-tool-select"
-          variant="compact"
-          icon={<Filter size={13} />}
-          label={t('auditTool')}
-          value={tool}
-          options={[
-            { value: 'all', label: t('auditAllTools') },
-            ...tools.map((name) => ({ value: name, label: name })),
-          ]}
-          onChange={setTool}
-        />
-        <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => setOnlyFailed((value) => !value)} />
-        <span className="toolbar-count tabular">
-          {t('auditCount', { count: visible.length })}
-          <InfoTip text={t('auditWindowNote')} />
-        </span>
-      </div>
+          <label className="audit-failures">
+            <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => setOnlyFailed((value) => !value)} />
+            {t('auditOnlyFailed')}
+          </label>
+          <span className="toolbar-count tabular">
+            {t('auditCount', { count: visible.length })}
+            <InfoTip text={t('auditWindowNote')} />
+          </span>
+        </div>
 
-      <section className="settings-card glass-panel">
         {state === 'error' ? (
           <div className="empty-state">
             <p>{t('auditLoadFailed')}</p>
@@ -118,54 +121,71 @@ export function AuditView() {
               {t('retry')}
             </button>
           </div>
-        ) : (
-          <div className="table-scroll">
-            <table className="requests-table overview-table">
-              <thead>
-                <tr>
-                  <th>{t('time')}</th>
-                  <th>{t('auditTool')}</th>
-                  <th>{t('auditKey')}</th>
-                  <th>{t('auditAccess')}</th>
-                  <th>{t('auditResult')}</th>
-                  <th>{t('auditSource')}</th>
-                  <th>{t('auditArguments')}</th>
+        ) : visible.length ? (
+          <table className="management-table audit-table">
+            <thead>
+              <tr>
+                <th className="audit-time">{t('time')}</th>
+                <th className="audit-tool">{t('auditTool')}</th>
+                <th className="audit-key">{t('auditKey')}</th>
+                <th className="audit-access">{t('auditAccess')}</th>
+                <th className="audit-result">{t('auditResult')}</th>
+                <th className="audit-source">{t('auditSource')}</th>
+                <th>{t('auditArguments')} <InfoTip text={t('auditRetentionNote')} /></th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map((record) => (
+                <tr key={record.id}>
+                  <td className="audit-time mono">{formatRequestDateTime(record.created_at, locale)}</td>
+                  <td className="audit-tool"><code>{record.tool}</code></td>
+                  <td className="audit-key" data-label={t('auditKey')}>{record.key_name || '—'}</td>
+                  <td className="audit-access">
+                    <StatusText tone={record.write ? 'warning' : 'neutral'}>
+                      {record.write ? t('auditWrite') : t('auditRead')}
+                    </StatusText>
+                  </td>
+                  <td className="audit-result">
+                    <StatusText tone={record.ok ? 'positive' : 'danger'}>
+                      {record.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                      {record.ok ? t('auditOk') : t('auditFailed')}
+                    </StatusText>
+                  </td>
+                  <td className="audit-source mono" data-label={t('auditSource')}>{record.client_ip ?? '—'}</td>
+                  <td className="audit-args">
+                    {record.error || (record.args_summary && record.args_summary !== '{}') ? (
+                      <details>
+                        <summary>
+                          <ChevronRight size={15} />
+                          <span>
+                            <code>{record.args_summary || '—'}</code>
+                            {record.error && <span className="audit-error">{record.error}</span>}
+                          </span>
+                        </summary>
+                      </details>
+                    ) : <code>{record.args_summary || '—'}</code>}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {visible.map((record) => (
-                  <tr key={record.id}>
-                    <td className="tabular mono">{formatRequestDateTime(record.created_at, locale)}</td>
-                    <td>
-                      <code className="mono">{record.tool}</code>
-                    </td>
-                    <td>{record.key_name || '—'}</td>
-                    <td>
-                      <StatusText tone={record.write ? 'warning' : 'neutral'}>
-                        {record.write ? t('auditWrite') : t('auditRead')}
-                      </StatusText>
-                    </td>
-                    <td>
-                      <StatusText tone={record.ok ? 'positive' : 'danger'}>
-                        {record.ok ? t('auditOk') : t('auditFailed')}
-                      </StatusText>
-                      {record.error && <span className="muted audit-error">{record.error}</span>}
-                    </td>
-                    <td className="mono">{record.client_ip ?? '—'}</td>
-                    <td className="audit-args" title={record.args_summary}>
-                      {record.args_summary || '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+              ))}
+            </tbody>
+          </table>
+        ) : state === 'ready' && (
+          <div className="empty-state">
+            {records.length === 0 ? t('auditEmpty') : (
+              <>
+                {t('auditNoMatch')}
+                <button type="button" className="button text-button" onClick={() => {
+                  setQuery('')
+                  setTool('all')
+                  setOnlyFailed(false)
+                }}>
+                  {t('clearFilters')}
+                </button>
+              </>
+            )}
           </div>
         )}
-        {state === 'ready' && records.length === 0 && (
-          <div className="empty-state">{t('auditEmpty')}</div>
-        )}
         {state === 'loading' && <div className="empty-state compact-empty">{t('loading')}</div>}
-        <p className="setting-note">{t('auditRetentionNote')}</p>
       </section>
     </>
   )
