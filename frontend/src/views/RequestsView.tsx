@@ -64,34 +64,34 @@ export function RequestsTable({
             const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
             return (
               <tr key={row.id} onClick={() => onSelect(row)} className="clickable-row">
-                <td className="muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
-                <td>
+                <td className="request-time muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
+                <td className="request-model">
                   <span className="model-name mono">
                     <Bot size={13} />
                     {row.model}
                   </span>
                 </td>
-                <td>
+                <td data-label={t('route')}>
                   <code className="mono">{row.route}</code>
                 </td>
-                <td>
+                <td data-label={t('provider')}>
                   <ProviderCell name={row.provider} />
                 </td>
                 {!compact && (
-                  <td>
+                  <td className="request-key" data-label={t('apiKey')}>
                     <span className="key-label">{row.key}</span>
                   </td>
                 )}
-                <td className="muted num-col tabular">
+                <td className="muted num-col tabular" data-label={t(active ? 'logOutputChars' : 'tokens')}>
                   {active ? (progress?.outputChars ?? 0).toLocaleString(locale) + t('logOutputCharsUnit') : formatTokens(row.tokens)}
                 </td>
-                <td className="muted num-col tabular">
+                <td className="muted num-col tabular" data-label={t(active ? 'logElapsed' : 'latency')}>
                   {active ? (elapsed === null ? '—' : formatElapsedSeconds(elapsed)) : row.latency}
                 </td>
-                <td>
+                <td className="request-status">
                   <StatusBadge status={row.status} />
                 </td>
-                <td>
+                <td className="request-open">
                   <button
                     type="button"
                     className="icon-button row-action"

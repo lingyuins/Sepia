@@ -493,6 +493,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 ### 控制台数据与资源
 
+- 手机上可在「设置 → 导航」选择 Sepia 侧边抽屉或 Octopus 图文底栏。左右滑动底栏可以查看其他页面。窄屏下，请求记录按字段分行显示，创建和调整路由时可在模型目录下方查看已选模型，用上下箭头调整顺序。
 - 模型广场保留完整目录数据，网格每页显示 48 个模型家族、列表每页显示 60 个；搜索和筛选后再分页。加载失败提供重试，不会把失败响应显示为空目录。
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
 - 请求页仅保留搜索、供应商/状态筛选、刷新、日志与分页，范围为最近 200 条；CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
@@ -1017,6 +1018,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 ### Console data and assets
 
+- On phones, choose the Sepia drawer or the Octopus bottom bar in Settings → Navigation. Swipe the bar horizontally to reach more pages. On narrow screens, request records show labeled fields on separate lines. When creating or editing a route, use the arrows below the model catalog to reorder selected models.
 - Model Plaza keeps the complete catalog and paginates after filtering: 48 model families per grid page or 60 per list page. Load failures offer retry instead of presenting an empty catalog.
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
 - Requests is a log-only page with search, provider/status filters, refresh and pagination over the latest 200 rows. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.

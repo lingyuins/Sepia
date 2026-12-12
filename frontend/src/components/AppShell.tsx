@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   Blocks,
@@ -79,11 +79,6 @@ export function Logo({ compact = false }: { compact?: boolean }) {
   )
 }
 
-// Octopus navigation layout: a floating rounded rail with text labels on wide
-// screens and a floating horizontal icon strip on phones. Labels are rendered
-// OUTSIDE the scrolling strip (fixed, anchored to each button's viewport rect)
-// because a non-visible overflow on one axis also clips the other — the same
-// constraint the reference console solved with fixed label layers.
 function OctopusNav({
   page,
   prefs,
@@ -96,128 +91,48 @@ function OctopusNav({
   const { settings } = useWorkspace()
   const t = useTranslation()
   const pages = useMemo(() => flatNavPages(prefs), [prefs])
-  const [isMobile, setIsMobile] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      window.matchMedia('(max-width: 767px)').matches,
-  )
-  const [pressed, setPressed] = useState<Page | null>(null)
-  const [anchors, setAnchors] = useState<Partial<Record<Page, { x: number; y: number }>>>({})
   const navRef = useRef<HTMLElement | null>(null)
-  const buttonRefs = useRef(new Map<Page, HTMLButtonElement>())
-
-  useEffect(() => {
-    const query = window.matchMedia('(max-width: 767px)')
-    const sync = () => setIsMobile(query.matches)
-    sync()
-    query.addEventListener('change', sync)
-    return () => query.removeEventListener('change', sync)
-  }, [])
-
-  const labelIds = useMemo(() => {
-    if (!isMobile) return [] as Page[]
-    const ids = new Set<Page>()
-    ids.add(page)
-    if (pressed) ids.add(pressed)
-    return [...ids]
-  }, [isMobile, page, pressed])
-
-  const updateAnchors = useCallback(() => {
-    if (!isMobile || labelIds.length === 0) {
-      setAnchors((prev) => (Object.keys(prev).length === 0 ? prev : {}))
-      return
-    }
-    const next: Partial<Record<Page, { x: number; y: number }>> = {}
-    for (const id of labelIds) {
-      const element = buttonRefs.current.get(id)
-      if (!element) continue
-      const rect = element.getBoundingClientRect()
-      next[id] = { x: rect.left + rect.width / 2, y: rect.top }
-    }
-    setAnchors(next)
-  }, [isMobile, labelIds])
-
-  useLayoutEffect(() => {
-    updateAnchors()
-  }, [updateAnchors, pages])
-
-  useEffect(() => {
-    if (!isMobile) return
-    const nav = navRef.current
-    const onScrollOrResize = () => updateAnchors()
-    window.addEventListener('resize', onScrollOrResize)
-    // capture catches scrolling from the strip and from any page scroller
-    window.addEventListener('scroll', onScrollOrResize, true)
-    nav?.addEventListener('scroll', onScrollOrResize)
-    return () => {
-      window.removeEventListener('resize', onScrollOrResize)
-      window.removeEventListener('scroll', onScrollOrResize, true)
-      nav?.removeEventListener('scroll', onScrollOrResize)
-    }
-  }, [isMobile, updateAnchors])
+  const activeRef = useRef<HTMLButtonElement | null>(null)
 
   // Bring the active destination into view by scrolling the strip itself —
   // never the page. Centring it keeps both neighbours tappable.
-  useEffect(() => {
-    if (!isMobile) return
+  useLayoutEffect(() => {
     const nav = navRef.current
-    const element = buttonRefs.current.get(page)
+    const element = activeRef.current
     if (!nav || !element) return
-    const centered = element.offsetLeft - (nav.clientWidth - element.offsetWidth) / 2
-    const max = nav.scrollWidth - nav.clientWidth
-    nav.scrollTo({
-      left: Math.max(0, Math.min(max, centered)),
-      behavior: settings.reducedMotion ? 'auto' : 'smooth',
+    const observer = new ResizeObserver(() => {
+      if (!window.matchMedia('(max-width: 767px)').matches) return
+      nav.scrollTo({
+        left: element.offsetLeft - (nav.clientWidth - element.offsetWidth) / 2,
+        behavior: settings.reducedMotion ? 'auto' : 'smooth',
+      })
     })
-  }, [isMobile, page, pages, settings.reducedMotion])
+    observer.observe(nav)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [page, pages, settings.language, settings.reducedMotion])
 
   return (
-    <>
-      <nav ref={navRef} className="nav-octopus" aria-label={t('navPrimaryLabel')}>
-        {pages.map((item) => {
-          const Icon = pageIcons[item]
-          const active = page === item
-          return (
-            <button
-              type="button"
-              key={item}
-              ref={(node) => {
-                if (node) buttonRefs.current.set(item, node)
-                else buttonRefs.current.delete(item)
-              }}
-              className={`nav-octopus-item${active ? ' active' : ''}`}
-              aria-label={t(navPages[item].labelKey)}
-              aria-current={active ? 'page' : undefined}
-              onClick={() => onNavigate(item)}
-              onPointerDown={() => {
-                if (isMobile) setPressed(item)
-              }}
-              onPointerUp={() => setPressed(null)}
-              onPointerLeave={() => setPressed(null)}
-              onPointerCancel={() => setPressed(null)}
-            >
-              <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
-              <span className="nav-octopus-text">{t(navPages[item].labelKey)}</span>
-            </button>
-          )
-        })}
-      </nav>
-      {isMobile &&
-        labelIds.map((id) => {
-          const anchor = anchors[id]
-          if (!anchor) return null
-          return (
-            <span
-              key={`nav-octopus-label-${id}`}
-              className="nav-octopus-label"
-              style={{ left: anchor.x, top: anchor.y }}
-              aria-hidden="true"
-            >
-              {t(navPages[id].labelKey)}
-            </span>
-          )
-        })}
-    </>
+    <nav ref={navRef} className="nav-octopus" aria-label={t('navPrimaryLabel')}>
+      {pages.map((item) => {
+        const Icon = pageIcons[item]
+        const active = page === item
+        return (
+          <button
+            type="button"
+            key={item}
+            ref={active ? activeRef : undefined}
+            className={`nav-octopus-item${active ? ' active' : ''}`}
+            aria-label={t(navPages[item].labelKey)}
+            aria-current={active ? 'page' : undefined}
+            onClick={() => onNavigate(item)}
+          >
+            <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
+            <span className="nav-octopus-text">{t(navPages[item].labelKey)}</span>
+          </button>
+        )
+      })}
+    </nav>
   )
 }
 
@@ -419,7 +334,7 @@ export function Topbar({
       </div>
 
       <div className="topbar-actions">
-        <button type="button" className="top-search" onClick={onOpenSearch}>
+        <button type="button" className="top-search" onClick={onOpenSearch} aria-label={t('searchAnything')}>
           <Search size={15} />
           <span>{t('searchAnything')}</span>
           <kbd>

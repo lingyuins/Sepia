@@ -522,7 +522,15 @@ export default function SettingsView() {
               type="button"
               key={name}
               className={tab === name ? 'active' : ''}
-              onClick={() => setTab(name)}
+              aria-pressed={tab === name}
+              onClick={(event) => {
+                const item = event.currentTarget
+                const nav = item.parentElement
+                if (nav && nav.scrollWidth > nav.clientWidth) {
+                  nav.scrollLeft = item.offsetLeft - (nav.clientWidth - item.offsetWidth) / 2
+                }
+                setTab(name)
+              }}
             >
               <Icon size={16} />
               <span>{t(key)}</span>

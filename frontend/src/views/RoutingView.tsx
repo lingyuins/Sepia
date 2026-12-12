@@ -231,7 +231,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
           <h3>{t('routeGroup')}</h3>
         </div>
         <div className="route-group-grid">
-          <div className="route-group-column">
+          <div className="route-group-identity">
             <Field
               label={t('routeName')}
               value={name}
@@ -242,6 +242,16 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               required
               placeholder={t('routeNamePlaceholder')}
             />
+            <Field
+              label={t('routeId')}
+              value={slug}
+              onChange={setSlug}
+              required
+              placeholder="auto-route"
+              hint={t('agentModelId')}
+            />
+          </div>
+          <div className="route-group-options">
             <div className="route-group-field">
               <span>{t('routingStrategy')}<InfoTip text={`${t(strategyDescriptionKey(strategy))} ${t('strategyFailoverNote')}`} /></span>
               <Dropdown
@@ -256,16 +266,6 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                 onChange={(value) => setStrategy(normalizeRouteStrategy(value))}
               />
             </div>
-          </div>
-          <div className="route-group-column">
-            <Field
-              label={t('routeId')}
-              value={slug}
-              onChange={setSlug}
-              required
-              placeholder="auto-route"
-              hint={t('agentModelId')}
-            />
             <div className="route-group-field">
               <span>{t('modelList')}<InfoTip text={t('modelListHint')} /></span>
               <Dropdown
