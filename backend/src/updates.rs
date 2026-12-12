@@ -179,8 +179,10 @@ impl Store {
     /// Applies a partial provider edit through the same full-row update the
     /// console uses, so model pruning and route-candidate cascades stay
     /// identical. Address edits reach `provider_endpoints` too — inference reads
-    /// that row, not `providers.endpoint`. Unified channels own several
-    /// addresses with per-address keys, so their addresses stay console-only.
+    /// that row, not `providers.endpoint` — in the same transaction, so a
+    /// rejected address reconciliation cannot leave a half-applied edit behind.
+    /// Unified channels own several addresses with per-address keys, so their
+    /// addresses stay console-only.
     pub async fn patch_provider(
         &self,
         id: i64,
@@ -205,23 +207,28 @@ impl Store {
                 return Err("provider endpoint must be HTTP(S)".into());
             }
         }
-        self.update_provider(ProviderUpdate {
-            id,
-            name: patch.name.unwrap_or(&existing.name),
-            protocol: existing.protocol,
-            endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
-            models: patch.models.unwrap_or(&existing.models),
-            group: patch.group.unwrap_or(&existing.group_id),
-            enabled: existing.enabled,
-            plugin_id: existing.plugin_id.as_deref(),
-            mode: &mode,
-            proxy_pool_id: existing.proxy_pool_id,
-            rewrite: &existing.rewrite,
-        })
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        Self::update_provider_tx(
+            &mut tx,
+            ProviderUpdate {
+                id,
+                name: patch.name.unwrap_or(&existing.name),
+                protocol: existing.protocol,
+                endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
+                models: patch.models.unwrap_or(&existing.models),
+                group: patch.group.unwrap_or(&existing.group_id),
+                enabled: existing.enabled,
+                plugin_id: existing.plugin_id.as_deref(),
+                mode: &mode,
+                proxy_pool_id: existing.proxy_pool_id,
+                rewrite: &existing.rewrite,
+            },
+        )
         .await?;
-        if let Some(endpoint) = endpoint {
-            self.sync_provider_endpoints(id, &[endpoint]).await?;
+        if let Some(endpoint) = endpoint.as_deref() {
+            Self::sync_provider_endpoints_tx(&mut tx, id, &[(None, endpoint)]).await?;
         }
+        tx.commit().await.map_err(|e| e.to_string())?;
         self.provider(id).await
     }
     pub async fn update_route(&self, id: i64, input: RouteUpdate<'_>) -> Result<(), String> {

@@ -70,7 +70,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
 | 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
 | 出站代理池 | 设置 → 代理管理 HTTP/HTTPS/SOCKS5/SOCKS5H 节点、订阅与粘贴导入；vmess/vless/trojan/ss 通过本地 sing-box 边车转发；供应商绑定、轮询与被动健康冷却，无可用节点时回退直连（不是强制代理或断网保护） |
-| MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，28 个管理工具（18 读 + 10 写）：读面与控制台可见内容对齐（供应商/路由/密钥/模型目录/分组/插件/设置/代理池、用量/分析/时间序列/实时路由、请求及尝试链与已记录正文、审计），写面覆盖供应商/路由增改删、启停、定价、模型名归一化规则与真实路由探针；以客户端密钥鉴权并逐请求复核授权，读/写两档授权默认关闭；调用审计随请求保留期清理 |
+| MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，28 个管理工具（18 读 + 10 写）：读面与控制台可见内容对齐（供应商/路由/密钥/模型目录/分组/插件/设置/代理池、用量/分析/时间序列/实时路由、请求及尝试链与已记录正文、审计），写面覆盖供应商创建/编辑、路由增改删、启停、定价、模型名归一化规则与真实路由探针；以客户端密钥鉴权并逐请求复核授权，读/写两档授权默认关闭；调用审计随请求保留期清理 |
 | AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
 | 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题；设置 → 导航可独立切换 Sepia 分组侧栏或 Octopus 浮动导航（窄屏图标底栏、宽屏文字侧栏），保留隐藏与排序偏好 |
@@ -421,6 +421,7 @@ curl http://127.0.0.1:5000/v1/embeddings \
 - 读档是全局运维视角（含其他密钥的名称、IP 与审计摘要），只给信任的密钥开启。
 - 每次调用写入审计（参数摘要自动脱敏密钥类字段），随请求历史保留期一起清理。
 - 通过 MCP 创建的服务商不含上游密钥，需在控制台补录密钥后才能推理；统一多渠道地址的编辑仍留在控制台。
+- 写入工具若报告“配置已保存，但运行时快照刷新失败”，数据库修改已生效但推理可能仍用旧配置；不要直接重试创建操作，以免重复创建。先排查数据库读取错误，再刷新运行时配置或重启网关。
 
 ---
 
@@ -608,7 +609,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Request observation and costs | In-flight requests with generated character counts, time-to-first-byte and elapsed time; terminal logs retain client IP/User-Agent, cache-read/write and reasoning tokens; separate cache prices fall back to input pricing when unset; optional body capture (off by default, 1 MiB cap); retention 0 = forever, otherwise requests, attempts and bodies are pruned in batches; startup cancels orphaned requests and refunds unsettled reservations |
 | Overview and analytics | Arrangeable dashboard with sliding/calendar/custom windows, key filters, requested/upstream-model or client rankings, live attempt chains, token activity, key quotas and receipts; separate Insights, Trends, Ranking and MCP Audit pages |
 | Outbound proxy pools | Settings → Proxy manages HTTP/HTTPS/SOCKS5/SOCKS5H nodes, subscriptions and pasted links; vmess/vless/trojan/ss run through a local sing-box sidecar; provider bindings, round-robin selection and passive health cooldowns; unavailable pools fall back to direct access, not fail-closed routing |
-| MCP server | Built-in `/mcp` Streamable HTTP endpoint with 28 management tools (18 read + 10 write): the read surface mirrors the console (providers/routes/keys/model catalog/groups/plugins/settings/proxy pools, usage/analytics/series/live routing, requests with attempt chains and recorded bodies, audit); writes cover provider/route create/edit/delete, enablement, pricing, model-name normalization rules and real route probes. Client-key auth re-checked on every request, read/write grants off by default; call audit pruned with request retention |
+| MCP server | Built-in `/mcp` Streamable HTTP endpoint with 28 management tools (18 read + 10 write): the read surface mirrors the console (providers/routes/keys/model catalog/groups/plugins/settings/proxy pools, usage/analytics/series/live routing, requests with attempt chains and recorded bodies, audit); writes cover provider create/edit, route create/edit/delete, enablement, pricing, model-name normalization rules and real route probes. Client-key auth re-checked on every request, read/write grants off by default; call audit pruned with request retention |
 | AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
 | Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes; Settings → Navigation independently switches between the Sepia grouped sidebar and Octopus floating navigation (bottom icons on narrow screens, a text rail on wide screens), preserving hidden destinations and ordering |
@@ -934,6 +935,7 @@ The gateway embeds an MCP (Model Context Protocol) server at `{gateway origin}/m
 - Read tools expose a global operations view (other keys' names, IPs, and audit summaries); grant access only to trusted keys.
 - Every call is audited with a masked argument summary (secret-like fields redacted) and pruned together with request-history retention.
 - Providers created over MCP carry no upstream keys — add keys in the console before inference; unified multi-address editing stays console-only.
+- If a write tool reports that configuration was saved but runtime snapshot refresh failed, the database change is committed while inference may still use the old configuration. Do not blindly retry creates; resolve the database read failure, then refresh the runtime configuration or restart the gateway.
 
 ---
 

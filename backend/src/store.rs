@@ -1104,7 +1104,7 @@ impl Store {
         Ok(synced)
     }
 
-    async fn sync_provider_endpoints_tx(
+    pub(crate) async fn sync_provider_endpoints_tx(
         transaction: &mut crate::database::DatabaseTransaction<'_>,
         provider_id: i64,
         endpoints: &[(Option<Option<i64>>, &str)],

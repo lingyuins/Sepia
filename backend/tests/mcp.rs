@@ -605,6 +605,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
 struct McpGateway {
     address: std::net::SocketAddr,
     store: Store,
+    events: sepia_gateway::events::Events,
     client: reqwest::Client,
     session: String,
     // Keep the TempDir alive for the whole test: pooled SQLite connections
@@ -620,6 +621,7 @@ impl McpGateway {
             .await
             .unwrap();
         let state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
+        let events = state.events.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(
@@ -633,6 +635,7 @@ impl McpGateway {
         Self {
             address,
             store,
+            events,
             client: reqwest::Client::new(),
             session: String::new(),
             _directory: directory,
@@ -1182,9 +1185,11 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
 
 /// DashScope-style strict validators (qwen4-max / kimi-k3.1-pro) reject the
 /// whole request when any tool schema uses tuple-form `items` (an array of
-/// per-position schemas). Every advertised schema must stay plain-object.
+/// per-position schemas). Every advertised schema must stay plain-object:
+/// arrays declare one object `items` schema, objects declare `properties`, and
+/// strict validators also need the candidate pair shape spelled out.
 #[tokio::test]
-async fn mcp_tool_schemas_never_use_tuple_form_items() {
+async fn mcp_tool_schemas_stay_plain_and_fully_described() {
     let mut gateway = McpGateway::start().await;
     let writer = gateway
         .store
@@ -1207,6 +1212,19 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
+                if map.get("type").and_then(serde_json::Value::as_str) == Some("array") {
+                    assert!(
+                        map.get("items").is_some_and(serde_json::Value::is_object),
+                        "{tool}: array at {path} lacks one object items schema: {value}"
+                    );
+                }
+                if map.get("type").and_then(serde_json::Value::as_str) == Some("object") {
+                    assert!(
+                        map.get("properties")
+                            .is_some_and(serde_json::Value::is_object),
+                        "{tool}: object at {path} lacks properties: {value}"
+                    );
+                }
                 for (key, child) in map {
                     if key == "items" {
                         assert!(
@@ -1235,6 +1253,40 @@ async fn mcp_tool_schemas_never_use_tuple_form_items() {
         .unwrap();
     let budget = &update_route["inputSchema"]["properties"]["max_attempts"];
     assert_eq!(budget["type"], serde_json::json!(["integer", "null"]));
+
+    // Both route tools describe the positional candidate pair without tuple
+    // `items`: an inner array with two anyOf slots and a fixed length.
+    for tool_name in ["create_route", "update_route"] {
+        let pair = &tools.iter().find(|tool| tool["name"] == tool_name).unwrap()["inputSchema"]["properties"]
+            ["candidates"]["items"];
+        assert_eq!(pair["type"], "array", "{tool_name}: pair is not an array");
+        assert_eq!(pair["minItems"], 2, "{tool_name}: pair length not declared");
+        assert_eq!(pair["maxItems"], 2, "{tool_name}: pair length not declared");
+        let slots = pair["items"]["anyOf"].as_array().unwrap();
+        assert!(
+            slots
+                .iter()
+                .any(|slot| slot["type"] == serde_json::json!("integer")),
+            "{tool_name}: candidate provider_id slot is not an integer: {pair}"
+        );
+        assert!(
+            slots
+                .iter()
+                .any(|slot| slot["type"] == serde_json::json!("string")),
+            "{tool_name}: candidate model slot is not a string: {pair}"
+        );
+    }
+    let mappings = &tools
+        .iter()
+        .find(|tool| tool["name"] == "set_normalize_rules")
+        .unwrap()["inputSchema"]["properties"]["explicit_mappings"]["items"];
+    assert_eq!(
+        mappings["required"],
+        serde_json::json!(["variant", "canonical"]),
+        "explicit mappings do not declare their required fields: {mappings}"
+    );
+    assert!(mappings["properties"]["variant"].is_object());
+    assert!(mappings["properties"]["canonical"].is_object());
 }
 
 #[tokio::test]
@@ -1291,6 +1343,315 @@ async fn mcp_invalid_create_flags_leave_no_configuration() {
         .await;
     assert_eq!(rejected["result"]["isError"], true);
     assert!(gateway.store.routes().await.unwrap().is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn mcp_write_arguments_are_typed_and_partial_updates_preserve_state() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({
+                "name":"typed", "protocol":"openai",
+                "endpoint":"http://127.0.0.1:9/v1", "models":["m"]
+            }),
+        )
+        .await;
+    let provider_id = tool_payload(&created)["id"].as_i64().unwrap();
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({
+                "slug":"boundary", "name":"Boundary", "description":"seed",
+                "candidates":[[provider_id,"m"]], "strategy":"weighted", "weights":[3]
+            }),
+        )
+        .await;
+    assert_eq!(route["result"]["isError"], false, "{route:?}");
+    let route_id = tool_payload(&route)["id"].as_i64().unwrap();
+
+    // A candidate pair of the wrong shape is rejected before any write.
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug":"bad-pair","candidates":[[provider_id,"m","extra"]]}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+    assert!(
+        gateway
+            .store
+            .routes()
+            .await
+            .unwrap()
+            .iter()
+            .all(|route| route.slug != "bad-pair"),
+        "an invalid candidate pair created a route"
+    );
+
+    // Wrong types on optional strings are errors, never silently ignored.
+    for args in [
+        serde_json::json!({"id":route_id,"name":123}),
+        serde_json::json!({"id":route_id,"description":42}),
+        serde_json::json!({"id":route_id,"candidates":[[provider_id,7]]}),
+    ] {
+        let rejected = gateway.call(&writer.plaintext, "update_route", args).await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+    }
+    let unchanged = gateway.store.route_by_id(route_id).await.unwrap().unwrap();
+    assert_eq!(unchanged.name, "Boundary");
+    assert_eq!(unchanged.description, "seed");
+
+    // Empty slug/name/endpoint are invalid values, not defaults.
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":route_id,"slug":""}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(
+        tool_payload(&rejected)["error"]
+            .as_str()
+            .unwrap()
+            .contains("slug must not be empty")
+    );
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":route_id,"name":""}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id":provider_id,"endpoint":""}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let provider = gateway.store.provider(provider_id).await.unwrap();
+    assert_eq!(provider.endpoint, "http://127.0.0.1:9/v1");
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id":provider_id,"name":42}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(
+        gateway.store.provider(provider_id).await.unwrap().name,
+        "typed"
+    );
+
+    // An empty description is a value: it clears the stored text.
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":route_id,"description":""}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false, "{cleared:?}");
+    assert_eq!(tool_payload(&cleared)["description"], "");
+    assert_eq!(tool_payload(&cleared)["name"], "Boundary");
+    assert_eq!(
+        tool_payload(&cleared)["patterns"],
+        serde_json::json!(["boundary"])
+    );
+    assert_eq!(tool_payload(&cleared)["strategy"], "weighted");
+    assert_eq!(
+        tool_payload(&cleared)["candidates"],
+        serde_json::json!([[provider_id, "m"]])
+    );
+
+    // A normal partial update keeps every field it does not mention.
+    let renamed = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":route_id,"name":"Renamed"}),
+        )
+        .await;
+    let renamed = tool_payload(&renamed);
+    assert_eq!(renamed["name"], "Renamed");
+    assert_eq!(renamed["description"], "");
+    assert_eq!(renamed["strategy"], "weighted");
+    assert_eq!(renamed["weights"], serde_json::json!([3]));
+    assert_eq!(renamed["patterns"], serde_json::json!(["boundary"]));
+}
+
+#[tokio::test]
+async fn mcp_write_reports_snapshot_failure_without_losing_persistence_or_events() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({
+                "name":"snapshot", "protocol":"openai",
+                "endpoint":"http://127.0.0.1:9/v1", "models":["m"]
+            }),
+        )
+        .await;
+    let provider_id = tool_payload(&created)["id"].as_i64().unwrap();
+    let seeded = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug":"seed","candidates":[[provider_id,"m"]]}),
+        )
+        .await;
+    let route_id = tool_payload(&seeded)["id"].as_i64().unwrap();
+    // A key whose model scope already covers the existing route is exactly the
+    // population create_route auto-grants, so its keys event must survive.
+    gateway
+        .store
+        .create_client_key(UpsertClientKey {
+            name: "auto-granted".into(),
+            models: vec!["seed".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // Fail only the snapshot rebuild: the snapshot reads model_metadata, which
+    // neither authentication nor route/key writes touch. The real HTTP calls
+    // still authorize and commit; the failure appears only after the write.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            gateway._directory.path().join("mcp-http.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE model_metadata")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut events = gateway.events.subscribe();
+
+    // set_route_enabled commits, then reports the snapshot failure as a tool
+    // error and still announces the persisted routes change.
+    let failed = gateway
+        .call(
+            &writer.plaintext,
+            "set_route_enabled",
+            serde_json::json!({"id":route_id,"enabled":false}),
+        )
+        .await;
+    assert_eq!(failed["result"]["isError"], true, "{failed:?}");
+    let failed_payload = tool_payload(&failed);
+    let message = failed_payload["error"].as_str().unwrap();
+    assert!(
+        message.starts_with("configuration saved; runtime snapshot refresh failed"),
+        "snapshot failure was not reported explicitly: {message}"
+    );
+    assert!(
+        !message.contains("model_metadata") && !message.contains("no such table"),
+        "the snapshot error leaked store details: {message}"
+    );
+    assert!(
+        !gateway
+            .store
+            .route_by_id(route_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled,
+        "the rejected call did not keep its committed write"
+    );
+    let announced = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        announced.contains(&"routes"),
+        "routes event was lost: {announced:?}"
+    );
+    // Re-enable directly: the auto-grant candidates are the enabled routes.
+    gateway
+        .store
+        .set_route_enabled(route_id, true)
+        .await
+        .unwrap();
+
+    // create_route must retain the keys event even though publish fails after
+    // the auto-grant already committed.
+    let failed = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug":"fresh","candidates":[[provider_id,"m"]]}),
+        )
+        .await;
+    assert_eq!(failed["result"]["isError"], true, "{failed:?}");
+    assert!(
+        gateway
+            .store
+            .routes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|route| route.slug == "fresh"),
+        "the committed route was rolled back by a snapshot failure"
+    );
+    let auto = gateway.store.client_keys().await.unwrap();
+    assert!(
+        auto.iter()
+            .find(|key| key.name == "auto-granted")
+            .unwrap()
+            .models
+            .contains(&"fresh".to_string()),
+        "auto-grant did not commit before the snapshot refresh"
+    );
+    let mut saw_keys = false;
+    let mut saw_routes = false;
+    loop {
+        let Ok(Ok(domains)) =
+            tokio::time::timeout(std::time::Duration::from_millis(400), events.recv()).await
+        else {
+            break;
+        };
+        saw_keys |= domains.contains(&"keys");
+        saw_routes |= domains.contains(&"routes");
+        if saw_keys && saw_routes {
+            break;
+        }
+    }
+    assert!(
+        saw_keys,
+        "create_route lost the keys event when the snapshot refresh failed"
+    );
+    assert!(
+        saw_routes,
+        "create_route lost the routes event when the snapshot refresh failed"
+    );
     pool.close().await;
 }
 

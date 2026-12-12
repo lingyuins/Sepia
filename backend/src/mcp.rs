@@ -138,11 +138,24 @@ impl Args {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| format!("{key} is required"))
     }
-    fn optional_str(&self, key: &str) -> Option<&str> {
-        self.0
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+    /// An optional string. Present-but-wrong types are errors; an empty
+    /// string is a value, so callers that allow clearing (route descriptions)
+    /// can tell it apart from an omitted field.
+    fn optional_str(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.object()?.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.as_str())),
+            Some(_) => Err(format!("{key} must be a string")),
+        }
+    }
+    /// An optional string that must not be blank when present; used for
+    /// fields where an empty value is not a meaningful configuration.
+    fn optional_non_empty_str(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.optional_str(key)? {
+            Some(value) if !value.trim().is_empty() => Ok(Some(value)),
+            Some(_) => Err(format!("{key} must not be empty")),
+            None => Ok(None),
+        }
     }
     fn i64(&self, key: &str) -> Result<i64, String> {
         self.object()?
@@ -419,6 +432,23 @@ fn strings(description: &str) -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": description})
 }
 
+/// Candidate pairs are positional `[provider_id, model]` arrays. Strict
+/// upstream validators reject tuple-form `items` (an array of schemas), so the
+/// pair shape is expressed as one inner array schema with fixed length.
+fn candidate_pairs(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "array",
+            "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Exactly [integer provider id, string model]"
+        },
+        "description": description
+    })
+}
+
 /// Period schema shared by every window-scoped read tool: the console's
 /// sliding + calendar windows plus `custom` with explicit ISO 8601 bounds.
 fn period_properties(default: &str) -> Value {
@@ -446,10 +476,19 @@ fn window_args(
     args: &Args,
     default: &str,
 ) -> Result<(String, Option<String>, Option<String>), String> {
+    // An empty window/bound is treated like an omitted one; a non-string
+    // value is still rejected by `optional_str`.
     Ok((
-        args.optional_str("period").unwrap_or(default).to_string(),
-        args.optional_str("from").map(str::to_string),
-        args.optional_str("to").map(str::to_string),
+        args.optional_str("period")?
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+            .to_string(),
+        args.optional_str("from")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        args.optional_str("to")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     ))
 }
 
@@ -565,7 +604,7 @@ fn definitions() -> Vec<McpTool> {
             ),
             handler(|state, args, _caller| async move {
                 let (period, from, to) = window_args(&args, "7 days")?;
-                let group_by = args.optional_str("group_by").unwrap_or("route");
+                let group_by = args.optional_non_empty_str("group_by")?.unwrap_or("route");
                 let key_id = args.optional_i64("key_id")?;
                 if let Some(id) = key_id {
                     crate::admin::require_key_scope(&state, id).await?;
@@ -591,9 +630,16 @@ fn definitions() -> Vec<McpTool> {
             ),
             handler(|state, args, _caller| async move {
                 let records = state.store.requests().await?;
-                let key = args.optional_str("client_name");
-                let route = args.optional_str("route");
-                let status = args.optional_str("status");
+                // Empty filter strings mean "no filter"; wrong types are errors.
+                let key = args
+                    .optional_str("client_name")?
+                    .filter(|value| !value.is_empty());
+                let route = args
+                    .optional_str("route")?
+                    .filter(|value| !value.is_empty());
+                let status = args
+                    .optional_str("status")?
+                    .filter(|value| !value.is_empty());
                 let limit = args.optional_i64("limit")?.unwrap_or(50).clamp(1, 200) as usize;
                 let rows = records
                     .iter()
@@ -656,7 +702,7 @@ fn definitions() -> Vec<McpTool> {
             ),
             handler(|state, args, _caller| async move {
                 let (period, from, to) = window_args(&args, "30 days")?;
-                let group_by = args.optional_str("group_by").unwrap_or("key");
+                let group_by = args.optional_non_empty_str("group_by")?.unwrap_or("key");
                 let key_id = args.optional_i64("key_id")?;
                 if let Some(id) = key_id {
                     crate::admin::require_key_scope(&state, id).await?;
@@ -847,10 +893,11 @@ fn definitions() -> Vec<McpTool> {
                             rewrite: Default::default(),
                         },
                         enabled,
-                        args.optional_str("group_id").unwrap_or("official"),
+                        args.optional_non_empty_str("group_id")?
+                            .unwrap_or("official"),
                     )
                     .await?;
-                publish(&state, &["providers", "routes"]).await;
+                publish(&state, &["providers", "routes"]).await?;
                 let provider = state.store.provider(provider.id).await?;
                 Ok(provider_json(&provider, "single"))
             }),
@@ -877,14 +924,14 @@ fn definitions() -> Vec<McpTool> {
                     .patch_provider(
                         id,
                         crate::updates::ProviderPatch {
-                            name: args.optional_str("name"),
-                            endpoint: args.optional_str("endpoint"),
+                            name: args.optional_non_empty_str("name")?,
+                            endpoint: args.optional_non_empty_str("endpoint")?,
                             models: models.as_deref(),
-                            group: args.optional_str("group_id"),
+                            group: args.optional_non_empty_str("group_id")?,
                         },
                     )
                     .await?;
-                publish(&state, &["providers", "routes"]).await;
+                publish(&state, &["providers", "routes"]).await?;
                 let mode = state.store.provider_mode(id).await?;
                 Ok(provider_json(&provider, &mode))
             }),
@@ -898,7 +945,7 @@ fn definitions() -> Vec<McpTool> {
                     "slug": string("Route id clients request, e.g. gpt-4o-mini"),
                     "name": string("Display name; defaults to the slug"),
                     "description": string("Optional description"),
-                    "candidates": {"type": "array", "items": {"type": "array"}, "description": "[provider_id, model] pairs in preference order; each pair is [integer provider id, string model]"},
+                    "candidates": candidate_pairs("[provider_id, model] pairs in preference order; each pair is [integer provider id, string model]"),
                     "patterns": strings("Glob match patterns; defaults to [slug]"),
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"], "description": "Candidate ordering; defaults to priority"},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100 (weighted strategy); must match candidates"},
@@ -914,7 +961,9 @@ fn definitions() -> Vec<McpTool> {
                     .optional_candidates("candidates")?
                     .filter(|candidates| !candidates.is_empty())
                     .ok_or("at least one candidate required")?;
-                let strategy = args.optional_str("strategy").unwrap_or("priority");
+                let strategy = args
+                    .optional_non_empty_str("strategy")?
+                    .unwrap_or("priority");
                 if crate::strategy::Strategy::parse(strategy).is_none() {
                     return Err(format!("unknown route strategy: {strategy}"));
                 }
@@ -938,13 +987,18 @@ fn definitions() -> Vec<McpTool> {
                     .unwrap_or_else(|| vec![slug.clone()]);
                 let enabled = args.optional_bool("enabled")?.unwrap_or(true);
                 let (provider_id, model) = candidates[0].clone();
+                let name = args
+                    .optional_non_empty_str("name")?
+                    .unwrap_or(&slug)
+                    .to_string();
+                let description = args.optional_str("description")?.unwrap_or("").to_string();
                 let (route, updated_keys) = state
                     .store
                     .create_route_with_options(
                         crate::NewRoute {
                             slug: slug.clone(),
-                            name: args.optional_str("name").unwrap_or(&slug).to_string(),
-                            description: args.optional_str("description").unwrap_or("").to_string(),
+                            name,
+                            description,
                             patterns,
                             provider_id,
                             model,
@@ -961,10 +1015,13 @@ fn definitions() -> Vec<McpTool> {
                         },
                     )
                     .await?;
-                publish(&state, &["routes"]).await;
+                let refreshed = publish(&state, &["routes"]).await;
                 if updated_keys > 0 {
+                    // The key scopes are already committed; publish them even
+                    // when the snapshot refresh failed.
                     state.events.publish(&["keys"]);
                 }
+                refreshed?;
                 let route = state
                     .store
                     .route_by_id(route.id)
@@ -984,7 +1041,7 @@ fn definitions() -> Vec<McpTool> {
                     "name": string("New display name"),
                     "description": string("New description"),
                     "patterns": strings("Replacement glob patterns"),
-                    "candidates": {"type": "array", "items": {"type": "array"}, "description": "Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"},
+                    "candidates": candidate_pairs("Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"),
                     "strategy": {"type": "string", "enum": ["priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"},
                     "max_attempts": {"type": ["integer", "null"], "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; null clears the override (inherit the gateway setting); omit to keep"}
@@ -1024,22 +1081,31 @@ fn definitions() -> Vec<McpTool> {
                 let patterns = args
                     .optional_strings("patterns")?
                     .unwrap_or_else(|| existing.patterns.clone());
+                let slug = args
+                    .optional_non_empty_str("slug")?
+                    .unwrap_or(&existing.slug);
+                let name = args
+                    .optional_non_empty_str("name")?
+                    .unwrap_or(&existing.name);
+                // An empty description is a real value here: it clears the text.
+                let description = args
+                    .optional_str("description")?
+                    .unwrap_or(&existing.description);
+                let strategy = args.optional_non_empty_str("strategy")?;
                 state
                     .store
                     .update_route(
                         id,
                         crate::updates::RouteUpdate {
-                            slug: args.optional_str("slug").unwrap_or(&existing.slug),
-                            name: args.optional_str("name").unwrap_or(&existing.name),
-                            description: args
-                                .optional_str("description")
-                                .unwrap_or(&existing.description),
+                            slug,
+                            name,
+                            description,
                             patterns: &patterns,
                             is_default: existing.is_default,
                             list_members: existing.list_members,
                             enabled: existing.enabled,
                             candidates: &candidates,
-                            strategy: args.optional_str("strategy"),
+                            strategy,
                             weights: weights.as_deref(),
                             rewrite: &existing.rewrite,
                         },
@@ -1048,7 +1114,7 @@ fn definitions() -> Vec<McpTool> {
                 if let Some(max_attempts) = max_attempts {
                     state.store.set_route_max_attempts(id, max_attempts).await?;
                 }
-                publish(&state, &["routes"]).await;
+                publish(&state, &["routes"]).await?;
                 let route = state
                     .store
                     .route_by_id(id)
@@ -1070,7 +1136,7 @@ fn definitions() -> Vec<McpTool> {
                     .await?
                     .ok_or("route not found")?;
                 state.store.delete_route(id).await?;
-                publish(&state, &["routes"]).await;
+                publish(&state, &["routes"]).await?;
                 Ok(json!({"deleted": route.slug}))
             }),
         ),
@@ -1087,7 +1153,7 @@ fn definitions() -> Vec<McpTool> {
                 let enabled = args.bool("enabled")?;
                 state.store.provider(id).await?;
                 state.store.set_provider_enabled(id, enabled).await?;
-                publish(&state, &["providers", "routes"]).await;
+                publish(&state, &["providers", "routes"]).await?;
                 Ok(json!({"id": id, "enabled": enabled}))
             }),
         ),
@@ -1108,7 +1174,7 @@ fn definitions() -> Vec<McpTool> {
                     .await?
                     .ok_or("route not found")?;
                 state.store.set_route_enabled(id, enabled).await?;
-                publish(&state, &["routes"]).await;
+                publish(&state, &["routes"]).await?;
                 Ok(json!({"id": id, "enabled": enabled}))
             }),
         ),
@@ -1155,7 +1221,7 @@ fn definitions() -> Vec<McpTool> {
                         cache_write,
                     )
                     .await?;
-                publish(&state, &["providers", "routes"]).await;
+                publish(&state, &["providers", "routes"]).await?;
                 Ok(
                     json!({"provider_id": provider_id, "model": model, "cache_read_price_micros": cache, "cache_write_price_micros": cache_write}),
                 )
@@ -1214,7 +1280,19 @@ fn definitions() -> Vec<McpTool> {
                 json!({
                     "router_prefixes": strings("Router prefixes, e.g. dmxapi-; literal rules must end with a separator (- / . : _ ] )), regex rules contain metacharacters. Empty array = builtin list"),
                     "functional_suffixes": strings("Functional suffixes, e.g. -cc or -\\d{8}; must not contain protected model tokens. Empty array = builtin list"),
-                    "explicit_mappings": {"type": "array", "items": {"type": "object"}, "description": "Objects {variant, canonical}: variant model name → canonical base name; canonical must be stable under the rules"}
+                    "explicit_mappings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "variant": string("Variant model name"),
+                                "canonical": string("Canonical base model name")
+                            },
+                            "required": ["variant", "canonical"],
+                            "additionalProperties": false
+                        },
+                        "description": "Objects {variant, canonical}: variant model name → canonical base name; canonical must be stable under the rules"
+                    }
                 }),
                 &[],
             ),
@@ -1270,7 +1348,7 @@ fn definitions() -> Vec<McpTool> {
                         .collect::<Vec<_>>()),
                 );
                 state.store.set_settings_batch(&entries).await?;
-                publish(&state, &["settings"]).await;
+                publish(&state, &["settings"]).await?;
                 Ok(json!({
                     "router_prefixes": rules.router_prefixes,
                     "functional_suffixes": rules.functional_suffixes,
@@ -1320,7 +1398,17 @@ fn mask_secrets(value: &mut Value) {
 /// Every mutating tool refreshes the runtime snapshot and publishes the same
 /// live-refresh domains the console's management API uses, so an open console
 /// reflects MCP edits without polling.
-pub async fn publish(state: &AppState, domains: &[&'static str]) {
-    let _ = state.snapshots.refresh(&state.store).await;
+///
+/// The write itself has already committed when this runs. A snapshot failure
+/// is therefore reported to the caller as a saved-but-not-runtime-applied
+/// error, while the domain hints are still published so consoles refresh from
+/// the persisted state. The underlying error is logged, never returned: store
+/// errors can carry configuration values that must not cross the MCP boundary.
+pub async fn publish(state: &AppState, domains: &[&'static str]) -> Result<(), String> {
+    let refreshed = state.snapshots.refresh(&state.store).await;
     state.events.publish(domains);
+    refreshed.map_err(|message| {
+        eprintln!("mcp: runtime snapshot refresh failed: {message}");
+        "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot, so retry the change or restart the gateway".to_string()
+    })
 }
