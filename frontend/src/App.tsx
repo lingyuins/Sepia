@@ -143,6 +143,7 @@ function App() {
         onClose={() => setSelectedRequest(null)}
         title={t('requestDetails')}
         description={t('requestDetailsSubtitle')}
+        size="request-details-dialog"
       >
         {selectedLive && <RequestDetails request={selectedLive} />}
       </Modal>

@@ -309,7 +309,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
   const t = useTranslation()
   const locale = useLocale()
   return (
-    <>
+    <div className="request-details-layout">
       <dl className="request-details">
         <div className="request-detail-wide">
           <dt>{t('requestId')}</dt>
@@ -347,16 +347,6 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <div>
             <dt>{t('userAgent')}</dt>
             <dd className="mono">{request.userAgent}</dd>
-          </div>
-        )}
-        {request.errors.length > 0 && (
-          <div className="request-detail-wide request-detail-error">
-            <dt>{t('status')}</dt>
-            <dd className="mono">
-              {request.errors.map((error, index) => (
-                <p key={index}>{error}</p>
-              ))}
-            </dd>
           </div>
         )}
         <div className="request-detail-wide">
@@ -418,11 +408,13 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         </div>
       </dl>
       <AttemptsList request={request} />
-      {request.hasBody && <SavedBodies key={request.id} request={request} />}
-      <div className="secure-note">
-        <ShieldCheck size={15} />
-        {request.hasBody ? t('bodiesRecorded') : t('metadataOnly')}
+      <div className="request-details-bodies">
+        {request.hasBody && <SavedBodies key={request.id} request={request} />}
+        <div className="secure-note">
+          <ShieldCheck size={15} />
+          {request.hasBody ? t('bodiesRecorded') : t('metadataOnly')}
+        </div>
       </div>
-    </>
+    </div>
   )
 }
