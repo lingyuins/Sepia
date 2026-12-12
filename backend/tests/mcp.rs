@@ -869,10 +869,11 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     let read_tools = gateway.tools(&reader.plaintext).await;
     assert_eq!(
         read_tools.len(),
-        18,
+        19,
         "read-only key saw write tools: {read_tools:?}"
     );
     assert!(read_tools.contains(&"get_usage".to_string()));
+    assert!(read_tools.contains(&"list_channel_errors".to_string()));
     assert!(!read_tools.contains(&"create_route".to_string()));
 
     // Calling a hidden write tool directly still fails, as a tool-level error.
@@ -892,7 +893,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     );
 
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 28, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 29, "writer lost tools: {write_tools:?}");
 }
 
 #[tokio::test]
@@ -1208,7 +1209,7 @@ async fn mcp_tool_schemas_stay_plain_and_fully_described() {
         .iter()
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 29);
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1653,6 +1654,225 @@ async fn mcp_write_reports_snapshot_failure_without_losing_persistence_or_events
         "create_route lost the routes event when the snapshot refresh failed"
     );
     pool.close().await;
+}
+
+#[tokio::test]
+async fn mcp_channel_errors_find_recovered_attempts_and_drill_into_retained_logs() {
+    use sepia_gateway::{NewProvider, ProviderProtocol, observability::NewAttempt};
+    use serde_json::json;
+
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    let token = &reader.plaintext;
+    gateway.handshake(token).await;
+    let store = &gateway.store;
+    let mut providers = Vec::new();
+    for name in ["first", "fallback"] {
+        let provider = store
+            .create_provider_without_keys(NewProvider {
+                name: name.into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: vec!["upstream".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+        providers.push(provider.id);
+    }
+    let recovered = store
+        .begin_request(reader.id, ProviderProtocol::OpenAI, "public-model")
+        .await
+        .unwrap();
+    store
+        .set_request_route(&recovered, "route-a")
+        .await
+        .unwrap();
+    let failed = store
+        .begin_request(reader.id, ProviderProtocol::OpenAI, "other")
+        .await
+        .unwrap();
+    let overload = "upstream HTTP 429 Too Many Requests (chat)\nSlow down";
+    for (request_id, provider_id, status, error) in [
+        (&recovered, Some(providers[0]), "retry", Some(overload)),
+        (&recovered, Some(providers[1]), "success", None),
+        (
+            &failed,
+            Some(providers[1]),
+            "retry",
+            Some("upstream timed out"),
+        ),
+        (
+            &failed,
+            Some(providers[0]),
+            "failed",
+            Some("upstream HTTP 529 <unknown status code> (responses)\nHTTP 429 in message"),
+        ),
+        (&failed, None, "failed", Some("attempt budget exhausted")),
+    ] {
+        store
+            .record_attempt(NewAttempt {
+                request_id,
+                provider_id,
+                provider_key_id: None,
+                model: "upstream",
+                status,
+                error,
+                input_tokens: 0,
+                output_tokens: 0,
+                latency_ms: 37,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .finish_request_with_cost(&recovered, "success", 10, 5, 25, 74)
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&failed, "failed", 0, 0, 0, 74)
+        .await
+        .unwrap();
+    store
+        .save_request_body(&recovered, "private prompt")
+        .await
+        .unwrap();
+    store
+        .save_response_body(&recovered, "private reply")
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        store
+            .begin_request(reader.id, ProviderProtocol::OpenAI, "newer")
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.id != recovered)
+    );
+
+    let first = gateway
+        .call(token, "list_channel_errors", json!({"limit": 2}))
+        .await;
+    let first = tool_payload(&first);
+    assert_eq!(first["errors"].as_array().unwrap().len(), 2);
+    assert_eq!(first["errors"][0]["http_status"], 529);
+    assert_eq!(first["errors"][0]["request_status"], "failed");
+    assert_eq!(first["errors"][1]["http_status"], serde_json::Value::Null);
+    assert_eq!(first["errors"][1]["error"], "upstream timed out");
+    assert_eq!(first["next_before_id"], first["errors"][1]["attempt_id"]);
+    let older = gateway
+        .call(
+            token,
+            "list_channel_errors",
+            json!({"before_id":first["next_before_id"],"limit":2}),
+        )
+        .await;
+    let older = tool_payload(&older);
+    assert_eq!(older["errors"].as_array().unwrap().len(), 1);
+    assert!(older["next_before_id"].is_null());
+    let row = &older["errors"][0];
+    assert_eq!(row["request_id"], recovered);
+    assert_eq!(row["requested_model"], "public-model");
+    assert_eq!(row["model"], "upstream");
+    assert_eq!(row["route"], "route-a");
+    assert_eq!(row["provider"], "first");
+    assert_eq!(row["provider_id"], providers[0]);
+    assert_eq!(row["status"], "retry");
+    assert_eq!(row["request_status"], "success");
+    assert_eq!(row["http_status"], 429);
+    assert_eq!(row["error"], overload);
+    assert_eq!(row["has_body"], true);
+    assert!(!older.to_string().contains("private"));
+    let filtered = gateway.call(token, "list_channel_errors", json!({
+        "provider_id": providers[0], "provider": "first", "model": "upstream", "http_status": 429, "limit": 1
+    })).await;
+    assert_eq!(tool_payload(&filtered), older);
+    for filter in [
+        json!({"provider": "fallback", "http_status": 429}),
+        json!({"provider_id": providers[1], "http_status": 429}),
+        json!({"model": "public-model"}),
+    ] {
+        let result = gateway.call(token, "list_channel_errors", filter).await;
+        assert_eq!(tool_payload(&result)["errors"], json!([]));
+    }
+    for invalid in [
+        json!({"provider": " "}),
+        json!({"provider_id": 0}),
+        json!({"model": 9}),
+        json!({"http_status": "429"}),
+        json!({"http_status": 600}),
+        json!({"before_id": -1}),
+        json!({"limit": 101}),
+    ] {
+        let result = gateway.call(token, "list_channel_errors", invalid).await;
+        assert_eq!(result["result"]["isError"], true);
+    }
+    let chain = gateway
+        .call(
+            token,
+            "get_request_attempts",
+            json!({"request_id":recovered}),
+        )
+        .await;
+    let chain = tool_payload(&chain);
+    assert!(chain.get("bodies").is_none() && chain.get("request").is_none());
+    let full = gateway
+        .call(
+            token,
+            "get_request_attempts",
+            json!({"request_id":recovered,"include_full_log":true}),
+        )
+        .await;
+    let full = tool_payload(&full);
+    assert_eq!(full["attempts"], chain["attempts"]);
+    assert_eq!(full["attempts"][0]["error"], overload);
+    assert_eq!(full["attempts"][1]["status"], "success");
+    assert_eq!(full["request"]["provider"], "fallback");
+    assert_eq!(full["request"]["errors"], json!([]));
+    assert_eq!(full["bodies"]["request_body"], "private prompt");
+    assert_eq!(full["bodies"]["response_body"], "private reply");
+    let unlogged = gateway
+        .call(
+            token,
+            "get_request_attempts",
+            json!({"request_id":failed,"include_full_log":true}),
+        )
+        .await;
+    let unlogged = tool_payload(&unlogged);
+    assert_eq!(unlogged["request"]["status"], "failed");
+    assert_eq!(unlogged["attempts"][2]["error"], "attempt budget exhausted");
+    assert_eq!(unlogged.get("bodies"), Some(&serde_json::Value::Null));
+    let invalid = gateway
+        .call(
+            token,
+            "get_request_attempts",
+            json!({"request_id":recovered,"include_full_log":"true"}),
+        )
+        .await;
+    assert_eq!(invalid["result"]["isError"], true);
+    let audit = store.mcp_audit(50).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|row| row.tool == "list_channel_errors" && row.ok && !row.write)
+    );
+    assert!(
+        audit
+            .iter()
+            .all(|row| !row.args_summary.contains("private"))
+    );
 }
 
 #[tokio::test]

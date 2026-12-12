@@ -480,6 +480,20 @@ async fn backend_contract(backend: Backend) {
             provider_id: Some(provider.id),
             provider_key_id: Some(scoped_keys[0].id),
             model: "scoped-a",
+            status: "retry",
+            error: Some("upstream HTTP 503 Service Unavailable (responses)"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 10,
+        })
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &request,
+            provider_id: Some(provider.id),
+            provider_key_id: Some(scoped_keys[0].id),
+            model: "scoped-a",
             status: "success",
             error: None,
             input_tokens: 7,
@@ -514,6 +528,24 @@ async fn backend_contract(backend: Backend) {
     assert_eq!(route_row["requests"].as_i64(), Some(1));
     assert_eq!(route_row["tokens"].as_i64(), Some(10));
     assert_eq!(store.requests().await.unwrap().len(), 1);
+    let errors = store
+        .channel_errors(sepia_gateway::attempts::ChannelErrorFilter {
+            provider_id: Some(provider.id),
+            provider: Some("Contract"),
+            model: Some("scoped-a"),
+            http_status: Some(503),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(errors["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(errors["errors"][0]["request_id"], request);
+    assert_eq!(errors["errors"][0]["http_status"], 503);
+    assert_eq!(errors["errors"][0]["has_body"], false);
+    assert_eq!(errors["errors"][0]["request_status"], "success");
+    let record = store.request_record(&request).await.unwrap().unwrap();
+    assert_eq!(record.provider.as_deref(), Some("Contract"));
+    assert!(record.errors.is_empty());
     assert_eq!(
         store.client_key_usage("30 days", None, None).await.unwrap()[0]["requests"],
         1

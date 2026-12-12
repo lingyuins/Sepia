@@ -198,7 +198,15 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
                 <CopyButton value={mcpConfig} onCopy={() => notify(t('exampleCopied'))} />
               </div>
               <div className="protocol-row">
-                <code className="mono">list_providers · list_routes · get_usage · get_analytics · get_usage_series · get_live_usage · get_live_routing · get_key_usage · list_client_keys · get_model_catalog · list_requests · get_request_attempts · get_request_bodies · list_groups · list_plugins · get_settings · list_proxy_pools · list_audit</code>
+                <code className="mono">{'list_channel_errors  {"http_status": 429, "limit": 10}'}</code>
+                <p>{t('mcpHelpChannelErrors')}</p>
+              </div>
+              <div className="protocol-row">
+                <code className="mono">{'get_request_attempts  {"request_id": "…", "include_full_log": true}'}</code>
+                <p>{t('mcpHelpFullLog')}</p>
+              </div>
+              <div className="protocol-row">
+                <code className="mono">list_providers · list_routes · get_usage · get_analytics · get_usage_series · get_live_usage · get_live_routing · get_key_usage · list_client_keys · get_model_catalog · list_requests · list_channel_errors · get_request_attempts · get_request_bodies · list_groups · list_plugins · get_settings · list_proxy_pools · list_audit</code>
                 <p>{t('mcpHelpRead')}</p>
               </div>
               <div className="protocol-row">

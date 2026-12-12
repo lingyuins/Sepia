@@ -773,17 +773,61 @@ fn definitions() -> Vec<McpTool> {
             }),
         ),
         tool(
+            "list_channel_errors",
+            false,
+            "Search retained channel errors across the gateway, newest attempt first. Includes retries even if the request succeeded. status describes the attempt, request_status the request. Transport errors have null http_status. No request bodies are returned. Use request_id with get_request_attempts to inspect one request.",
+            schema(
+                json!({
+                    "provider_id": integer("Filter by channel id from list_providers"),
+                    "provider": string("Filter by current provider name"),
+                    "model": string("Filter by upstream model id"),
+                    "http_status": integer("Filter by a recorded upstream HTTP status from 100 to 599"),
+                    "before_id": integer("Use next_before_id with the same filters to fetch older attempts"),
+                    "limit": integer("Maximum rows, 1-100; defaults to 20")
+                }),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                state
+                    .store
+                    .channel_errors(crate::attempts::ChannelErrorFilter {
+                        provider_id: args.optional_i64("provider_id")?,
+                        provider: args.optional_non_empty_str("provider")?,
+                        model: args.optional_non_empty_str("model")?,
+                        http_status: args.optional_i64("http_status")?,
+                        before_id: args.optional_i64("before_id")?,
+                        limit: args.optional_i64("limit")?,
+                    })
+                    .await
+            }),
+        ),
+        tool(
             "get_request_attempts",
             false,
-            "The full ordered attempt chain of one request (the RouteChain per-hop outcomes): provider id, upstream key id, upstream model, status, error, tokens, latency and timestamp per attempt. Unknown request ids return an empty list.",
+            "Ordered attempt chain of one request with provider id, upstream key id, model, status, error, tokens, latency and time. Unknown ids return an empty chain. The optional full log adds the request record and saved bodies (null when unavailable).",
             schema(
-                json!({"request_id": string("Request id from list_requests")}),
+                json!({
+                    "request_id": string("Request id from list_requests or list_channel_errors"),
+                    "include_full_log": boolean("Also fetch request metadata and recorded request and response bodies. May contain private conversations, up to 1 MiB per body. Defaults to false.")
+                }),
                 &["request_id"],
             ),
             handler(|state, args, _caller| async move {
                 let id = args.str("request_id")?;
+                let include_full_log = args.optional_bool("include_full_log")?.unwrap_or(false);
                 let attempts = state.store.attempts(id).await?;
-                Ok(json!({"request_id": id, "attempts": attempts}))
+                let mut result = json!({"request_id": id, "attempts": attempts});
+                if include_full_log {
+                    result["request"] = json!(state.store.request_record(id).await?);
+                    result["bodies"] = match state.store.request_bodies(id).await? {
+                        Some((request, response)) => json!({
+                            "request_body": request,
+                            "response_body": response,
+                        }),
+                        None => Value::Null,
+                    };
+                }
+                Ok(result)
             }),
         ),
         tool(
