@@ -191,6 +191,48 @@ async fn native_responses_upstream_receives_inbound_reasoning_effort() {
 }
 
 #[tokio::test]
+async fn responses_fallback_preserves_service_tier_and_reasoning_effort() {
+    let (address, _, key, _directory) = gateway(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["reasoning_effort"], "high");
+            assert!(body.get("reasoning_summary").is_none());
+            assert!(body.get("reasoning").is_none());
+            assert_eq!(body["prompt_cache_key"], "cache-abc");
+            assert_eq!(body["prompt_cache_retention"], "24h");
+            Json(json!({"id":"chat_tier","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+        }),
+    )).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"fast","service_tier":"priority","prompt_cache_key":"cache-abc","prompt_cache_retention":"24h","reasoning":{"effort":"high","summary":"concise"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+#[tokio::test]
+async fn responses_fallback_preserves_response_format_and_generation_controls() {
+    let (address, _, key, _directory) = gateway(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["response_format"], json!({"type":"json_object"}));
+            assert_eq!(body["seed"], 42);
+            Json(json!({"id":"chat_params","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+        }),
+    )).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"json","response_format":{"type":"json_object"},"seed":42}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
 async fn responses_reasoning_effort_is_sent_on_the_chat_completions_fallback() {
     let upstream = serve(Router::new().route(
         "/v1/chat/completions",

@@ -186,14 +186,30 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if let Some(effort) = request
         .passthrough
         .get("reasoning_effort")
-        .filter(|effort| !effort.is_null())
+        .filter(|value| !value.is_null())
     {
         map.insert("reasoning".into(), json!({"effort":effort}));
+    }
+    if let Some(summary) = request
+        .passthrough
+        .get("reasoning_summary")
+        .filter(|value| !value.is_null())
+    {
+        map.entry("reasoning")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap()
+            .insert("summary".into(), summary.clone());
     }
     for (key, value) in &request.passthrough {
         if matches!(
             key.as_str(),
-            "messages" | "max_tokens" | "reasoning" | "reasoning_effort" | "stream_options"
+            "messages"
+                | "max_tokens"
+                | "reasoning"
+                | "reasoning_effort"
+                | "reasoning_summary"
+                | "stream_options"
         ) {
             continue;
         }

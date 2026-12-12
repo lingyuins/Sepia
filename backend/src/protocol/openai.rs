@@ -443,7 +443,15 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     {
         map.insert("reasoning_effort".into(), effort.clone());
     }
-    map.extend(request.passthrough.clone());
+    for (key, value) in &request.passthrough {
+        if matches!(
+            key.as_str(),
+            "reasoning_summary" | "reasoning" | "reasoning_effort"
+        ) {
+            continue;
+        }
+        map.insert(key.clone(), value.clone());
+    }
     Ok(value)
 }
 
