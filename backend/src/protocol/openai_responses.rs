@@ -183,8 +183,18 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
+    if let Some(effort) = request
+        .passthrough
+        .get("reasoning_effort")
+        .filter(|effort| !effort.is_null())
+    {
+        map.insert("reasoning".into(), json!({"effort":effort}));
+    }
     for (key, value) in &request.passthrough {
-        if matches!(key.as_str(), "messages" | "max_tokens" | "stream_options") {
+        if matches!(
+            key.as_str(),
+            "messages" | "max_tokens" | "reasoning" | "reasoning_effort" | "stream_options"
+        ) {
             continue;
         }
         map.insert(key.clone(), value.clone());
@@ -499,4 +509,33 @@ pub fn decode_sse(
         _ => {}
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn encodes_inbound_chat_reasoning_effort_as_responses_reasoning() {
+        let request = crate::protocol::decode_request(
+            Protocol::OpenAI,
+            json!({
+                "model":"chat",
+                "messages":[{"role":"user","content":"Think"}],
+                "reasoning_effort":"high"
+            }),
+            None,
+        )
+        .unwrap();
+
+        let body = encode_request(&request, "upstream-model").unwrap();
+
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(
+            body.get("reasoning_effort"),
+            None,
+            "chat-only effort must not leak into the Responses upstream body"
+        );
+    }
 }

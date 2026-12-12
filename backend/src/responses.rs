@@ -204,6 +204,26 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
             },
         );
     }
+    if let Some(reasoning) = root
+        .get("reasoning")
+        .filter(|reasoning| !reasoning.is_null())
+    {
+        if !reasoning.is_object() {
+            return Err("reasoning must be an object".into());
+        }
+        if let Some(effort) = reasoning.get("effort").filter(|effort| !effort.is_null()) {
+            if !effort.is_string() {
+                return Err("reasoning.effort must be a string".into());
+            }
+            chat.insert("reasoning_effort".into(), effort.clone());
+        }
+        if let Some(summary) = reasoning
+            .get("summary")
+            .filter(|summary| !summary.is_null())
+        {
+            chat.insert("reasoning_summary".into(), summary.clone());
+        }
+    }
     chat.insert(
         "max_tokens".into(),
         root.get("max_output_tokens")

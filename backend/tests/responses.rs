@@ -88,7 +88,7 @@ async fn response_string_input_becomes_an_upstream_user_message() {
             Json(json!({"id":"chat_1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"Response text"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}))
         }),
     );
-    let (address, _, key, _directory) = gateway(upstream).await;
+    let (address, store, key, _directory) = gateway(upstream).await;
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/responses"))
         .bearer_auth(key)
@@ -108,6 +108,168 @@ async fn response_string_input_becomes_an_upstream_user_message() {
     assert_eq!(body["usage"]["input_tokens"], 4);
     assert_eq!(body["usage"]["output_tokens"], 2);
     assert_eq!(body["usage"]["total_tokens"], 6);
+    let request = &store.requests().await.unwrap()[0];
+    assert_eq!(request.protocol, "openai-responses");
+    let attempts = store.attempts(&request.id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(attempts[1].status, "success");
+}
+
+#[tokio::test]
+async fn native_responses_upstream_receives_inbound_reasoning_effort() {
+    let responses_upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["reasoning"]["effort"], "high");
+            Json(json!({"id":"resp_1","status":"completed","model":"upstream-model","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reasoned"}]}],"usage":{"input_tokens":4,"output_tokens":2}}))
+        }),
+    )).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("native-reasoning.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "Responses upstream".into(),
+                protocol: ProviderProtocol::OpenAIResponses,
+                endpoint: format!("http://{responses_upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "Chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"Think","reasoning":{"effort":"high"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["reasoning"]["effort"],
+        "high"
+    );
+}
+
+#[tokio::test]
+async fn responses_reasoning_effort_is_sent_on_the_chat_completions_fallback() {
+    let upstream = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["reasoning_effort"], "high");
+            Json(json!({"id":"chat_effort","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"reasoned"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}))
+        }),
+    )).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("responses-effort.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "Chat Completions fallback".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "Chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"chat",
+            "input":"Think carefully",
+            "reasoning":{"effort":"high"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["reasoning"]["effort"], "high");
+    let request = &store.requests().await.unwrap()[0];
+    assert_eq!(request.protocol, "openai-responses");
+    let attempts = store.attempts(&request.id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(attempts[1].status, "success");
 }
 
 #[tokio::test]

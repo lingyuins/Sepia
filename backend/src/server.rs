@@ -510,6 +510,11 @@ pub async fn relay(
         InboundProtocol::Gemini { .. } => Protocol::Gemini,
         InboundProtocol::OpenAIResponses => Protocol::OpenAI,
     };
+    let inbound_protocol = match &inbound {
+        InboundProtocol::Provider(protocol) => *protocol,
+        InboundProtocol::Gemini { .. } => Protocol::Gemini,
+        InboundProtocol::OpenAIResponses => Protocol::OpenAIResponses,
+    };
     let protocol_credential = match protocol {
         Protocol::OpenAI | Protocol::OpenAIResponses => ProtocolCredential::OpenAI,
         Protocol::Anthropic => ProtocolCredential::Anthropic,
@@ -542,7 +547,7 @@ pub async fn relay(
             .begin_request_with_id(
                 &lifecycle.id,
                 client.id,
-                match protocol {
+                match inbound_protocol {
                     Protocol::OpenAI => ProviderProtocol::OpenAI,
                     Protocol::OpenAIResponses => ProviderProtocol::OpenAIResponses,
                     Protocol::Anthropic => ProviderProtocol::Anthropic,
@@ -556,7 +561,7 @@ pub async fn relay(
             .store
             .begin_request(
                 client.id,
-                match protocol {
+                match inbound_protocol {
                     Protocol::OpenAI => ProviderProtocol::OpenAI,
                     Protocol::OpenAIResponses => ProviderProtocol::OpenAIResponses,
                     Protocol::Anthropic => ProviderProtocol::Anthropic,
@@ -590,11 +595,6 @@ pub async fn relay(
             .set_request_user_agent(&request_id, user_agent)
             .await;
     }
-    let inbound_protocol = match inbound {
-        InboundProtocol::Provider(protocol) => protocol,
-        InboundProtocol::Gemini { .. } => Protocol::Gemini,
-        InboundProtocol::OpenAIResponses => Protocol::OpenAIResponses,
-    };
     let mut response_context = None;
     if state.snapshots.get().log_bodies {
         let _ = state

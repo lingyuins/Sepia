@@ -436,6 +436,13 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
+    if let Some(effort) = request
+        .passthrough
+        .get("reasoning_effort")
+        .filter(|effort| !effort.is_null())
+    {
+        map.insert("reasoning_effort".into(), effort.clone());
+    }
     map.extend(request.passthrough.clone());
     Ok(value)
 }
