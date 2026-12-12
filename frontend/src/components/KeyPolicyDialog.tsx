@@ -3,10 +3,15 @@ import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
 import { parseKeyPolicy, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
 import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
-import { DialogActions, Modal, Toggle } from './UI'
+import { DialogActions, InfoTip, Modal, Toggle } from './UI'
 
 function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; hint?: string; required?: boolean }) {
-  return <label className="key-policy-field"><span>{label}</span><input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />{hint && <small>{hint}</small>}</label>
+  return (
+    <label className="key-policy-field">
+      <span>{label}{hint && <InfoTip text={hint} />}</span>
+      <input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />
+    </label>
+  )
 }
 
 export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { open: boolean; onClose: () => void; onCreate: (policy: KeyPolicy) => Promise<void>; initial?: KeyPolicyDraft }) {
@@ -65,13 +70,12 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
   }
   const groupLabel = (id: string, fallback: string) => id === 'official' ? t('officialChannels') : id === 'free' ? t('freeChannels') : id === 'team' ? t('teamChannels') : fallback
 
-  return <Modal open={open} onClose={close} title={initial ? t('editKeyTitle') : t('newKeyTitle')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} size="key-policy-dialog">
+  return <Modal open={open} onClose={close} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
     <form className="key-policy-form" onSubmit={submit}>
       <div className="key-policy-scroll">
         <section className="key-policy-section">
-          <h3>{t('keyIdentity')}</h3>
           <div className="key-policy-grid">
-            <KeyField label={t('keyPolicyName')} value={draft.name} onChange={(value) => update('name', value)} placeholder={t('keyPolicyNamePlaceholder')} required />
+            <KeyField label={t('keyName')} value={draft.name} onChange={(value) => update('name', value)} placeholder={t('keyPolicyNamePlaceholder')} required />
             {!initial && <KeyField label={t('keyCustomValue')} value={draft.customValue} onChange={(value) => update('customValue', value)} placeholder={t('keyCustomValuePlaceholder')} type="password" hint={t('keyCustomValueHint')} />}
           </div>
         </section>
@@ -96,8 +100,8 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           </>}
         </section>
         <section className="key-policy-section">
-          <h3>{t('keyAccess')}</h3>
-          <div className="key-access-tabs" role="tablist">
+          <h3>{t('keyAccess')}{accessTab === 'modelGroups' && <InfoTip text={t('modelGroupsHint')} />}</h3>
+          <div className="key-access-tabs" role="tablist" aria-label={t('keyAccess')}>
             {([
               ['modelGroups', t('modelGroups'), draft.modelGroups.length],
               ['routeGroups', t('routeGroups'), routeModels.filter((model) => draft.routeModels.includes(model) || groupGranted.has(model)).length],
@@ -124,15 +128,16 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
               {modelGroups.map((group) => {
                 const builtin = group.id === ALL_ROUTES_GROUP_ID
                 return (
-                  <label className={draft.modelGroups.includes(group.id) ? 'selected' : ''} key={group.id}>
+                  <label className={draft.modelGroups.includes(group.id) ? 'selected' : ''} key={group.id} title={builtin ? t('allRoutesGroupHint') : undefined}>
                     <input type="checkbox" checked={draft.modelGroups.includes(group.id)} onChange={() => toggleModelGroup(group.id)} />
-                    <span>{builtin ? t('allRoutesGroupName') : group.name}<small>{builtin ? t('allRoutesGroupHint') : `${group.members.length} ${t('models')}`}</small></span>
-                    {draft.modelGroups.includes(group.id) && <Check size={13} />}
+                    <span>
+                      {builtin ? t('allRoutesGroupName') : group.name}
+                      <small>{builtin ? t('allRoutesGroupScope') : `${group.members.length} ${t('models')}`}</small>
+                    </span>
                   </label>
                 )
               })}
             </div>
-            <small>{t('modelGroupsHint')}</small>
           </fieldset>
           <fieldset className="key-policy-field" hidden={accessTab !== 'routeGroups'}>
             <legend className="sr-only">{t('routeGroups')}</legend>
@@ -149,7 +154,6 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
                     <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('routeModels', model.value)} />
                     <span>{model.label}<small>{granted ? t('modelGroupFromGroup', { name: granted }) : model.detail}</small></span>
-                    {checked && <Check size={13} />}
                   </label>
                 )
               })}
@@ -170,7 +174,6 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
                     <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('providerModels', model.value)} />
                     <span>{model.label}{granted && <small>{t('modelGroupFromGroup', { name: granted })}</small>}</span>
-                    {checked && <Check size={13} />}
                   </label>
                 )
               })}
@@ -184,7 +187,6 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
                   <label className={draft.allowedGroups.includes(group.id) ? 'selected' : ''} key={group.id}>
                     <input type="checkbox" checked={draft.allowedGroups.includes(group.id)} onChange={() => toggleListItem('allowedGroups', group.id)} />
                     <span>{groupLabel(group.id, group.name)}</span>
-                    {draft.allowedGroups.includes(group.id) && <Check size={13} />}
                   </label>
                 ))}
               </div>
@@ -197,20 +199,24 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
                 <label className={draft.excludedProviders.includes(provider.name) ? 'selected' : ''} key={provider.id}>
                   <input type="checkbox" checked={draft.excludedProviders.includes(provider.name)} onChange={() => toggleListItem('excludedProviders', provider.name)} />
                   <span>{provider.name}</span>
-                  {draft.excludedProviders.includes(provider.name) && <Check size={13} />}
                 </label>
               ))}
             </div>
           </fieldset>
         </section>
-        <div className="key-enabled-row"><span>{t('keyEnabled')}</span><Toggle label={t('keyEnabled')} checked={draft.enabled} onChange={() => update('enabled', !draft.enabled)} /></div>
-        <div className="key-enabled-row"><span>{t('keyMcpEnabled')}</span><Toggle label={t('keyMcpEnabled')} checked={draft.mcpEnabled} onChange={() => setDraft((current) => ({ ...current, mcpEnabled: !current.mcpEnabled, mcpWrite: current.mcpEnabled ? false : current.mcpWrite }))} /></div>
-        {draft.mcpEnabled && (
-          <div className="key-enabled-row"><span>{t('keyMcpWrite')}</span><Toggle label={t('keyMcpWrite')} checked={draft.mcpWrite} onChange={() => update('mcpWrite', !draft.mcpWrite)} /></div>
-        )}
-        {draft.mcpEnabled && <p className="setting-note">{t(draft.mcpWrite ? 'keyMcpWriteNote' : 'keyMcpReadNote')}</p>}
-        {error && <p className="key-policy-error" role="alert">{error}</p>}
+        <section className="key-policy-section key-switch-section">
+          <h3>{t('keySettings')}</h3>
+          <div className="key-switches">
+            <div className="key-enabled-row"><span>{t('keyEnabled')}</span><Toggle label={t('keyEnabled')} checked={draft.enabled} onChange={() => update('enabled', !draft.enabled)} /></div>
+            <div className="key-enabled-row"><span>{t('keyMcpEnabled')}</span><Toggle label={t('keyMcpEnabled')} checked={draft.mcpEnabled} onChange={() => setDraft((current) => ({ ...current, mcpEnabled: !current.mcpEnabled, mcpWrite: current.mcpEnabled ? false : current.mcpWrite }))} /></div>
+            {draft.mcpEnabled && (
+              <div className="key-enabled-row"><span>{t('keyMcpWrite')}</span><Toggle label={t('keyMcpWrite')} checked={draft.mcpWrite} onChange={() => update('mcpWrite', !draft.mcpWrite)} /></div>
+            )}
+          </div>
+          {draft.mcpEnabled && <p className="setting-note">{t(draft.mcpWrite ? 'keyMcpWriteNote' : 'keyMcpReadNote')}</p>}
+        </section>
       </div>
+      {error && <p className="key-policy-error" role="alert">{error}</p>}
       <DialogActions onClose={close} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
     </form>
   </Modal>
