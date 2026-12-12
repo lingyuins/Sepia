@@ -119,7 +119,7 @@ curl http://127.0.0.1:5000/api/v1/auth/status
 
 打开 [http://127.0.0.1:5000](http://127.0.0.1:5000)，按页面显示的初始化令牌设置至少 8 位的管理员密码并完成登录。命名卷 `sepia-data` 在容器替换后保留数据库与初始化状态。
 
-也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.2.15`、`lingyuins/sepia:0.2.15`）：
+也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.2.16`、`lingyuins/sepia:0.2.16`）：
 
 ```sh
 docker pull ghcr.io/lingyuins/sepia:latest
@@ -331,7 +331,7 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 将客户端基础地址指向 Sepia，而不是上游供应商，并使用控制台创建的客户端密钥。
 
-网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.2.15`）；出站请求已通过改写规则或插件设置 User-Agent 时使用该值。客户端原始 User-Agent 单独记录在请求日志中，不会因默认出站头而丢失。
+网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.2.16`）；出站请求已通过改写规则或插件设置 User-Agent 时使用该值。客户端原始 User-Agent 单独记录在请求日志中，不会因默认出站头而丢失。
 
 ### OpenAI Chat Completions
 
