@@ -290,7 +290,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
             options={[
               { value: 'inherit', label: t('routeMaxAttemptsInherit') },
               { value: '0', label: t('unlimitedAttempts') },
-              ...Array.from({ length: 16 }, (_, index) => ({ value: String(index + 1), label: String(index + 1) })),
+              ...Array.from({ length: 64 }, (_, index) => ({ value: String(index + 1), label: String(index + 1) })),
             ]}
             onChange={setMaxAttempts}
           />

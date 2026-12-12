@@ -72,16 +72,16 @@ export function clampWeight(value: number): number {
 }
 
 // Per-route attempt-budget override: 'inherit' follows the gateway setting,
-// '0' is unlimited (retry all candidates in rounds), '1'-'16' a fixed budget.
+// '0' is unlimited (retry all candidates in rounds), '1'-'64' a fixed budget.
 export function attemptBudgetValue(value: number | null | undefined): string {
   if (value === null || value === undefined) return 'inherit'
-  if (!Number.isInteger(value) || value < 0 || value > 16) return 'inherit'
+  if (!Number.isInteger(value) || value < 0 || value > 64) return 'inherit'
   return String(value)
 }
 
 export function parseAttemptBudget(value: string): number | null {
   if (value === 'inherit') return null
   const number = Number(value)
-  if (!Number.isInteger(number) || number < 0 || number > 16) return null
+  if (!Number.isInteger(number) || number < 0 || number > 64) return null
   return number
 }

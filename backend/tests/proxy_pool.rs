@@ -1966,7 +1966,7 @@ async fn invalid_route_budget_is_rejected_before_any_write() {
         .header("cookie", &cookie)
         .json(&json!({
             "slug":"bad-budget","name":"bad","description":"","patterns":["bad-budget"],
-            "candidates":[[provider_id,"upstream-model"]],"max_attempts":17
+            "candidates":[[provider_id,"upstream-model"]],"max_attempts":65
         }))
         .send()
         .await

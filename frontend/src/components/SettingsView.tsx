@@ -837,7 +837,7 @@ export default function SettingsView() {
                     <SelectField
                       label={t('maximumAttempts')}
                       value={draft.retries}
-                      options={['0', ...Array.from({ length: 16 }, (_, index) => String(index + 1))]}
+                      options={['0', ...Array.from({ length: 64 }, (_, index) => String(index + 1))]}
                       optionLabels={{ '0': t('unlimitedAttempts') }}
                       onChange={(v) => update('retries', v)}
                     />

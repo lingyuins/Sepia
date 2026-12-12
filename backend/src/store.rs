@@ -1586,9 +1586,9 @@ impl Store {
             }
             if options
                 .max_attempts
-                .is_some_and(|value| !(0..=16).contains(&value))
+                .is_some_and(|value| !(0..=64).contains(&value))
             {
-                return Err("max_attempts must be between 0 and 16".into());
+                return Err("max_attempts must be between 0 and 64".into());
             }
             if !options.weights.is_empty() && options.weights.len() != input.candidates.len() {
                 return Err("weights must match candidates".into());
@@ -1703,10 +1703,10 @@ impl Store {
         max_attempts: Option<i64>,
     ) -> Result<(), String> {
         if let Some(number) = max_attempts
-            && !(0..=16).contains(&number)
+            && !(0..=64).contains(&number)
         {
             return Err(
-                "route max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+                "route max_attempts must be an integer between 0 and 64 (0 = unlimited)".into(),
             );
         }
         sqlx::query("UPDATE routes SET max_attempts = ? WHERE id = ?")

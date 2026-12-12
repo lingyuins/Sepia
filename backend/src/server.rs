@@ -168,6 +168,19 @@ pub fn candidate_protocols(provider: &crate::Provider, inbound: &InboundProtocol
     }
 }
 
+/// Inbound JSON body cap. axum's `DefaultBodyLimit` is 2 MiB, which rejects
+/// multi-image conversations with an unconfigurable 413 before routing even
+/// starts; `SEPIA_MAX_BODY_MIB` overrides the default 32 MiB (clamped 1–512).
+fn body_limit_bytes() -> usize {
+    std::env::var("SEPIA_MAX_BODY_MIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(32)
+        .clamp(1, 512)
+        * 1024
+        * 1024
+}
+
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/v1/models", get(models))
@@ -182,6 +195,9 @@ pub fn app(state: AppState) -> Router {
         .merge(crate::mcp::router(state.clone()))
         .nest("/api/v1", crate::admin::router(state.clone()))
         .layer(CompressionLayer::new().gzip(true))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            body_limit_bytes(),
+        ))
         .fallback_service(
             tower_http::services::ServeDir::new(&state.frontend_directory).fallback(
                 tower_http::services::ServeFile::new(state.frontend_directory.join("index.html")),
@@ -793,7 +809,34 @@ pub async fn relay(
                                 .await
                             {
                                 Ok(Some(key)) => key,
-                                _ => {
+                                Ok(None) => {
+                                    // A leg with no eligible key (scope miss,
+                                    // disabled, cooling) used to be skipped
+                                    // without a trace, so the console showed a
+                                    // candidate "not routing" with no reason.
+                                    record_attempt(
+                                        &state,
+                                        crate::observability::NewAttempt {
+                                            request_id: &request_id,
+                                            provider_id: Some(provider.id),
+                                            provider_key_id: None,
+                                            model,
+                                            status: "failed",
+                                            error: Some(&format!(
+                                                "no eligible provider key ({endpoint})"
+                                            )),
+                                            input_tokens: 0,
+                                            output_tokens: 0,
+                                            latency_ms: 0,
+                                        },
+                                    )
+                                    .await;
+                                    if last_leg {
+                                        continue 'addresses;
+                                    }
+                                    continue 'legs;
+                                }
+                                Err(_) => {
                                     if last_leg {
                                         continue 'addresses;
                                     }
@@ -862,8 +905,30 @@ pub async fn relay(
                         ) {
                             Ok(body) => body,
                             Err(message) => {
-                                let _ = guard.complete("failed", 0, 0, 0).await;
-                                return error(StatusCode::BAD_GATEWAY, message);
+                                // An encode failure is deterministic for this
+                                // request/candidate pair: retrying the same
+                                // candidate cannot help, but other candidates
+                                // may encode fine. Record the real reason and
+                                // advance instead of short-circuiting the
+                                // request with a bare 502 per leg.
+                                record_attempt(
+                                    &state,
+                                    crate::observability::NewAttempt {
+                                        request_id: &request_id,
+                                        provider_id: Some(provider.id),
+                                        provider_key_id: Some(key_id),
+                                        model,
+                                        status: "failed",
+                                        error: Some(&format!(
+                                            "encode failed ({endpoint}): {message}"
+                                        )),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        latency_ms: 0,
+                                    },
+                                )
+                                .await;
+                                continue 'candidates;
                             }
                         };
                         crate::rewrite::apply_params(&mut encoded_body, &rewrite, *protocol);
@@ -882,8 +947,26 @@ pub async fn relay(
                         {
                             Ok(value) => value,
                             Err(message) => {
-                                let _ = guard.complete("failed", 0, 0, 0).await;
-                                return error(StatusCode::BAD_GATEWAY, message);
+                                // Same contract as the encode failure above:
+                                // record and advance to the next candidate.
+                                record_attempt(
+                                    &state,
+                                    crate::observability::NewAttempt {
+                                        request_id: &request_id,
+                                        provider_id: Some(provider.id),
+                                        provider_key_id: Some(key_id),
+                                        model,
+                                        status: "failed",
+                                        error: Some(&format!(
+                                            "upstream rewrite failed ({endpoint}): {message}"
+                                        )),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        latency_ms: 0,
+                                    },
+                                )
+                                .await;
+                                continue 'candidates;
                             }
                         };
                         let out_headers = crate::rewrite::merge_headers(
@@ -1410,8 +1493,9 @@ pub async fn relay(
 /// request continues, exactly like the streaming path. Returning 500 here
 /// used to discard already-successful upstream replies.
 async fn record_attempt(state: &AppState, attempt: crate::observability::NewAttempt<'_>) {
+    let request_id = attempt.request_id.to_owned();
     if let Err(cause) = state.store.record_attempt(attempt).await {
-        eprintln!("record_attempt failed: {cause}");
+        eprintln!("record_attempt failed for {request_id}: {cause}");
     }
 }
 pub fn glob(pattern: &str, value: &str) -> bool {

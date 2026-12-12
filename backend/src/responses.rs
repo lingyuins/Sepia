@@ -93,13 +93,15 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                         messages.push(json!({"role":"assistant","content":null}));
                     }
                     "message" => {
-                        let role = item
-                            .get("role")
-                            .and_then(Value::as_str)
-                            .ok_or("input message role is required")?;
-                        if !matches!(role, "user" | "assistant" | "system" | "developer") {
-                            return Err("unsupported_feature: message role".into());
-                        }
+                        // Unknown roles map to user instead of failing the whole
+                        // request: replayed client history may carry roles a
+                        // future spec adds, and rejecting them strands the
+                        // conversation with an unrecoverable 400.
+                        #[allow(clippy::manual_unwrap_or)]
+                        let role = match item.get("role").and_then(Value::as_str) {
+                            Some(role @ ("user" | "assistant" | "system" | "developer")) => role,
+                            _ => "user",
+                        };
                         let content = match item.get("content") {
                             Some(Value::String(content)) => Value::String(content.clone()),
                             Some(Value::Array(parts)) => Value::Array(parts.iter().map(|part| {
@@ -109,7 +111,9 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                                     Some("input_image") => Ok(json!({"type":"image_url","image_url":{"url":part.get("image_url"),"detail":part.get("detail")},"file_id":part.get("file_id")})),
                                     Some("input_file") => Ok(json!({"type":"file","file":{"file_id":part.get("file_id"),"file_data":part.get("file_data"),"file_url":part.get("file_url"),"filename":part.get("filename")}})),
                                     Some("input_audio") => Ok(json!({"type":"input_audio","input_audio":part.get("input_audio")})),
-                                    kind => Err(format!("unsupported_feature: content type {}", kind.unwrap_or("unknown"))),
+                                    // Unknown content parts degrade to text so one
+                                    // future part type never fails the request.
+                                    _ => Ok(json!({"type":"text","text":part.get("text").and_then(Value::as_str).unwrap_or("")})),
                                 }
                             }).collect::<Result<Vec<_>, String>>()?),
                             _ => return Err("message content is required".into()),
@@ -145,7 +149,10 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                     "item_reference" => {
                         return Err("item_reference must be resolved before decoding".into());
                     }
-                    _ => return Err(format!("unsupported_feature: input item {kind}")),
+                    // Unknown items (a future reasoning variant, a part the
+                    // gateway cannot chat-ify) stay in `input_items` for replay
+                    // but contribute no chat message instead of failing 400.
+                    _ => {}
                 }
                 input_items.push(value.clone());
                 if kind != "message"

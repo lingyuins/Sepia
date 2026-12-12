@@ -119,7 +119,9 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                     .unwrap_or(false),
             })
         }
-        kind => Err(format!("unsupported_feature: content type {kind}")),
+        // Unknown content parts degrade to empty text so a future part type
+        // never fails the whole request.
+        _ => Ok(ContentBlock::Text(String::new())),
     }
 }
 fn content(value: Option<&Value>) -> Result<Vec<ContentBlock>, String> {
@@ -156,10 +158,11 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         .iter()
         .map(|value| {
             let message = object(value)?;
+            // `developer` is the newer OpenAI system alias; any other unknown
+            // role maps to user instead of failing the request with a 400.
             let role = match message.get("role").and_then(Value::as_str) {
-                Some("user") => Role::User,
                 Some("assistant") => Role::Assistant,
-                _ => return Err("unsupported_feature: message role".into()),
+                _ => Role::User,
             };
             Ok(Message::with_content(
                 role,

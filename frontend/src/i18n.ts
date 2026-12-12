@@ -650,7 +650,7 @@ export const translations = {
   copiedApiKey: ['API key copied to clipboard', 'API 密钥已复制', 'API キーをコピーしました'],
   clipboardUnavailable: ['Clipboard access is unavailable', '剪贴板不可用', 'クリップボードを利用できません'],
   gatewayValidation: ['Enter a valid gateway host and port', '请输入有效的网关主机和端口', '有効なホストとポートを入力してください'],
-  timeoutValidation: ['Attempts must be 0–16 (0 = unlimited); connect timeout 1–60s; first byte and stream idle 1–600s; Retry-After cap 1–60s', '尝试次数须为 0–16（0 = 无限重试）；连接超时 1–60 秒；首字节与流式空闲 1–600 秒；Retry-After 上限 1–60 秒', '試行回数は0〜16（0 = 無制限）、接続タイムアウトは1〜60秒、最初のバイトとストリームアイドルは1〜600秒、Retry-After 上限は1〜60秒にしてください'],
+  timeoutValidation: ['Attempts must be 0–64 (0 = unlimited); connect timeout 1–60s; first byte and stream idle 1–600s; Retry-After cap 1–60s', '尝试次数须为 0–64（0 = 无限重试）；连接超时 1–60 秒；首字节与流式空闲 1–600 秒；Retry-After 上限 1–60 秒', '試行回数は0〜64（0 = 無制限）、接続タイムアウトは1〜60秒、最初のバイトとストリームアイドルは1〜600秒、Retry-After 上限は1〜60秒にしてください'],
   settingsSaved: ['Workspace settings saved', '工作区设置已保存', 'ワークスペース設定を保存しました'],
   keyGenerated: ['Gateway API key created; plaintext is shown once', '网关密钥已创建，明文仅显示一次', 'ゲートウェイキーを作成しました。平文は一度だけ表示されます'],
   workspaceExported: ['Workspace configuration exported', '工作区配置已导出', 'ワークスペース設定をエクスポートしました'],

@@ -445,10 +445,10 @@ impl Store {
         // until one succeeds. Range contract shared with snapshot.rs.
         if key == "max_attempts" {
             match value.as_u64() {
-                Some(number) if number <= 16 => {}
+                Some(number) if number <= 64 => {}
                 _ => {
                     return Err(
-                        "max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+                        "max_attempts must be an integer between 0 and 64 (0 = unlimited)".into(),
                     );
                 }
             }

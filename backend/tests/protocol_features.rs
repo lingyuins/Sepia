@@ -488,11 +488,25 @@ fn responses_reasoning_replay_keeps_native_order_without_becoming_chat_text() {
         assert_eq!(decoded.messages.len(), 5, "{protocol:?}");
         assert_eq!(decoded.messages.last().unwrap().text, "Continue");
     }
-    assert!(
-        sepia_gateway::responses::decode_request(
-            json!({"model":"chat","input":[{"type":"unknown_item"}]})
-        )
-        .is_err()
+    // Unknown input items and unknown roles/content parts degrade instead of
+    // failing the request; only malformed known items still error.
+    let tolerant = sepia_gateway::responses::decode_request_with_context(json!({
+        "model":"chat",
+        "input":[
+            {"type":"unknown_item","id":"x1"},
+            {"type":"message","role":"narrator","content":[{"type":"future_part","text":"hi"},{"type":"input_text","text":"ok"}]}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        tolerant.1.input_items.len(),
+        2,
+        "unknown items stay in the replay record"
+    );
+    assert_eq!(tolerant.0.messages.len(), 1);
+    assert_eq!(
+        tolerant.0.messages[0].role,
+        sepia_gateway::protocol::Role::User
     );
     assert!(
         sepia_gateway::responses::decode_request(json!({
@@ -500,6 +514,40 @@ fn responses_reasoning_replay_keeps_native_order_without_becoming_chat_text() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn openai_and_anthropic_tolerate_unknown_roles_and_thinking_parts() {
+    use sepia_gateway::protocol::{Protocol, decode_request};
+    let openai = decode_request(
+        Protocol::OpenAI,
+        json!({"model":"m","messages":[
+            {"role":"user","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"hi"}]},
+            {"role":"narrator","content":"continue"}
+        ]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(openai.messages.len(), 2);
+    assert_eq!(
+        openai.messages[0].text, "hi",
+        "thinking part must not leak into chat text"
+    );
+    assert_eq!(openai.messages[1].role, sepia_gateway::protocol::Role::User);
+    // Re-encoding for any upstream drops the opaque thinking part entirely.
+    let wire = encode_request(Protocol::OpenAI, &openai, "upstream").unwrap();
+    assert!(!wire.to_string().contains("private"), "{wire}");
+    let anthropic = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"m","max_tokens":8,"messages":[
+            {"role":"developer","content":"sys"},
+            {"role":"user","content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"hello"}]}
+        ]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(anthropic.messages.len(), 2);
+    assert_eq!(anthropic.messages[1].text, "hello");
 }
 
 #[test]

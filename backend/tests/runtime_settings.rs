@@ -54,17 +54,17 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
         }
         store.set_setting(key, &json!(max)).await.unwrap();
     }
-    // Attempts allow 0 (unlimited); 1-16 stay bounded.
-    for invalid in [json!(17), json!(-1), json!("4"), json!(1.5)] {
+    // Attempts allow 0 (unlimited); 1-64 stay bounded.
+    for invalid in [json!(65), json!(-1), json!("4"), json!(1.5)] {
         assert!(
             store.set_setting("max_attempts", &invalid).await.is_err(),
             "max_attempts accepted {invalid}"
         );
     }
-    store.set_setting("max_attempts", &json!(16)).await.unwrap();
+    store.set_setting("max_attempts", &json!(64)).await.unwrap();
     snapshots.refresh(&store).await.unwrap();
     let configured = snapshots.get();
-    assert_eq!(configured.max_attempts, 16);
+    assert_eq!(configured.max_attempts, 64);
     assert_eq!(configured.connect_timeout_seconds, 60);
     assert_eq!(configured.first_byte_timeout_seconds, 600);
     assert_eq!(configured.stream_idle_timeout_seconds, 600);
@@ -219,7 +219,7 @@ async fn unlimited_attempts_retry_in_rounds_until_the_upstream_recovers() {
     );
     assert!(
         store
-            .set_route_max_attempts(route.id, Some(17))
+            .set_route_max_attempts(route.id, Some(65))
             .await
             .is_err()
     );
@@ -328,9 +328,19 @@ async fn configured_first_byte_timeout_fails_over_to_the_next_candidate() {
     let requests = store.requests().await.unwrap();
     let attempts = store.attempts(&requests[0].id).await.unwrap();
     // The timed-out key enters the 60s cooldown, so the slow provider's second
-    // leg has no eligible key and is skipped: timeout retry, then healthy success.
-    assert_eq!(attempts.len(), 2);
+    // leg has no eligible key: the skip is now logged with its reason, then
+    // the healthy candidate succeeds.
+    assert_eq!(attempts.len(), 3);
     assert_eq!(attempts[0].status, "retry");
+    assert!(
+        attempts[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no eligible provider key"),
+        "{:?}",
+        attempts[1].error
+    );
     assert!(
         attempts[0]
             .error
@@ -341,7 +351,7 @@ async fn configured_first_byte_timeout_fails_over_to_the_next_candidate() {
         attempts[0].error
     );
     assert!(attempts[0].latency_ms < 5_000);
-    assert_eq!(attempts[1].status, "success");
+    assert_eq!(attempts[2].status, "success");
 }
 
 #[tokio::test]
@@ -520,4 +530,61 @@ async fn unlimited_mode_terminates_on_an_all_unsupported_round() {
     assert_eq!(attempts.len(), 2, "both legs tried once: {attempts:?}");
     assert!(attempts.iter().all(|a| a.status == "retry"));
     assert_eq!(requests[0].status, "failed");
+}
+
+#[tokio::test]
+async fn candidate_without_an_eligible_key_fails_over_and_logs_the_skip() {
+    // Regression: a candidate whose only key does not serve the model used to
+    // be skipped silently — the request log showed no hop and the console
+    // looked like the router never considered the other candidate.
+    let healthy = serve(Router::new().fallback(post(|| async { axum::Json(chat_reply()) }))).await;
+    let dead = serve(Router::new().fallback(post(|| async {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error":{"message":"never reached"}})),
+        )
+            .into_response()
+    })))
+    .await;
+    let (store, key, _directory) = store_with_two_candidates("skip.db", dead, healthy).await;
+    // Scope the first (dead) provider's only key to a different model: no key
+    // of this candidate can serve "chat".
+    let providers = store.providers().await.unwrap();
+    let dead_provider = providers.iter().find(|p| p.name == "slow").unwrap();
+    let dead_key = store.provider_keys(dead_provider.id).await.unwrap()[0].id;
+    store
+        .set_provider_key_models(dead_provider.id, dead_key, Some(&["other-model".into()]))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    // Two skipped legs (Chat + Responses) of the dead candidate, then the
+    // healthy success: the skip is visible with its reason.
+    let skipped: Vec<_> = attempts
+        .iter()
+        .filter(|a| {
+            a.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no eligible provider key")
+        })
+        .collect();
+    assert_eq!(skipped.len(), 2, "both legs logged: {attempts:?}");
+    assert!(skipped.iter().all(|a| a.status == "failed"));
+    assert_eq!(attempts.last().unwrap().status, "success");
 }

@@ -288,7 +288,7 @@ pub struct RouteInput {
     weights: Option<Vec<i64>>,
     /// Per-route attempt-budget override. Three-state: omitted preserves the
     /// stored value (imports and partial edits never clear it), null clears it
-    /// (inherit the gateway setting), 0-16 sets it (0 = unlimited).
+    /// (inherit the gateway setting), 0-64 sets it (0 = unlimited).
     #[serde(default, deserialize_with = "double_option")]
     max_attempts: Option<Option<i64>>,
     /// Built-in outbound request rewriting; overrides the provider's rules.
@@ -1160,11 +1160,11 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
     // Validate the attempt budget BEFORE any write: a rejected value must not
     // leave a half-created route behind.
     if let Some(value) = input.max_attempts.flatten()
-        && !(0..=16).contains(&value)
+        && !(0..=64).contains(&value)
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "route max_attempts must be an integer between 0 and 16 (0 = unlimited)",
+            "route max_attempts must be an integer between 0 and 64 (0 = unlimited)",
         );
     }
     match state
@@ -1364,11 +1364,11 @@ async fn update_route(
         return error(StatusCode::BAD_REQUEST, message);
     }
     if let Some(Some(value)) = input.max_attempts
-        && !(0..=16).contains(&value)
+        && !(0..=64).contains(&value)
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "route max_attempts must be an integer between 0 and 16 (0 = unlimited)",
+            "route max_attempts must be an integer between 0 and 64 (0 = unlimited)",
         );
     }
     match state

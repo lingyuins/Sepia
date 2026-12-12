@@ -926,10 +926,10 @@ fn definitions() -> Vec<McpTool> {
                 // a half-created route behind.
                 let max_attempts = args.optional_i64("max_attempts")?;
                 if let Some(value) = max_attempts
-                    && !(0..=16).contains(&value)
+                    && !(0..=64).contains(&value)
                 {
                     return Err(
-                        "max_attempts must be an integer between 0 and 16 (0 = unlimited)".into(),
+                        "max_attempts must be an integer between 0 and 64 (0 = unlimited)".into(),
                     );
                 }
                 let patterns = args
@@ -1010,10 +1010,10 @@ fn definitions() -> Vec<McpTool> {
                 let max_attempts = if args.object()?.contains_key("max_attempts") {
                     let value = args.optional_i64("max_attempts")?;
                     if let Some(value) = value
-                        && !(0..=16).contains(&value)
+                        && !(0..=64).contains(&value)
                     {
                         return Err(
-                            "max_attempts must be an integer between 0 and 16 (0 = unlimited)"
+                            "max_attempts must be an integer between 0 and 64 (0 = unlimited)"
                                 .into(),
                         );
                     }

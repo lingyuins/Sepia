@@ -17,6 +17,11 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         .ok_or("content type is required")?;
     match kind {
         "text" | "input_text" | "output_text" => Ok(ContentBlock::Text(text(part.get("text"))?)),
+        // Thinking/reasoning parts a client replays are opaque: they never
+        // become visible chat text and never fail the request.
+        "thinking" | "reasoning" | "redacted_thinking" | "reasoning_content" => {
+            Ok(ContentBlock::AnthropicThinking(value.clone()))
+        }
         "image_url" | "input_image" => {
             let url =
                 part.get("image_url")
@@ -131,7 +136,9 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 file_id: get("file_id").and_then(Value::as_str).map(str::to_owned),
             })
         }
-        _ => Err(format!("unsupported_feature: content type {kind}")),
+        // Unknown content parts degrade to empty text instead of failing the
+        // whole request; a future part type must not strand conversations.
+        _ => Ok(ContentBlock::Text(String::new())),
     }
 }
 fn tool_call(value: &Value) -> Result<ContentBlock, String> {
@@ -213,12 +220,13 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         .ok_or("messages must be an array")?
     {
         let message = object(message)?;
+        // Unknown roles map to user: a role added by a future spec or relayed
+        // by another gateway must not fail the whole request with a 400.
         let role = match message.get("role").and_then(Value::as_str) {
             Some("system" | "developer") => Role::System,
-            Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
             Some("tool") => Role::Tool,
-            _ => return Err("unsupported_feature: message role".into()),
+            _ => Role::User,
         };
         let mut content = content_text(message.get("content").unwrap_or(&Value::Null))?;
         for call in message

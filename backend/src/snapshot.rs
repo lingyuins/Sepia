@@ -50,7 +50,7 @@ fn bounded_attempts(settings: &HashMap<String, serde_json::Value>) -> usize {
         .get("max_attempts")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(number) if number <= 16 => number as usize,
+        Some(number) if number <= 64 => number as usize,
         _ => 3,
     }
 }
