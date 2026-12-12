@@ -1199,6 +1199,12 @@ async fn forward(
                             429 | 408 | 500 | 502 | 503 | 504 | 401 | 403
                         ) || (selection.entry_id.is_some() && status.as_u16() == 407);
                         let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
+                        let error = crate::relay::http_attempt_error(
+                            status,
+                            &prepared.path,
+                            snapshot.log_bodies.then_some(bytes.as_slice()),
+                            [&secret, &token],
+                        );
                         record_attempt(
                             &state,
                             crate::observability::NewAttempt {
@@ -1211,7 +1217,7 @@ async fn forward(
                                 } else {
                                     "failed"
                                 },
-                                error: Some(&format!("upstream HTTP {status} ({})", prepared.path)),
+                                error: Some(&error),
                                 input_tokens: 0,
                                 output_tokens: 0,
                                 latency_ms: attempt_started.elapsed().as_millis() as i64,

@@ -1129,6 +1129,24 @@ pub async fn relay(
                                 || status == StatusCode::UNAUTHORIZED
                                 || status == StatusCode::FORBIDDEN;
                             let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
+                            let delay = response
+                                .headers()
+                                .get("retry-after")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .unwrap_or(0)
+                                .min(snapshot.retry_after_cap_seconds);
+                            let body = if snapshot.log_bodies && status.as_u16() != 407 {
+                                crate::relay::read_http_error_body(response).await
+                            } else {
+                                None
+                            };
+                            let error = crate::relay::http_attempt_error(
+                                status,
+                                endpoint,
+                                body.as_deref(),
+                                [&secret, &token],
+                            );
                             record_attempt(
                                 &state,
                                 crate::observability::NewAttempt {
@@ -1146,7 +1164,7 @@ pub async fn relay(
                                     } else {
                                         "failed"
                                     },
-                                    error: Some(&format!("upstream HTTP {status} ({endpoint})")),
+                                    error: Some(&error),
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
@@ -1160,13 +1178,6 @@ pub async fn relay(
                                         key_id,
                                         chrono::Utc::now() + chrono::Duration::seconds(60),
                                     );
-                                    let delay = response
-                                        .headers()
-                                        .get("retry-after")
-                                        .and_then(|value| value.to_str().ok())
-                                        .and_then(|value| value.parse::<u64>().ok())
-                                        .unwrap_or(0)
-                                        .min(snapshot.retry_after_cap_seconds);
                                     if delay > 0 {
                                         tokio::time::sleep(std::time::Duration::from_secs(delay))
                                             .await;

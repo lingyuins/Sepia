@@ -211,7 +211,7 @@ async fn failed_requests_keep_the_requested_model_and_all_attempt_errors() {
             .status(529)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
-                r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+                r#"{"error":{"type":"overloaded_error","message":"Model capacity exhausted (key: upstream-secret)"},"debug":"not part of the message"}"#,
             ))
             .unwrap()
     })))
@@ -231,6 +231,50 @@ async fn failed_requests_keep_the_requested_model_and_all_attempt_errors() {
         "errors were {:?}",
         record.errors
     );
+    assert!(
+        record
+            .errors
+            .iter()
+            .all(|error| !error.contains("capacity exhausted"))
+    );
+
+    store.set_setting("log_bodies", &json!(true)).await.unwrap();
+    let address = gateway(&store).await;
+    let response = chat(address, &key, true, "hi").await;
+    assert_eq!(response.status(), 503);
+    let request_id = store
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|request| request.has_body)
+        .unwrap()
+        .id;
+    let client = reqwest::Client::new();
+    let cookie = admin_cookie(&client, address, &store).await;
+    let attempts: Value = client
+        .get(format!(
+            "http://{address}/api/v1/requests/{request_id}/attempts"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let attempts = attempts.as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        let error = attempt["error"].as_str().unwrap();
+        assert!(error.starts_with("upstream HTTP 529"), "{error}");
+        assert!(
+            error.ends_with("\nModel capacity exhausted (key: [redacted])"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

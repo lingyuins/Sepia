@@ -198,6 +198,72 @@ pub fn capped_body(body: &str) -> String {
     }
     format!("{}\n…[truncated, {} bytes total]", &body[..end], body.len())
 }
+
+const ERROR_BODY_LIMIT: usize = 16 * 1024;
+
+/// Read only small error replies, and never delay failover indefinitely for logs.
+pub(crate) async fn read_http_error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    tokio::time::timeout(std::time::Duration::from_millis(250), async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > ERROR_BODY_LIMIT - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn http_attempt_error(
+    status: StatusCode,
+    endpoint: &str,
+    body: Option<&[u8]>,
+    secrets: [&str; 2],
+) -> String {
+    let mut diagnostic = format!("upstream HTTP {status} ({endpoint})");
+    // Proxy authentication responses can include credentials not known here.
+    let Some(text) = body
+        .filter(|body| status.as_u16() != 407 && body.len() <= ERROR_BODY_LIMIT)
+        .and_then(|body| std::str::from_utf8(body).ok())
+        .map(str::trim)
+    else {
+        return diagnostic;
+    };
+    let json = serde_json::from_str::<serde_json::Value>(text).ok();
+    let message = match &json {
+        Some(value) => value["error"]["message"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+            .or_else(|| value["message"].as_str())
+            .or_else(|| value.as_str()),
+        None if !text.starts_with(['<', '{', '[']) => Some(text),
+        None => None,
+    };
+    if let Some(message) = message {
+        // Redact before truncating so no partial key is left at the boundary.
+        let mut message = message.to_owned();
+        for secret in secrets.into_iter().filter(|secret| !secret.is_empty()) {
+            message = message.replace(secret, "[redacted]");
+        }
+        let mut chars = message
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n');
+        let mut preview: String = chars.by_ref().take(500).collect();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        if !preview.is_empty() {
+            diagnostic.push('\n');
+            diagnostic.push_str(&preview);
+        }
+    }
+    diagnostic
+}
 pub async fn json_response(
     inbound: crate::server::InboundProtocol,
     response: ChatResponse,

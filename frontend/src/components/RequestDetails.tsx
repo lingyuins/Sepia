@@ -121,6 +121,8 @@ function AttemptsList({ request }: { request: RequestRecord }) {
         <ol className="attempt-list">
           {records.map((attempt, index) => {
             const outcome = attemptStatus(attempt.status)
+            const [diagnostic, ...message] = attempt.error?.startsWith('upstream HTTP ')
+              ? attempt.error.split('\n') : [attempt.error]
             return (
               <li className="attempt-row" key={attempt.id}>
                 <div className="attempt-head">
@@ -132,7 +134,17 @@ function AttemptsList({ request }: { request: RequestRecord }) {
                   <span className={`status-text tone-${outcome.tone}`}>{t(outcome.labelKey)}</span>
                   <span className="attempt-duration tabular">{attempt.latencyMs} ms</span>
                 </div>
-                {attempt.error && <p className="attempt-error">{attempt.error}</p>}
+                {diagnostic && (
+                  <div className="attempt-error">
+                    <p>{diagnostic}</p>
+                    {message.length > 0 && (
+                      <p className="attempt-error-message">
+                        <strong>{t('attemptUpstreamMessage')}</strong>
+                        {message.join('\n')}
+                      </p>
+                    )}
+                  </div>
+                )}
               </li>
             )
           })}
