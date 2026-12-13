@@ -119,7 +119,6 @@ export function PlazaReference({
     : data[sourceKey as keyof SourceMetadata]
   const shownMeta = source === 'merged' ? variant.metadata : mapMetadata(entry ?? null)
   const hasPrice = shownMeta && canUseQuote(shownMeta)
-  const canAdopt = Boolean(selectedChannel && hasPrice && shownMeta?.outputPriceNanos !== null)
 
   function sourceState() {
     if (shownMeta) return <ReferenceDetails meta={shownMeta} />
@@ -199,7 +198,7 @@ export function PlazaReference({
           <button
             type="button"
             className="button primary"
-            disabled={!canAdopt || (source !== 'merged' && data !== undefined && entry === null)}
+            disabled={!hasPrice}
             title={hasPrice ? undefined : t('plazaQuoteMissingPrices')}
             onClick={() => shownMeta && onAdopt(selectedChannel, { label: tabs[source], meta: shownMeta })}
           >
@@ -214,7 +213,7 @@ export function PlazaReference({
       {canEdit && shownMeta && !hasPrice && (
         <p className="plaza-no-adopt-note">{t('plazaQuoteMissingPrices')}</p>
       )}
-      {canEdit && shownMeta && hasPrice && shownMeta.outputPriceNanos === null && (
+      {canEdit && shownMeta?.inputPriceNanos != null && shownMeta.outputPriceNanos === null && !selectedChannel?.outputPriceMicros && (
         <p className="plaza-no-adopt-note">{t('plazaMissingOutput')}</p>
       )}
       {canEdit && shownMeta && hasPrice && (shownMeta.inputPriceNanos === 0 || shownMeta.outputPriceNanos === 0) && (

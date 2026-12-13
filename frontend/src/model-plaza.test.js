@@ -94,7 +94,7 @@ test('SQL sync timestamps use UTC and already zoned timestamps retain their offs
 
 test('source prices prefill one original model channel in the channel editor units', () => {
   const models = mapCatalog(catalog)
-  const target = models[0].channels[0]
+  const target = models[1].channels[0]
   const quote = mapMetadata(meta({
     input_price_nanos: 1_125,
     output_price_nanos: 5_000,
@@ -107,7 +107,7 @@ test('source prices prefill one original model channel in the channel editor uni
   assert.deepEqual(draft, {
     input: '1.125', output: '5', cacheRead: '0.125', cacheWrite: '0.2',
   })
-  assert.deepEqual(channelPriceInput(target.providerId, 'gpt-x-2024-08-06', draft), {
+  assert.deepEqual(channelPriceInput(target.providerId, target.model, draft), {
     provider_id: 1,
     model: 'gpt-x-2024-08-06',
     input_price_micros: 1_125_000,
@@ -164,6 +164,17 @@ test('a single input quote can be reviewed and needs an output price to become b
   assert.deepEqual(draft, { input: '0.025', output: '', cacheRead: '0.1', cacheWrite: '0.2' })
   assert.equal(channelPriceInput(channel.providerId, catalog[2].model, draft), null)
   assert.equal(channelPriceInput(channel.providerId, catalog[2].model, { ...draft, output: '1' }).cache_write_price_micros, 200_000)
+})
+
+test('an input-only quote keeps an existing output price on the selected channel', () => {
+  const target = mapCatalog(catalog)[0].channels[0]
+  const quote = mapMetadata(meta({
+    input_price_nanos: 1_125, output_price_nanos: null, cache_read_price_nanos: null,
+  }))
+  assert.equal(canUseQuote(quote), true)
+  const draft = channelPriceDraft(target, quote)
+  assert.deepEqual(draft, { input: '1.125', output: '2', cacheRead: '0.1', cacheWrite: '0.2' })
+  assert.equal(channelPriceInput(target.providerId, target.model, draft).output_price_micros, 2_000_000)
 })
 
 test('price save validation accepts zero cache prices and rejects invalid values', () => {
@@ -267,15 +278,23 @@ test('provider and group filters return only matching variant channels', () => {
   assert.deepEqual(byGroup.variants.map((variant) => variant.channels.map((item) => item.groupId)), [['free']])
 })
 
-test('price editor target rebinds to refreshed original model and retains target identity', () => {
-  const original = mapCatalog(catalog)[0].channels[0]
-  const refreshed = { ...original, model: 'gpt-x-2024-08-06', providerId: 1, inputPriceMicros: 9_000_000 }
-  assert.deepEqual(readChannelPriceTarget([original], { providerId: 1, model: original.model }), original)
-  assert.deepEqual(
-    readChannelPriceTarget([refreshed], { providerId: 1, model: 'gpt-x' }),
-    { ...refreshed, model: 'gpt-x' },
-  )
-  assert.equal(readChannelPriceTarget([], { providerId: 1, model: 'gpt-x' }), null)
+test('a price refresh matches both the provider and the original model in a normalized family', () => {
+  const [base, dated] = mapCatalog(catalog)
+  const [original, otherProvider] = base.channels
+  const sibling = dated.channels[0]
+  const refreshed = { ...original, inputPriceMicros: 9_000_000 }
+  const channels = [sibling, otherProvider, refreshed]
+  assert.deepEqual(readChannelPriceTarget(channels, original), refreshed)
+  assert.deepEqual(readChannelPriceTarget(channels, otherProvider), otherProvider)
+  assert.deepEqual(readChannelPriceTarget(channels, sibling), sibling)
+})
+
+test('a removed price target cannot be replaced by a sibling variant or a different provider', () => {
+  const [base, dated] = mapCatalog(catalog)
+  const [original, otherProvider] = base.channels
+  assert.equal(readChannelPriceTarget([dated.channels[0], otherProvider], original), null)
+  assert.equal(readChannelPriceTarget([], original), null)
+  assert.equal(readChannelPriceTarget(base.channels, null), null)
 })
 
 test('channel price ranges skip unset prices and report min-to-max', () => {

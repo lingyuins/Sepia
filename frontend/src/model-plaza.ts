@@ -150,12 +150,12 @@ export function channelPriceInput(providerId: number, model: string, draft: Pric
 
 export function readChannelPriceTarget(
   channels: PlazaChannel[],
-  target: { providerId: number; model: string } | null,
+  target: Pick<PlazaChannel, 'providerId' | 'model'> | null,
 ) {
   if (!target) return null
-  const row = channels.find((channel) => channel.providerId === target.providerId)
-  if (!row) return null
-  return row.model === target.model ? row : { ...row, model: target.model }
+  return channels.find((channel) =>
+    channel.providerId === target.providerId && channel.model === target.model,
+  ) ?? null
 }
 
 export function mapMetadata(meta: ApiCatalogModel['metadata']): ModelMeta | null {

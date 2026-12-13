@@ -333,7 +333,7 @@ export function PlazaView() {
     }
   }, [selectedBase, selectedFamily])
   const matchedRoute = variant && routeForModel(routes, variant.model)
-  const currentChannel = readChannelPriceTarget(variant?.channels ?? [], priceTarget)
+  const currentChannel = readChannelPriceTarget(variant?.channels ?? [], priceTarget?.channel ?? null)
   const visibleDetailChannels = variant?.channels ?? []
   const hasCustomFilters = Boolean(
     query || kind !== 'all' || groupId !== 'all' || providerId !== 'all'
@@ -362,11 +362,11 @@ export function PlazaView() {
 
   const kindLabel = (value: PlazaKind) => t(kindKeys[value])
 
-  const clearFilters = () => {
+  const resetFilters = (nextProviderId = 'all') => {
     setQuery('')
     setKind('all')
     setGroupId('all')
-    setProviderId('all')
+    setProviderId(nextProviderId)
     setAvailableOnly(false)
     setRoutableOnly(false)
     setPage(1)
@@ -545,7 +545,7 @@ export function PlazaView() {
               </label>
 
               {hasCustomFilters && (
-                <button type="button" className="button text-button plaza-clear-filters" onClick={clearFilters}>
+                <button type="button" className="button text-button plaza-clear-filters" onClick={() => resetFilters()}>
                   <X size={14} />
                   {t('clearFilters')}
                 </button>
@@ -597,7 +597,7 @@ export function PlazaView() {
               <strong>{t(models.length ? 'plazaEmpty' : 'noProvidersYet')}</strong>
               <p>{t(models.length ? 'plazaEmptyFilteredHint' : 'plazaNoChannelModels')}</p>
               {models.length > 0 && hasCustomFilters && (
-                <button type="button" className="button secondary" onClick={clearFilters}>
+                <button type="button" className="button secondary" onClick={() => resetFilters()}>
                   <X size={14} />
                   {t('clearFilters')}
                 </button>
@@ -700,13 +700,8 @@ export function PlazaView() {
                   className="button text-button"
                   disabled={!provider.modelsList.length}
                   onClick={() => {
-                    setQuery('')
-                    setKind('all')
-                    setGroupId('all')
-                    setRoutableOnly(false)
-                    setAvailableOnly(false)
-                    setPage(1)
-                    setProviderId(String(provider.id))
+                    resetFilters(String(provider.id))
+                    setTab('models')
                   }}
                 >
                   {t('plazaViewModels')} <ChevronRight size={15} />
@@ -745,13 +740,8 @@ export function PlazaView() {
                 setPriceTarget(null)
               }}
               canEdit={Boolean(session?.can_edit)}
-              onAdopt={(channel, quote) => setPriceTarget({
-                providerId: channel.providerId,
-                model: variant.model,
-                channel,
-                quote,
-              })}
-              onEdit={(channel) => setPriceTarget({ providerId: channel.providerId, model: variant.model, channel })}
+              onAdopt={(channel, quote) => setPriceTarget({ channel, quote })}
+              onEdit={(channel) => setPriceTarget({ channel })}
             />
             {visibleDetailChannels.length > 1 && (
               <div className="plaza-channel-compare-note">{t('plazaChannelCompareHint')}</div>
@@ -772,7 +762,7 @@ export function PlazaView() {
             {visibleDetailChannels.map((channel) => {
               const provider = providers.find((item) => item.id === channel.providerId)
               const available = channelStatus(channel)
-              const isPriceTarget = currentChannel?.providerId === channel.providerId
+              const isPriceTarget = currentChannel === channel
               return (
                 <section className={`plaza-channel${isPriceTarget ? ' selected' : ''}`} key={channel.providerId}>
                   <div className="plaza-channel-head">
@@ -787,7 +777,7 @@ export function PlazaView() {
                       <button
                         type="button"
                         className="button secondary plaza-edit-channel-price"
-                        onClick={() => setPriceTarget({ providerId: channel.providerId, model: variant.model, channel })}
+                        onClick={() => setPriceTarget({ channel })}
                       >
                         {t('plazaEditPrice')}
                       </button>
@@ -817,7 +807,7 @@ export function PlazaView() {
           <PlazaPriceEditor
             target={priceTarget}
             current={currentChannel ?? undefined}
-            onClose={() => setPriceTarget((current) => current?.model === priceTarget.model ? null : current)}
+            onClose={() => setPriceTarget((current) => current === priceTarget ? null : current)}
           />
         )}
       </Modal>

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ArrowDown, ArrowRight } from 'lucide-react'
+import { ArrowRight } from 'lucide-react'
 import { api } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import {
@@ -15,8 +15,6 @@ import { DialogActions, InfoTip, Modal } from './UI'
 export type PlazaQuoteChoice = { label: string; meta: ModelMeta }
 export type PriceTarget = {
   channel: PlazaChannel
-  providerId: number
-  model: string
   quote?: PlazaQuoteChoice
 }
 
@@ -29,7 +27,7 @@ export function PlazaPriceEditor({
   current?: PlazaChannel
   onClose: () => void
 }) {
-  const { channel, model, quote } = target
+  const { channel, quote } = target
   const { notify, run } = useWorkspace()
   const t = useTranslation()
   const [draft, setDraft] = useState(() => channelPriceDraft(channel, quote?.meta))
@@ -38,7 +36,8 @@ export function PlazaPriceEditor({
   const saveInFlight = useRef(false)
   const stale =
     !current || priceFields.some((field) => current[field.channel] !== channel[field.channel])
-  const input = channelPriceInput(channel.providerId, model, draft)
+  const input = channelPriceInput(channel.providerId, channel.model, draft)
+  const needsOutput = quote?.meta.inputPriceNanos != null && quote.meta.outputPriceNanos === null && draft.output === ''
 
   const close = () => {
     if (!saveInFlight.current) onClose()
@@ -95,9 +94,8 @@ export function PlazaPriceEditor({
           )}
           <div>
             <strong>{channel.provider}</strong>
-            <span className="mono">{model}</span>
+            <span className="mono">{channel.model}</span>
           </div>
-          {quote && <ArrowDown className="plaza-price-target-down" size={17} aria-hidden="true" />}
         </div>
         <div className="plaza-editor-row plaza-price-heading">
           <span>USD {t('plazaPriceUnit')}</span>
@@ -128,11 +126,8 @@ export function PlazaPriceEditor({
         )}
         {!saving && (stale || error || !input) && (
           <p className="plaza-editor-note" role="alert">
-            {stale ? t('plazaPriceChanged') : error || t('plazaPriceInvalid')}
+            {stale ? t('plazaPriceChanged') : error || t(needsOutput ? 'plazaMissingOutput' : 'plazaPriceInvalid')}
           </p>
-        )}
-        {quote?.meta.outputPriceNanos === null && draft.output === '' && (
-          <p className="plaza-editor-note">{t('plazaMissingOutput')}</p>
         )}
         <DialogActions onClose={close} label={t('saveChanges')} disabled={saving || stale || !input} />
       </form>
