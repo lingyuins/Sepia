@@ -2434,15 +2434,10 @@ kbd { font-family: var(--font-mono); }
   .audit-table .audit-key, .audit-table .audit-source { grid-column: 1 / -1; }
 }
 @container page-content (max-width: 560px) {
-  .plaza-toolbar, .toolbar-row.glass-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .plaza-toolbar .search-field, .plaza-toolbar-end, .toolbar-row.glass-panel > :last-child { grid-column: 1 / -1; }
-  .plaza-toolbar .filter-select .dropdown-trigger, .toolbar-row.glass-panel .dropdown-field .dropdown-trigger { min-width: 0; padding-inline: 8px; }
-  .plaza-toolbar-end, .plaza-card-foot { flex-wrap: wrap; gap: 8px; }
-  .plaza-switch { min-height: 40px; white-space: normal; }
-  .plaza-card { min-width: 0; padding: 14px; }
-  .plaza-model, .plaza-detail, .plaza-provider-row, .system-facts dd { white-space: normal; overflow-wrap: anywhere; }
-  .plaza-provider-info, .plaza-provider-models { flex-basis: 100%; }
-  .plaza-layout button, .plaza-tabs button { min-height: 40px; }
+  .toolbar-row.glass-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .toolbar-row.glass-panel > :last-child { grid-column: 1 / -1; }
+  .toolbar-row.glass-panel .dropdown-field .dropdown-trigger { min-width: 0; padding-inline: 8px; }
+  .system-facts dd { white-space: normal; overflow-wrap: anywhere; }
   .analytics-tabs button { min-height: 40px; }
   .usage-table tr > :first-child { position: sticky; left: 0; max-width: 36cqi; padding-right: 10px; background: var(--surface); white-space: normal; overflow-wrap: anywhere; border-right: 1px solid var(--border); }
   .analytics-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }

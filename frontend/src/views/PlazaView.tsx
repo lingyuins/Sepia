@@ -373,7 +373,7 @@ export function PlazaView() {
   }
 
   const syncInfo = catalog?.fetched_at
-    ? t('plazaSyncedAt', { date: formatRequestDateTime(catalogTimestamp(catalog.fetched_at), locale, 'Asia/Shanghai') })
+    ? t('plazaSyncedAt', { date: formatRequestDateTime(catalogTimestamp(catalog.fetched_at), locale) })
     : ''
 
   return (
