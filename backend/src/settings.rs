@@ -345,6 +345,26 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
     }
 }
 impl Store {
+    pub(crate) async fn normalization_settings(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<std::collections::HashMap<String, Value>, String> {
+        let rows = sqlx::query("SELECT key, value FROM workspace_settings WHERE key IN (?, ?, ?)")
+            .bind(crate::normalize::PREFIXES_KEY)
+            .bind(crate::normalize::SUFFIXES_KEY)
+            .bind(crate::normalize::MAPPINGS_KEY)
+            .fetch_all(tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut settings = std::collections::HashMap::new();
+        for row in rows {
+            settings.insert(
+                row.get::<String, _>("key"),
+                serde_json::from_str::<Value>(row.get("value")).map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(settings)
+    }
+
     pub async fn set_setting(&self, key: &str, value: &Value) -> Result<(), String> {
         self.set_settings_batch(&std::collections::HashMap::from([(
             key.to_string(),
@@ -371,21 +391,7 @@ impl Store {
             .keys()
             .any(|key| crate::normalize::is_normalize_key(key))
         {
-            let rows =
-                sqlx::query("SELECT key, value FROM workspace_settings WHERE key IN (?, ?, ?)")
-                    .bind(crate::normalize::PREFIXES_KEY)
-                    .bind(crate::normalize::SUFFIXES_KEY)
-                    .bind(crate::normalize::MAPPINGS_KEY)
-                    .fetch_all(&mut tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            let mut merged = std::collections::HashMap::new();
-            for row in rows {
-                merged.insert(
-                    row.get::<String, _>("key"),
-                    serde_json::from_str::<Value>(row.get("value")).map_err(|e| e.to_string())?,
-                );
-            }
+            let mut merged = Self::normalization_settings(&mut tx).await?;
             for (key, value) in entries {
                 if crate::normalize::is_normalize_key(key) {
                     merged.insert(key.clone(), value.clone());

@@ -1,7 +1,10 @@
 use crate::Store;
+use crate::normalize::{ModelNormalizer, rules_from_settings};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
 pub const DEFAULT_SOURCE: &str = "https://models.dev/api.json";
 pub const DEFAULT_LITELLM_SOURCE: &str =
@@ -22,6 +25,61 @@ pub struct ModelMeta {
     pub output_price_nanos: Option<i64>,
     pub cache_read_price_nanos: Option<i64>,
     pub cache_write_price_nanos: Option<i64>,
+}
+
+impl ModelMeta {
+    // A source can explicitly quote $0. Keep that distinction in its own
+    // view, while the merged reference accepts positive rates only.
+    fn retain_positive_prices(&mut self) {
+        for rate in [
+            &mut self.input_price_nanos,
+            &mut self.output_price_nanos,
+            &mut self.cache_read_price_nanos,
+            &mut self.cache_write_price_nanos,
+        ] {
+            *rate = rate.filter(|price| *price > 0);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SourceSnapshots {
+    rows: Vec<(&'static str, String, String)>,
+}
+
+impl SourceSnapshots {
+    /// Save each source's own values before overlay and calibration, keyed by
+    /// source role even if multiple custom feeds use the same hostname.
+    pub(crate) fn capture(&mut self, source: &'static str, entries: &mut [(String, ModelMeta)]) {
+        for (model, meta) in entries {
+            self.rows
+                .push((source, model.clone(), serde_json::json!(meta).to_string()));
+            meta.retain_positive_prices();
+        }
+    }
+
+    async fn replace(
+        &self,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<(), String> {
+        sqlx::query("DELETE FROM model_source_metadata")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Bound the bind count and avoid one database round trip per model.
+        for batch in self.rows.chunks(200) {
+            let placeholders = vec!["(?, ?, ?)"; batch.len()].join(", ");
+            let sql = format!(
+                "INSERT INTO model_source_metadata (source, model, metadata) VALUES {placeholders}"
+            );
+            let mut query = sqlx::query(&sql);
+            for (source, model, metadata) in batch {
+                query = query.bind(*source).bind(model).bind(metadata);
+            }
+            query.execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 /// Lowercase, drop a leading `~` alias marker and any `vendor/` prefix.
@@ -95,18 +153,20 @@ fn price_nanos(value: Option<&str>) -> Option<i64> {
     }
     let digits = format!("{int_part}{frac_part}");
     let magnitude: i128 = digits.parse().ok()?;
-    let scale = exponent - frac_part.len() as i32 + 9;
+    let scale = exponent
+        .checked_add(9)?
+        .checked_sub(i32::try_from(frac_part.len()).ok()?)?;
     let scaled = if scale >= 0 {
         magnitude.checked_mul(10i128.checked_pow(scale as u32)?)?
     } else {
-        let divisor = 10i128.checked_pow((-scale) as u32)?;
-        (magnitude + divisor / 2) / divisor
+        let divisor = 10i128.checked_pow(scale.unsigned_abs())?;
+        magnitude.checked_add(divisor / 2)? / divisor
     };
     if scaled <= 0 {
         return None;
     }
     let nanos = i64::try_from(if negative { -scaled } else { scaled }).ok()?;
-    if nanos <= 0 { None } else { Some(nanos) }
+    (nanos > 0).then_some(nanos)
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -126,6 +186,9 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 /// nanos per token without float rounding drift.
 fn price_nanos_number(value: Option<&Value>, per_million: bool) -> Option<i64> {
     let number = value?.as_number()?;
+    if number.as_f64() == Some(0.0) {
+        return Some(0);
+    }
     let text = number.to_string();
     if !per_million {
         return price_nanos(Some(&text));
@@ -287,26 +350,44 @@ pub fn parse_litellm_entry(key: &str, entry: &Value) -> Option<(String, ModelMet
     if bool_flag(entry, "supports_audio_input") {
         capabilities.push("audio".to_string());
     }
-    let mut input_modalities = vec!["text".to_string()];
-    if bool_flag(entry, "supports_vision") {
-        input_modalities.push("image".to_string());
+    let mut input_modalities = string_list(entry.get("supported_modalities"));
+    let mut output_modalities = string_list(entry.get("supported_output_modalities"));
+    let chat = entry.get("mode").and_then(Value::as_str) == Some("chat");
+    if input_modalities.is_empty() {
+        if chat {
+            input_modalities.push("text".to_string());
+        }
+        for (flag, modality) in [
+            ("supports_vision", "image"),
+            ("supports_pdf_input", "pdf"),
+            ("supports_audio_input", "audio"),
+        ] {
+            if bool_flag(entry, flag) {
+                input_modalities.push(modality.to_string());
+            }
+        }
     }
-    if bool_flag(entry, "supports_pdf_input") {
-        input_modalities.push("pdf".to_string());
-    }
-    if bool_flag(entry, "supports_audio_input") {
-        input_modalities.push("audio".to_string());
+    if output_modalities.is_empty() && chat {
+        output_modalities.push("text".to_string());
     }
     Some((
         bare_id(key),
         ModelMeta {
             source_id: key.to_string(),
             base_model: base_model(key),
-            display_name: String::new(),
-            description: String::new(),
+            display_name: entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            description: entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
             context_length,
             input_modalities,
-            output_modalities: vec!["text".to_string()],
+            output_modalities,
             capabilities,
             input_price_nanos: input,
             output_price_nanos: output,
@@ -416,14 +497,18 @@ fn fill_gaps(meta: &mut ModelMeta, over: &ModelMeta) {
 /// suffix, so the lookup would pull the paid base model's prices onto a
 /// genuinely free variant.
 pub fn calibrate_prices(entries: &mut [(String, ModelMeta)], litellm: &[(String, ModelMeta)]) {
-    for (_, meta) in entries.iter_mut() {
+    for (id, meta) in entries.iter_mut() {
         let Some(reference) = match_meta(litellm, &meta.source_id) else {
             continue;
         };
         if meta.context_length == 0 {
             meta.context_length = reference.context_length;
         }
-        if bare_id(&meta.source_id).ends_with(":free") {
+        let reference_id = bare_id(&reference.source_id);
+        if separate_price_tier(id)
+            || separate_price_tier(&reference_id)
+            || (reference_id != *id && reference_id != meta.base_model)
+        {
             continue;
         }
         if meta.input_price_nanos.is_none() {
@@ -477,7 +562,35 @@ fn capabilities(entry: &Value) -> Vec<String> {
 
 /// Map one OpenRouter-style catalog entry to stored metadata.
 pub fn parse_entry(entry: &Value) -> Option<(String, ModelMeta)> {
+    let (id, mut meta) = openrouter_entry(entry)?;
+    meta.retain_positive_prices();
+    Some((id, meta))
+}
+
+pub(crate) fn parse_openrouter(items: &[Value]) -> Vec<(String, ModelMeta)> {
+    // A custom OpenAI-style catalog may list the same bare ID under several
+    // vendor paths. Resolve duplicates before persisting either projection.
+    items
+        .iter()
+        .filter_map(openrouter_entry)
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .collect()
+}
+
+fn openrouter_entry(entry: &Value) -> Option<(String, ModelMeta)> {
     let id = entry.get("id")?.as_str()?;
+    let price = |key: &str| {
+        let value = entry.get("pricing")?.get(key)?;
+        if let Some(text) = value.as_str() {
+            if text.trim().parse::<f64>().ok() == Some(0.0) {
+                return Some(0);
+            }
+            price_nanos(Some(text))
+        } else {
+            price_nanos_number(Some(value), false)
+        }
+    };
     let name = entry
         .get("name")
         .and_then(Value::as_str)
@@ -505,22 +618,10 @@ pub fn parse_entry(entry: &Value) -> Option<(String, ModelMeta)> {
             input_modalities: string_list(entry.pointer("/architecture/input_modalities")),
             output_modalities: string_list(entry.pointer("/architecture/output_modalities")),
             capabilities: capabilities(entry),
-            input_price_nanos: price_nanos(
-                entry.pointer("/pricing/prompt").and_then(Value::as_str),
-            ),
-            output_price_nanos: price_nanos(
-                entry.pointer("/pricing/completion").and_then(Value::as_str),
-            ),
-            cache_read_price_nanos: price_nanos(
-                entry
-                    .pointer("/pricing/input_cache_read")
-                    .and_then(Value::as_str),
-            ),
-            cache_write_price_nanos: price_nanos(
-                entry
-                    .pointer("/pricing/input_cache_write")
-                    .and_then(Value::as_str),
-            ),
+            input_price_nanos: price("prompt"),
+            output_price_nanos: price("completion"),
+            cache_read_price_nanos: price("input_cache_read"),
+            cache_write_price_nanos: price("input_cache_write"),
         },
     ))
 }
@@ -533,24 +634,81 @@ pub fn match_meta<'a>(entries: &'a [(String, ModelMeta)], local: &str) -> Option
         return Some(meta);
     }
     let base = base_model(local);
+    if let Some((_, meta)) = entries.iter().find(|(id, _)| *id == base) {
+        return Some(meta);
+    }
     entries
         .iter()
         .find(|(_, meta)| meta.base_model == bare || meta.base_model == base)
         .map(|(_, meta)| meta)
 }
 
-/// Price lookup for channel auto-fill: `:free` variants only match an exact
-/// bare id — the base-model fallback would bill a free variant at the paid
-/// base model's prices. Display metadata still uses `match_meta`.
-fn match_price_meta<'a>(entries: &'a [(String, ModelMeta)], local: &str) -> Option<&'a ModelMeta> {
-    let bare = bare_id(local);
-    if bare.ends_with(":free") {
-        return entries
-            .iter()
-            .find(|(id, _)| *id == bare)
-            .map(|(_, meta)| meta);
+/// Display grouping strips these markers, but the ordinary model's rate is
+/// unsafe for a free, batch or discounted channel, even with another suffix.
+fn separate_price_tier(id: &str) -> bool {
+    static TIER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:(?:-|:)free|\(free\)|:batch|-[0-9]+off)(?:$|[-:(])").unwrap()
+    });
+    TIER.is_match(id)
+}
+
+fn reference_keys(model: &str, normalizer: &ModelNormalizer) -> Vec<String> {
+    let bare = bare_id(model);
+    if separate_price_tier(&bare) {
+        return vec![bare];
     }
-    match_meta(entries, local)
+    let (router, canonical) = normalizer.names(&bare);
+    let mut keys = vec![bare];
+    let base = base_model(&canonical);
+    for key in [router, canonical, base] {
+        if separate_price_tier(&key) {
+            break;
+        }
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+pub(crate) struct ReferenceIndex<'a> {
+    entries: &'a [(String, ModelMeta)],
+    by_id: HashMap<&'a str, &'a ModelMeta>,
+    normalizer: ModelNormalizer,
+}
+
+impl<'a> ReferenceIndex<'a> {
+    pub(crate) fn new(entries: &'a [(String, ModelMeta)], normalizer: ModelNormalizer) -> Self {
+        let by_id = entries
+            .iter()
+            .map(|(id, meta)| (id.as_str(), meta))
+            .collect();
+        Self {
+            entries,
+            by_id,
+            normalizer,
+        }
+    }
+
+    fn price(&self, model: &str) -> Option<&'a ModelMeta> {
+        reference_keys(model, &self.normalizer)
+            .iter()
+            .find_map(|key| self.by_id.get(key.as_str()).copied())
+    }
+
+    pub(crate) fn display(&self, model: &str) -> Option<ModelMeta> {
+        if let Some(meta) = self.price(model) {
+            return Some(meta.clone());
+        }
+        // Keep legacy context/description hints from a sibling snapshot, but
+        // never present that sibling's rates as the channel's reference.
+        let mut meta = match_meta(self.entries, model)?.clone();
+        meta.input_price_nanos = None;
+        meta.output_price_nanos = None;
+        meta.cache_read_price_nanos = None;
+        meta.cache_write_price_nanos = None;
+        Some(meta)
+    }
 }
 
 /// Re-derives the auto-fillable channel prices from reference entries for one
@@ -558,75 +716,86 @@ fn match_price_meta<'a>(entries: &'a [(String, ModelMeta)], local: &str) -> Opti
 /// input/output values, and only unset cache columns take cache values —
 /// configured prices are never overwritten. Runs inside the caller's
 /// transaction so a provider save and its price backfill commit together.
-pub(crate) async fn backfill_channel_prices(
+async fn backfill_channel_prices(
     tx: &mut crate::database::DatabaseTransaction<'_>,
-    entries: &[(String, ModelMeta)],
+    references: &ReferenceIndex<'_>,
     provider_id: i64,
     models: &[String],
 ) -> Result<usize, String> {
+    // One nano USD per token is 1,000 micro USD per million tokens.
+    let micros = |price: Option<i64>| price.filter(|n| *n > 0)?.checked_mul(1_000);
     let mut filled = 0usize;
     for model in models {
-        let Some(meta) = match_price_meta(entries, model) else {
+        let Some(meta) = references.price(model) else {
             continue;
         };
-        // nanos/token → micros/token is ×1000 (1 micro = 1000 nanos).
         // Input/output fill only fully-unset channels (both 0). A positive
         // reference input price always fills; the output column takes the
         // reference output price when one exists, else stays 0 (embedding /
         // rerank rows carry no output price) — display-only until an operator
         // configures the pair, billing keeps the dual-price gate.
-        if let Some(input_nanos) = meta.input_price_nanos {
-            let input_micros = input_nanos * 1000;
-            let output_micros = meta.output_price_nanos.unwrap_or(0) * 1000;
-            if input_micros > 0 {
-                let updated = sqlx::query(
-                    "UPDATE provider_models SET input_price_micros = ?, output_price_micros = ? WHERE provider_id = ? AND model = ? AND input_price_micros = 0 AND output_price_micros = 0",
-                )
-                .bind(input_micros)
-                .bind(output_micros)
-                .bind(provider_id)
-                .bind(model)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-                filled += updated.rows_affected() as usize;
-            }
+        if let Some(input) = micros(meta.input_price_nanos) {
+            let updated = sqlx::query(
+                "UPDATE provider_models SET input_price_micros = ?, output_price_micros = ? WHERE provider_id = ? AND model = ? AND input_price_micros = 0 AND output_price_micros = 0",
+            )
+            .bind(input)
+            .bind(micros(meta.output_price_nanos).unwrap_or(0))
+            .bind(provider_id)
+            .bind(model)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            filled += updated.rows_affected() as usize;
         }
         // Cache prices fill only unset columns (0), independent of the
         // input/output gate above.
-        if let Some(cache_nanos) = meta.cache_read_price_nanos {
-            let cache_micros = cache_nanos * 1000;
-            if cache_micros > 0 {
-                sqlx::query(
-                    "UPDATE provider_models SET cache_read_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_read_price_micros = 0",
-                )
-                .bind(cache_micros)
-                .bind(provider_id)
-                .bind(model)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            }
+        if let Some(read) = micros(meta.cache_read_price_nanos) {
+            sqlx::query(
+                "UPDATE provider_models SET cache_read_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_read_price_micros = 0",
+            )
+            .bind(read)
+            .bind(provider_id)
+            .bind(model)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         }
-        if let Some(write_nanos) = meta.cache_write_price_nanos {
-            let write_micros = write_nanos * 1000;
-            if write_micros > 0 {
-                sqlx::query(
-                    "UPDATE provider_models SET cache_write_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_write_price_micros = 0",
-                )
-                .bind(write_micros)
-                .bind(provider_id)
-                .bind(model)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            }
+        if let Some(write) = micros(meta.cache_write_price_nanos) {
+            sqlx::query(
+                "UPDATE provider_models SET cache_write_price_micros = ? WHERE provider_id = ? AND model = ? AND cache_write_price_micros = 0",
+            )
+            .bind(write)
+            .bind(provider_id)
+            .bind(model)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         }
     }
     Ok(filled)
 }
 
 impl Store {
+    async fn model_normalizer(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<ModelNormalizer, String> {
+        let settings = Self::normalization_settings(tx).await?;
+        Ok(ModelNormalizer::new(&rules_from_settings(&settings)?))
+    }
+
+    pub(crate) async fn backfill_new_models(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        models: &[String],
+    ) -> Result<(), String> {
+        let entries = Self::metadata_rows(tx).await?;
+        if !entries.is_empty() {
+            let references = ReferenceIndex::new(&entries, Self::model_normalizer(tx).await?);
+            backfill_channel_prices(tx, &references, provider_id, models).await?;
+        }
+        Ok(())
+    }
+
     /// Replaces the reference catalog and fills unset channel prices from
     /// matched reference prices in the same transaction. Configured prices
     /// (both columns > 0) are never overwritten. Returns the filled row count.
@@ -635,7 +804,18 @@ impl Store {
         source: &str,
         entries: &[(String, ModelMeta)],
     ) -> Result<usize, String> {
+        self.replace_catalog(source, entries, &SourceSnapshots::default())
+            .await
+    }
+
+    pub(crate) async fn replace_catalog(
+        &self,
+        source: &str,
+        entries: &[(String, ModelMeta)],
+        snapshots: &SourceSnapshots,
+    ) -> Result<usize, String> {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        snapshots.replace(&mut transaction).await?;
         sqlx::query("DELETE FROM model_metadata")
             .execute(&mut transaction)
             .await
@@ -680,13 +860,54 @@ impl Store {
             by_provider.entry(provider_id).or_default().push(model);
         }
         let mut filled = 0usize;
+        let references =
+            ReferenceIndex::new(entries, Self::model_normalizer(&mut transaction).await?);
         for (provider_id, models) in by_provider {
-            filled +=
-                backfill_channel_prices(&mut transaction, entries, provider_id, &models).await?;
+            filled += backfill_channel_prices(&mut transaction, &references, provider_id, &models)
+                .await?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(filled)
     }
+
+    /// A missing source did not sync. A null entry means the source synced
+    /// but has no matching variant. Never fill a source tab from another.
+    pub(crate) async fn model_sources(
+        &self,
+        model: &str,
+    ) -> Result<BTreeMap<String, Value>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let keys = reference_keys(model, &Self::model_normalizer(&mut tx).await?);
+        let sources: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT source FROM model_source_metadata")
+                .fetch_all(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        let placeholders = vec!["?"; keys.len()].join(", ");
+        let sql = format!(
+            "SELECT source, model, metadata FROM model_source_metadata WHERE model IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, String, String)>(&sql);
+        for key in &keys {
+            query = query.bind(key);
+        }
+        let rows = query.fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let mut matches = BTreeMap::new();
+        for source in sources {
+            let selected = keys.iter().find_map(|key| {
+                rows.iter()
+                    .find(|(slot, id, _)| slot == &source && id == key)
+            });
+            let meta = match selected {
+                Some((_, _, data)) => serde_json::from_str(data).map_err(|e| e.to_string())?,
+                None => Value::Null,
+            };
+            matches.insert(source, meta);
+        }
+        Ok(matches)
+    }
+
     pub async fn model_metadata(&self) -> Result<Vec<(String, ModelMeta)>, String> {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let rows = Self::metadata_rows(&mut transaction).await?;
@@ -789,6 +1010,8 @@ mod tests {
         assert_eq!(price_nanos(Some("0")), None);
         assert_eq!(price_nanos(Some("-1")), None);
         assert_eq!(price_nanos(Some("abc")), None);
+        assert_eq!(price_nanos(Some("1e2147483647")), None);
+        assert_eq!(price_nanos(Some("1.0e-2147483648")), None);
         assert_eq!(price_nanos(None), None);
     }
 
@@ -1050,6 +1273,45 @@ mod tests {
     }
 
     #[test]
+    fn custom_rules_prefer_exact_references_and_never_choose_an_arbitrary_sibling_price() {
+        let rules = crate::normalize::NormalizeRules {
+            router_prefixes: vec!["reseller-".into()],
+            functional_suffixes: vec!["-v\\d+".into(), "-edge".into()],
+            explicit_mappings: vec![("alias-1.2".into(), "model-x".into())],
+        };
+        let entries = parse_openrouter(&[
+            json!({"id":"model-x", "pricing":{"prompt":"0.000002"}}),
+            json!({"id":"reseller-model-x", "pricing":{"prompt":"0.000007"}}),
+            json!({"id":"other-20250102", "pricing":{"prompt":"0.000003"}}),
+            json!({"id":"other-20250405", "pricing":{"prompt":"0.000005"}}),
+        ]);
+        let catalog = ReferenceIndex::new(&entries, ModelNormalizer::new(&rules));
+        assert_eq!(
+            catalog.price("reseller-model-x").unwrap().input_price_nanos,
+            Some(7000)
+        );
+        assert_eq!(
+            catalog
+                .price("vendor/reseller-alias-1-2-v3-edge")
+                .unwrap()
+                .input_price_nanos,
+            Some(2000)
+        );
+        assert!(catalog.price("dmxapi-model-x-cc").is_none());
+        assert!(catalog.price("other").is_none());
+        assert!(
+            catalog
+                .display("other")
+                .unwrap()
+                .input_price_nanos
+                .is_none()
+        );
+        let mut merged = vec![parse_entry(&json!({"id":"other"})).unwrap()];
+        calibrate_prices(&mut merged, &entries);
+        assert!(merged[0].1.input_price_nanos.is_none());
+    }
+
+    #[test]
     fn price_match_for_free_variants_requires_exact_id() {
         let entries = vec![
             parse_entry(&json!({"id": "vendor/gpt-x",
@@ -1057,10 +1319,11 @@ mod tests {
             .unwrap(),
         ];
         // No exact `gpt-x:free` entry: the paid base must not supply prices.
-        assert!(match_price_meta(&entries, "gpt-x:free").is_none());
-        assert!(match_price_meta(&entries, "vendor/gpt-x:free").is_none());
+        let index = ReferenceIndex::new(&entries, ModelNormalizer::new(&Default::default()));
+        assert!(index.price("gpt-x:free").is_none());
+        assert!(index.price("vendor/gpt-x:free").is_none());
         // The paid id keeps the base fallback; an exact free entry matches.
-        assert!(match_price_meta(&entries, "gpt-x").is_some());
+        assert!(index.price("gpt-x").is_some());
         let mut entries = entries;
         entries.push(
             parse_entry(&json!({"id": "vendor/gpt-x:free",
@@ -1068,7 +1331,8 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(
-            match_price_meta(&entries, "gpt-x:free")
+            ReferenceIndex::new(&entries, ModelNormalizer::new(&Default::default()))
+                .price("gpt-x:free")
                 .unwrap()
                 .input_price_nanos,
             Some(3_000)

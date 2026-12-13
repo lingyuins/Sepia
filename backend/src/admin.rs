@@ -628,6 +628,7 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
                 .timeout(std::time::Duration::from_secs(60))
                 .send()
                 .await
+                .and_then(reqwest::Response::error_for_status)
                 .map_err(|e| e.to_string())?;
             response
                 .json::<serde_json::Value>()
@@ -666,27 +667,21 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     };
     let mut labels: Vec<String> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
+    let mut snapshots = crate::metadata::SourceSnapshots::default();
     // The primary source is either a models.dev catalog object or an
     // OpenAI-style `{data: [...]}` list (SEPIA_METADATA_SOURCE override).
     let mut entries: Vec<(String, crate::metadata::ModelMeta)> = match primary {
         Ok(body) => {
-            let parsed = if body
-                .get("data")
-                .and_then(serde_json::Value::as_array)
-                .is_some()
+            let (slot, mut parsed) = if let Some(items) = body.get("data").and_then(Value::as_array)
             {
-                body["data"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(crate::metadata::parse_entry)
-                    .collect::<Vec<_>>()
+                ("primary", crate::metadata::parse_openrouter(items))
             } else {
-                crate::metadata::parse_models_dev(&body)
+                ("models_dev", crate::metadata::parse_models_dev(&body))
             };
             if parsed.is_empty() {
                 warnings.push("primary source returned no models".to_string());
             } else {
+                snapshots.capture(slot, &mut parsed);
                 labels.push(label(
                     &source,
                     crate::metadata::DEFAULT_SOURCE,
@@ -704,19 +699,15 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     if let Some(result) = openrouter {
         match result {
             Ok(body) => {
-                let overlay: Vec<_> = body
+                let mut overlay = body
                     .get("data")
                     .and_then(serde_json::Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(crate::metadata::parse_entry)
-                            .collect()
-                    })
+                    .map(|items| crate::metadata::parse_openrouter(items))
                     .unwrap_or_default();
                 if overlay.is_empty() {
                     warnings.push("openrouter source returned no models".to_string());
                 } else {
+                    snapshots.capture("openrouter", &mut overlay);
                     entries = crate::metadata::merge_entries(entries, overlay);
                     labels.push(label(
                         &state.openrouter_source,
@@ -732,10 +723,11 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     if let Some(result) = litellm {
         match result {
             Ok(body) => {
-                let table = crate::metadata::parse_litellm(&body);
+                let mut table = crate::metadata::parse_litellm(&body);
                 if table.is_empty() {
                     warnings.push("litellm source returned no prices".to_string());
                 } else {
+                    snapshots.capture("litellm", &mut table);
                     if entries.is_empty() {
                         // Last-resort base catalog: when the primary and the
                         // overlay yielded nothing, the LiteLLM table keeps
@@ -763,7 +755,7 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     let source_label = labels.join(" + ");
     let prices_filled = match state
         .store
-        .replace_model_metadata(&source_label, &entries)
+        .replace_catalog(&source_label, &entries, &snapshots)
         .await
     {
         Ok(filled) => filled,
@@ -775,6 +767,21 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     Json(json!({"count": entries.len(), "prices_filled": prices_filled, "source": source_label, "sources": sources, "warnings": warnings, "fetched_at": fetched_at}))
         .into_response()
 }
+#[derive(Deserialize)]
+struct ModelSourcesQuery {
+    model: String,
+}
+
+async fn model_sources(
+    State(state): State<AppState>,
+    Query(query): Query<ModelSourcesQuery>,
+) -> Response {
+    match state.store.model_sources(&query.model).await {
+        Ok(sources) => Json(sources).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 async fn model_catalog(State(state): State<AppState>) -> Response {
     match model_catalog_value(&state).await {
         Ok(catalog) => Json(catalog).into_response(),
@@ -792,6 +799,11 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
     // billing and cost-optimized ordering keep the dual-price gate.
     let prices = state.store.channel_price_rows().await?;
     let metadata = state.store.model_metadata().await?;
+    let rules = crate::normalize::rules_from_settings(&state.store.settings().await?)?;
+    let references = crate::metadata::ReferenceIndex::new(
+        &metadata,
+        crate::normalize::ModelNormalizer::new(&rules),
+    );
     let (source, fetched_at) = state.store.catalog_meta().await?;
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
@@ -824,7 +836,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
         "source": source,
         "fetched_at": fetched_at,
         "models": models.into_iter().map(|(model, channels)| {
-            let meta = crate::metadata::match_meta(&metadata, &model);
+            let meta = references.display(&model);
             json!({
                 "model": model,
                 "base_model": crate::metadata::base_model(&model),
@@ -2726,6 +2738,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/routes/{id}", axum::routing::delete(delete_route))
         .route("/models/pricing", post(set_price))
         .route("/models/catalog", get(model_catalog))
+        .route("/models/metadata/sources", get(model_sources))
         .route("/models/metadata/sync", post(sync_model_metadata))
         .route(
             "/routes",

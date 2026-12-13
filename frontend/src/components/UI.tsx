@@ -116,6 +116,7 @@ export function Field({
   onChange,
   placeholder = '',
   type = 'text',
+  step,
   required = false,
   hint,
   minLength,
@@ -126,6 +127,7 @@ export function Field({
   onChange: (value: string) => void
   placeholder?: string
   type?: string
+  step?: number
   required?: boolean
   hint?: string
   minLength?: number
@@ -138,6 +140,7 @@ export function Field({
         className="field"
         value={value}
         type={type}
+        step={step}
         required={required}
         minLength={minLength}
         autoComplete={autoComplete}

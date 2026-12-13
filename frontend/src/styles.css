@@ -2027,12 +2027,24 @@ kbd { font-family: var(--font-mono); }
 .plaza-reference { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--text-muted); font-size: 12px; }
 .plaza-reference strong { color: var(--text-secondary); font-weight: 600; }
 .plaza-reference em { font-style: normal; margin-left: 6px; }
-.plaza-meta { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
-.plaza-meta-desc { color: var(--text-secondary); font-size: 13px; line-height: 1.5; margin: 0; }
+.plaza-meta { display: flex; flex-direction: column; gap: 14px; padding: 16px; overflow-wrap: anywhere; }
+.plaza-meta-controls, .plaza-meta-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.plaza-meta-controls { justify-content: space-between; }
+.plaza-meta-controls .dropdown-field { width: min(100%, 320px); min-width: 0; }
+.plaza-meta-controls .dropdown-menu { width: 100%; }
+.plaza-source-tabs { max-width: 100%; }
+.plaza-source-tabs button { min-height: 32px; padding-inline: 12px; font-size: 13px; }
+.plaza-source-tabs button.active { font-weight: 600; box-shadow: inset 0 0 0 1px var(--accent); }
+.plaza-meta-heading { color: var(--text); font-size: 14px; }
+.plaza-meta-unit { color: var(--text-secondary); margin-left: auto; font-size: 12px; }
+.plaza-meta-prices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 0; padding-block: 14px; border-block: 1px solid var(--border); }
+.plaza-meta-prices dt { color: var(--text-secondary); font-size: 13px; }
+.plaza-meta-prices dd { margin: 4px 0 0; color: var(--text); font-size: 18px; font-weight: 600; }
+.plaza-meta-desc { color: var(--text-secondary); font-size: 14px; line-height: 1.55; margin: 0; max-height: 12em; overflow: auto; white-space: pre-line; }
 .plaza-meta-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; color: var(--text-secondary); font-size: 12px; }
+.plaza-meta-facts:empty { display: none; }
 .plaza-meta-facts strong { color: var(--text); font-size: 13px; }
 .plaza-meta-source { color: var(--text-muted); font-size: 12px; }
-.plaza-meta-caps { color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .plaza-variant { display: flex; flex-direction: column; gap: 10px; }
 .plaza-variant-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .plaza-variant-head strong { color: var(--text); font-size: 14px; font-weight: 600; }
@@ -2045,6 +2057,12 @@ kbd { font-family: var(--font-mono); }
   .plaza-row { flex-direction: column; align-items: stretch; }
   .plaza-row .plaza-card-head { min-width: 0; }
   .plaza-channel-status { margin-left: 0; }
+  .plaza-meta { padding: 12px; gap: 12px; }
+  .plaza-source-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .plaza-source-tabs button { min-height: 40px; }
+  .plaza-meta-controls .dropdown-field { width: 100%; }
+  .plaza-meta-prices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .plaza-meta-unit { width: 100%; }
 }
 
 /* AI service pool + AI route generation */

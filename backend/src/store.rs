@@ -1019,11 +1019,7 @@ impl Store {
         // A model added after the last metadata sync must not wait for the
         // next sync to get its reference prices: backfill from the stored
         // catalog in the same transaction (configured prices stay untouched).
-        let entries = Self::metadata_rows(&mut transaction).await?;
-        if !entries.is_empty() {
-            crate::metadata::backfill_channel_prices(&mut transaction, &entries, id, &input.models)
-                .await?;
-        }
+        Self::backfill_new_models(&mut transaction, id, &input.models).await?;
         if let (Some((secret, key_scopes)), Some(key_store)) = (keys, key_store) {
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
             sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")

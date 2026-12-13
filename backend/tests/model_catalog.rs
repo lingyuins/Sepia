@@ -521,6 +521,18 @@ async fn metadata_sync_fetches_source_and_matches_variants() {
     assert_eq!(dated["channels"][0]["input_price_micros"], 1_000_000);
     assert_eq!(dated["channels"][0]["output_price_micros"], 2_000_000);
     assert!(kimi["channels"][0]["input_price_micros"].is_null());
+    let free: Value = client
+        .get(url("/api/v1/models/metadata/sources?model=kimi-k3%3Afree"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(free["primary"]["input_price_nanos"], 0);
+    assert_eq!(free["primary"]["output_price_nanos"], 0);
+    assert!(free["primary"]["cache_read_price_nanos"].is_null());
 
     // Sync replaces the previous snapshot instead of accumulating rows.
     let again = client
@@ -734,7 +746,7 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
         "openai": {"models": {
             "gpt-x": {"id": "gpt-x", "name": "GPT-X", "last_updated": "2026-01-01",
                 "limit": {"context": 128000},
-                "cost": {"input": 2.5, "output": 10}}
+                "cost": {"input": 2.5, "output": 10, "cache_read": 0.25}}
         }},
         "volcengine": {"models": {
             "doubao-x": {"id": "doubao-x", "name": "Doubao X", "reasoning": true}
@@ -742,13 +754,17 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
     });
     let openrouter = json!({"data": [
         {"id": "openai/gpt-x", "name": "OpenAI: GPT-X live", "context_length": 200000,
+         "description": "live description",
          "pricing": {"prompt": "0.000003", "completion": "0.000012"}}
     ]});
     let litellm = json!({
         "sample_spec": {"mode": "chat"},
         "doubao-x": {"input_cost_per_token": 4e-7, "output_cost_per_token": 8e-7,
             "max_input_tokens": 256000, "supports_reasoning": true},
-        "gpt-x": {"input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5}
+        "gpt-x": {"input_cost_per_token": 9e-6, "output_cost_per_token": 9e-5,
+            "supported_modalities": ["text", "image", "audio"], "supported_output_modalities": ["text", "audio"],
+            "cache_creation_input_token_cost": 1.2e-6, "supports_vision": true},
+        "embed-only": {"input_cost_per_token": 2e-8}
     });
     let mock = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -882,9 +898,63 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
     assert_eq!(gpt["metadata"]["display_name"], "GPT-X");
     assert_eq!(gpt["metadata"]["input_price_nanos"], 3_000);
     assert_eq!(gpt["metadata"]["context_length"], 200000);
+    assert_eq!(gpt["metadata"]["cache_read_price_nanos"], 250);
+    assert_eq!(gpt["metadata"]["cache_write_price_nanos"], 1_200);
     for model in models {
         assert!(model["channels"][0]["input_price_micros"].as_i64().unwrap() > 0);
     }
+    let source_path = "/api/v1/models/metadata/sources?model=vendor%2Fdmxapi-gpt-x-cc";
+    assert_eq!(
+        client.get(url(source_path)).send().await.unwrap().status(),
+        401
+    );
+    let before = store.channel_price_rows().await.unwrap();
+    let fetch_sources = async |endpoint: String, session: &str| -> Value {
+        client
+            .get(endpoint)
+            .header("cookie", session)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let sources = fetch_sources(url(source_path), &cookie).await;
+    assert_eq!(sources["models_dev"]["input_price_nanos"], 2_500);
+    assert_eq!(sources["models_dev"]["context_length"], 128_000);
+    assert_eq!(sources["models_dev"]["description"], "");
+    assert_eq!(sources["openrouter"]["description"], "live description");
+    assert_eq!(sources["openrouter"]["input_price_nanos"], 3_000);
+    assert!(sources["openrouter"]["cache_read_price_nanos"].is_null());
+    assert_eq!(sources["litellm"]["input_price_nanos"], 9_000);
+    assert_eq!(sources["litellm"]["cache_write_price_nanos"], 1_200);
+    assert_eq!(sources["litellm"]["capabilities"], json!(["vision"]));
+    assert_eq!(
+        sources["litellm"]["input_modalities"],
+        json!(["text", "image", "audio"])
+    );
+    assert_eq!(
+        sources["litellm"]["output_modalities"],
+        json!(["text", "audio"])
+    );
+    let only = fetch_sources(
+        url("/api/v1/models/metadata/sources?model=embed-only"),
+        &cookie,
+    )
+    .await;
+    assert_eq!(only["litellm"]["input_price_nanos"], 20);
+    assert_eq!(only.get("models_dev"), Some(&Value::Null));
+    assert_eq!(only.get("openrouter"), Some(&Value::Null));
+    let free = fetch_sources(
+        url("/api/v1/models/metadata/sources?model=gpt-x%3Afree"),
+        &cookie,
+    )
+    .await;
+    assert!(free.as_object().unwrap().values().all(Value::is_null));
+    assert_eq!(store.channel_price_rows().await.unwrap(), before);
 
     // A broken auxiliary source degrades coverage, not the sync: the primary
     // still lands, the failure is disclosed in warnings, and the other
@@ -944,6 +1014,9 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
     let stored = store.model_metadata().await.unwrap();
     let doubao = stored.iter().find(|(id, _)| id == "doubao-x").unwrap();
     assert!(doubao.1.input_price_nanos.is_none());
+    let degraded = fetch_sources(url2(source_path), &cookie).await;
+    assert!(!degraded.as_object().unwrap().contains_key("litellm"));
+    assert_eq!(degraded["openrouter"]["input_price_nanos"], 3_000);
 
     // A dead primary source falls back to the OpenRouter overlay as the base
     // catalog instead of failing the whole sync; the failure is disclosed.

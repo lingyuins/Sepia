@@ -123,10 +123,7 @@ impl Store {
         // catalog: an existing channel keeps every stored price, including
         // cache columns an operator explicitly cleared to 0.
         if !added.is_empty() {
-            let entries = Self::metadata_rows(tx).await?;
-            if !entries.is_empty() {
-                crate::metadata::backfill_channel_prices(tx, &entries, id, &added).await?;
-            }
+            Self::backfill_new_models(tx, id, &added).await?;
         }
         // Models removed from the catalog can no longer be served: drop their
         // route candidates, then remove only the affected routes left without

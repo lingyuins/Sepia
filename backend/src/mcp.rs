@@ -1319,7 +1319,7 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "set_normalize_rules",
             true,
-            "Replace the model-name normalization rules (Settings → Routing editor): router prefixes stripped after the last '/', functional suffixes stripped repeatedly, and explicit variant→canonical mappings. Only display grouping and AI route-generation families are affected — model ids, routing and request logs are never rewritten. Empty/omitted lists fall back to the builtin rules. The full set is validated before any write (protected tokens like -mini, context sizes, invalid regex, unstable or conflicting mappings are rejected); regex rules use the Rust engine (no lookaround/backreferences).",
+            "Replace model-name normalization rules for display grouping, AI route-generation families and reference price lookup. Sync and newly added models can use normalized names to fill unset prices. Routing and request logs use original model IDs. Rules strip a router prefix after the last '/', strip functional suffixes repeatedly and apply explicit variant→canonical mappings. Empty or omitted lists use the builtins. Validation rejects protected tokens like -mini, context sizes, invalid regex and unstable or conflicting mappings. Regex rules use the Rust engine.",
             schema(
                 json!({
                     "router_prefixes": strings("Router prefixes, e.g. dmxapi-; literal rules must end with a separator (- / . : _ ] )), regex rules contain metacharacters. Empty array = builtin list"),

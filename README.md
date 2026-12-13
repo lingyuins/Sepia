@@ -65,7 +65,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
-| 模型广场 | 按变体家族聚合各供应商模型，展示渠道、可用性、输入/输出及缓存读写价格；同步 models.dev、OpenRouter、LiteLLM 多源元数据，单源失败降级并提示；新建供应商或新增模型时自动回填未配置的参考价，已有配置不被覆盖；参考价与配置价分开标注 |
+| 模型广场 | 按家族聚合模型，展示各渠道可用性、输入输出和缓存读写价格。详情可按变体切换综合参考价、models.dev、OpenRouter 和 LiteLLM。同步或新增模型时按原名及归一化名称匹配参考价，逐渠道回填空价 |
 | 客户端密钥 | 可自定义或自动生成；新密钥经验证器动态码验证后可复制；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；可单独授予 MCP 读/写访问 |
 | 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
 | 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
@@ -495,6 +495,8 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 - 手机上可在「设置 → 导航」选择 Sepia 侧边抽屉或 Octopus 图文底栏。左右滑动底栏可以查看其他页面。窄屏下，请求记录按字段分行显示，创建和调整路由时可在模型目录下方查看已选模型，用上下箭头调整顺序。
 - 模型广场保留完整目录数据，网格每页显示 48 个模型家族、列表每页显示 60 个；搜索和筛选后再分页。加载失败提供重试，不会把失败响应显示为空目录。
+- 升级后在模型广场点一次「同步模型数据」即可保存各源的独立记录。打开模型详情，选择变体和数据源，可对比每百万 Token 的美元报价、上下文、输入输出类型、能力和描述。切换仅供查看，渠道价在下方单独编辑。`$0` 表示来源明确报零价，`—` 表示该项缺少报价。
+- 综合记录以 models.dev 为基础，OpenRouter 提供的正价格和上下文优先，LiteLLM 补缺。前两源都不可用时，LiteLLM 独立提供目录。同步按供应商和原始模型 ID 分别回填，先查精确名称，再查去前缀的名称和归一化名称。免费、批量和折扣标记只匹配精确 ID。输入输出两项都为空时才回填这对价格，缓存读写分别补空。已填价格会保留，归一化规则在下次同步或新增模型时用于价格匹配。
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
 - 请求页仅保留搜索、供应商/状态筛选、刷新、日志与分页，范围为最近 200 条；CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
 - 文本推理在向客户端打开流之前遇到上游 HTTP 错误，会在剩余尝试预算内继续其他端点与候选；预算按实际上游尝试计数，不是模型数，双端点和密钥轮换也会消耗次数。预算耗尽会记录明确原因，未尝试的候选不代表失效；已打开的流不会中途切换模型。0 表示对可恢复失败继续轮询，全部为终止类错误时仍会结束。
@@ -615,7 +617,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
-| Model Plaza | Groups provider models into variant families with channels, availability, input/output and cache-read/write prices; syncs models.dev, OpenRouter and LiteLLM metadata with warnings on degraded sources; fills unset reference prices when providers or models are added without overwriting existing configuration; reference and configured prices remain distinct |
+| Model Plaza | Groups models by family and shows channel availability, input, output and cache prices. Compare the merged reference with models.dev, OpenRouter and LiteLLM for each variant. Sync and newly added models use exact and normalized names to fill unset channel prices. |
 | Client keys | Custom or generated; copy new keys after authenticator verification; scope keys by model/route, amount/token budgets, RPM/TPM, IP/CIDR, groups, excluded providers, and expiration; keys are editable, toggleable, and deletable; new routes auto-extend keys that already selected every route; separate opt-in MCP read/write grants |
 | Request observation and costs | In-flight requests with generated character counts, time-to-first-byte and elapsed time; terminal logs retain client IP/User-Agent, cache-read/write and reasoning tokens; separate cache prices fall back to input pricing when unset; optional body capture (off by default, 1 MiB cap); retention 0 = forever, otherwise requests, attempts and bodies are pruned in batches; startup cancels orphaned requests and refunds unsettled reservations |
 | Overview and analytics | Arrangeable dashboard with sliding/calendar/custom windows, key filters, requested/upstream-model or client rankings, live attempt chains, token activity, key quotas and receipts; separate Insights, Trends, Ranking and MCP Audit pages |
@@ -1020,6 +1022,8 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 - On phones, choose the Sepia drawer or the Octopus bottom bar in Settings → Navigation. Swipe the bar horizontally to reach more pages. On narrow screens, request records show labeled fields on separate lines. When creating or editing a route, use the arrows below the model catalog to reorder selected models.
 - Model Plaza keeps the complete catalog and paginates after filtering: 48 model families per grid page or 60 per list page. Load failures offer retry instead of presenting an empty catalog.
+- After upgrading, run **Sync model data** once to save individual source records. Open a model and select a variant and source to compare USD per million tokens, context windows, modalities, capabilities and descriptions. Switching sources is read-only. Edit channel prices separately below. `$0` indicates an explicit zero quote and `—` indicates a missing quote.
+- The merged catalog starts with models.dev. Positive prices and context windows from OpenRouter take priority. LiteLLM fills gaps and supplies the catalog if both other feeds fail. Sync fills each provider and original model ID independently, checking the exact ID before the prefix-stripped and normalized names. Free, batch and discounted variants require exact IDs. Input and output fill only when both are unset. Cache read and write fill independently. Updated normalization rules apply on the next sync or model addition.
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
 - Requests is a log-only page with search, provider/status filters, refresh and pagination over the latest 200 rows. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.
 - Before opening the downstream stream, text inference continues through other endpoints and candidates after upstream HTTP errors while the attempt budget remains. The budget counts upstream attempts, not models: alternate endpoints and key rotation consume it too. Exhaustion is recorded explicitly; untried candidates are not failed candidates. An open stream never switches models midway. Zero repeats recoverable failures, but an all-terminal-error round still ends.

@@ -39,6 +39,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "catalog_meta",
     "channel_groups",
     "model_metadata",
+    "model_source_metadata",
     "model_groups",
     "proxy_pools",
     "proxy_subscriptions",
@@ -75,7 +76,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
 
 /// Tables an older source database may predate. A destination always has them
 /// after its own migrations, so a source without the table imports zero rows.
-const OPTIONAL_TABLES: &[&str] = &["admin_totp"];
+const OPTIONAL_TABLES: &[&str] = &["admin_totp", "model_source_metadata"];
 
 /// Destination columns added after older source databases were created. They
 /// are nullable, so an old source imports NULL for them instead of failing the

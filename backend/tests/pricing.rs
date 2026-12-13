@@ -408,6 +408,140 @@ async fn cache_write_tokens_bill_at_the_cache_write_price() {
 }
 
 #[tokio::test]
+async fn sync_prices_each_raw_channel_and_resolves_normalized_names_without_crossing_tiers() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("normalized.db"))
+        .await
+        .unwrap();
+    store
+        .set_setting(
+            "model_normalize_explicit_mappings",
+            &serde_json::json!([{"variant": "alias-2.5", "canonical": "model-x"}]),
+        )
+        .await
+        .unwrap();
+    let keys = sepia_gateway::KeyStore::testing();
+    let provider = |name: &str, models: &[&str]| NewProvider {
+        name: name.into(),
+        protocol: ProviderProtocol::OpenAI,
+        endpoint: format!("http://{name}.example/v1"),
+        models: models.iter().map(|model| model.to_string()).collect(),
+        plugin_id: None,
+        mode: "single".into(),
+        rewrite: Default::default(),
+    };
+    let a = store
+        .create_provider(provider("a", &["model-x"]), "a-key", &[], &keys)
+        .await
+        .unwrap();
+    store
+        .set_model_price(a.id, "model-x", 7_000_000, 9_000_000, 400_000, 800_000)
+        .await
+        .unwrap();
+    let b = store
+        .create_provider(
+            provider(
+                "b",
+                &[
+                    "model-x",
+                    "dmxapi-model-x-cc",
+                    "vendor/[渠道]alias-2-5-vip",
+                    "dmxapi-model-x-20251201",
+                    "model-x:free",
+                    "model-x-free-cc",
+                    "model-x(free)",
+                    "model-x:batch",
+                    "model-x-50off",
+                    "model-x-mini",
+                ],
+            ),
+            "b-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let c = store
+        .create_provider(provider("c", &["model-x"]), "c-key", &[], &keys)
+        .await
+        .unwrap();
+    let references = sepia_gateway::metadata::parse_models_dev(&serde_json::json!({
+        "vendor": {"models": {
+            "model-x": {"id":"model-x", "cost":{"input":1.25,"output":5,"cache_read":0.125,"cache_write":1.5}},
+            "dated": {"id":"model-x-20251201", "cost":{"input":3,"output":6}}
+        }}
+    }));
+    let filled = store
+        .replace_model_metadata("test", &references)
+        .await
+        .unwrap();
+    let rows = store.channel_price_rows().await.unwrap();
+    let prices = |id, name: &str| {
+        let row = rows
+            .iter()
+            .find(|row| row.0 == id && row.1 == name)
+            .unwrap();
+        (row.2, row.3, row.4, row.5)
+    };
+    assert_eq!(
+        prices(a.id, "model-x"),
+        (7_000_000, 9_000_000, 400_000, 800_000)
+    );
+    for name in ["model-x", "dmxapi-model-x-cc", "vendor/[渠道]alias-2-5-vip"] {
+        assert_eq!(
+            prices(b.id, name),
+            (1_250_000, 5_000_000, 125_000, 1_500_000),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        prices(b.id, "dmxapi-model-x-20251201"),
+        (3_000_000, 6_000_000, 0, 0)
+    );
+    for name in [
+        "model-x:free",
+        "model-x-free-cc",
+        "model-x(free)",
+        "model-x:batch",
+        "model-x-50off",
+        "model-x-mini",
+    ] {
+        assert_eq!(prices(b.id, name), (0, 0, 0, 0), "{name}");
+    }
+    assert_eq!(prices(c.id, "model-x"), prices(b.id, "model-x"));
+    assert_eq!(filled, 5);
+    assert_eq!(
+        store
+            .replace_model_metadata("test", &references)
+            .await
+            .unwrap(),
+        0
+    );
+    let late = store
+        .create_provider(provider("late", &["alias-2.5"]), "late-key", &[], &keys)
+        .await
+        .unwrap();
+    store
+        .patch_provider(
+            late.id,
+            sepia_gateway::updates::ProviderPatch {
+                models: Some(&["alias-2.5".into(), "[官B]model-x-cc".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let priced = store.model_prices().await.unwrap();
+    assert_eq!(
+        priced
+            .iter()
+            .filter(|row| row.0 == late.id && row.2 == 1_250_000)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn provider_save_backfills_reference_prices_without_waiting_for_a_sync() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("save-backfill.db"))

@@ -1,4 +1,4 @@
-//! Server-side validation of the model-name normalization rules.
+//! Server-side validation and reference lookup for model-name normalization.
 //!
 //! Mirrors `frontend/src/model-normalize.ts` `validateNormalizeRules` (itself
 //! a port of octopus `modelnormalize.ValidateRules`). The console validates
@@ -7,17 +7,15 @@
 //! set would otherwise corrupt plaza family grouping and the AI route
 //! generation family hints for every browser.
 //!
-//! Only validation lives here: the normalization engine itself stays a
-//! display-grouping concern of the console. The strip helpers below exist
-//! solely because mapping stability/conflict checks must evaluate the
-//! candidate rules exactly like the lookup path does.
+//! Catalog lookup and validation share the same compiled rules. Channel
+//! identifiers, routing and request records always use the original names.
 //!
 //! Known deliberate divergence: regex rules compile with the Rust `regex`
 //! crate (no lookaround/backreferences), so a JS-valid pattern using those
 //! features is rejected here. The frontend already documents save-time
 //! validation as authoritative.
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -239,6 +237,7 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
             }
         }
     }
+    let normalizer = ModelNormalizer::without_mappings(rules);
     let mut mappings_by_key: HashMap<String, String> = HashMap::new();
     for (index, (raw_variant, raw_canonical)) in rules.explicit_mappings.iter().enumerate() {
         let variant = raw_variant.trim();
@@ -251,43 +250,16 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
                 "mapping canonical '{canonical}' must be a bare model id (no path, brackets or whitespace)"
             ));
         }
-        // Stability/conflict checks evaluate the rules the DISPLAY path will
-        // use: empty lists fall back to the builtins (compileNormalizeRules),
-        // so a canonical stable only against an empty list is still unstable.
-        let prefixes: Vec<String> = if rules.router_prefixes.is_empty() {
-            BUILTIN_ROUTER_PREFIXES
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            rules.router_prefixes.clone()
-        };
-        let suffixes: Vec<String> = if rules.functional_suffixes.is_empty() {
-            BUILTIN_FUNCTIONAL_SUFFIXES
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            rules.functional_suffixes.clone()
-        };
         // Stability: normalizing the canonical name with the candidate rules
         // must be a fixed point, or the mapping would never be reachable.
-        let without_explicit = strip_functional_suffixes(
-            &strip_path_and_router_prefix(&canonical, &prefixes),
-            &suffixes,
-        )
-        .trim()
-        .to_lowercase();
+        let (_, without_explicit) = normalizer.stripped_names(&canonical);
         if without_explicit != canonical {
             return Err(format!(
                 "mapping canonical '{canonical}' is unstable: the rules would rewrite it to '{without_explicit}'"
             ));
         }
-        let router_base = strip_path_and_router_prefix(variant, &prefixes);
-        for key in [
-            dot_dash_key(&router_base),
-            dot_dash_key(&strip_functional_suffixes(&router_base, &suffixes)),
-        ] {
+        let (router_base, base) = normalizer.stripped_names(variant);
+        for key in [dot_dash_key(&router_base), dot_dash_key(&base)] {
             if key.is_empty() {
                 return Err(format!("explicit mapping {} must not be empty", index + 1));
             }
@@ -328,6 +300,94 @@ fn dot_dash_key(value: &str) -> String {
     value.trim().to_lowercase().replace('-', ".")
 }
 
+struct Rule {
+    text: String,
+    regex: Option<Regex>,
+    at_regex: Option<Regex>,
+}
+
+fn compile_rules(custom: &[String], defaults: &[&str], prefix: bool) -> Vec<Rule> {
+    let compile = |value: &str| {
+        let text = value.trim();
+        let regex = if is_regex_rule(text) {
+            compile_regex(text, prefix)
+        } else {
+            None
+        };
+        let at_regex = if !prefix && regex.is_some() && text.starts_with("-@") {
+            compile_regex(&text[1..], false)
+        } else {
+            None
+        };
+        Rule {
+            text: text.to_string(),
+            regex,
+            at_regex,
+        }
+    };
+    if custom.is_empty() {
+        defaults.iter().map(|text| compile(text)).collect()
+    } else {
+        custom.iter().map(|text| compile(text)).collect()
+    }
+}
+
+pub(crate) struct ModelNormalizer {
+    prefixes: Vec<Rule>,
+    suffixes: Vec<Rule>,
+    full: HashMap<String, String>,
+    bases: HashMap<String, String>,
+}
+
+impl ModelNormalizer {
+    fn without_mappings(rules: &NormalizeRules) -> Self {
+        Self {
+            prefixes: compile_rules(&rules.router_prefixes, BUILTIN_ROUTER_PREFIXES, true),
+            suffixes: compile_rules(
+                &rules.functional_suffixes,
+                BUILTIN_FUNCTIONAL_SUFFIXES,
+                false,
+            ),
+            full: HashMap::new(),
+            bases: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn new(rules: &NormalizeRules) -> Self {
+        let mut normalizer = Self::without_mappings(rules);
+        for (variant, canonical) in &rules.explicit_mappings {
+            let (router, base) = normalizer.stripped_names(variant);
+            let canonical = canonical.trim().to_lowercase();
+            normalizer
+                .full
+                .entry(dot_dash_key(&router))
+                .or_insert_with(|| canonical.clone());
+            normalizer
+                .bases
+                .entry(dot_dash_key(&base))
+                .or_insert(canonical);
+        }
+        normalizer
+    }
+
+    fn stripped_names(&self, name: &str) -> (String, String) {
+        let router = strip_path_and_router_prefix(name.trim(), &self.prefixes).to_lowercase();
+        let base = strip_functional_suffixes(&router, &self.suffixes);
+        (router, base.trim().to_string())
+    }
+
+    /// A dated snapshot may have its own price even when it shares a family
+    /// with the base, so keep the spelling before suffix removal too.
+    pub(crate) fn names(&self, name: &str) -> (String, String) {
+        let (router, base) = self.stripped_names(name);
+        let canonical = self
+            .full
+            .get(&dot_dash_key(&router))
+            .or_else(|| self.bases.get(&dot_dash_key(&base)));
+        (router, canonical.cloned().unwrap_or(base))
+    }
+}
+
 fn char_len(value: &str) -> usize {
     value.chars().count()
 }
@@ -349,19 +409,19 @@ fn ends_with_alphanumeric(value: &str) -> bool {
 
 /// Keeps the segment after the last '/', then removes one known router prefix
 /// (case-insensitive). Mirrors `stripPathAndRouterPrefix`.
-fn strip_path_and_router_prefix(name: &str, prefixes: &[String]) -> String {
+fn strip_path_and_router_prefix(name: &str, prefixes: &[Rule]) -> String {
     let mut result = match name.rfind('/') {
         Some(index) => name[index + 1..].to_string(),
         None => name.to_string(),
     };
     let lower = result.to_lowercase();
-    for raw in prefixes {
-        let prefix = raw.trim();
+    for rule in prefixes {
+        let prefix = rule.text.as_str();
         if prefix.is_empty() {
             continue;
         }
         if is_regex_rule(prefix) {
-            if let Some(re) = compile_regex(prefix, true)
+            if let Some(re) = &rule.regex
                 && let Some(found) = re.find(&lower)
             {
                 let matched = char_len(&lower[..found.end()]);
@@ -393,17 +453,13 @@ fn strip_path_and_router_prefix(name: &str, prefixes: &[String]) -> String {
 /// Loops until no suffix matches. Mirrors `stripFunctionalSuffixes` +
 /// `matchSuffixCandidate`: literal as-is / '-:' / '-(' forms, then regex
 /// as-is / '-@' forms anchored at the end, with an empty-match guard.
-fn strip_functional_suffixes(name: &str, suffixes: &[String]) -> String {
+fn strip_functional_suffixes(name: &str, suffixes: &[Rule]) -> String {
     let mut result = name.to_string();
     loop {
         let lower = result.to_lowercase();
         let mut matched = 0usize;
-        for raw in suffixes {
-            let suffix = raw.trim();
-            if suffix.is_empty() {
-                continue;
-            }
-            let n = match_suffix_candidate(&lower, suffix);
+        for rule in suffixes {
+            let n = match_suffix_candidate(&lower, rule);
             if n > 0 && char_len(&result) > n {
                 matched = n;
                 break;
@@ -416,7 +472,8 @@ fn strip_functional_suffixes(name: &str, suffixes: &[String]) -> String {
     }
 }
 
-fn match_suffix_candidate(lower: &str, suffix: &str) -> usize {
+fn match_suffix_candidate(lower: &str, rule: &Rule) -> usize {
+    let suffix = rule.text.as_str();
     let mut literals = vec![suffix.to_lowercase()];
     if suffix.starts_with("-:") {
         // '-:free' also matches ':free' — slice(1) keeps the colon.
@@ -433,20 +490,11 @@ fn match_suffix_candidate(lower: &str, suffix: &str) -> usize {
             return char_len(&candidate);
         }
     }
-    if is_regex_rule(suffix) {
-        let mut patterns = vec![suffix.to_string()];
-        if suffix.starts_with("-@") {
-            // '-@…' also matches '@…' — slice(1) keeps the at-sign.
-            patterns.push(suffix[1..].to_string());
-        }
-        for pattern in patterns {
-            if let Some(re) = compile_regex(&pattern, false)
-                && let Some(found) = re.find(lower)
-            {
-                let start = char_len(&lower[..found.start()]);
-                if start < char_len(lower) {
-                    return char_len(lower) - start;
-                }
+    for re in rule.regex.iter().chain(&rule.at_regex) {
+        if let Some(found) = re.find(lower) {
+            let start = char_len(&lower[..found.start()]);
+            if start < char_len(lower) {
+                return char_len(lower) - start;
             }
         }
     }
@@ -548,15 +596,15 @@ mod tests {
     #[test]
     fn bracket_prefix_strips_without_the_hyphen() {
         // '[官B]-' also matches '[官B]claude…' — the mapping key must fold both.
-        let rules = rules(&["\\[[^\\]]+\\]-?"], &[], &[]);
+        let normalizer = ModelNormalizer::new(&rules(&["\\[[^\\]]+\\]-?"], &[], &[]));
         assert_eq!(
             dot_dash_key(&strip_path_and_router_prefix(
                 "[官B]claude-opus-4-6",
-                &rules.router_prefixes
+                &normalizer.prefixes
             )),
             dot_dash_key(&strip_path_and_router_prefix(
                 "[官B]-claude-opus-4-6",
-                &rules.router_prefixes
+                &normalizer.prefixes
             )),
         );
     }

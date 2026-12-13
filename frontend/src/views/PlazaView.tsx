@@ -23,6 +23,7 @@ import { api } from '../api'
 import { CopyButton, ProviderMark } from '../components/Provider'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
+import { PlazaReference } from '../components/PlazaReference'
 import {
   familyRoutable,
   filterFamilies,
@@ -173,6 +174,7 @@ function PriceEditor({
         value={input}
         onChange={setInput}
         type="number"
+        step={0.000001}
         placeholder="1.00"
       />
       <Field
@@ -180,6 +182,7 @@ function PriceEditor({
         value={output}
         onChange={setOutput}
         type="number"
+        step={0.000001}
         placeholder="2.00"
         hint={t('plazaPriceHint')}
       />
@@ -188,6 +191,7 @@ function PriceEditor({
         value={cacheRead}
         onChange={setCacheRead}
         type="number"
+        step={0.000001}
         placeholder="0.10"
         hint={t('plazaCacheReadPriceHint')}
       />
@@ -196,6 +200,7 @@ function PriceEditor({
         value={cacheWrite}
         onChange={setCacheWrite}
         type="number"
+        step={0.000001}
         placeholder="0.20"
         hint={t('plazaCacheWritePriceHint')}
       />
@@ -249,7 +254,10 @@ export function PlazaView() {
     return () => {
       cancelled = true
     }
-  }, [reloadKey, providersRevision, routes])
+  }, [
+    reloadKey, providersRevision, routes,
+    settings.normalizePrefixes, settings.normalizeSuffixes, settings.normalizeMappings,
+  ])
 
   const syncMetadata = async () => {
     setSyncing(true)
@@ -326,7 +334,7 @@ export function PlazaView() {
     }
     return sections
   }, [modelPage.items, groupBy, t])
-  const selectedFamily = families.find((family) => family.base === selected)
+  const selectedFamily = visible.find((family) => family.base === selected)
   const resetPage = useCallback(<Value,>(setter: (value: Value) => void) => (value: Value) => {
     setter(value)
     setPage(1)
@@ -796,58 +804,7 @@ export function PlazaView() {
       >
         {selectedFamily && (
           <div className="plaza-detail">
-            {selectedFamily.metadata && (
-              <div className="plaza-meta glass-panel">
-                {selectedFamily.description && (
-                  <p className="plaza-meta-desc">{selectedFamily.description}</p>
-                )}
-                <div className="plaza-meta-facts tabular">
-                  {selectedFamily.metadata.contextLength > 0 && (
-                    <span>
-                      {t('plazaContext')}{' '}
-                      <strong>{formatContext(selectedFamily.metadata.contextLength)}</strong>
-                    </span>
-                  )}
-                  {(selectedFamily.metadata.inputPriceNanos !== null ||
-                    selectedFamily.metadata.outputPriceNanos !== null) && (
-                    <span>
-                      {t('plazaReferencePrice')}{' '}
-                      <strong>
-                        {formatReferencePrice(selectedFamily.metadata.inputPriceNanos)}
-                      </strong>{' '}
-                      /{' '}
-                      <strong>
-                        {formatReferencePrice(selectedFamily.metadata.outputPriceNanos)}
-                      </strong>
-                    </span>
-                  )}
-                  {selectedFamily.metadata.cacheReadPriceNanos !== null && (
-                    <span>
-                      {t('plazaCacheReadPrice')}{' '}
-                      <strong>
-                        {formatReferencePrice(selectedFamily.metadata.cacheReadPriceNanos)}
-                      </strong>
-                    </span>
-                  )}
-                  {selectedFamily.metadata.cacheWritePriceNanos !== null && (
-                    <span>
-                      {t('plazaCacheWritePrice')}{' '}
-                      <strong>
-                        {formatReferencePrice(selectedFamily.metadata.cacheWritePriceNanos)}
-                      </strong>
-                    </span>
-                  )}
-                  <span className="plaza-meta-source mono">
-                    {selectedFamily.metadata.sourceId}
-                  </span>
-                </div>
-                {selectedFamily.metadata.capabilities.length > 0 && (
-                  <div className="plaza-meta-caps">
-                    {selectedFamily.metadata.capabilities.join(' · ')}
-                  </div>
-                )}
-              </div>
-            )}
+            <PlazaReference key={selectedFamily.base} family={selectedFamily} />
 
             {selectedFamily.variants.map((variant) => {
               const channels = variantChannels(variant)
@@ -965,21 +922,20 @@ export function PlazaView() {
             })}
           </div>
         )}
-      </Modal>
-
-      <Modal
-        open={!!priceTarget}
-        onClose={() => setPriceTarget(null)}
-        title={`${t('plazaEditPrice')} · ${priceTarget?.model || ''}`}
-        description={priceTarget?.channel.provider}
-      >
         {priceTarget && (
-          <PriceEditor
-            key={`${priceTarget.channel.providerId}-${priceTarget.model}`}
-            channel={priceTarget.channel}
-            model={priceTarget.model}
+          <Modal
+            open
             onClose={() => setPriceTarget(null)}
-          />
+            title={`${t('plazaEditPrice')} · ${priceTarget.model}`}
+            description={priceTarget.channel.provider}
+          >
+            <PriceEditor
+              key={`${priceTarget.channel.providerId}-${priceTarget.model}`}
+              channel={priceTarget.channel}
+              model={priceTarget.model}
+              onClose={() => setPriceTarget(null)}
+            />
+          </Modal>
         )}
       </Modal>
     </>

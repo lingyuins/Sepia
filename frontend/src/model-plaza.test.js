@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import {
   filterFamilies, formatContext, formatPrice, formatReferencePrice, globMatch,
-  groupFamilies, mapCatalog, modelKind, modelRoutable, paginateFamilies, routeForModel,
+  groupFamilies, mapCatalog, mapMetadata, modelKind, modelRoutable, paginateFamilies, referenceVariant, routeForModel,
 } from './model-plaza.ts'
 
 const route = (overrides = {}) => ({
@@ -73,6 +73,34 @@ test('groupFamilies collapses variants of one base model', () => {
   const embed = families.find((f) => f.base === 'text-embedding-3-small')
   assert.equal(embed.metadata, null)
   assert.equal(embed.displayName, 'text-embedding-3-small')
+})
+
+test('a source quote keeps zero, missing and configured channel prices distinct', () => {
+  const raw = meta({ input_price_nanos: 0, output_price_nanos: null, cache_write_price_nanos: 1_125 })
+  const source = mapMetadata(raw)
+  assert.equal(formatReferencePrice(source.inputPriceNanos), '$0')
+  assert.equal(formatReferencePrice(source.outputPriceNanos), '—')
+  assert.equal(formatReferencePrice(source.cacheWritePriceNanos), '$1.125')
+  assert.equal(formatPrice(1_125_000), '$1.125')
+  assert.equal(formatPrice(1), '$0.000001')
+  assert.equal(formatReferencePrice(150_125), '$150.125')
+})
+
+test('reference selection follows the visible variant and prefers the exact family ID over earlier aliases', () => {
+  const alias = {
+    model: 'dmxapi-gpt-x-cc', base_model: 'dmxapi-gpt-x-cc',
+    metadata: meta({ source_id: 'vendor/alias', input_price_nanos: 7_000 }),
+    channels: [channel({ provider_id: 3, provider: 'gamma' })],
+  }
+  const families = groupFamilies(mapCatalog([alias, ...catalog.slice(0, 2)]))
+  assert.equal(families.length, 1)
+  assert.equal(families[0].metadata.inputPriceNanos, 1_000)
+  assert.equal(referenceVariant('gpt-x', families[0].variants).model, 'gpt-x')
+  const [filtered] = filterFamilies(families, [], {
+    query: '', kind: 'all', groupId: 'all', providerId: '3', availableOnly: true, routableOnly: false,
+  })
+  assert.equal(filtered.metadata.inputPriceNanos, 7_000)
+  assert.equal(referenceVariant(filtered.base, filtered.variants).model, alias.model)
 })
 
 test('globMatch mirrors the gateway wildcard semantics', () => {

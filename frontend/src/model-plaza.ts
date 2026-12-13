@@ -41,7 +41,6 @@ export type PlazaModel = {
 export type PlazaFamily = {
   base: string
   displayName: string
-  description: string
   metadata: ModelMeta | null
   variants: PlazaModel[]
   channels: PlazaChannel[]
@@ -85,26 +84,34 @@ export type CatalogResponse = {
   models: ApiCatalogModel[]
 }
 
+export type SourceMetadata = Partial<Record<
+  'models_dev' | 'primary' | 'openrouter' | 'litellm',
+  ApiCatalogModel['metadata']
+>>
+
+export function mapMetadata(meta: ApiCatalogModel['metadata']): ModelMeta | null {
+  if (!meta) return null
+  return {
+    sourceId: meta.source_id,
+    baseModel: meta.base_model,
+    displayName: meta.display_name,
+    description: meta.description,
+    contextLength: meta.context_length,
+    inputModalities: meta.input_modalities,
+    outputModalities: meta.output_modalities,
+    capabilities: meta.capabilities,
+    inputPriceNanos: meta.input_price_nanos,
+    outputPriceNanos: meta.output_price_nanos,
+    cacheReadPriceNanos: meta.cache_read_price_nanos,
+    cacheWritePriceNanos: meta.cache_write_price_nanos,
+  }
+}
+
 export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
   return entries.map((entry) => ({
     model: entry.model,
     baseModel: entry.base_model,
-    metadata: entry.metadata
-      ? {
-          sourceId: entry.metadata.source_id,
-          baseModel: entry.metadata.base_model,
-          displayName: entry.metadata.display_name,
-          description: entry.metadata.description,
-          contextLength: entry.metadata.context_length,
-          inputModalities: entry.metadata.input_modalities,
-          outputModalities: entry.metadata.output_modalities,
-          capabilities: entry.metadata.capabilities,
-          inputPriceNanos: entry.metadata.input_price_nanos,
-          outputPriceNanos: entry.metadata.output_price_nanos,
-          cacheReadPriceNanos: entry.metadata.cache_read_price_nanos,
-          cacheWritePriceNanos: entry.metadata.cache_write_price_nanos,
-        }
-      : null,
+    metadata: mapMetadata(entry.metadata),
     channels: entry.channels.map((channel) => ({
       providerId: channel.provider_id,
       provider: channel.provider,
@@ -121,6 +128,23 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
   }))
 }
 
+export function referenceVariant(base: string, variants: PlazaModel[]): PlazaModel {
+  return variants.find((variant) => variant.model.toLowerCase() === base && variant.metadata)
+    ?? variants.find((variant) => variant.metadata)
+    ?? variants[0]
+}
+
+function makeFamily(base: string, variants: PlazaModel[]): PlazaFamily {
+  const metadata = referenceVariant(base, variants).metadata
+  return {
+    base,
+    displayName: metadata?.displayName || base,
+    metadata,
+    variants,
+    channels: variants.flatMap((variant) => variant.channels),
+  }
+}
+
 // Normalize original catalog names: backend baseModel is only a metadata lookup
 // hint and may already have removed a variant targeted by an explicit rule.
 export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput | CompiledRules = {}): PlazaFamily[] {
@@ -135,17 +159,7 @@ export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput |
   const families: PlazaFamily[] = []
   for (const [base, variants] of byBase) {
     variants.sort((a, b) => a.model.localeCompare(b.model))
-    const withMeta = variants.find((v) => v.metadata) ?? null
-    const metadata = withMeta?.metadata ?? null
-    const channels = variants.flatMap((v) => v.channels)
-    families.push({
-      base,
-      displayName: metadata?.displayName || base,
-      description: metadata?.description ?? '',
-      metadata,
-      variants,
-      channels,
-    })
+    families.push(makeFamily(base, variants))
   }
   families.sort((a, b) => a.base.localeCompare(b.base))
   return families
@@ -240,13 +254,16 @@ export function filterFamilies(
         const channels = variant.channels.filter((c) => plazaChannelVisible(c, filters))
         if (channels.length === 0) return false
         if (query) {
-          const names = [variant.model, variant.baseModel, family.base, family.displayName, ...channels.map((c) => c.provider)]
+          const names = [
+            variant.model, variant.baseModel, variant.metadata?.displayName ?? '',
+            family.base, family.displayName, ...channels.map((channel) => channel.provider),
+          ]
           if (!names.some((n) => n.toLowerCase().includes(query))) return false
         }
         return true
       })
       if (variants.length === 0) return null
-      return { ...family, variants, channels: variants.flatMap((v) => v.channels) }
+      return makeFamily(family.base, variants)
     })
     .filter((f): f is PlazaFamily => f !== null)
 }
@@ -265,19 +282,16 @@ export function paginateFamilies<Item>(items: Item[], requestedPage: number, pag
 export function formatPrice(micros: number | null): string {
   if (micros === null) return '—'
   const perMillion = micros / 1_000_000
-  if (perMillion >= 100) return `$${perMillion.toFixed(0)}`
-  if (perMillion >= 1) return `$${perMillion.toFixed(2)}`
-  return `$${perMillion.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`
+  if (perMillion >= 1 && perMillion < 100 && micros % 10_000 === 0) {
+    return `$${perMillion.toFixed(2)}`
+  }
+  return `$${perMillion}`
 }
 
 // Reference prices from the metadata source are nanos per token (1e9 nanos per
 // USD), so per-million USD = nanos / 1000, with up to 3 decimals.
 export function formatReferencePrice(nanos: number | null): string {
-  if (nanos === null) return '—'
-  const perMillion = nanos / 1_000
-  if (perMillion >= 100) return `$${perMillion.toFixed(0)}`
-  if (perMillion >= 1) return `$${perMillion.toFixed(2)}`
-  return `$${perMillion.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')}`
+  return formatPrice(nanos === null ? null : nanos * 1_000)
 }
 
 export function formatContext(length: number): string {

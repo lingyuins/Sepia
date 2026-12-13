@@ -3,8 +3,8 @@
 //
 // The same base model appears under many channel-specific names, e.g.
 //   kimi-k2.5, @cf/moonshotai/kimi-k2.5, dmxapi-kimi-k2.5, kimi-k2.5-cc
-// all normalize to `kimi-k2.5` for plaza family grouping. Normalization only
-// affects display grouping; the original model ids are never rewritten.
+// all normalize to `kimi-k2.5` for plaza family grouping. The gateway uses
+// the same rules for reference lookup and keeps the original model IDs.
 //
 // Rule layers (highest priority first):
 //   1. explicit mappings (variant → canonical), matched on dot-dash keys of
