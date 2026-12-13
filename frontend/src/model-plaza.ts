@@ -5,6 +5,7 @@ import { normalizeRouteStrategy } from './route-strategy.ts'
 export type PlazaChannel = {
   providerId: number
   provider: string
+  model: string
   groupId: string
   protocol: string
   enabled: boolean
@@ -84,10 +85,78 @@ export type CatalogResponse = {
   models: ApiCatalogModel[]
 }
 
+// catalog_meta stores a UTC SQL timestamp without a timezone on all three databases.
+export function catalogTimestamp(value: string) {
+  const sqlTimestamp = /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/.exec(value)
+  return sqlTimestamp ? `${sqlTimestamp[1]}T${sqlTimestamp[2]}Z` : value
+}
+
 export type SourceMetadata = Partial<Record<
   'models_dev' | 'primary' | 'openrouter' | 'litellm',
   ApiCatalogModel['metadata']
 >>
+
+export const priceFields = [
+  { key: 'input', label: 'plazaInputPrice', channel: 'inputPriceMicros', reference: 'inputPriceNanos', hint: 'plazaPriceHint' },
+  { key: 'output', label: 'plazaOutputPrice', channel: 'outputPriceMicros', reference: 'outputPriceNanos', hint: 'plazaPriceHint' },
+  { key: 'cacheRead', label: 'plazaCacheReadPrice', channel: 'cacheReadPriceMicros', reference: 'cacheReadPriceNanos', hint: 'plazaCacheReadPriceHint' },
+  { key: 'cacheWrite', label: 'plazaCacheWritePrice', channel: 'cacheWritePriceMicros', reference: 'cacheWritePriceNanos', hint: 'plazaCacheWritePriceHint' },
+] as const
+
+type PriceKey = typeof priceFields[number]['key']
+export type PriceDraft = Record<PriceKey, string>
+
+// A zero cache rate means "bill at input price" in the gateway. Preserve
+// the configured rate when the source advertises free caching.
+function quotedRate(meta: ModelMeta, field: typeof priceFields[number]) {
+  const nanos = meta[field.reference]
+  if (nanos === 0 && (field.key === 'cacheRead' || field.key === 'cacheWrite')) return null
+  return nanos
+}
+
+export function canUseQuote(meta: ModelMeta): boolean {
+  return priceFields.some((field) => quotedRate(meta, field) != null)
+}
+
+export function channelPriceDraft(channel: PlazaChannel, quote?: ModelMeta): PriceDraft {
+  const draft: PriceDraft = { input: '', output: '', cacheRead: '', cacheWrite: '' }
+  for (const field of priceFields) {
+    const nanos = quote && quotedRate(quote, field)
+    const micros = channel[field.channel]
+    if (nanos != null) draft[field.key] = String(nanos / 1_000)
+    else if (micros != null) draft[field.key] = String(micros / 1_000_000)
+  }
+  return draft
+}
+
+export function channelPriceInput(providerId: number, model: string, draft: PriceDraft) {
+  const prices = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  for (const { key } of priceFields) {
+    const value = Number(draft[key])
+    const micros = Math.round(value * 1_000_000)
+    if (!Number.isSafeInteger(micros) || value < 0 || (value > 0 && micros === 0)) return null
+    if ((key === 'input' || key === 'output') && micros === 0) return null
+    prices[key] = micros
+  }
+  return {
+    provider_id: providerId,
+    model,
+    input_price_micros: prices.input,
+    output_price_micros: prices.output,
+    cache_read_price_micros: prices.cacheRead,
+    cache_write_price_micros: prices.cacheWrite,
+  }
+}
+
+export function readChannelPriceTarget(
+  channels: PlazaChannel[],
+  target: { providerId: number; model: string } | null,
+) {
+  if (!target) return null
+  const row = channels.find((channel) => channel.providerId === target.providerId)
+  if (!row) return null
+  return row.model === target.model ? row : { ...row, model: target.model }
+}
 
 export function mapMetadata(meta: ApiCatalogModel['metadata']): ModelMeta | null {
   if (!meta) return null
@@ -115,6 +184,7 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
     channels: entry.channels.map((channel) => ({
       providerId: channel.provider_id,
       provider: channel.provider,
+      model: entry.model,
       groupId: channel.group_id,
       protocol: channel.protocol,
       enabled: channel.enabled,
@@ -248,24 +318,33 @@ export function filterFamilies(
   const query = filters.query.trim().toLowerCase()
   return families
     .map((family) => {
-      const variants = family.variants.filter((variant) => {
-        if (filters.kind && filters.kind !== 'all' && modelKind(variant.model) !== filters.kind) return false
-        if (filters.routableOnly && !modelRoutable(routes, variant)) return false
+      const variants: PlazaModel[] = []
+      for (const variant of family.variants) {
+        if (filters.kind && filters.kind !== 'all' && modelKind(variant.model) !== filters.kind) continue
+        if (filters.routableOnly && !modelRoutable(routes, variant)) continue
         const channels = variant.channels.filter((c) => plazaChannelVisible(c, filters))
-        if (channels.length === 0) return false
+        if (channels.length === 0) continue
         if (query) {
           const names = [
             variant.model, variant.baseModel, variant.metadata?.displayName ?? '',
             family.base, family.displayName, ...channels.map((channel) => channel.provider),
           ]
-          if (!names.some((n) => n.toLowerCase().includes(query))) return false
+          if (!names.some((n) => n.toLowerCase().includes(query))) continue
         }
-        return true
-      })
+        variants.push({ ...variant, channels })
+      }
       if (variants.length === 0) return null
       return makeFamily(family.base, variants)
     })
     .filter((f): f is PlazaFamily => f !== null)
+}
+
+export function channelPriceRange(channels: PlazaChannel[], field: typeof priceFields[number]['channel']) {
+  const prices = channels.map((channel) => channel[field]).filter((price) => price != null)
+  if (!prices.length) return '—'
+  const min = Math.min(...prices)
+  const max = Math.max(...prices)
+  return min === max ? formatPrice(min) : `${formatPrice(min)}–${formatPrice(max)}`
 }
 
 export function paginateFamilies<Item>(items: Item[], requestedPage: number, pageSize: number) {

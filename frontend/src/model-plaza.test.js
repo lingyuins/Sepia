@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  canUseQuote, catalogTimestamp, channelPriceDraft, channelPriceInput, channelPriceRange, readChannelPriceTarget,
   filterFamilies, formatContext, formatPrice, formatReferencePrice, globMatch,
   groupFamilies, mapCatalog, mapMetadata, modelKind, modelRoutable, paginateFamilies, referenceVariant, routeForModel,
 } from './model-plaza.ts'
@@ -86,6 +87,95 @@ test('a source quote keeps zero, missing and configured channel prices distinct'
   assert.equal(formatReferencePrice(150_125), '$150.125')
 })
 
+test('SQL sync timestamps use UTC and already zoned timestamps retain their offset', () => {
+  assert.equal(catalogTimestamp('2026-12-13 14:25:36'), '2026-12-13T14:25:36Z')
+  assert.equal(catalogTimestamp('2026-12-13T22:25:36+08:00'), '2026-12-13T22:25:36+08:00')
+})
+
+test('source prices prefill one original model channel in the channel editor units', () => {
+  const models = mapCatalog(catalog)
+  const target = models[0].channels[0]
+  const quote = mapMetadata(meta({
+    input_price_nanos: 1_125,
+    output_price_nanos: 5_000,
+    cache_read_price_nanos: 125,
+    cache_write_price_nanos: null,
+  }))
+
+  assert.equal(canUseQuote(quote), true)
+  const draft = channelPriceDraft(target, quote)
+  assert.deepEqual(draft, {
+    input: '1.125', output: '5', cacheRead: '0.125', cacheWrite: '0.2',
+  })
+  assert.deepEqual(channelPriceInput(target.providerId, 'gpt-x-2024-08-06', draft), {
+    provider_id: 1,
+    model: 'gpt-x-2024-08-06',
+    input_price_micros: 1_125_000,
+    output_price_micros: 5_000_000,
+    cache_read_price_micros: 125_000,
+    cache_write_price_micros: 200_000,
+  })
+})
+
+test('missing source fields keep the target price and explicit zero prices remain visible', () => {
+  const target = mapCatalog(catalog)[0].channels[0]
+  const partial = mapMetadata(meta({
+    input_price_nanos: null,
+    output_price_nanos: 12_000,
+    cache_read_price_nanos: null,
+    cache_write_price_nanos: 1_200,
+  }))
+  const free = mapMetadata(meta({ input_price_nanos: 0 }))
+  const zeroCache = mapMetadata(meta({
+    input_price_nanos: 9_000,
+    output_price_nanos: 10_000,
+    cache_read_price_nanos: 0,
+  }))
+
+  assert.deepEqual(channelPriceDraft(target, partial), {
+    input: '1', output: '12', cacheRead: '0.1', cacheWrite: '1.2',
+  })
+  assert.equal(canUseQuote(free), true)
+  assert.deepEqual(channelPriceDraft(target, free), {
+    input: '0', output: '2', cacheRead: '0.1', cacheWrite: '0.2',
+  })
+  assert.equal(channelPriceInput(target.providerId, 'free-model', channelPriceDraft(target, free)), null)
+  assert.equal(channelPriceInput(target.providerId, 'free-model', {
+    ...channelPriceDraft(target, free), input: '1',
+  }).output_price_micros, 2_000_000)
+  assert.deepEqual(channelPriceDraft(target), {
+    input: '1', output: '2', cacheRead: '0.1', cacheWrite: '0.2',
+  })
+  assert.deepEqual(channelPriceDraft(target, zeroCache), {
+    input: '9', output: '10', cacheRead: '0.1', cacheWrite: '0.2',
+  })
+})
+
+test('a single input quote can be reviewed and needs an output price to become billable', () => {
+  const channel = mapCatalog(catalog)[2].channels[0]
+  const unpriced = mapMetadata(meta({
+    input_price_nanos: null, output_price_nanos: null, cache_read_price_nanos: null,
+  }))
+  assert.equal(canUseQuote(unpriced), false)
+  assert.equal(canUseQuote({ ...unpriced, cacheWritePriceNanos: 0 }), false)
+  const quote = { ...unpriced, inputPriceNanos: 25, cacheWritePriceNanos: 0 }
+  assert.equal(canUseQuote(quote), true)
+  const draft = channelPriceDraft(channel, quote)
+  assert.deepEqual(draft, { input: '0.025', output: '', cacheRead: '0.1', cacheWrite: '0.2' })
+  assert.equal(channelPriceInput(channel.providerId, catalog[2].model, draft), null)
+  assert.equal(channelPriceInput(channel.providerId, catalog[2].model, { ...draft, output: '1' }).cache_write_price_micros, 200_000)
+})
+
+test('price save validation accepts zero cache prices and rejects invalid values', () => {
+  const valid = { input: '1.25', output: '2', cacheRead: '', cacheWrite: '0' }
+  assert.equal(channelPriceInput(4, 'dmxapi-gpt-x-cc', valid).model, 'dmxapi-gpt-x-cc')
+  assert.equal(channelPriceInput(4, 'gpt-x', { ...valid, input: '' }), null)
+  assert.equal(channelPriceInput(4, 'gpt-x', { ...valid, output: '-1' }), null)
+  assert.equal(channelPriceInput(4, 'gpt-x', { ...valid, cacheRead: '-0.1' }), null)
+  assert.equal(channelPriceInput(4, 'gpt-x', { ...valid, cacheWrite: '0.0000001' }), null)
+  assert.equal(channelPriceInput(4, 'gpt-x', { ...valid, output: 'Infinity' }), null)
+})
+
 test('reference selection follows the visible variant and prefers the exact family ID over earlier aliases', () => {
   const alias = {
     model: 'dmxapi-gpt-x-cc', base_model: 'dmxapi-gpt-x-cc',
@@ -164,6 +254,39 @@ test('filterFamilies combines query, kind, group, provider, routable and availab
   assert.equal(filterFamilies(families, routes, { ...base, availableOnly: true }).length, 2)
   // query matches the family display name even when no variant id contains it
   assert.equal(filterFamilies(families, routes, { ...base, query: 'GPT-X' })[0].base, 'gpt-x')
+})
+
+test('provider and group filters return only matching variant channels', () => {
+  const families = groupFamilies(mapCatalog(catalog))
+  const base = { query: '', kind: 'all', groupId: 'all', providerId: 'all', routableOnly: false, availableOnly: false }
+  const [byProvider] = filterFamilies(families, [], { ...base, providerId: '2' })
+  assert.deepEqual(byProvider.channels.map((item) => item.providerId), [2])
+  assert.deepEqual(byProvider.variants.map((variant) => variant.channels.map((item) => item.providerId)), [[2]])
+  const [byGroup] = filterFamilies(families, [], { ...base, groupId: 'free' })
+  assert.deepEqual(byGroup.channels.map((item) => item.groupId), ['free'])
+  assert.deepEqual(byGroup.variants.map((variant) => variant.channels.map((item) => item.groupId)), [['free']])
+})
+
+test('price editor target rebinds to refreshed original model and retains target identity', () => {
+  const original = mapCatalog(catalog)[0].channels[0]
+  const refreshed = { ...original, model: 'gpt-x-2024-08-06', providerId: 1, inputPriceMicros: 9_000_000 }
+  assert.deepEqual(readChannelPriceTarget([original], { providerId: 1, model: original.model }), original)
+  assert.deepEqual(
+    readChannelPriceTarget([refreshed], { providerId: 1, model: 'gpt-x' }),
+    { ...refreshed, model: 'gpt-x' },
+  )
+  assert.equal(readChannelPriceTarget([], { providerId: 1, model: 'gpt-x' }), null)
+})
+
+test('channel price ranges skip unset prices and report min-to-max', () => {
+  const channels = mapCatalog(catalog)[0].channels
+  assert.equal(channelPriceRange(channels, 'inputPriceMicros'), '$1.00')
+  assert.equal(channelPriceRange(channels, 'cacheReadPriceMicros'), '$0.1')
+  assert.equal(channelPriceRange([], 'outputPriceMicros'), '—')
+  assert.equal(channelPriceRange([
+    { ...channels[0], inputPriceMicros: 1_000_000 },
+    { ...channels[0], inputPriceMicros: 2_500_000 },
+  ], 'inputPriceMicros'), '$1.00–$2.50')
 })
 
 test('large model catalogs render in bounded pages without losing records', () => {

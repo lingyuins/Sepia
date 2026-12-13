@@ -1,26 +1,24 @@
 import { useEffect, useState } from 'react'
+import { ArrowDownToLine, Loader2 } from 'lucide-react'
 import { api } from '../api'
 import {
+  canUseQuote,
   formatContext,
   formatReferencePrice,
   mapMetadata,
-  referenceVariant,
+  priceFields,
   type ModelMeta,
+  type PlazaChannel,
   type PlazaFamily,
   type PlazaModel,
   type SourceMetadata,
 } from '../model-plaza'
 import { useTranslation } from '../workspace'
 import { Dropdown } from './Dropdown'
+import type { PlazaQuoteChoice } from './PlazaPriceEditor'
 
 function ReferenceDetails({ meta }: { meta: ModelMeta }) {
   const t = useTranslation()
-  const prices = [
-    [t('plazaInputPrice'), meta.inputPriceNanos],
-    [t('plazaOutputPrice'), meta.outputPriceNanos],
-    [t('plazaCacheReadPrice'), meta.cacheReadPriceNanos],
-    [t('plazaCacheWritePrice'), meta.cacheWritePriceNanos],
-  ] as const
   return (
     <>
       <div className="plaza-meta-heading">
@@ -29,10 +27,10 @@ function ReferenceDetails({ meta }: { meta: ModelMeta }) {
         <span className="plaza-meta-unit">{t('plazaReferencePrice')} · USD {t('plazaPriceUnit')}</span>
       </div>
       <dl className="plaza-meta-prices tabular">
-        {prices.map(([label, price]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>{formatReferencePrice(price)}</dd>
+        {priceFields.map((field) => (
+          <div key={field.key}>
+            <dt>{t(field.label)}</dt>
+            <dd>{formatReferencePrice(meta[field.reference])}</dd>
           </div>
         ))}
       </dl>
@@ -59,17 +57,33 @@ type SourceResult = {
   error?: string
 }
 
-export function PlazaReference({ family }: { family: PlazaFamily }) {
+export function PlazaReference({
+  family,
+  variant,
+  onChangeVariant,
+  canEdit,
+  onAdopt,
+  onEdit,
+}: {
+  family: PlazaFamily
+  variant: PlazaModel
+  onChangeVariant: (model: string) => void
+  onAdopt: (channel: PlazaChannel, quote: PlazaQuoteChoice) => void
+  canEdit: boolean
+  onEdit: (channel: PlazaChannel) => void
+}) {
   const t = useTranslation()
-  const [model, setModel] = useState('')
-  const [source, setSource] = useState<'merged' | 'models_dev' | 'openrouter' | 'litellm'>('merged')
+  const [source, setSource] = useState<'merged' | 'models_dev' | 'openrouter' | 'litellm'>('models_dev')
   const [result, setResult] = useState<SourceResult>()
   const [retry, setRetry] = useState(0)
-  const variant = family.variants.find((item) => item.model === model)
-    ?? referenceVariant(family.base, family.variants)
+  const [targetProviderId, setTargetProviderId] = useState<number | null>(null)
+  const channels = variant.channels
+  const selectedChannel =
+    channels.find((channel) => channel.providerId === targetProviderId) ?? channels[0] ?? null
 
   useEffect(() => {
     const controller = new AbortController()
+    setResult(undefined)
     const query = new URLSearchParams({ model: variant.model })
     api<SourceMetadata>(`/api/v1/models/metadata/sources?${query}`, { signal: controller.signal })
       .then((data) => {
@@ -86,27 +100,35 @@ export function PlazaReference({ family }: { family: PlazaFamily }) {
   const current = result?.variant === variant ? result : undefined
   const data = current?.data
   const customPrimary = data?.primary !== undefined
-  const tabs = [
-    ['merged', t('plazaMerged')],
-    ['models_dev', customPrimary ? t('plazaPrimary') : 'models.dev'],
-    ['openrouter', 'OpenRouter'],
-    ['litellm', 'LiteLLM'],
-  ] as const
+  const tabs = {
+    models_dev: customPrimary ? t('plazaPrimary') : 'models.dev',
+    openrouter: 'OpenRouter',
+    litellm: 'LiteLLM',
+    merged: t('plazaMerged'),
+  }
 
   function retryLoad() {
     setResult(undefined)
     setRetry((value) => value + 1)
   }
 
-  function details() {
+  const sourceKey: keyof SourceMetadata | 'merged' =
+    source === 'models_dev' && customPrimary ? 'primary' : source
+  const entry = source === 'merged' || !data
+    ? undefined
+    : data[sourceKey as keyof SourceMetadata]
+  const shownMeta = source === 'merged' ? variant.metadata : mapMetadata(entry ?? null)
+  const hasPrice = shownMeta && canUseQuote(shownMeta)
+  const canAdopt = Boolean(selectedChannel && hasPrice && shownMeta?.outputPriceNanos !== null)
+
+  function sourceState() {
+    if (shownMeta) return <ReferenceDetails meta={shownMeta} />
     if (source === 'merged') {
-      return variant.metadata
-        ? <ReferenceDetails meta={variant.metadata} />
-        : <p className="plaza-meta-desc">{t('plazaNoReference')}</p>
+      return <p className="plaza-meta-desc">{t('plazaNoReference')}</p>
     }
     if (current?.error) {
       return (
-        <div className="plaza-meta-heading" role="alert">
+        <div className="plaza-source-state" role="alert">
           <span>{current.error}</span>
           <button type="button" className="button secondary" onClick={retryLoad}>
             {t('plazaRetry')}
@@ -114,44 +136,90 @@ export function PlazaReference({ family }: { family: PlazaFamily }) {
         </div>
       )
     }
-    if (!data) return <p className="plaza-meta-desc">{t('plazaLoading')}</p>
-    const entry = data[source === 'models_dev' && customPrimary ? 'primary' : source]
-    if (entry === undefined) {
-      return <p className="plaza-meta-desc">{t(Object.keys(data).length ? 'plazaSourceUnavailable' : 'plazaSyncSourcesHint')}</p>
+    if (!current) {
+      return (
+        <div className="plaza-source-state" role="status">
+          <Loader2 className="spin" size={15} />
+          {t('plazaLoading')}
+        </div>
+      )
     }
-    const meta = mapMetadata(entry)
-    return meta
-      ? <ReferenceDetails meta={meta} />
-      : <p className="plaza-meta-desc">{t('plazaSourceMissing')}</p>
+    if (!data || !Object.keys(data).length) {
+      return <p className="plaza-meta-desc">{t('plazaSyncSourcesHint')}</p>
+    }
+    return <p className="plaza-meta-desc">{t(entry === null ? 'plazaSourceMissing' : 'plazaSourceUnavailable')}</p>
   }
 
   return (
     <section className="plaza-meta glass-panel">
       <div className="plaza-meta-controls">
-        <div className="segmented plaza-source-tabs" role="group" aria-label={t('plazaDataSource')}>
-          {tabs.map(([id, label]) => (
+        {family.variants.length > 1 && (
+          <Dropdown
+            label={t('plazaReferenceVariant')}
+            value={variant.model}
+            options={family.variants.map((item) => ({ value: item.model, label: item.model }))}
+            onChange={onChangeVariant}
+          />
+        )}
+        {canEdit && channels.length > 1 && (
+          <Dropdown
+            label={t('plazaPriceTarget')}
+            value={selectedChannel ? String(selectedChannel.providerId) : ''}
+            options={channels.map((channel) => ({
+              value: String(channel.providerId),
+              label: channel.provider,
+            }))}
+            onChange={(value) => setTargetProviderId(Number(value))}
+          />
+        )}
+      </div>
+      {sourceState()}
+      <div className="segmented plaza-source-tabs" role="group" aria-label={t('plazaDataSource')}>
+        {(Object.keys(tabs) as (keyof typeof tabs)[]).map((id) => {
+          const sourceEntry = id === 'merged'
+            ? undefined
+            : data?.[id === 'models_dev' && customPrimary ? 'primary' : id]
+          const unavailable = sourceEntry === null
+          return (
             <button
               type="button"
               key={id}
               className={source === id ? 'active' : ''}
               aria-pressed={source === id}
+              title={unavailable ? t('plazaSourceMissing') : undefined}
               onClick={() => setSource(id)}
             >
-              {label}
+              {tabs[id]}{unavailable ? ' · —' : ''}
             </button>
-          ))}
-        </div>
-        {family.variants.length > 1 && (
-          <Dropdown
-            variant="compact"
-            label={t('plazaReferenceVariant')}
-            value={variant.model}
-            options={family.variants.map((item) => ({ value: item.model, label: item.model }))}
-            onChange={setModel}
-          />
-        )}
+          )
+        })}
       </div>
-      {details()}
+      {selectedChannel && canEdit && (
+        <div className="plaza-reference-actions">
+          <button
+            type="button"
+            className="button primary"
+            disabled={!canAdopt || (source !== 'merged' && data !== undefined && entry === null)}
+            title={hasPrice ? undefined : t('plazaQuoteMissingPrices')}
+            onClick={() => shownMeta && onAdopt(selectedChannel, { label: tabs[source], meta: shownMeta })}
+          >
+            <ArrowDownToLine size={15} />
+            {t('plazaAdoptSourcePrice')}
+          </button>
+          <button type="button" className="button secondary" onClick={() => onEdit(selectedChannel)}>
+            {t('plazaEditPrice')}
+          </button>
+        </div>
+      )}
+      {canEdit && shownMeta && !hasPrice && (
+        <p className="plaza-no-adopt-note">{t('plazaQuoteMissingPrices')}</p>
+      )}
+      {canEdit && shownMeta && hasPrice && shownMeta.outputPriceNanos === null && (
+        <p className="plaza-no-adopt-note">{t('plazaMissingOutput')}</p>
+      )}
+      {canEdit && shownMeta && hasPrice && (shownMeta.inputPriceNanos === 0 || shownMeta.outputPriceNanos === 0) && (
+        <p className="plaza-no-adopt-note">{t('plazaZeroQuoteSaveNote')}</p>
+      )}
     </section>
   )
 }

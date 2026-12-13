@@ -5,6 +5,7 @@ import {
   analyticsPeriodLabelKey,
   chartTimeLabel,
   customRangeError,
+  formatRequestDateTime,
   modelPerformanceRows,
   overviewPeriods,
   periodQuery,
@@ -13,6 +14,13 @@ import {
   rankRoutePerformance,
   routeAggregate,
 } from './analytics.ts'
+
+test('request timestamps can use an explicit display timezone', () => {
+  assert.equal(
+    formatRequestDateTime('2026-12-13T14:25:36Z', 'zh-CN', 'Asia/Shanghai'),
+    '12/13 22:25:36',
+  )
+})
 
 test('formats hourly analytics buckets as local clock time', () => {
   assert.equal(chartTimeLabel('2026-11-13T01:00:00Z', '24 hours', 'en-US', 'UTC'), '01:00')

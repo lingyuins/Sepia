@@ -11,20 +11,25 @@ import {
   List,
   MessageSquareText,
   Music2,
-  Pencil,
   RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
   Wand2,
+  X,
 } from 'lucide-react'
-import { useWorkspace, useTranslation } from '../workspace'
+import { useWorkspace, useLocale, useTranslation } from '../workspace'
 import { api } from '../api'
 import { CopyButton, ProviderMark } from '../components/Provider'
-import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
+import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { PlazaReference } from '../components/PlazaReference'
+import { PlazaPriceEditor, type PriceTarget } from '../components/PlazaPriceEditor'
 import {
+  catalogTimestamp,
+  channelPriceRange,
+  priceFields,
+  referenceVariant,
   familyRoutable,
   filterFamilies,
   formatContext,
@@ -34,18 +39,18 @@ import {
   mapCatalog,
   modelKind,
   paginateFamilies,
-  plazaChannelVisible,
+  readChannelPriceTarget,
   routeForModel,
   type CatalogResponse,
   type PlazaChannel,
   type PlazaFamily,
   type PlazaFilters,
   type PlazaKind,
-  type PlazaModel,
 } from '../model-plaza'
 import { compileNormalizeRules } from '../model-normalize'
 import { strategyLabelKey } from '../route-strategy'
-import { getModelBrand } from '../model-brand'
+import { getModelBrand, ModelAvatar } from '../model-brand'
+import { formatRequestDateTime } from '../analytics'
 
 const kindIcons: Record<PlazaKind, typeof MessageSquareText> = {
   chat: MessageSquareText,
@@ -82,136 +87,119 @@ const kindKeys: Record<
   other: 'kindOther',
 }
 
-function priceRange(
-  channels: PlazaChannel[],
-  pick: (channel: PlazaChannel) => number | null,
-): string {
-  const values = channels.map(pick).filter((value): value is number => value !== null)
-  if (!values.length) return '—'
-  const min = Math.min(...values)
-  const max = Math.max(...values)
-  return min === max ? formatPrice(min) : `${formatPrice(min)}–${formatPrice(max)}`
+function ModelFamilyAvatar({
+  model,
+  kind,
+  isDark,
+}: {
+  model: string
+  kind: PlazaKind
+  isDark: boolean
+}) {
+  if (getModelBrand(model).label !== 'Model') {
+    return <ModelAvatar model={model} size={38} isDark={isDark} />
+  }
+  const KindIcon = kindIcons[kind]
+  return (
+    <span className={`plaza-category-avatar kind-${kind}`} aria-hidden="true">
+      <KindIcon size={18} />
+    </span>
+  )
 }
 
-function PriceEditor({
-  channel,
-  model,
-  onClose,
-}: {
-  channel: PlazaChannel
-  model: string
-  onClose: () => void
+function channelStatus(channel: PlazaChannel) {
+  return channel.enabled && channel.keyCount > 0
+}
+
+function FamilyCard({ family, isDark, list, onOpen }: {
+  family: PlazaFamily
+  isDark: boolean
+  list: boolean
+  onOpen: () => void
 }) {
-  const { notify, run } = useWorkspace()
+  const { routes, notify } = useWorkspace()
   const t = useTranslation()
-  const [input, setInput] = useState(
-    channel.inputPriceMicros === null ? '' : String(channel.inputPriceMicros / 1_000_000),
-  )
-  const [output, setOutput] = useState(
-    channel.outputPriceMicros === null ? '' : String(channel.outputPriceMicros / 1_000_000),
-  )
-  const [cacheRead, setCacheRead] = useState(
-    channel.cacheReadPriceMicros === null ? '' : String(channel.cacheReadPriceMicros / 1_000_000),
-  )
-  const [cacheWrite, setCacheWrite] = useState(
-    channel.cacheWritePriceMicros === null ? '' : String(channel.cacheWritePriceMicros / 1_000_000),
-  )
-  const [saving, setSaving] = useState(false)
-
-  const save = async () => {
-    const inputValue = Number(input)
-    const outputValue = Number(output)
-    const cacheValue = cacheRead.trim() ? Number(cacheRead) : 0
-    const cacheWriteValue = cacheWrite.trim() ? Number(cacheWrite) : 0
-    if (
-      !input.trim() ||
-      !output.trim() ||
-      !Number.isFinite(inputValue) ||
-      !Number.isFinite(outputValue) ||
-      inputValue <= 0 ||
-      outputValue <= 0 ||
-      !Number.isFinite(cacheValue) ||
-      cacheValue < 0 ||
-      !Number.isFinite(cacheWriteValue) ||
-      cacheWriteValue < 0
-    ) {
-      notify(t('plazaPriceInvalid'))
-      return
-    }
-    setSaving(true)
-    try {
-      await run(() =>
-        api('/api/v1/models/pricing', {
-          method: 'POST',
-          body: JSON.stringify({
-            provider_id: channel.providerId,
-            model,
-            input_price_micros: Math.round(inputValue * 1_000_000),
-            output_price_micros: Math.round(outputValue * 1_000_000),
-            cache_read_price_micros: Math.round(cacheValue * 1_000_000),
-            cache_write_price_micros: Math.round(cacheWriteValue * 1_000_000),
-          }),
-        }), ['providers', 'routes'],
-      )
-      notify(t('plazaPriceSaved'))
-      onClose()
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSaving(false)
-    }
-  }
-
+  const { channels, metadata } = family
+  const kind = modelKind(family.base)
+  const routable = familyRoutable(routes, family)
+  const providers = new Map(channels.map((channel) => [channel.providerId, channel.provider]))
+  const providerNames = [...providers.values()].join(', ')
+  const groups = new Set(channels.map((channel) => channel.groupId))
+  const prices = priceFields.map((field) => ({
+    ...field,
+    range: channelPriceRange(channels, field.channel),
+    referencePrice: formatReferencePrice(metadata?.[field.reference] ?? null),
+  }))
+  const priced = prices.some((price) => price.range !== '—')
+  const hasReference = prices.some((price) => price.referencePrice !== '—')
   return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault()
-        void save()
-      }}
-    >
-      <Field
-        label={`${t('plazaInputPrice')} (USD ${t('plazaPriceUnit')})`}
-        value={input}
-        onChange={setInput}
-        type="number"
-        step={0.000001}
-        placeholder="1.00"
-      />
-      <Field
-        label={`${t('plazaOutputPrice')} (USD ${t('plazaPriceUnit')})`}
-        value={output}
-        onChange={setOutput}
-        type="number"
-        step={0.000001}
-        placeholder="2.00"
-        hint={t('plazaPriceHint')}
-      />
-      <Field
-        label={`${t('plazaCacheReadPrice')} (USD ${t('plazaPriceUnit')})`}
-        value={cacheRead}
-        onChange={setCacheRead}
-        type="number"
-        step={0.000001}
-        placeholder="0.10"
-        hint={t('plazaCacheReadPriceHint')}
-      />
-      <Field
-        label={`${t('plazaCacheWritePrice')} (USD ${t('plazaPriceUnit')})`}
-        value={cacheWrite}
-        onChange={setCacheWrite}
-        type="number"
-        step={0.000001}
-        placeholder="0.20"
-        hint={t('plazaCacheWritePriceHint')}
-      />
-      <DialogActions onClose={onClose} label={t('saveChanges')} disabled={saving} />
-    </form>
+    <article className={list ? 'plaza-card plaza-row glass-panel' : 'plaza-card glass-panel'}>
+      <div className="plaza-card-head">
+        <ModelFamilyAvatar model={family.base} kind={kind} isDark={isDark} />
+        <div className="plaza-card-name">
+          <button
+            type="button"
+            className="plaza-card-open"
+            onClick={onOpen}
+            title={family.displayName}
+            aria-label={t('plazaOpenDetails', { model: family.displayName })}
+          >
+            {family.displayName}
+          </button>
+          {family.base !== family.displayName && <span className="mono" title={family.base}>{family.base}</span>}
+        </div>
+        <CopyButton value={family.base} onCopy={() => notify(t('copied'))} />
+      </div>
+      <div className="plaza-card-meta">
+        <span>{t(kindKeys[kind])}</span>
+        {metadata && metadata.contextLength > 0 && <span>{t('plazaContext')} {formatContext(metadata.contextLength)}</span>}
+        {family.variants.length > 1 && <span>{t('plazaVariantCount', { count: family.variants.length })}</span>}
+        <StatusText tone={routable ? 'positive' : 'neutral'}>
+          {t(routable ? 'plazaRoutable' : 'plazaNotRoutable')}
+        </StatusText>
+        {!channels.some(channelStatus) && <StatusText tone="danger">{t('plazaUnavailable')}</StatusText>}
+      </div>
+      {(priced || hasReference) && (
+        <table className="plaza-prices tabular">
+          <thead>
+            <tr>
+              <th>USD {t('plazaPriceUnit')}</th>
+              <th>{t('plazaChannelPrice')}</th>
+              <th>{t('plazaReferencePrice')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {prices.map((price) => {
+              if (price.key !== 'input' && price.key !== 'output' && price.range === '—' && price.referencePrice === '—') return null
+              return (
+                <tr key={price.key}>
+                  <th scope="row">{t(price.label)}</th>
+                  <td>{price.range}</td>
+                  <td>{price.referencePrice}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+      {!priced && <span className="plaza-price-unset">{t('plazaPriceUnset')}</span>}
+      <div className="plaza-card-foot">
+        <span>
+          {t('plazaChannelCount', { count: providers.size })}
+          {groups.size > 1 && ' · ' + t('plazaGroupCount', { count: groups.size })}
+        </span>
+        <span className="plaza-provider-names" title={providerNames}>{providerNames}</span>
+        <ChevronRight size={16} aria-hidden="true" />
+      </div>
+    </article>
   )
 }
 
 export function PlazaView() {
-  const { providers, providersRevision, routes, channelGroups, settings, notify, refresh } = useWorkspace()
+  const { providers, providersRevision, routes, channelGroups, settings, notify, refresh, session } = useWorkspace()
   const t = useTranslation()
+  const locale = useLocale()
+  const isDark = useIsDarkSurface()
   const [tab, setTab] = useState<'models' | 'providers'>('models')
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
   const [loadError, setLoadError] = useState('')
@@ -228,10 +216,9 @@ export function PlazaView() {
   const [page, setPage] = useState(1)
   const [reloadKey, setReloadKey] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [selected, setSelected] = useState<string | null>(null)
-  const [priceTarget, setPriceTarget] = useState<{ channel: PlazaChannel; model: string } | null>(
-    null,
-  )
+  const [priceTarget, setPriceTarget] = useState<PriceTarget | null>(null)
+  const [selectedModel, setSelectedModel] = useState<string | null>(null)
+  const [selectedBase, setSelectedBase] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -314,7 +301,8 @@ export function PlazaView() {
     () => filterFamilies(families, routes, filters),
     [families, routes, query, kind, groupId, providerId, routableOnly, availableOnly],
   )
-  const modelPage = paginateFamilies(visible, page, layout === 'grid' ? 48 : 60)
+  const pageSize = layout === 'grid' ? 48 : 60
+  const modelPage = paginateFamilies(visible, page, pageSize)
   // Vendor mode keeps the family pagination and only inserts one heading per
   // vendor in front of that vendor's families, so page size stays stable.
   const gridItems = useMemo(() => {
@@ -334,7 +322,23 @@ export function PlazaView() {
     }
     return sections
   }, [modelPage.items, groupBy, t])
-  const selectedFamily = visible.find((family) => family.base === selected)
+  const selectedFamily = selectedBase === null
+    ? undefined
+    : visible.find((family) => family.base === selectedBase)
+  const variant = selectedFamily?.variants.find((item) => item.model === selectedModel)
+  useEffect(() => {
+    if (selectedBase !== null && !selectedFamily) {
+      setPriceTarget(null)
+      setSelectedBase(null)
+    }
+  }, [selectedBase, selectedFamily])
+  const matchedRoute = variant && routeForModel(routes, variant.model)
+  const currentChannel = readChannelPriceTarget(variant?.channels ?? [], priceTarget)
+  const visibleDetailChannels = variant?.channels ?? []
+  const hasCustomFilters = Boolean(
+    query || kind !== 'all' || groupId !== 'all' || providerId !== 'all'
+      || routableOnly || availableOnly,
+  )
   const resetPage = useCallback(<Value,>(setter: (value: Value) => void) => (value: Value) => {
     setter(value)
     setPage(1)
@@ -357,168 +361,201 @@ export function PlazaView() {
   }, [models])
 
   const kindLabel = (value: PlazaKind) => t(kindKeys[value])
-  const channelStatus = (channel: PlazaChannel) => channel.enabled && channel.keyCount > 0
-  const variantChannels = (variant: PlazaModel) =>
-    variant.channels.filter((channel) => plazaChannelVisible(channel, filters))
+
+  const clearFilters = () => {
+    setQuery('')
+    setKind('all')
+    setGroupId('all')
+    setProviderId('all')
+    setAvailableOnly(false)
+    setRoutableOnly(false)
+    setPage(1)
+  }
+
+  const syncInfo = catalog?.fetched_at
+    ? t('plazaSyncedAt', { date: formatRequestDateTime(catalogTimestamp(catalog.fetched_at), locale, 'Asia/Shanghai') })
+    : ''
 
   return (
     <>
       <SectionHeading
-        eyebrow={t('plaza')}
         title={t('plaza')}
         description={t('plazaSubtitle')}
+        action={tab === 'models' && session?.can_edit && (
+          <button type="button" className="button secondary plaza-sync" onClick={syncMetadata} disabled={syncing}>
+            <RefreshCw size={15} className={syncing ? 'spin' : ''} />
+            {t('plazaSyncMetadata')}
+          </button>
+        )}
       />
 
-      <div className="filter-tabs plaza-tabs">
-        {(['models', 'providers'] as const).map((item) => (
-          <button
-            type="button"
-            key={item}
-            className={tab === item ? 'active' : ''}
-            onClick={() => setTab(item)}
-          >
-            {item === 'models' ? t('plazaAvailableModels') : t('plazaProvidersTab')}
-          </button>
-        ))}
+      <div className="plaza-status-line">
+        {syncInfo && <span>{syncInfo}</span>}
+        {syncInfo && catalog?.source && <span aria-hidden="true">·</span>}
+        {catalog?.source && <span>{catalog.source}</span>}
+      </div>
+
+      <div className="plaza-tab-row">
+        <div className="filter-tabs plaza-tabs">
+          {(['models', 'providers'] as const).map((item) => (
+            <button
+              type="button"
+              key={item}
+              className={tab === item ? 'active' : ''}
+              aria-pressed={tab === item}
+              onClick={() => setTab(item)}
+            >
+              {item === 'models' ? t('modelsColumn') : t('plazaProvidersTab')}
+              <span className="tabular">
+                {item === 'models' ? (catalog ? families.length : '—') : providers.length}
+              </span>
+            </button>
+          ))}
+        </div>
+        {tab === 'models' ? (
+          <div className="segmented plaza-layout">
+            {(['grid', 'list'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={layout === mode}
+                className={layout === mode ? 'active' : ''}
+                onClick={() => {
+                  setLayout(mode)
+                  setPage(1)
+                }}
+                aria-label={t(mode === 'grid' ? 'plazaGridView' : 'plazaListView')}
+              >
+                {mode === 'grid' ? <LayoutGrid size={16} /> : <List size={16} />}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <a className="button secondary" href="#Providers">
+            {t('plazaManageProviders')} <ArrowUpRight size={14} />
+          </a>
+        )}
       </div>
 
       {tab === 'models' && (
         <>
-          <div className="list-toolbar plaza-toolbar">
-            <div className="search-field">
-              <Search size={15} />
-              <input
-                aria-label={t('plazaSearchModels')}
-                placeholder={t('plazaSearchModels')}
-                value={query}
-                onChange={(event) => {
-                  setQuery(event.target.value)
-                  setPage(1)
-                }}
+          <div className="plaza-toolbar-panel glass-panel">
+            <div className="plaza-toolbar plaza-search-row">
+              <div className="plaza-search-wrap">
+                <div className="search-field">
+                  <Search size={15} />
+                  <input
+                    aria-label={t('plazaSearchModels')}
+                    placeholder={t('plazaSearchModels')}
+                    value={query}
+                    onChange={(event) => {
+                      setQuery(event.target.value)
+                      setPage(1)
+                    }}
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={t('clearSearch')}
+                      onClick={() => {
+                        setQuery('')
+                        setPage(1)
+                      }}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <Dropdown
+                className="filter-select"
+                variant="compact"
+                label={t('plazaModelKind')}
+                value={kind}
+                options={[
+                  { value: 'all', label: t('plazaAllKinds') },
+                  ...(Object.keys(kindKeys) as PlazaKind[]).map((value) => ({
+                    value,
+                    label: kindLabel(value),
+                  })),
+                ]}
+                onChange={resetPage((value: string) => setKind(value as 'all' | PlazaKind))}
+              />
+
+              <Dropdown
+                className="filter-select"
+                variant="compact"
+                label={t('plazaAllProviders')}
+                value={providerId}
+                options={[
+                  { value: 'all', label: t('plazaAllProviders') },
+                  ...providerOptions.map(([id, name]) => ({ value: String(id), label: name })),
+                ]}
+                onChange={resetPage(setProviderId)}
+              />
+
+              <Dropdown
+                className="filter-select"
+                variant="compact"
+                label={t('allGroups')}
+                value={groupId}
+                options={[
+                  { value: 'all', label: t('allGroups') },
+                  ...groupOptions.map((id) => ({ value: id, label: groupLabel(id) })),
+                ]}
+                onChange={resetPage(setGroupId)}
+              />
+              <Dropdown
+                className="filter-select plaza-group-by"
+                variant="compact"
+                label={t('plazaGroupBy')}
+                value={groupBy}
+                options={[
+                  { value: 'family', label: t('groupByFamily') },
+                  { value: 'vendor', label: t('groupByVendor') },
+                ]}
+                onChange={resetPage((value: string) => setGroupBy(value as 'family' | 'vendor'))}
               />
             </div>
-
-            <Dropdown
-              className="filter-select"
-              variant="compact"
-              label={t('plazaModelKind')}
-              value={kind}
-              options={[
-                { value: 'all', label: t('plazaAllKinds') },
-                ...(Object.keys(kindKeys) as PlazaKind[]).map((value) => ({
-                  value,
-                  label: kindLabel(value),
-                })),
-              ]}
-              onChange={resetPage((value: string) => setKind(value as 'all' | PlazaKind))}
-            />
-
-            <Dropdown
-              className="filter-select"
-              variant="compact"
-              label={t('plazaAllProviders')}
-              value={providerId}
-              options={[
-                { value: 'all', label: t('plazaAllProviders') },
-                ...providerOptions.map(([id, name]) => ({ value: String(id), label: name })),
-              ]}
-              onChange={resetPage(setProviderId)}
-            />
-
-            <Dropdown
-              className="filter-select"
-              variant="compact"
-              label={t('allGroups')}
-              value={groupId}
-              options={[
-                { value: 'all', label: t('allGroups') },
-                ...groupOptions.map((id) => ({ value: id, label: groupLabel(id) })),
-              ]}
-              onChange={resetPage(setGroupId)}
-            />
-
-            <Dropdown
-              className="filter-select"
-              variant="compact"
-              label={t('plazaGroupBy')}
-              value={groupBy}
-              options={[
-                { value: 'family', label: t('groupByFamily') },
-                { value: 'vendor', label: t('groupByVendor') },
-              ]}
-              onChange={resetPage((value: string) => setGroupBy(value as 'family' | 'vendor'))}
-            />
-
-            <label className="plaza-switch">
-              <Toggle
-                checked={availableOnly}
-                onChange={() => {
-                  setAvailableOnly(!availableOnly)
-                  setPage(1)
-                }}
-                label={t('plazaAvailableOnly')}
-              />
-              {t('plazaAvailableOnly')}
-            </label>
-
-            <label className="plaza-switch">
-              <Toggle
-                checked={routableOnly}
-                onChange={() => {
-                  setRoutableOnly(!routableOnly)
-                  setPage(1)
-                }}
-                label={t('plazaRoutableOnly')}
-              />
-              {t('plazaRoutableOnly')}
-            </label>
-
-            <div className="plaza-toolbar-end">
-              <button
-                type="button"
-                className="button secondary plaza-sync"
-                onClick={() => void syncMetadata()}
-                disabled={syncing}
-              >
-                <RefreshCw size={14} className={syncing ? 'spin' : ''} />
-                {t('plazaSyncMetadata')}
-              </button>
-              <span className="plaza-count tabular">
-                {t('plazaModelCount', { count: visible.length })}
-              </span>
-              <div className="segmented plaza-layout">
-                <button
-                  type="button"
-                  className={layout === 'grid' ? 'active' : ''}
-                  onClick={() => {
-                    setLayout('grid')
+            <div className="plaza-toolbar plaza-filter-row">
+              <label className="plaza-switch">
+                <Toggle
+                  checked={availableOnly}
+                  onChange={() => {
+                    setAvailableOnly(!availableOnly)
                     setPage(1)
                   }}
-                  aria-label={t('plazaGridView')}
-                >
-                  <LayoutGrid size={15} />
-                </button>
-                <button
-                  type="button"
-                  className={layout === 'list' ? 'active' : ''}
-                  onClick={() => {
-                    setLayout('list')
+                  label={t('plazaAvailableOnly')}
+                />
+                {t('plazaAvailableOnly')}
+              </label>
+
+              <label className="plaza-switch">
+                <Toggle
+                  checked={routableOnly}
+                  onChange={() => {
+                    setRoutableOnly(!routableOnly)
                     setPage(1)
                   }}
-                  aria-label={t('plazaListView')}
-                >
-                  <List size={15} />
+                  label={t('plazaRoutableOnly')}
+                />
+                {t('plazaRoutableOnly')}
+              </label>
+
+              {hasCustomFilters && (
+                <button type="button" className="button text-button plaza-clear-filters" onClick={clearFilters}>
+                  <X size={14} />
+                  {t('clearFilters')}
                 </button>
-              </div>
+              )}
+
+              {catalog && visible.length !== families.length && (
+                <span className="plaza-count tabular">{t('plazaModelCount', { count: visible.length })}</span>
+              )}
             </div>
           </div>
-
-          {catalog?.fetched_at && (
-            <div className="plaza-sync-note">
-              {t('plazaSyncedAt', { date: catalog.fetched_at })}
-              {catalog.source ? ` · ${catalog.source}` : ''}
-            </div>
-          )}
 
           {syncWarnings.length > 0 && (
             <div className="plaza-sync-note plaza-sync-warnings" role="status">
@@ -554,189 +591,79 @@ export function PlazaView() {
             </div>
           )}
 
-          {catalog && !visible.length && (
+          {!loadError && catalog && !visible.length && (
             <div className="empty-state glass-panel">
               <Wand2 size={22} />
-              <strong>{t('plazaEmpty')}</strong>
-              <p>{t('plazaEmptyHint')}</p>
+              <strong>{t(models.length ? 'plazaEmpty' : 'noProvidersYet')}</strong>
+              <p>{t(models.length ? 'plazaEmptyFilteredHint' : 'plazaNoChannelModels')}</p>
+              {models.length > 0 && hasCustomFilters && (
+                <button type="button" className="button secondary" onClick={clearFilters}>
+                  <X size={14} />
+                  {t('clearFilters')}
+                </button>
+              )}
             </div>
           )}
 
           {catalog && modelPage.items.length > 0 && (
             <>
-            <div className={layout === 'grid' ? 'plaza-grid' : 'plaza-list'}>
-              {gridItems.map((item) => {
-                if ('vendor' in item) {
-                  return (
-                    <div className="plaza-vendor-head" key={`vendor-${item.vendor}`}>
-                      <strong>{item.vendor}</strong>
-                      <span className="muted tabular">{item.count}</span>
-                    </div>
-                  )
-                }
-                const family = item
-                const channels = family.channels.filter((channel) =>
-                  plazaChannelVisible(channel, filters),
-                )
-                const familyKind = modelKind(family.base)
-                const KindIcon = kindIcons[familyKind]
-                const routable = familyRoutable(routes, family)
-                const available = channels.some(channelStatus)
-                const groups = new Set(channels.map((channel) => channel.groupId))
-                const input = priceRange(channels, (channel) => channel.inputPriceMicros)
-                const output = priceRange(channels, (channel) => channel.outputPriceMicros)
-                const cacheRead = priceRange(channels, (channel) => channel.cacheReadPriceMicros)
-                const cacheWrite = priceRange(channels, (channel) => channel.cacheWritePriceMicros)
-                const lead = channels[0]
-                const leadProvider = lead
-                  ? providers.find((item) => item.id === lead.providerId)
-                  : undefined
-                const refInput = formatReferencePrice(family.metadata?.inputPriceNanos ?? null)
-                const refOutput = formatReferencePrice(family.metadata?.outputPriceNanos ?? null)
-                const refCacheRead = formatReferencePrice(family.metadata?.cacheReadPriceNanos ?? null)
-                const refCacheWrite = formatReferencePrice(family.metadata?.cacheWritePriceNanos ?? null)
-
-                return (
-                  <button
-                    type="button"
-                    className={`plaza-card glass-panel ${layout === 'list' ? 'plaza-row' : ''}`}
-                    key={family.base}
-                    onClick={() => setSelected(family.base)}
-                  >
-                    <div className="plaza-card-head">
-                      <span className={`plaza-kind kind-${familyKind}`}>
-                        <KindIcon size={16} />
-                      </span>
-                      <strong className="plaza-model mono" title={family.displayName}>
-                        {family.displayName}
-                      </strong>
-                      <span onClick={(event) => event.stopPropagation()}>
-                        <CopyButton value={family.base} onCopy={() => notify(t('copied'))} />
-                      </span>
-                    </div>
-
-                    <div className="plaza-card-meta">
-                      {lead && (
-                        <ProviderMark
-                          name={lead.provider}
-                          short={leadProvider?.short || lead.provider.slice(0, 2).toUpperCase()}
-                          color={leadProvider?.color || '#c4eaaa'}
-                          small
-                        />
-                      )}
-                      <span className="meta-token">{kindLabel(familyKind)}</span>
-                      {family.variants.length > 1 && (
-                        <>
-                          <span className="meta-sep" aria-hidden="true">·</span>
-                          <span className="meta-token accent-ink">
-                            {t('plazaVariantCount', { count: family.variants.length })}
-                          </span>
-                        </>
-                      )}
-                      <span className="meta-sep" aria-hidden="true">·</span>
-                      <StatusText tone={routable ? 'positive' : 'neutral'}>
-                        {routable ? t('plazaRoutable') : t('plazaNotRoutable')}
-                      </StatusText>
-                      {!available && (
-                        <>
-                          <span className="meta-sep" aria-hidden="true">·</span>
-                          <StatusText tone="danger">{t('plazaUnavailable')}</StatusText>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="plaza-prices tabular">
-                      <span>
-                        {t('plazaInputPrice')} <strong>{input}</strong>
-                        {input !== '—' && <em>{t('plazaPriceUnit')}</em>}
-                      </span>
-                      <span>
-                        {t('plazaOutputPrice')} <strong>{output}</strong>
-                        {output !== '—' && <em>{t('plazaPriceUnit')}</em>}
-                      </span>
-                      {cacheRead !== '—' && (
-                        <span>
-                          {t('plazaCacheReadPrice')} <strong>{cacheRead}</strong>
-                          <em>{t('plazaPriceUnit')}</em>
-                        </span>
-                      )}
-                      {cacheWrite !== '—' && (
-                        <span>
-                          {t('plazaCacheWritePrice')} <strong>{cacheWrite}</strong>
-                          <em>{t('plazaPriceUnit')}</em>
-                        </span>
-                      )}
-                      {input === '—' && output === '—' && cacheRead === '—' && cacheWrite === '—' && (
-                        <span className="meta-token muted">{t('plazaPriceUnset')}</span>
-                      )}
-                    </div>
-
-                    {family.metadata &&
-                      (refInput !== '—' || refOutput !== '—' || refCacheRead !== '—' || refCacheWrite !== '—') && (
-                      <div className="plaza-reference tabular">
-                        {t('plazaReferencePrice')} <strong>{refInput}</strong> /{' '}
-                        <strong>{refOutput}</strong>
-                        {refCacheRead !== '—' && (
-                          <span>
-                            {' · '}{t('plazaCacheReadPrice')} <strong>{refCacheRead}</strong>
-                          </span>
-                        )}
-                        {refCacheWrite !== '—' && (
-                          <span>
-                            {' · '}{t('plazaCacheWritePrice')} <strong>{refCacheWrite}</strong>
-                          </span>
-                        )}
-                        {family.metadata.contextLength > 0 && (
-                          <em>
-                            {t('plazaContext')} {formatContext(family.metadata.contextLength)}
-                          </em>
-                        )}
+              <div className={layout === 'grid' ? 'plaza-grid' : 'plaza-list'}>
+                {gridItems.map((item) => {
+                  if ('vendor' in item) {
+                    return (
+                      <div className="plaza-vendor-head" key={`vendor-${item.vendor}`}>
+                        <strong>{item.vendor}</strong>
+                        <span className="muted tabular">{item.count}</span>
                       </div>
-                    )}
-
-                    <div className="plaza-card-foot tabular">
-                      <span>
-                        {t('plazaChannelCount', { count: channels.length })} ·{' '}
-                        {t('plazaGroupCount', { count: groups.size })}
-                      </span>
-                      <ArrowUpRight size={14} />
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-            {modelPage.pages > 1 && (
-            <div className="table-pagination plaza-pagination tabular">
-              <span>
-                {t('plazaPageRange', {
-                  start: (modelPage.page - 1) * (layout === 'grid' ? 48 : 60) + 1,
-                  end: Math.min(modelPage.page * (layout === 'grid' ? 48 : 60), modelPage.total),
-                  total: modelPage.total,
+                    )
+                  }
+                  return (
+                    <FamilyCard
+                      key={item.base}
+                      family={item}
+                      isDark={isDark}
+                      list={layout === 'list'}
+                      onOpen={() => {
+                        setSelectedBase(item.base)
+                        setSelectedModel(referenceVariant(item.base, item.variants).model)
+                        setPriceTarget(null)
+                      }}
+                    />
+                  )
                 })}
-              </span>
-              <div>
-                <button
-                  type="button"
-                  className="icon-button"
-                  disabled={modelPage.page === 1}
-                  onClick={() => setPage(modelPage.page - 1)}
-                  aria-label={t('previousPage')}
-                >
-                  <ChevronLeft size={15} />
-                </button>
-                <span>{t('plazaPageNumber', { page: modelPage.page, pages: modelPage.pages })}</span>
-                <button
-                  type="button"
-                  className="icon-button"
-                  disabled={modelPage.page === modelPage.pages}
-                  onClick={() => setPage(modelPage.page + 1)}
-                  aria-label={t('nextPage')}
-                >
-                  <ChevronRight size={15} />
-                </button>
               </div>
-            </div>
-            )}
+              {modelPage.pages > 1 && (
+                <div className="table-pagination plaza-pagination tabular">
+                  <span>
+                    {t('plazaPageRange', {
+                      start: (modelPage.page - 1) * pageSize + 1,
+                      end: Math.min(modelPage.page * pageSize, modelPage.total),
+                      total: modelPage.total,
+                    })}
+                  </span>
+                  <div>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      disabled={modelPage.page === 1}
+                      onClick={() => setPage(modelPage.page - 1)}
+                      aria-label={t('previousPage')}
+                    >
+                      <ChevronLeft size={15} />
+                    </button>
+                    <span>{t('plazaPageNumber', { page: modelPage.page, pages: modelPage.pages })}</span>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      disabled={modelPage.page === modelPage.pages}
+                      onClick={() => setPage(modelPage.page + 1)}
+                      aria-label={t('nextPage')}
+                    >
+                      <ChevronRight size={15} />
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           )}
         </>
@@ -745,47 +672,47 @@ export function PlazaView() {
       {tab === 'providers' && (
         <div className="plaza-provider-list">
           {providers.length ? (
-            providers.map((provider) => {
-              const entries = models.filter((model) =>
-                model.channels.some((channel) => channel.providerId === provider.id),
-              )
-              return (
+            providers.map((provider) => (
                 <div className="plaza-provider-row glass-panel" key={provider.id}>
                   <ProviderMark {...provider} />
-                  <div className="plaza-provider-info">
-                    <strong>{provider.name}</strong>
-                    <span className="tabular">
-                      {groupLabel(provider.group)} ·{' '}
-                      {t('plazaProviderModels', { count: provider.modelsList.length })}
-                    </span>
-                  </div>
-                  <div className="plaza-provider-models mono">
-                    {entries.slice(0, 6).map((entry, idx) => (
-                      <span className="meta-token" key={entry.model} title={entry.model}>
-                        {idx > 0 && <span className="meta-sep">· </span>}
-                        {entry.model}
-                      </span>
-                    ))}
-                    {entries.length > 6 && (
-                      <span className="meta-token muted">+{entries.length - 6}</span>
-                    )}
-                  </div>
-                  <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
-                    {provider.enabled ? t('operational') : t('paused')}
-                  </StatusText>
-                  <button
-                    type="button"
-                    className="button text-button"
-                    onClick={() => {
-                      window.location.hash = 'Providers'
-                    }}
-                  >
-                    {t('plazaManageProviders')}
-                    <ArrowUpRight size={14} />
-                  </button>
+                <div className="plaza-provider-info">
+                  <strong>{provider.name}</strong>
+                  <span>
+                    {groupLabel(provider.group)} · {t('plazaProviderModels', { count: provider.modelsList.length })}
+                  </span>
                 </div>
-              )
-            })
+                <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
+                  {t(provider.enabled ? 'operational' : 'paused')}
+                </StatusText>
+                <div className="plaza-provider-models mono">
+                  {provider.modelsList.slice(0, 4).map((model) => (
+                    <span className="meta-token" key={model} title={model}>{model}</span>
+                  ))}
+                  {provider.modelsList.length > 4 && <span>+{provider.modelsList.length - 4}</span>}
+                </div>
+                {provider.modelsList.length === 0 && (
+                  <span className="plaza-provider-empty" aria-label={t('plazaNoProviderDescription')}>
+                    {t('plazaNoProviderModels')}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="button text-button"
+                  disabled={!provider.modelsList.length}
+                  onClick={() => {
+                    setQuery('')
+                    setKind('all')
+                    setGroupId('all')
+                    setRoutableOnly(false)
+                    setAvailableOnly(false)
+                    setPage(1)
+                    setProviderId(String(provider.id))
+                  }}
+                >
+                  {t('plazaViewModels')} <ChevronRight size={15} />
+                </button>
+              </div>
+            ))
           ) : (
             <div className="empty-state glass-panel">
               <strong>{t('noProvidersYet')}</strong>
@@ -796,146 +723,102 @@ export function PlazaView() {
       )}
 
       <Modal
-        open={!!selectedFamily}
-        onClose={() => setSelected(null)}
+        open={Boolean(selectedBase && selectedFamily && variant)}
+        onClose={() => {
+          setPriceTarget(null)
+          setSelectedModel(null)
+          setSelectedBase(null)
+        }}
         title={selectedFamily?.displayName || ''}
         description={t('plazaDetailSubtitle')}
-        size="route-dialog"
+        descriptionTip
+        size="route-dialog plaza-dialog"
       >
-        {selectedFamily && (
+        {selectedFamily && variant && (
           <div className="plaza-detail">
-            <PlazaReference key={selectedFamily.base} family={selectedFamily} />
-
-            {selectedFamily.variants.map((variant) => {
-              const channels = variantChannels(variant)
-              const routable = routeForModel(routes, variant.model)
+            <PlazaReference
+              key={selectedFamily.base}
+              family={selectedFamily}
+              variant={variant}
+              onChangeVariant={(model) => {
+                setSelectedModel(model)
+                setPriceTarget(null)
+              }}
+              canEdit={Boolean(session?.can_edit)}
+              onAdopt={(channel, quote) => setPriceTarget({
+                providerId: channel.providerId,
+                model: variant.model,
+                channel,
+                quote,
+              })}
+              onEdit={(channel) => setPriceTarget({ providerId: channel.providerId, model: variant.model, channel })}
+            />
+            {visibleDetailChannels.length > 1 && (
+              <div className="plaza-channel-compare-note">{t('plazaChannelCompareHint')}</div>
+            )}
+            <div className="plaza-variant-head">
+              <strong className="mono">{variant.model}</strong>
+              <CopyButton value={variant.model} onCopy={() => notify(t('copied'))} />
+              <span>{kindLabel(modelKind(variant.model))}</span>
+              <StatusText tone={matchedRoute ? 'positive' : 'neutral'}>
+                {t(matchedRoute ? 'plazaRoutable' : 'plazaNotRoutable')}
+              </StatusText>
+              {matchedRoute && (
+                <span>
+                  {t('plazaRoutesLabel')} · {matchedRoute.name || matchedRoute.slug} · {t(strategyLabelKey(matchedRoute.strategy))}
+                </span>
+              )}
+            </div>
+            {visibleDetailChannels.map((channel) => {
+              const provider = providers.find((item) => item.id === channel.providerId)
+              const available = channelStatus(channel)
+              const isPriceTarget = currentChannel?.providerId === channel.providerId
               return (
-                <div className="plaza-variant" key={variant.model}>
-                  <div className="plaza-variant-head">
-                    <strong className="mono" title={variant.model}>
-                      {variant.model}
-                    </strong>
-                    <span className="meta-token">{kindLabel(modelKind(variant.model))}</span>
-                    <span className="meta-sep" aria-hidden="true">·</span>
-                    <StatusText tone={routable ? 'positive' : 'neutral'}>
-                      {routable ? t('plazaRoutable') : t('plazaNotRoutable')}
+                <section className={`plaza-channel${isPriceTarget ? ' selected' : ''}`} key={channel.providerId}>
+                  <div className="plaza-channel-head">
+                    {provider && <ProviderMark {...provider} small />}
+                    <strong>{channel.provider}</strong>
+                    <span>{groupLabel(channel.groupId)}</span>
+                    <span>{t('plazaKeysServe', { count: channel.keyCount })}</span>
+                    <StatusText tone={available ? 'positive' : 'neutral'}>
+                      {t(available ? 'plazaAvailable' : 'plazaUnavailable')}
                     </StatusText>
-                    {routable && (
-                      <>
-                        <span className="meta-sep" aria-hidden="true">·</span>
-                        <span className="meta-token">
-                          {t('plazaRoutesLabel')}: {routable.name || routable.slug} ·{' '}
-                          {t(strategyLabelKey(routable.strategy))}
-                        </span>
-                      </>
+                    {session?.can_edit && (
+                      <button
+                        type="button"
+                        className="button secondary plaza-edit-channel-price"
+                        onClick={() => setPriceTarget({ providerId: channel.providerId, model: variant.model, channel })}
+                      >
+                        {t('plazaEditPrice')}
+                      </button>
                     )}
-                    <span onClick={(event) => event.stopPropagation()}>
-                      <CopyButton value={variant.model} onCopy={() => notify(t('copied'))} />
-                    </span>
                   </div>
-
-                  {channels.length ? (
-                    channels.map((channel) => {
-                      const channelProvider = providers.find(
-                        (item) => item.id === channel.providerId,
-                      )
-                      return (
-                        <div className="plaza-channel" key={`${variant.model}-${channel.providerId}`}>
-                          <div className="plaza-channel-head">
-                            <ProviderMark
-                              name={channel.provider}
-                              short={
-                                channelProvider?.short ||
-                                channel.provider.slice(0, 2).toUpperCase()
-                              }
-                              color={channelProvider?.color || '#c4eaaa'}
-                              small
-                            />
-                            <strong>{channel.provider}</strong>
-                            <span className="meta-sep" aria-hidden="true">·</span>
-                            <span className="meta-token">{groupLabel(channel.groupId)}</span>
-                            <span className="plaza-channel-status">
-                              <StatusText tone={channelStatus(channel) ? 'positive' : 'neutral'}>
-                                {channelStatus(channel)
-                                  ? t('plazaAvailable')
-                                  : t('plazaUnavailable')}
-                              </StatusText>
-                            </span>
-                          </div>
-
-                          <div className="plaza-channel-meta tabular">
-                            <span>{t('plazaKeysServe', { count: channel.keyCount })}</span>
-                            <span>
-                              {t('plazaInputPrice')}{' '}
-                              <strong>{formatPrice(channel.inputPriceMicros)}</strong>
-                            </span>
-                            <span>
-                              {t('plazaOutputPrice')}{' '}
-                              <strong>{formatPrice(channel.outputPriceMicros)}</strong>
-                            </span>
-                            {channel.cacheReadPriceMicros !== null && (
-                              <span>
-                                {t('plazaCacheReadPrice')}{' '}
-                                <strong>{formatPrice(channel.cacheReadPriceMicros)}</strong>
-                              </span>
-                            )}
-                            {channel.cacheWritePriceMicros !== null && (
-                              <span>
-                                {t('plazaCacheWritePrice')}{' '}
-                                <strong>{formatPrice(channel.cacheWritePriceMicros)}</strong>
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              className="button text-button"
-                              onClick={() => setPriceTarget({ channel, model: variant.model })}
-                            >
-                              <Pencil size={13} />
-                              {t('plazaEditPrice')}
-                            </button>
-                          </div>
-
-                          <div className="plaza-channel-routes">
-                            {channel.routes.length ? (
-                              channel.routes.map((route, idx) => (
-                                <span
-                                  className="meta-token accent-ink"
-                                  key={route.slug}
-                                  title={t(strategyLabelKey(route.strategy))}
-                                >
-                                  {idx > 0 && <span className="meta-sep">· </span>}
-                                  {route.name || route.slug} ({t(strategyLabelKey(route.strategy))})
-                                </span>
-                              ))
-                            ) : (
-                              <span className="plaza-route-empty">{t('plazaNoRoutes')}</span>
-                            )}
-                          </div>
-                        </div>
-                      )
-                    })
-                  ) : (
-                    <div className="plaza-route-empty">{t('plazaNoVisibleChannels')}</div>
-                  )}
-                </div>
+                  <dl className="plaza-channel-prices tabular">
+                    {priceFields.map((field) => (
+                      <div key={field.key}>
+                        <dt>{t(field.label)}</dt>
+                        <dd>{formatPrice(channel[field.channel])}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <div className="plaza-channel-routes">
+                    {channel.routes.length ? channel.routes.map((route) => (
+                      <span className="accent-ink" key={route.slug}>
+                        {route.name || route.slug} ({t(strategyLabelKey(route.strategy))})
+                      </span>
+                    )) : t('plazaNoRoutes')}
+                  </div>
+                </section>
               )
             })}
           </div>
         )}
-        {priceTarget && (
-          <Modal
-            open
-            onClose={() => setPriceTarget(null)}
-            title={`${t('plazaEditPrice')} · ${priceTarget.model}`}
-            description={priceTarget.channel.provider}
-          >
-            <PriceEditor
-              key={`${priceTarget.channel.providerId}-${priceTarget.model}`}
-              channel={priceTarget.channel}
-              model={priceTarget.model}
-              onClose={() => setPriceTarget(null)}
-            />
-          </Modal>
+        {priceTarget && session?.can_edit && (
+          <PlazaPriceEditor
+            target={priceTarget}
+            current={currentChannel ?? undefined}
+            onClose={() => setPriceTarget((current) => current?.model === priceTarget.model ? null : current)}
+          />
         )}
       </Modal>
     </>
