@@ -1,5 +1,6 @@
 import type { TranslationKey } from './i18n'
 import { heatmapBuckets } from './overview-heatmap.ts'
+import { shareOf } from './usage.ts'
 
 export const analyticsPeriods = ['24 hours', '7 days', '30 days', '90 days', 'all'] as const
 export type AnalyticsPeriod = (typeof analyticsPeriods)[number]
@@ -154,6 +155,23 @@ export function modelPerformanceRows(
       model: row.model.replace('claude-', '').replace('gemini-', ''),
       requests: row.requests,
     }))
+}
+
+function requestCount(value: string) {
+  const normalized = value.toLowerCase().replace(/,/g, '')
+  const amount = Number.parseFloat(normalized)
+  if (!Number.isFinite(amount)) return 0
+  return amount * (normalized.includes('m') ? 1_000_000 : normalized.includes('k') ? 1_000 : 1)
+}
+
+// The distribution and the comparison preview share one ranking. All providers
+// contribute to the denominator, including those outside the preview.
+export function rankProviderTraffic<T extends { requests: string }>(providers: readonly T[]) {
+  const rows = providers.map((provider) => ({ provider, requests: requestCount(provider.requests) }))
+  const total = rows.reduce((sum, row) => sum + row.requests, 0)
+  return rows
+    .sort((a, b) => b.requests - a.requests)
+    .map(({ provider, requests }) => ({ provider, share: shareOf(requests, total) }))
 }
 
 export function rankRoutePerformance<T extends { requests: number }>(rows: T[], limit = 5) {

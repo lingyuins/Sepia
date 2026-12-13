@@ -10,8 +10,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { formatShare } from '../usage'
 
-type Category = { name: string; value: number; color: string }
+type Category = { id: number; name: string; value: number; color: string }
 
 const tooltipStyle = {
   background: 'var(--panel-solid)',
@@ -22,20 +23,25 @@ const tooltipStyle = {
 }
 
 export function ProviderPie({ data }: { data: Category[] }) {
+  // Cap total spacing so hundreds of small slices still have room to render.
+  const paddingAngle = data.length > 1 ? Math.min(3, 30 / data.length) : 0
   return (
-    <ResponsiveContainer width="45%" height={136}>
+    <ResponsiveContainer width="100%" height="100%">
       <PieChart>
         <Pie
           data={data}
           dataKey="value"
-          innerRadius={38}
-          outerRadius={56}
-          paddingAngle={3}
+          innerRadius="65%"
+          outerRadius="95%"
+          paddingAngle={paddingAngle}
           stroke="none"
         >
-          {data.map((entry) => <Cell key={entry.name} fill={entry.color} />)}
+          {data.map((entry) => <Cell key={entry.id} fill={entry.color} />)}
         </Pie>
-        <Tooltip contentStyle={tooltipStyle} />
+        <Tooltip
+          contentStyle={{ ...tooltipStyle, maxWidth: 'min(240px, 75cqi)', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+          formatter={(value) => formatShare(Number(value))}
+        />
       </PieChart>
     </ResponsiveContainer>
   )

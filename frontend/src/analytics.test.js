@@ -9,6 +9,7 @@ import {
   overviewPeriods,
   periodQuery,
   providerSeriesBuckets,
+  rankProviderTraffic,
   rankRoutePerformance,
   routeAggregate,
 } from './analytics.ts'
@@ -61,6 +62,23 @@ test('labels every analytics period, including 90 days and all time', () => {
   assert.equal(analyticsPeriodLabelKey('all'), 'allTime')
   assert.equal(analyticsPeriodLabelKey('24 hours'), '24h')
   assert.equal(analyticsPeriodLabelKey('unknown'), '30d')
+})
+
+test('provider traffic ranks by numeric volume and keeps the full distribution past the preview', () => {
+  const providers = ['0', '1,200', '300', '1.5k', '0', '900', '200', '400', '100', '300', '100']
+    .map((requests, id) => ({ id, requests }))
+  const ranked = rankProviderTraffic(providers)
+  assert.deepEqual(ranked.map(({ provider }) => provider.id), [3, 1, 5, 7, 2, 9, 6, 8, 10, 0, 4])
+  assert.equal(ranked[0].share, 0.3)
+  assert.equal(ranked[8].share, 0.02)
+  assert.equal(ranked[10].share, 0)
+  assert.equal(providers[0].id, 0)
+})
+
+test('provider traffic distinguishes an idle period from an empty catalog', () => {
+  assert.deepEqual(rankProviderTraffic([]), [])
+  const idle = { id: 1, requests: '0' }
+  assert.deepEqual(rankProviderTraffic([idle]), [{ provider: idle, share: null }])
 })
 
 test('route performance drops idle routes and ranks the rest by requests', () => {

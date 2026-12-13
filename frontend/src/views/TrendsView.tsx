@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
-import { ArrowDownRight, ArrowUpDown, Coins, Gauge, Layers, Layers3, Route } from 'lucide-react'
+import { ArrowDownRight, ArrowUpDown, ChevronDown, Coins, Gauge, Layers, Layers3, Route } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import { api } from '../api'
-import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
+import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankProviderTraffic, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
 import { analyticsTrendBuckets, heatmapBuckets } from '../overview-heatmap'
 import { providerGroupMetrics } from '../overview-dashboard'
 import type { TranslationKey } from '../i18n'
-import { usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
+import { formatShare, usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
-import { ProviderCell, SectionHeading } from '../components/UI'
+import { InfoTip, ProviderCell, SectionHeading } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { strategyLabelKey } from '../route-strategy'
 import { LazyCategoryBars, LazyDimensionChart, LazyProviderPie, LazyTrafficChart } from '../components/LazyChart'
@@ -31,12 +31,7 @@ const trendMetricLabelKeys: Record<TrendMetric, TranslationKey> = {
   cost: 'cost',
 }
 
-const requestCount = (value: string) => {
-  const normalized = value.toLowerCase().replace(/,/g, '')
-  const amount = Number.parseFloat(normalized)
-  if (!Number.isFinite(amount)) return 0
-  return amount * (normalized.includes('m') ? 1_000_000 : normalized.includes('k') ? 1_000 : 1)
-}
+const PROVIDER_PREVIEW = 8
 
 // The stacked trend plots dollars: `usageSeriesValue` reports cost in micros,
 // which would draw the series six orders of magnitude above the axis labels.
@@ -53,6 +48,7 @@ export function TrendsView() {
   const [period, setPeriod] = useState('30 days')
   const [metric, setMetric] = useState('Requests')
   const [showAllRoutes, setShowAllRoutes] = useState(false)
+  const [showAllProviders, setShowAllProviders] = useState(false)
   const [dimension, setDimension] = useState<UsageDimension>('provider')
   const [trendMetric, setTrendMetric] = useState<TrendMetric>('requests')
   const [seriesState, setSeriesState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -110,18 +106,15 @@ export function TrendsView() {
     'var(--chart-series-4)',
   ]
 
-  const totalProviderRequests = providers.reduce(
-    (sum, provider) => sum + requestCount(provider.requests),
-    0,
-  )
-  const providerData = providers.map((provider, index) => ({
+  const rankedProviders = rankProviderTraffic(providers)
+  const visibleProviders = showAllProviders ? rankedProviders : rankedProviders.slice(0, PROVIDER_PREVIEW)
+  const providerData = rankedProviders.map(({ provider, share }, index) => ({
+    id: provider.id,
     name: provider.name,
-    value: totalProviderRequests
-      ? (requestCount(provider.requests) / totalProviderRequests) * 100
-      : 0,
-    color: colors[index % colors.length],
-    requests: provider.requests,
+    value: share ?? 0,
+    color: share ? colors[index % colors.length] : 'var(--border-strong)',
   }))
+  const activeProviders = providerData.filter((row) => row.value > 0)
 
   const groupLabel = (id: string) =>
     id === 'official'
@@ -246,6 +239,7 @@ export function TrendsView() {
                 type="button"
                 key={item}
                 className={period === item ? 'active' : ''}
+                aria-pressed={period === item}
                 onClick={() => {
                   setPeriod(item)
                   refresh(item, ['analytics']).catch((cause) =>
@@ -260,22 +254,20 @@ export function TrendsView() {
         }
       />
 
-      <div className="analytics-highlight glass-panel">
+      <dl className="analytics-highlight glass-panel tabular">
         <div>
-          <span className="eyebrow">
-            {t('totalRequests')} · {periodLabel}
-          </span>
-          <h2 className="tabular">{analytics.requests.toLocaleString(locale)}</h2>
-          <span className="tabular">
-            {periodLabel} · {analytics.successful.toLocaleString(locale)} {t('successful')}
-          </span>
+          <dt>{t('totalRequests')}</dt>
+          <dd>{analytics.requests.toLocaleString(locale)}</dd>
         </div>
-        <div className="analytics-big-number">
-          <span>{t('totalCost')}</span>
-          <strong className="tabular">${(analytics.cost_micros / 1_000_000).toFixed(4)}</strong>
-          <small>{t('costDescription')}</small>
+        <div>
+          <dt>{t('successful')}</dt>
+          <dd>{analytics.successful.toLocaleString(locale)}</dd>
         </div>
-      </div>
+        <div>
+          <dt>{t('totalCost')} <InfoTip text={t('costDescription')} /></dt>
+          <dd>${(analytics.cost_micros / 1_000_000).toFixed(4)}</dd>
+        </div>
+      </dl>
 
       <div className="analytics-tabs">
         {(
@@ -290,15 +282,16 @@ export function TrendsView() {
             type="button"
             key={label}
             className={metric === label ? 'active' : ''}
+            aria-pressed={metric === label}
             onClick={() => setMetric(label)}
           >
             <Icon size={15} />
-            {label === 'Requests' ? t('requests') : label === 'Cost' ? t('cost') : label === 'Tokens' ? t('tokens') : t('latency')}
+            {label === 'Requests' ? t('requestCount') : label === 'Cost' ? t('cost') : label === 'Tokens' ? t('tokens') : t('latency')}
           </button>
         ))}
       </div>
 
-      <div className="dashboard-grid">
+      <div className="trends-overview">
         <section className="chart-panel glass-panel">
           <div className="panel-heading">
             <div>
@@ -316,7 +309,7 @@ export function TrendsView() {
               </p>
             </div>
             <span className="chart-unit">
-              {metric === 'Cost' ? 'USD' : metric === 'Latency' ? t('milliseconds') : metric === 'Tokens' ? t('tokens') : t('requests')}
+              {metric === 'Cost' ? 'USD' : metric === 'Latency' ? t('milliseconds') : metric === 'Tokens' ? t('tokens') : t('requestCount')}
             </span>
           </div>
           <div className="traffic-chart tall">
@@ -333,21 +326,32 @@ export function TrendsView() {
           <div className="panel-heading">
             <div>
               <h3>{t('requestsByProvider')}</h3>
-              <p>{t('trafficGoes')}</p>
+              <p>{periodLabel} · {providers.length.toLocaleString(locale)} {t('providersShort')}</p>
             </div>
           </div>
-          <div className="provider-pie">
-            <LazyProviderPie data={providerData} />
-            <div className="provider-pie-legend tabular">
-              {providerData.map((provider) => (
-                <div key={provider.name}>
-                  <i style={{ background: provider.color }} />
-                  <span>{provider.name}</span>
-                  <strong>{provider.value.toFixed(1)}%</strong>
-                </div>
-              ))}
+          {activeProviders.length ? (
+            <div className="provider-pie">
+              <div className="provider-pie-chart">
+                <LazyProviderPie data={activeProviders} />
+              </div>
+              <div
+                className="provider-pie-legend tabular"
+                role="region"
+                aria-label={t('requestsByProvider')}
+                tabIndex={0}
+              >
+                {providerData.map((provider) => (
+                  <div key={provider.id}>
+                    <i style={{ background: provider.color }} />
+                    <span title={provider.name}>{provider.name}</span>
+                    <strong>{formatShare(provider.value)}</strong>
+                  </div>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="empty-state">{providers.length ? t('usageEmpty') : t('noProvidersYet')}</div>
+          )}
         </section>
       </div>
 
@@ -357,7 +361,7 @@ export function TrendsView() {
             <h3>{t('trendByDimension')}</h3>
             <p>{t('trendByDimensionSubtitle')}</p>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <div className="trend-filters">
             <Dropdown
               className="filter-select"
               variant="compact"
@@ -567,8 +571,8 @@ export function TrendsView() {
           </div>
         </div>
         <div className="provider-performance-grid tabular">
-          {providers.map((provider) => (
-            <div key={provider.id} className="glass-panel">
+          {visibleProviders.map(({ provider }) => (
+            <div key={provider.id} className="glass-panel" title={provider.name}>
               <ProviderCell name={provider.name} />
               <span>
                 {provider.success} {t('successShort')}
@@ -580,6 +584,17 @@ export function TrendsView() {
             </div>
           ))}
         </div>
+        {rankedProviders.length > PROVIDER_PREVIEW && (
+          <button
+            type="button"
+            className="provider-table-foot"
+            aria-expanded={showAllProviders}
+            onClick={() => setShowAllProviders((current) => !current)}
+          >
+            {showAllProviders ? t('dashProvidersShowLess') : t('showAllProviders', { count: rankedProviders.length })}
+            <ChevronDown size={15} className={showAllProviders ? 'flip' : ''} />
+          </button>
+        )}
       </div>
     </>
   )
