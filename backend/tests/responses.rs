@@ -212,6 +212,167 @@ async fn responses_fallback_preserves_service_tier_and_reasoning_effort() {
         .unwrap();
     assert_eq!(response.status(), 200);
 }
+
+#[tokio::test]
+async fn responses_native_fallback_preserves_explicit_store_false_upstream() {
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["store"], false);
+            assert_eq!(body["prompt_cache_key"], "cache-abc");
+            assert!(body.get("metadata").is_none());
+            Json(json!({"id":"resp_stateless","status":"completed","model":"upstream-model","output":[],"usage":{"input_tokens":1,"output_tokens":0}}))
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("responses-store-false.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "Responses upstream".into(),
+                protocol: ProviderProtocol::OpenAIResponses,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "Chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"stateless","store":false,"metadata":{"local":"kept"},"prompt_cache_key":"cache-abc"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(store.requests().await.unwrap()[0].status == "success");
+    assert!(store.response(1, "unused").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn empty_stream_responses_terminal_preserves_usage_without_retrying() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let (address, store, key, _directory) = gateway(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let calls = upstream_calls.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let frame = json!({
+                    "type":"response.incomplete",
+                    "response": {
+                        "id":"resp_empty",
+                        "model":"upstream-model",
+                        "status":"incomplete",
+                        "incomplete_details":{"reason":"max_output_tokens"},
+                        "output":[],
+                        "usage":{"input_tokens":4,"output_tokens":16,"output_tokens_details":{"reasoning_tokens":16}}
+                    }
+                });
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(format!(
+                        "event: response.incomplete\ndata: {frame}\n\n"
+                    )))
+                    .unwrap()
+            }
+        }),
+    )).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"reason","stream":true,"max_output_tokens":16}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("incomplete"), "{body}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let row = &store.requests().await.unwrap()[0];
+    assert_eq!(row.status, "success");
+    assert_eq!(row.input_tokens + row.output_tokens, 20);
+}
+
+#[tokio::test]
+async fn empty_stream_length_terminal_keeps_usage_from_the_following_frame() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let (address, store, key, _directory) = gateway(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = upstream_calls.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(concat!(
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":16}}\n\n",
+                        "data: [DONE]\n\n"
+                    )))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"reason","stream":true,"max_output_tokens":16}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("response.incomplete"), "{body}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let request = &store.requests().await.unwrap()[0];
+    assert_eq!(request.status, "success");
+    assert_eq!(request.input_tokens, 4);
+    assert_eq!(request.output_tokens, 16);
+}
+
 #[tokio::test]
 async fn responses_fallback_preserves_response_format_and_generation_controls() {
     let (address, _, key, _directory) = gateway(Router::new().route(

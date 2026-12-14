@@ -399,9 +399,27 @@ fn record_bounded_response_events(
     true
 }
 
-struct ResponseGuard {
+pub(crate) struct ResponseGuard {
     store: Store,
     identity: Option<(i64, String)>,
+}
+impl ResponseGuard {
+    pub(crate) fn new(store: Store, identity: Option<(i64, String)>) -> Self {
+        Self { store, identity }
+    }
+
+    // A successful relay has either committed the JSON response or handed
+    // ownership to the stream. Persist a rejection before returning its HTTP error.
+    pub(crate) async fn finish_admission(mut self, status: StatusCode) {
+        if !status.is_success()
+            && let Some((client_key, id)) = &self.identity
+            && let Err(error) = self.store.fail_active_response(*client_key, id).await
+        {
+            eprintln!("failed to finalize rejected response {id}: {error}");
+            return;
+        }
+        self.identity = None;
+    }
 }
 impl Drop for ResponseGuard {
     fn drop(&mut self) {
@@ -409,9 +427,13 @@ impl Drop for ResponseGuard {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let store = self.store.clone();
+            let activity = store.maintenance().track();
             runtime.spawn(async move {
+                let _activity = activity;
                 let id = id.strip_prefix("resp_").unwrap_or(&id);
-                let _ = store.fail_active_response(client_key, id).await;
+                if let Err(error) = store.fail_active_response(client_key, id).await {
+                    eprintln!("failed to finalize disconnected response {id}: {error}");
+                }
             });
         }
     }
@@ -588,44 +610,52 @@ pub(crate) fn upstream_events(
 
 pub(crate) async fn admit_stream(
     mut feed: StreamFeed,
-    deadline: u64,
     retry_empty: bool,
 ) -> Result<StreamFeed, String> {
+    use crate::protocol::{ContentBlock, FinishReason};
     use StreamEvent::*;
+    // A whitespace-only delta can be indentation. Keep the prefix until the
+    // upstream produces output or a definitive terminal, under a bounded budget.
+    const PREFIX_LIMIT: usize = 64 * 1024;
+    let mut prefix = Vec::new();
+    let mut prefix_bytes = 0usize;
     let mut usage = None;
-    let mut stop = None;
-    let first = tokio::time::timeout(std::time::Duration::from_secs(deadline), async {
-        while let Some(batch) = feed.next().await {
-            let batch = batch?;
-            if batch.iter().any(|event| match event {
-                Delta(text) | Content(crate::protocol::ContentBlock::Text(text)) => {
-                    !text.trim().is_empty()
+    while let Some(batch) = feed.next().await {
+        let batch = batch?;
+        if batch.iter().any(|event| match event {
+            Delta(text) | Content(ContentBlock::Text(text)) => !text.trim().is_empty(),
+            Content(_) | ToolCallStart { .. } | ToolCallDelta { .. } => true,
+            Stop(FinishReason::Length | FinishReason::ContentFilter) => true,
+            Stop(FinishReason::Stop | FinishReason::ToolUse) => !retry_empty,
+            _ => false,
+        }) {
+            // Chat can send usage in a separate frame after finish_reason.
+            prefix.extend(usage);
+            prefix.extend(batch);
+            return Ok(Box::pin(
+                futures_util::stream::iter([Ok(prefix)]).chain(feed),
+            ));
+        }
+        for event in batch {
+            match &event {
+                Delta(text) | Content(ContentBlock::Text(text)) => {
+                    prefix_bytes = prefix_bytes.saturating_add(text.len());
+                    if prefix_bytes > PREFIX_LIMIT || prefix.len() >= 256 {
+                        return Err("upstream stream exceeded the pre-output buffer limit".into());
+                    }
+                    prefix.push(event);
                 }
-                Content(_) | ToolCallStart { .. } | ToolCallDelta { .. } => true,
-                _ => false,
-            }) {
-                return Ok(batch);
-            }
-            for event in batch {
-                match event {
-                    Usage { .. } => usage = Some(event),
-                    Stop(_) => stop = Some(event),
-                    _ => {}
+                Usage { .. } => usage = Some(event),
+                Stop(_) => {
+                    return Err(
+                        "upstream stream ended without text, reasoning or tool calls".into(),
+                    );
                 }
+                _ => {}
             }
         }
-        if retry_empty || stop.is_none() {
-            Err("upstream stream ended without text, reasoning or tool calls".to_owned())
-        } else {
-            Ok(Vec::new())
-        }
-    })
-    .await
-    .map_err(|_| "upstream timed out before producing stream output".to_owned())??;
-    let prefix = usage.into_iter().chain(stop).chain(first).collect();
-    Ok(Box::pin(
-        futures_util::stream::iter([Ok(prefix)]).chain(feed),
-    ))
+    }
+    Err("upstream stream ended without text, reasoning or tool calls".into())
 }
 
 pub(crate) fn stream_response(
@@ -639,12 +669,9 @@ pub(crate) fn stream_response(
     let provider_id = context.provider_id;
     let model = context.model.clone();
     let first_byte_ms = context.first_byte_ms;
-    let response_guard = ResponseGuard {
-        store: context.store.clone(),
-        identity: context.response_state.clone(),
-    };
+    let response_guard = ResponseGuard::new(context.store.clone(), context.response_state.clone());
     let stream = async_stream::stream! {
-        let _response_guard = response_guard;
+        let mut response_guard = response_guard;
         if let Some((client_key, id)) = &context.response_state {
             let _ = context.store.response_status(*client_key, id.strip_prefix("resp_").unwrap_or(id), "in_progress").await;
         }
@@ -781,8 +808,9 @@ pub(crate) fn stream_response(
             let mut value = recorded_events.last().expect("Responses emits a terminal event")["response"].clone();
             let output = value["output"].as_array().expect("terminal response has output");
             match context.store.update_response(*client_key, id, value.get("status").and_then(serde_json::Value::as_str).unwrap_or("failed"), &value, output, &recorded_events).await {
-                Ok(true) => {}
+                Ok(true) => response_guard.identity = None,
                 Ok(false) => {
+                    response_guard.identity = None;
                     status = "cancelled";
                     terminal_output.clear();
                 }

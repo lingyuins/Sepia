@@ -195,6 +195,155 @@ async fn stream_body_disconnect_before_output_fails_over() {
     assert_eq!(attempts.first().unwrap().status, "retry");
     assert_eq!(attempts.last().unwrap().status, "success");
 }
+
+#[tokio::test]
+async fn whitespace_only_prefix_is_replayed_before_stream_text() {
+    let upstream = serve(Router::new().fallback(post(|| async {
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\n    \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"return x\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("stream-prefix.db"))
+        .await
+        .unwrap();
+    let provider = provider(&store, "prefix", ProviderProtocol::OpenAI, upstream).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "prefix".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store).await)).await;
+    let body = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(
+            &json!({"model":"chat","messages":[{"role":"user","content":"format"}],"stream":true}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let delta_text = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .filter_map(|event| {
+            event["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect::<String>();
+    assert_eq!(delta_text, "\n    return x");
+}
+
+#[tokio::test]
+async fn anthropic_thinking_progress_can_exceed_the_header_timeout() {
+    let upstream = serve(Router::new().fallback(post(|| async {
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"upstream-model\"}}\n\n");
+            yield Ok("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n");
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                yield Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reasoning\"}}\n\n");
+            }
+            yield Ok("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
+            yield Ok("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+            yield Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"usable\"}}\n\n");
+            yield Ok("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}\n\n");
+            yield Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        };
+        axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap()
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("slow-thinking.db"))
+        .await
+        .unwrap();
+    let provider = provider(&store, "thinking", ProviderProtocol::Anthropic, upstream).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "thinking".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    store
+        .set_setting("first_byte_timeout_seconds", &json!(1))
+        .await
+        .unwrap();
+    store
+        .set_setting("stream_idle_timeout_seconds", &json!(10))
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Think"}],"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("usable"), "{body}");
+    assert!(!body.contains("\"content\":\"reasoning\""), "{body}");
+    assert_eq!(store.requests().await.unwrap()[0].status, "success");
+}
+
 #[tokio::test]
 async fn anthropic_stream_is_converted_to_openai_sse() {
     assert_anthropic_stream_is_converted_to_openai_sse("\n").await;

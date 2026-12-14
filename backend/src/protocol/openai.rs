@@ -321,6 +321,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        source_protocol: Protocol::OpenAI,
     })
 }
 
@@ -436,18 +437,13 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    if let Some(effort) = request
-        .passthrough
-        .get("reasoning_effort")
-        .filter(|effort| !effort.is_null())
-    {
-        map.insert("reasoning_effort".into(), effort.clone());
-    }
     for (key, value) in &request.passthrough {
-        if matches!(
-            key.as_str(),
-            "reasoning_summary" | "reasoning" | "reasoning_effort"
-        ) {
+        if key == "reasoning_effort" && value.is_null() {
+            continue;
+        }
+        if request.source_protocol != Protocol::OpenAI
+            && matches!(key.as_str(), "reasoning_summary" | "reasoning")
+        {
             continue;
         }
         map.insert(key.clone(), value.clone());

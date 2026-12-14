@@ -143,6 +143,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        source_protocol: Protocol::Gemini,
     })
 }
 pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
@@ -343,9 +344,10 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     value
         .as_object_mut()
         .unwrap()
-        .extend(request.passthrough.clone());
+        .extend(request.non_openai_extensions());
     Ok(value)
 }
+
 pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     let root = object(&value)?;
     let candidates = root.get("candidates").and_then(Value::as_array);

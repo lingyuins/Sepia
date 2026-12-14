@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Check, Layers, Pencil, Plus, Search, Trash2, X } from 'lucide-react'
 import { api } from '../api'
-import { ALL_ROUTES_GROUP_ID, scopedModels } from '../key-models'
+import { ALL_ROUTES_GROUP_ID, scopedModels, setVisibleMembers } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal } from './UI'
 
@@ -40,6 +40,13 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
     setEditor((current) => current && ({
       ...current,
       members: current.members.includes(value) ? current.members.filter((item) => item !== value) : [...current.members, value],
+    }))
+  }
+  const selectVisible = (selected: boolean) => {
+    const values = visibleOptions.map((option) => option.value)
+    setEditor((current) => current && ({
+      ...current,
+      members: setVisibleMembers(current.members, values, selected),
     }))
   }
   const save = async (event: React.FormEvent) => {
@@ -97,8 +104,8 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
               <span className="model-group-selection-count">{editor.members.length} / {options.length}</span>
             </div>
             <div className="model-group-selection-actions">
-              <button type="button" onClick={() => setEditor((current) => current && ({ ...current, members: options.map((option) => option.value) }))}>{t('selectAll')}</button>
-              <button type="button" onClick={() => setEditor((current) => current && ({ ...current, members: [] }))}>{t('clear')}</button>
+              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(true)}>{t('selectAll')}</button>
+              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(false)}>{t('clear')}</button>
             </div>
             {visibleOptions.length ? (
               <div className="model-group-option-list">

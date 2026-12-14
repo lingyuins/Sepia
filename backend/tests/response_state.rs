@@ -1009,6 +1009,50 @@ async fn dropped_foreground_response_stream_reaches_failed_terminal_state() {
 }
 
 #[tokio::test]
+async fn exhausted_stream_admission_fails_the_persisted_response_before_returning() {
+    let upstream = Router::new().fallback(post(|| async {
+        ([("content-type", "text/event-stream")], ": connected\n\n")
+    }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"empty","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let requests = store.requests().await.unwrap();
+    let id = &requests[0].id;
+    assert_eq!(requests[0].status, "failed");
+    let attempts = store.attempts(id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|attempt| {
+        attempt
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("ended without text"))
+    }));
+    let stored = store.response(1, id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "failed");
+    let saved: Value = client
+        .get(format!("http://{address}/v1/responses/resp_{id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["status"], "failed");
+    assert_eq!(saved["model"], "chat");
+    assert_eq!(saved["error"]["code"], "server_error");
+}
+
+#[tokio::test]
 async fn cancelling_background_response_closes_upstream_body_and_releases_request() {
     struct Closed(tokio::sync::mpsc::UnboundedSender<()>);
     impl Drop for Closed {

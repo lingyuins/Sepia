@@ -1237,7 +1237,6 @@ pub async fn relay(
                                 }
                                 crate::relay::admit_stream(
                                     feed,
-                                    snapshot.first_byte_timeout_seconds,
                                     snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
                                 )
                                 .await
@@ -1336,9 +1335,14 @@ pub async fn relay(
                                     inflight: Some(inflight),
                                     log_bodies: snapshot.log_bodies,
                                     inbound_protocol,
-                                    response_context,
                                     response_state: response_state
+                                        .filter(|_| {
+                                            response_context.as_ref().is_some_and(|context| {
+                                                context.store || context.background
+                                            })
+                                        })
                                         .map(|lifecycle| (lifecycle.client_key, lifecycle.id)),
+                                    response_context,
                                 },
                             );
                             return stream;

@@ -147,6 +147,88 @@ fn responses_provider_encodes_chat_requests_and_decodes_completed_responses() {
 }
 
 #[test]
+fn native_chat_reasoning_extensions_survive_chat_encoding_only() {
+    let value = json!({
+        "model":"x",
+        "messages":[{"role":"user","content":"Think"}],
+        "reasoning":{"effort":"high","budget_tokens":4096},
+        "reasoning_summary":"detailed"
+    });
+    let request = decode_request(Protocol::OpenAI, value.clone(), None).unwrap();
+    let chat = encode_request(Protocol::OpenAI, &request, "upstream-model").unwrap();
+    assert_eq!(chat["reasoning"], value["reasoning"]);
+    assert_eq!(chat["reasoning_summary"], "detailed");
+    let anthropic = encode_request(Protocol::Anthropic, &request, "upstream-model").unwrap();
+    assert!(anthropic.get("reasoning").is_none());
+    assert!(anthropic.get("reasoning_summary").is_none());
+    let gemini = encode_request(Protocol::Gemini, &request, "upstream-model").unwrap();
+    assert!(gemini.get("reasoning").is_none());
+    assert!(gemini.get("reasoning_summary").is_none());
+}
+
+#[test]
+fn converted_openai_controls_stay_on_their_supported_protocols() {
+    let (response_request, _) = sepia_gateway::responses::decode_request_with_context(json!({
+        "model":"x",
+        "input":"Think",
+        "max_output_tokens":123,
+        "reasoning":{"effort":"high","summary":"concise"},
+        "service_tier":"priority","prompt_cache_key":"example","prompt_cache_retention":"24h",
+        "parallel_tool_calls":true,"safety_identifier":"client","store":true,
+        "metadata":{"tag":"local"},"seed":42,"response_format":{"type":"json_object"}
+    }))
+    .unwrap();
+    let response_body = encode_request(
+        Protocol::OpenAIResponses,
+        &response_request,
+        "upstream-model",
+    )
+    .unwrap();
+    assert_eq!(
+        response_body["reasoning"],
+        json!({"effort":"high","summary":"concise"})
+    );
+    assert_eq!(response_body["store"], false);
+    assert_eq!(response_body["prompt_cache_key"], "example");
+    assert_eq!(response_body["prompt_cache_retention"], "24h");
+    assert_eq!(response_body["service_tier"], "priority");
+    assert!(response_body.get("metadata").is_none());
+    for protocol in [Protocol::Anthropic, Protocol::Gemini] {
+        let body = encode_request(protocol, &response_request, "upstream-model").unwrap();
+        for key in [
+            "reasoning",
+            "reasoning_effort",
+            "reasoning_summary",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "service_tier",
+            "parallel_tool_calls",
+            "safety_identifier",
+            "store",
+            "metadata",
+            "response_format",
+            "seed",
+        ] {
+            assert!(body.get(key).is_none(), "{protocol:?} received {key}");
+        }
+        match protocol {
+            Protocol::Anthropic => assert_eq!(body["max_tokens"], 123),
+            Protocol::Gemini => assert_eq!(body["generationConfig"]["maxOutputTokens"], 123),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn native_anthropic_metadata_survives_the_openai_control_filter() {
+    let mut value = request(Protocol::Anthropic);
+    value["metadata"] = json!({"user_id":"example"});
+    let request = decode_request(Protocol::Anthropic, value.clone(), None).unwrap();
+    let wire = encode_request(Protocol::Anthropic, &request, "example").unwrap();
+    assert_eq!(wire["metadata"], value["metadata"]);
+}
+
+#[test]
 fn responses_stream_events_decode_to_shared_events() {
     let wire = concat!(
         "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"example\",\"status\":\"in_progress\"}}\n\n",

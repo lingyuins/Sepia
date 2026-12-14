@@ -529,7 +529,7 @@ export const translations = {
   connectTimeout: ['Connect timeout (seconds)', '连接超时（秒）', '接続タイムアウト（秒）'],
   connectTimeoutHint: ['TCP connection budget per upstream attempt, 1–60 seconds.', '每次上游尝试的 TCP 连接预算，1–60 秒。', '上流試行ごとの TCP 接続予算（1〜60 秒）。'],
   firstByteTimeout: ['First byte timeout (seconds)', '首字节超时（秒）', '最初のバイトまでのタイムアウト（秒）'],
-  firstByteTimeoutHint: ['Wait for upstream response headers; streaming bodies are not bounded by this, 1–600 seconds.', '等待上游响应头的时间；流式正文不受此限制，1–600 秒。', '上流レスポンスヘッダーの待ち時間。ストリーム本文には適用されません（1〜600 秒）。'],
+  firstByteTimeoutHint: ['Wait for upstream response headers; streaming body progress is governed by the stream idle timeout, 1–600 seconds.', '等待上游响应头；流式正文按流式空闲超时限制，1–600 秒。', '上流レスポンスヘッダーの待ち時間。ストリーム本文の進行はアイドルタイムアウトで制限されます（1〜600 秒）。'],
   streamIdleTimeout: ['Stream idle timeout (seconds)', '流式空闲超时（秒）', 'ストリームアイドルタイムアウト（秒）'],
   streamIdleTimeoutHint: ['Maximum gap between SSE chunks before the stream fails, 1–600 seconds.', 'SSE 数据块之间的最大间隔，超过即判定流失败，1–600 秒。', 'SSE チャンク間の最大間隔。超えるとストリーム失敗（1〜600 秒）。'],
   retryAfterCap: ['Retry-After cap (seconds)', 'Retry-After 上限（秒）', 'Retry-After 上限（秒）'],

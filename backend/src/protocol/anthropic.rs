@@ -240,6 +240,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        source_protocol: Protocol::Anthropic,
     })
 }
 pub fn content_block_value(block: &ContentBlock) -> Value {
@@ -313,9 +314,10 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    map.extend(request.passthrough.clone());
+    map.extend(request.non_openai_extensions());
     Ok(value)
 }
+
 /// Anthropic reports `input_tokens` EXCLUDING cache reads and writes. The
 /// shared model normalizes to the OpenAI/Gemini convention (input INCLUDES
 /// cached + cache-write) so logs, totals and billing use one formula across

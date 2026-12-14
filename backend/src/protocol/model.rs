@@ -8,8 +8,7 @@ pub enum Protocol {
     OpenAI,
     Anthropic,
     Gemini,
-    /// Outbound-only: relays to an upstream Responses API. Inbound Responses
-    /// requests are normalized by `crate::responses` before entering the relay.
+    /// Inbound Responses requests are normalized by `crate::responses`.
     #[serde(rename = "openai-responses")]
     OpenAIResponses,
 }
@@ -133,6 +132,54 @@ pub struct ChatRequest {
     pub tool_choice: ToolChoice,
     pub allowed_tools: Vec<String>,
     pub passthrough: Map<String, Value>,
+    /// Distinguishes native extensions from controls normalized for another wire format.
+    pub source_protocol: Protocol,
+}
+
+impl ChatRequest {
+    /// Keep provider extensions (including Anthropic's own metadata) while
+    /// excluding OpenAI controls from Anthropic and Gemini request bodies.
+    pub(super) fn non_openai_extensions(&self) -> impl Iterator<Item = (String, Value)> {
+        let from_openai = matches!(
+            self.source_protocol,
+            Protocol::OpenAI | Protocol::OpenAIResponses
+        );
+        self.passthrough
+            .iter()
+            .filter(move |(key, _)| {
+                !from_openai
+                    || !matches!(
+                        key.as_str(),
+                        "reasoning"
+                            | "reasoning_effort"
+                            | "reasoning_summary"
+                            | "max_tokens"
+                            | "max_completion_tokens"
+                            | "temperature"
+                            | "top_p"
+                            | "stop"
+                            | "stream"
+                            | "tools"
+                            | "tool_choice"
+                            | "parallel_tool_calls"
+                            | "response_format"
+                            | "stream_options"
+                            | "seed"
+                            | "logprobs"
+                            | "top_logprobs"
+                            | "presence_penalty"
+                            | "frequency_penalty"
+                            | "user"
+                            | "prompt_cache_key"
+                            | "prompt_cache_retention"
+                            | "store"
+                            | "metadata"
+                            | "service_tier"
+                            | "safety_identifier"
+                    )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

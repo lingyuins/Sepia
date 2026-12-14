@@ -227,38 +227,33 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
             chat.insert("reasoning_summary".into(), summary.clone());
         }
     }
-    for name in ["service_tier", "prompt_cache_key", "prompt_cache_retention"] {
-        if let Some(value) = root.get(name).filter(|value| !value.is_null()) {
-            chat.insert(name.into(), value.clone());
-        }
-    }
     chat.insert(
         "max_tokens".into(),
         root.get("max_output_tokens")
             .cloned()
             .unwrap_or(Value::Null),
     );
-    for (key, value) in root {
-        if matches!(
-            key.as_str(),
-            "service_tier"
-                | "prompt_cache_key"
-                | "prompt_cache_retention"
-                | "seed"
-                | "response_format"
-                | "logprobs"
-                | "top_logprobs"
-                | "presence_penalty"
-                | "frequency_penalty"
-                | "user"
-                | "safety_identifier"
-                | "store"
-                | "metadata"
-        ) {
-            chat.insert(key.clone(), value.clone());
+    // `store` and `metadata` belong to the local ResponseContext only.
+    for name in [
+        "reasoning_summary",
+        "service_tier",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "seed",
+        "response_format",
+        "logprobs",
+        "top_logprobs",
+        "presence_penalty",
+        "frequency_penalty",
+        "user",
+        "safety_identifier",
+    ] {
+        if let Some(value) = root.get(name).filter(|value| !value.is_null()) {
+            chat.insert(name.into(), value.clone());
         }
     }
     let mut request = decode_chat_request(Protocol::OpenAI, Value::Object(chat), None)?;
+    request.source_protocol = Protocol::OpenAIResponses;
     for (index, item) in reasoning_items {
         request.messages[index].responses_reasoning = Some(item);
     }

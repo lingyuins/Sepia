@@ -183,6 +183,12 @@ pub async fn create_response(
             "response state unavailable",
         );
     }
+    // A disconnect can drop the request while the relay is still waiting for
+    // its first usable output, before the streaming body owns a guard.
+    let response_guard = crate::relay::ResponseGuard::new(
+        state.store.clone(),
+        (store || background).then(|| (client.id, id.clone())),
+    );
     if background {
         {
             let mut tasks = state.response_tasks.lock().unwrap();
@@ -218,41 +224,26 @@ pub async fn create_response(
                         .await;
                 }
                 let response = crate::server::relay(
-                    background_state.clone(),
+                    background_state,
                     background_headers,
                     background_inbound,
                     background_peer,
                     background_body,
                     Some(crate::server::ResponseLifecycle {
                         client_key: task_client.id,
-                        id: id_for_task.clone(),
+                        id: id_for_task,
                         input_items: input,
                     }),
                 )
                 .await;
-                let (parts, body) = response.into_parts();
-                if !parts.status.is_success()
-                    && background_state
-                        .store
-                        .response(task_client.id, &response_id(&id_for_task))
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|stored| !terminal(&stored.status))
-                {
-                    let _ = background_state
-                        .store
-                        .response_status(task_client.id, &response_id(&id_for_task), "failed")
-                        .await;
-                }
-                let _ = body;
+                response_guard.finish_admission(response.status()).await;
             });
             tasks.insert(id.clone(), task);
         }
         let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":0,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
         return Json(value).into_response();
     }
-    crate::server::relay(
+    let response = crate::server::relay(
         state,
         headers,
         crate::server::InboundProtocol::OpenAIResponses,
@@ -264,7 +255,9 @@ pub async fn create_response(
             input_items: input,
         }),
     )
-    .await
+    .await;
+    response_guard.finish_admission(response.status()).await;
+    response
 }
 
 pub async fn get_response(

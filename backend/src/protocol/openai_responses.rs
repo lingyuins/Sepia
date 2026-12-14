@@ -210,6 +210,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
                 | "reasoning_effort"
                 | "reasoning_summary"
                 | "stream_options"
+                | "store"
         ) {
             continue;
         }
