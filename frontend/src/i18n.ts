@@ -858,6 +858,7 @@ export const translations = {
   modelsAddedCount: ['{count} models added to the list', '已添加 {count} 个模型到列表', '{count}件のモデルをリストに追加しました'],
   candidateProvider: ['Candidate {number} provider', '候选 {number} 供应商', '候補{number}プロバイダー'],
   candidateModel: ['Candidate {number} model', '候选 {number} 模型', '候補{number}モデル'],
+  noEnabledProviders: ['No enabled providers', '没有已启用的供应商', '有効なプロバイダーがありません'],
   moveCandidateUp: ['Move {name} up', '上移{name}', '{name}を上に移動'],
   moveCandidateDown: ['Move {name} down', '下移{name}', '{name}を下に移動'],
   removeCandidate: ['Remove {name}', '移除{name}', '{name}を削除'],

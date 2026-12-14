@@ -47,6 +47,7 @@ import {
 } from '../route-strategy'
 import { themeSkin } from '../theme'
 import { RouteCards } from '../components/RouteCards'
+import { enabledFirst } from '../management-list'
 
 type ProbeResult = {
   ok: boolean
@@ -92,8 +93,9 @@ function useRouteMeta() {
 function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () => void }) {
   const { providers, run, notify } = useWorkspace()
   const { t } = useRouteMeta()
+  const enabledProviders = providers.filter((provider) => provider.enabled)
   const modelsFor = (name: string) => {
-    const provider = providers.find((item) => item.name === name)
+    const provider = enabledProviders.find((item) => item.name === name)
     return provider ? modelsForProvider(provider) : []
   }
 
@@ -106,7 +108,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
           .map((candidate) => ({ ...candidate }))
       : [],
   )
-  const [expandedProvider, setExpandedProvider] = useState(providers[0]?.name || '')
+  const [expandedProvider, setExpandedProvider] = useState(enabledProviders[0]?.name || '')
   const [modelQuery, setModelQuery] = useState('')
   const [patterns, setPatterns] = useState<string[]>(
     route?.patterns || (route ? [route.match] : []),
@@ -363,66 +365,70 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
               />
             </label>
             <div className="candidate-provider-list">
-              {providers.map((provider) => {
-                const models = modelsForProvider(provider).filter((model) =>
-                  model.toLowerCase().includes(modelQuery.trim().toLowerCase()),
-                )
-                const expanded = expandedProvider === provider.name
-                return (
-                  <div
-                    className={`candidate-provider ${expanded ? 'expanded' : ''}`}
-                    key={provider.id}
-                  >
-                    <button
-                      type="button"
-                      className="candidate-provider-toggle"
-                      aria-expanded={expanded}
-                      onClick={() => setExpandedProvider(expanded ? '' : provider.name)}
+              {enabledProviders.length ? (
+                enabledProviders.map((provider) => {
+                  const models = modelsForProvider(provider).filter((model) =>
+                    model.toLowerCase().includes(modelQuery.trim().toLowerCase()),
+                  )
+                  const expanded = expandedProvider === provider.name
+                  return (
+                    <div
+                      className={`candidate-provider ${expanded ? 'expanded' : ''}`}
+                      key={provider.id}
                     >
-                      <span>{provider.name}</span>
-                      <small className="tabular">
-                        {models.length}/{modelsForProvider(provider).length}
-                      </small>
-                      <ChevronDown size={13} />
-                    </button>
-                    {expanded && (
-                      <div className="candidate-provider-models">
-                        {models.length ? (
-                          models.map((model) => {
-                            const selected = candidates.some(
-                              (candidate) =>
-                                candidate.provider === provider.name && candidate.model === model,
-                            )
-                            return (
-                              <button
-                                type="button"
-                                className={selected ? 'selected' : ''}
-                                aria-pressed={selected}
-                                key={model}
-                                onClick={() => toggleCandidate(provider, model)}
-                              >
-                                <span className="mono" title={model}>
-                                  {model}
-                                </span>
-                                {selected && <Check size={13} />}
-                              </button>
-                            )
-                          })
-                        ) : (
-                          <span className="candidate-no-models">{t('noMatchingModels')}</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
+                      <button
+                        type="button"
+                        className="candidate-provider-toggle"
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedProvider(expanded ? '' : provider.name)}
+                      >
+                        <span>{provider.name}</span>
+                        <small className="tabular">
+                          {models.length}/{modelsForProvider(provider).length}
+                        </small>
+                        <ChevronDown size={13} />
+                      </button>
+                      {expanded && (
+                        <div className="candidate-provider-models">
+                          {models.length ? (
+                            models.map((model) => {
+                              const selected = candidates.some(
+                                (candidate) =>
+                                  candidate.provider === provider.name && candidate.model === model,
+                              )
+                              return (
+                                <button
+                                  type="button"
+                                  className={selected ? 'selected' : ''}
+                                  aria-pressed={selected}
+                                  key={model}
+                                  onClick={() => toggleCandidate(provider, model)}
+                                >
+                                  <span className="mono" title={model}>
+                                    {model}
+                                  </span>
+                                  {selected && <Check size={13} />}
+                                </button>
+                              )
+                            })
+                          ) : (
+                            <span className="candidate-no-models">{t('noMatchingModels')}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              ) : (
+                <span className="candidate-no-models">{t('noEnabledProviders')}</span>
+              )}
             </div>
             <button
               type="button"
               className="add-candidate-button"
-              disabled={!providers.some((provider) => modelsForProvider(provider).length)}
+              disabled={!enabledProviders.some((provider) => modelsForProvider(provider).length)}
               onClick={() => {
-                const next = providers
+                const next = enabledProviders
                   .flatMap((provider) =>
                     modelsForProvider(provider).map((model) => ({ provider, model })),
                   )
@@ -488,7 +494,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                       variant="compact"
                       label={t('candidateProvider', { number: index + 1 })}
                       value={candidate.provider}
-                      options={providers.map((provider) => ({
+                      options={enabledProviders.map((provider) => ({
                         value: provider.name,
                         label: provider.name,
                       }))}
@@ -591,19 +597,23 @@ export function RoutingView() {
 
   const filtered = useMemo(
     () =>
-      routes.filter((route) =>
-        `${route.name} ${route.slug || ''} ${route.match} ${routeDisplayCandidates(
-          route,
-        )
-          .map((candidate) => `${candidate.provider} ${candidate.model}`)
-          .join(' ')}`
-          .toLowerCase()
-          .includes(query.toLowerCase()),
+      enabledFirst(
+        routes.filter((route) =>
+          `${route.name} ${route.slug || ''} ${route.match} ${routeDisplayCandidates(
+            route,
+          )
+            .map((candidate) => `${candidate.provider} ${candidate.model}`)
+            .join(' ')}`
+            .toLowerCase()
+            .includes(query.toLowerCase()),
+        ),
+        (route) => route.active,
       ),
     [routes, query],
   )
 
   const selectedRoute = filtered.find((route) => route.id === selectedId) || filtered[0]
+  const selectRoute = (route: RouteRule) => setSelectedId(route.id)
   const routeListRef = useRef<HTMLDivElement>(null)
   const [listFade, setListFade] = useState({ top: false, bottom: false })
   const updateListFade = () => {
@@ -618,12 +628,12 @@ export function RoutingView() {
   // rows exist above/below instead of cutting a row in half at the boundary.
   useEffect(() => {
     updateListFade()
-  }, [filtered.length])
+  }, [filtered])
   useEffect(() => {
     routeListRef.current
       ?.querySelector('.route-list-item.selected')
       ?.scrollIntoView({ block: 'nearest' })
-  }, [selectedId])
+  }, [selectedId, filtered])
 
   useEffect(() => {
     if (selectedId && !filtered.some((route) => route.id === selectedId)) {
@@ -632,6 +642,7 @@ export function RoutingView() {
   }, [filtered, selectedId])
 
   const updateRoute = (id: number, enabled: boolean) => {
+    setSelectedId(id)
     run(() =>
       api(`/api/v1/routes/${id}/enabled`, {
         method: 'POST',
@@ -786,7 +797,7 @@ export function RoutingView() {
                   type="button"
                   className={`route-list-item ${selectedRoute.id === route.id ? 'selected' : ''}`}
                   key={route.id}
-                  onClick={() => setSelectedId(route.id)}
+                  onClick={() => selectRoute(route)}
                 >
                   <span className="route-list-name">
                     {route.name || route.slug}

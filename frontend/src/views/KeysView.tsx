@@ -5,6 +5,7 @@ import { api, keyCreateInput, keyEditDraft, keyInput, policyInput } from '../api
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
 import { LiveRefreshCoalescer } from '../live-refresh'
+import { enabledFirst } from '../management-list'
 import { WorkspaceRefreshQueue } from '../workspace-data'
 import {
   formatCount,
@@ -166,6 +167,7 @@ export function KeysView() {
         : undefined,
     [editingKey, routes, providers],
   )
+  const orderedClientKeys = enabledFirst(clientKeys, (key) => key.enabled)
 
   const toggleKey = async (id: number, enabled: boolean) => {
     try {
@@ -210,7 +212,7 @@ export function KeysView() {
               </tr>
             </thead>
             <tbody>
-              {clientKeys.map((key) => {
+              {orderedClientKeys.map((key) => {
                 const traffic = usage[key.id]
                 const limits = quota[key.id]
                 const rate = (used: number | undefined, limit: number) => {

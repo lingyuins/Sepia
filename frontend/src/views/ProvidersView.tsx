@@ -5,6 +5,7 @@ import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } 
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
+import { enabledFirst } from '../management-list'
 
 export function ProvidersView() {
   const { providers, notify, routes, channelGroups, run, session } = useWorkspace()
@@ -36,11 +37,14 @@ export function ProvidersView() {
   const [filter, setFilter] = useState('All')
   const [groupFilter, setGroupFilter] = useState('all')
 
-  const filtered = providers.filter(
-    (p) =>
-      p.name.toLowerCase().includes(query.toLowerCase()) &&
-      (filter === 'All' || (filter === 'Active' ? p.enabled : !p.enabled)) &&
-      (groupFilter === 'all' || p.group === groupFilter),
+  const filtered = enabledFirst(
+    providers.filter(
+      (p) =>
+        p.name.toLowerCase().includes(query.toLowerCase()) &&
+        (filter === 'All' || (filter === 'Active' ? p.enabled : !p.enabled)) &&
+        (groupFilter === 'all' || p.group === groupFilter),
+    ),
+    (provider) => provider.enabled,
   )
 
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
