@@ -521,6 +521,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 | `Dockerfile` | 双架构、非 root 容器构建 |
 | `compose.yaml` | 本机回环端口与命名卷部署（默认 SQLite） |
 | `deploy/` | PostgreSQL、MySQL、Redis 独立 Compose 示例与 systemd 服务单元 |
+| `scripts/release-version.mjs` | 发布版本元数据同步与检查 |
 | `scripts/` | 原生包打包与解压启动检查 |
 | `.github/workflows/` | 唯一验证、构建与发布 workflow |
 | `start.cmd` | Windows 开发启动脚本 |
@@ -528,7 +529,27 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 ### 验证命令
 
-在仓库根目录执行：
+正式发布的默认路径是 **GitHub Actions 远程验证**，不要求本地运行完整 Cargo、Clippy、前端测试或构建。这样可以避免在本机生成大量 Cargo target、增量缓存和 Windows PDB 调试符号。
+
+本地发布前只做轻量检查：
+
+```sh
+node scripts/release-version.mjs --check X.Y.Z
+git diff --check
+git status --short
+```
+
+`release-version.mjs` 检查 Cargo 包版本、前端包及 lockfile、Cargo lockfile 和 README 版本示例是否一致；它不编译或安装依赖。确认差异后提交版本文件，先推送 `main`，再推送 `vX.Y.Z` 注解 Tag。Release workflow 会在 GitHub runner 上执行全部前端和 Rust 检查、五个原生平台打包及 smoke test、双架构 Docker 构建和容器检查，只有全部通过后才发布 GitHub Release 和镜像。
+
+如果需要在 Tag 前先做一次远程预检，可执行：
+
+```sh
+gh workflow run release.yml --repo lingyuins/Sepia --ref main
+```
+
+该 `workflow_dispatch` 运行会完成远程验证和构建，但不创建 Release、不推送镜像。预检通过后仍由正式 `vX.Y.Z` Tag 完成发布；预检和 Tag 会各运行一次 workflow。小改动或仅版本升级时可直接使用 Tag 路径。
+
+下面的命令仅用于**有明确需要的本地开发调试**，不是发布前置条件：
 
 ```sh
 npm run typecheck --prefix frontend
@@ -539,7 +560,13 @@ cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
 
-后端测试覆盖原生/跨协议 JSON 与 SSE、工具与多模态、Responses 状态、辅助端点、故障转移、配额、凭据、管理 API、模型元数据、WASM 插件运行时、应用内更新（Release 解析、SHA256 校验、暂存与交接选择）与 MCP 管理面（逐请求鉴权、授权裁剪、工具副作用与审计），使用本地可控 HTTP 上游。它们不替代使用真实供应商账户的兼容性验证。
+本地调试确实需要编译时，优先使用可删除的专用 target 目录，并关闭增量缓存和调试符号：
+
+```sh
+CARGO_TARGET_DIR=/path/to/disposable/sepia-target CARGO_INCREMENTAL=0 RUSTFLAGS='-C debuginfo=0' cargo test --manifest-path backend/Cargo.toml
+```
+
+不要把 `cargo clean` 当作发布步骤；它可能清理其他任务共享的 target。后端测试覆盖原生/跨协议 JSON 与 SSE、工具与多模态、Responses 状态、辅助端点、故障转移、配额、凭据、管理 API、模型元数据、WASM 插件运行时、应用内更新（Release 解析、SHA256 校验、暂存与交接选择）与 MCP 管理面（逐请求鉴权、授权裁剪、工具副作用与审计），使用本地可控 HTTP 上游。它们不替代使用真实供应商账户的兼容性验证。
 
 ---
 
@@ -1051,6 +1078,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 | `Dockerfile` | Multi-architecture non-root container build |
 | `compose.yaml` | Loopback-only, named-volume deployment (SQLite by default) |
 | `deploy/` | Standalone PostgreSQL, MySQL, and Redis Compose examples plus a systemd unit |
+| `scripts/release-version.mjs` | Release metadata synchronization and checks |
 | `scripts/` | Native archive packaging and extracted-startup checks |
 | `.github/workflows/` | Single verification, build, and release workflow |
 | `start.cmd` | Windows development launcher |
@@ -1058,7 +1086,27 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 ### Verification commands
 
-From the repository root:
+The default path for a formal release is **remote verification in GitHub Actions**. A local full Cargo, Clippy, frontend test, or build run is not required. This avoids accumulating Cargo targets, incremental caches, and Windows PDB debug symbols on the development machine.
+
+Before a release, run only these lightweight local checks:
+
+```sh
+node scripts/release-version.mjs --check X.Y.Z
+git diff --check
+git status --short
+```
+
+`release-version.mjs` checks the Cargo package version, frontend package and lockfile versions, Cargo lockfile, and README version examples without compiling or installing dependencies. After reviewing the diff, commit the version files, push `main`, then push the annotated `vX.Y.Z` tag. The Release workflow runs all frontend and Rust checks, native packaging and smoke tests for five platforms, dual-architecture Docker builds, and container checks on GitHub runners. It publishes the GitHub Release and images only after all required jobs pass.
+
+For an optional remote preflight before tagging, run:
+
+```sh
+gh workflow run release.yml --repo lingyuins/Sepia --ref main
+```
+
+That `workflow_dispatch` run performs remote verification and builds but does not create a Release or publish images. The formal `vX.Y.Z` tag still performs the publication; preflight and tagging each run the workflow. For small changes or version-only updates, use the direct tag path.
+
+The following commands are for **explicit local development debugging**, not release prerequisites:
 
 ```sh
 npm run typecheck --prefix frontend
@@ -1069,7 +1117,13 @@ cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
 
-Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal content, Responses state, auxiliary endpoints, failover, quotas, credentials, management APIs, model metadata, the WASM plugin runtime, in-app self-update (release parsing, SHA256 verification, staging, and handoff selection), and the MCP management surface (per-request auth, grant-based tool trimming, tool side effects, and audit) using controllable local HTTP upstreams. They do not replace compatibility testing with real provider accounts.
+When local compilation is necessary, prefer a disposable target directory and disable incremental caches and debug symbols:
+
+```sh
+CARGO_TARGET_DIR=/path/to/disposable/sepia-target CARGO_INCREMENTAL=0 RUSTFLAGS='-C debuginfo=0' cargo test --manifest-path backend/Cargo.toml
+```
+
+Do not use `cargo clean` as a release step; it may remove targets shared by other work. Backend tests cover native/cross-protocol JSON and SSE, tools and multimodal content, Responses state, auxiliary endpoints, failover, quotas, credentials, management APIs, model metadata, the WASM plugin runtime, in-app self-update (release parsing, SHA256 verification, staging, and handoff selection), and the MCP management surface (per-request auth, grant-based tool trimming, tool side effects, and audit) using controllable local HTTP upstreams. They do not replace compatibility testing with real provider accounts.
 
 ---
 
