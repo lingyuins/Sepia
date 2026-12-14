@@ -163,6 +163,9 @@ pub fn candidate_protocols(provider: &crate::Provider, inbound: &InboundProtocol
             }
         }
         ProviderProtocol::OpenAIResponses => vec![Protocol::OpenAIResponses, Protocol::OpenAI],
+        ProviderProtocol::OpenAIChatFirst => vec![Protocol::OpenAI, Protocol::OpenAIResponses],
+        ProviderProtocol::OpenAIChatOnly => vec![Protocol::OpenAI],
+        ProviderProtocol::OpenAIResponsesOnly => vec![Protocol::OpenAIResponses],
         ProviderProtocol::Anthropic => vec![Protocol::Anthropic],
         ProviderProtocol::Gemini => vec![Protocol::Gemini],
     }
@@ -623,6 +626,9 @@ pub async fn relay(
             return error(StatusCode::BAD_REQUEST, message);
         }
     };
+    let persistent = response_context
+        .as_ref()
+        .filter(|context| crate::responses::persistent_reasoning(&context.original));
     let _ = state
         .store
         .set_request_model(&request_id, &request.model)
@@ -753,6 +759,12 @@ pub async fn relay(
             else {
                 continue;
             };
+            if persistent.is_some()
+                && (provider.protocol != ProviderProtocol::OpenAIResponsesOnly
+                    || provider.plugin_id.is_some())
+            {
+                continue;
+            }
             if !state
                 .store
                 .provider_allowed(client.id, provider.id)
@@ -949,6 +961,9 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
+                        if let Some(context) = persistent {
+                            crate::responses::encode_persistent_fields(&mut encoded_body, context);
+                        }
                         crate::rewrite::apply_params(&mut encoded_body, &rewrite, *protocol);
                         let effective_model = match gemini_model {
                             Some(rewritten) => rewritten,
@@ -994,6 +1009,18 @@ pub async fn relay(
                             crate::rewrite::header_pairs(&rewrite),
                             plugin_headers,
                         );
+                        let poll_headers =
+                            persistent.filter(|context| context.background).map(|_| {
+                                out_headers
+                                    .iter()
+                                    .filter_map(|(name, value)| {
+                                        Some((
+                                            name.parse::<axum::http::HeaderName>().ok()?,
+                                            value.parse::<axum::http::HeaderValue>().ok()?,
+                                        ))
+                                    })
+                                    .collect::<HeaderMap>()
+                            });
                         let upstream = if provider.plugin_id.is_some() {
                             crate::plugin::provider_fetch(
                                 &state,
@@ -1021,7 +1048,13 @@ pub async fn relay(
                                     headers: out_headers,
                                 },
                                 crate::relay::Timeouts {
-                                    first_byte_seconds: snapshot.first_byte_timeout_seconds,
+                                    first_byte_seconds: if persistent
+                                        .is_some_and(|context| !context.background)
+                                    {
+                                        crate::relay::PERSISTENT_TIMEOUT_SECONDS
+                                    } else {
+                                        snapshot.first_byte_timeout_seconds
+                                    },
                                     stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
                                 },
                             )
@@ -1347,9 +1380,22 @@ pub async fn relay(
                             );
                             return stream;
                         }
-                        let value = match response.json().await {
+                        let result = match (persistent, poll_headers) {
+                            (Some(_), Some(headers)) => Ok(crate::relay::poll_persistent_response(
+                                &selection.client,
+                                &target,
+                                &secret,
+                                headers,
+                                response,
+                                std::time::Duration::from_secs(snapshot.first_byte_timeout_seconds),
+                            )
+                            .await),
+                            (Some(_), None) => crate::relay::read_persistent_json(response).await,
+                            (None, _) => response.json().await.map_err(|_| "invalid upstream JSON"),
+                        };
+                        let value = match result {
                             Ok(value) => value,
-                            Err(_) => {
+                            Err(message) => {
                                 retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
@@ -1366,7 +1412,7 @@ pub async fn relay(
                                         provider_key_id: Some(key_id),
                                         model,
                                         status: "retry",
-                                        error: Some(&format!("invalid upstream JSON ({endpoint})")),
+                                        error: Some(&format!("{message} ({endpoint})")),
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,
@@ -1397,7 +1443,12 @@ pub async fn relay(
                                     return error(StatusCode::BAD_GATEWAY, message);
                                 }
                             };
-                        let mut decoded: ChatResponse = match decode_response(*protocol, value) {
+                        let decoded = if persistent.is_some() {
+                            crate::protocol::decode_persistent_response(value)
+                        } else {
+                            decode_response(*protocol, value)
+                        };
+                        let mut decoded: ChatResponse = match decoded {
                             Ok(response) => response,
                             Err(message) => {
                                 retryable_failure = true;
@@ -1434,16 +1485,18 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
-                        if snapshot.normalize_text_tool_calls {
+                        if snapshot.normalize_text_tool_calls && persistent.is_none() {
                             crate::relay::normalize_text_response(&mut decoded, &request);
                         }
                         // Success telemetry only after the body decoded: headers alone
                         // must not mark the candidate healthy or sticky.
+                        let upstream_succeeded = persistent.is_none()
+                            || decoded.finish_reason != crate::protocol::FinishReason::Other;
                         state.routing_stats.record(
                             route.id,
                             provider.id,
                             model,
-                            true,
+                            upstream_succeeded,
                             first_byte_ms,
                         );
                         let _ = state
@@ -1491,6 +1544,7 @@ pub async fn relay(
                         let status = match rendered.as_ref().map(|response| response.status()) {
                             Some(StatusCode::CONFLICT) => "cancelled",
                             Some(status) if !status.is_success() => "failed",
+                            _ if !upstream_succeeded => "failed",
                             _ => "success",
                         };
                         record_attempt(
@@ -1621,7 +1675,9 @@ pub async fn relay(
     let _ = guard.complete("failed", 0, 0, 0).await;
     // Every candidate that could produce an attempt did so and failed; the
     // upstreams answered, so this must not read as "all channels unavailable".
-    let message = if attempts_used == 0 {
+    let message = if attempts_used == 0 && persistent.is_some() {
+        "persistent reasoning requires an available Responses-only HTTP provider".to_string()
+    } else if attempts_used == 0 {
         "no upstream attempt could be started".to_string()
     } else {
         format!("all {attempts_used} upstream attempt(s) failed")

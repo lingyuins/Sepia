@@ -77,7 +77,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 应用内更新 | 「系统」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
 | 安全与持久化 | SQLite / PostgreSQL / MySQL 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
-OpenAI 上游为通用双端点：按入站协议优先选择 Chat Completions 或 Responses，首腿失败在同一供应商内换另一端点一次后再推进候选。
+在供应商表单选择 **OpenAI 兼容** 后，可选择跟随客户端、Chat 优先、Responses 优先、仅 Chat Completions 或仅 Responses。前三种模式可在同一供应商内回退到另一端点。已有 `openai` 和 `openai-responses` 渠道分别对应跟随客户端和 Responses 优先。
 
 密钥、供应商与智能路由列表将启用项排在前面、禁用项放在后面。创建或编辑路由时，只有已启用供应商可加入候选；已有路由中指向停用供应商的候选仍保留在其已选配置中。供应商列表的移除按钮会先要求确认，再永久删除该供应商、上游凭证、模型目录与异步任务绑定；相关路由候选一并移除，仅删除因此失去全部候选的路由。请求、尝试与已记录正文保留。仅想临时停用时请使用启停开关；永久删除不可撤销。
 
@@ -353,7 +353,9 @@ curl http://127.0.0.1:5000/v1/responses \
 
 非后台 `store:false` 响应不能被后续读取；后台响应会保留轮询所需状态。响应 JSON 不包含 SDK 客户端便利属性 `output_text`。
 
-历史 `input` 数组支持 `type: "reasoning"` 项（含 `encrypted_content`）：转发到 Responses 上游时保留原项及顺序；回退到 Chat Completions、Anthropic 或 Gemini 时省略这类专有项，不把推理摘要或密文转成聊天正文。周围的消息、工具调用和结果保持原有顺序。
+历史 `input` 数组中的 `type: "reasoning"` 项会按原顺序转发给 Responses 上游。DeepSeek 的明文思考在 Chat 的 `reasoning_content` 和 Responses 的 `reasoning_text` 之间转换，支持 JSON、流式增量和工具调用后的历史回传。推理摘要和 `encrypted_content` 作为 Responses 专用数据处理。参见 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)和 [Responses API](https://api-docs.deepseek.com/zh-cn/guides/responses_api/)。
+
+使用支持 OpenAI 持续推理的上游时，将渠道设为 **仅 Responses**。向 `/v1/responses` 提交 `reasoning.experimental.persistent.deadline: "24h"` 和 `tools: [{"type":"clock"}]`，省略 `reasoning.effort`。长任务使用 `background: true`，保留 `store: true`，再用 Sepia 返回的响应 ID 查询或取消。持续推理使用非流式创建，后台轮询由运行中的 Sepia 实例管理。参见 [OpenAI 持续推理指南](https://developers.openai.com/api/docs/guides/persistent-reasoning)。
 
 ### Anthropic Messages
 
@@ -632,7 +634,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 
 Client keys, providers and smart routes list enabled rows first and disabled rows last. When creating or editing a route, only enabled providers can be added as candidates; existing candidates from disabled providers stay in the saved configuration. The provider list offers a confirmed permanent removal: it deletes the provider, upstream credentials, model catalog and async task bindings, removes its route candidates, and deletes only routes left empty by that removal. Requests, attempts and captured bodies are retained. Use the enable/disable switch for a temporary pause; permanent removal cannot be undone.
 
-OpenAI upstreams are universal dual-endpoint: the primary API is chosen from the inbound protocol (Chat Completions or Responses), and a failed first leg tries the other endpoint once within the same provider before advancing candidates.
+Select **OpenAI Compatible** in the provider form, then choose Match client, Chat first, Responses first, Chat Completions only, or Responses only. The first three policies can fall back to the other endpoint on the same provider. Existing `openai` and `openai-responses` channels map to Match client and Responses first, respectively.
 
 Multiple candidate outputs, automatic provider synchronization, session affinity, a public plugin marketplace/plugin auto-update, and generic conversion of arbitrary provider-specific built-in tools are not supported. Plugin strategy hooks still reorder or exclude candidates before the built-in ordering. In-app self-update of the gateway itself is supported (see "In-app updates").
 
@@ -881,7 +883,9 @@ curl http://127.0.0.1:5000/v1/responses \
 
 A non-background `store:false` response cannot be retrieved later. Background responses retain the state required for polling. Response JSON does not include the SDK convenience property `output_text`.
 
-History `input` arrays accept `type: "reasoning"` items, including `encrypted_content`. Native Responses upstreams receive these items in their original order. Chat Completions, Anthropic, and Gemini fallbacks omit these Responses-only items rather than turn reasoning summaries or ciphertext into chat text; surrounding messages, tool calls, and results retain their order.
+Native Responses upstreams receive historical `type: "reasoning"` items in their original order. Sepia maps DeepSeek's plaintext reasoning between Chat `reasoning_content` and Responses `reasoning_text` in JSON, streaming deltas, and tool-call history. Summaries and `encrypted_content` are specific to Responses. See [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/) and [Responses API](https://api-docs.deepseek.com/guides/responses_api/).
+
+For an upstream that supports OpenAI persistent reasoning, set the channel to **Responses only**. Send `reasoning.experimental.persistent.deadline: "24h"` and `tools: [{"type":"clock"}]` to `/v1/responses` with `reasoning.effort` omitted. For long tasks, set `background: true`, keep `store: true`, and use Sepia's response ID to retrieve or cancel the task. Persistent reasoning uses non-streaming creation, and the running Sepia instance manages background polling. See the [OpenAI persistent reasoning guide](https://developers.openai.com/api/docs/guides/persistent-reasoning).
 
 ### Anthropic Messages
 

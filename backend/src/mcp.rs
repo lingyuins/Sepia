@@ -539,8 +539,7 @@ fn route_json(route: &crate::Route) -> Value {
 }
 
 fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
-    serde_json::from_value(json!(value))
-        .map_err(|_| "protocol must be openai, openai-responses, anthropic or gemini".to_string())
+    crate::ProviderProtocol::parse(value)
 }
 
 /// The management tools. Read tools need the key's MCP grant; write tools
@@ -910,7 +909,7 @@ fn definitions() -> Vec<McpTool> {
             schema(
                 json!({
                     "name": string("Provider display name"),
-                    "protocol": {"type": "string", "enum": ["openai", "openai-responses", "anthropic", "gemini"], "description": "Upstream protocol"},
+                    "protocol": {"type": "string", "enum": ["openai", "openai-chat-first", "openai-responses", "openai-chat-only", "openai-responses-only", "anthropic", "gemini"], "description": "Upstream protocol and OpenAI endpoint policy"},
                     "endpoint": string("HTTP(S) base URL, e.g. https://api.example.com/v1"),
                     "models": strings("Model ids this provider serves"),
                     "group_id": string("Channel group id; defaults to official"),

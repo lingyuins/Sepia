@@ -229,6 +229,11 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             _ => Role::User,
         };
         let mut content = content_text(message.get("content").unwrap_or(&Value::Null))?;
+        if role == Role::Assistant
+            && let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str)
+        {
+            content.insert(0, ContentBlock::OpenAIReasoning(reasoning.into()));
+        }
         for call in message
             .get("tool_calls")
             .and_then(Value::as_array)
@@ -358,9 +363,32 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             arguments,
         } => json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
         ContentBlock::ToolResult { content, .. } => json!({"type":"text","text":content}),
-        ContentBlock::AnthropicThinking(_) => Value::Null,
+        ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
+pub(super) fn reasoning_item_text(item: &Value) -> Option<String> {
+    if item["type"] != "reasoning" {
+        return None;
+    }
+    let parts = item.get("content")?.as_array()?;
+    let mut texts = parts
+        .iter()
+        .filter(|part| part["type"] == "reasoning_text")
+        .filter_map(|part| part["text"].as_str())
+        .peekable();
+    texts.peek()?;
+    Some(texts.collect())
+}
+
+fn attach_reasoning(message: &mut Value, reasoning: &str) {
+    let mut text = message["reasoning_content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    text.push_str(reasoning);
+    message["reasoning_content"] = text.into();
+}
+
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
     if model.is_empty() {
         return Err("upstream model is required".into());
@@ -370,21 +398,49 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         .iter()
         .map(|text| json!({"role":"system","content":text}))
         .collect::<Vec<_>>();
-    messages.extend(request.messages.iter().flat_map(|message| {
-        if message.responses_reasoning.is_some() {
-            return Vec::new();
+    let mut pending_reasoning = None::<String>;
+    for message in &request.messages {
+        if let Some(item) = &message.responses_reasoning {
+            if let Some(text) = reasoning_item_text(item) {
+                pending_reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
+            }
+            continue;
         }
         let mut output = Vec::new();
         let mut ordinary = Vec::new();
+        let reasoning = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::OpenAIReasoning(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let flush_ordinary = |ordinary: &mut Vec<&ContentBlock>, output: &mut Vec<Value>| {
             if ordinary.is_empty() {
                 return;
             }
             let mut value = json!({"role":openai_role(message.role),"content":if ordinary.iter().all(|block| matches!(**block, ContentBlock::Text(_))) { ordinary.iter().filter_map(|block| block.as_text()).collect::<String>().into() } else { Value::Array(ordinary.iter().filter(|block| !matches!(**block, ContentBlock::ToolCall{..}|ContentBlock::ToolResult{..})).map(|block| content_block_value(block)).collect()) }});
-            let calls: Vec<_> = ordinary.iter().filter_map(|block| if let ContentBlock::ToolCall { .. } = **block { Some(content_block_value(block)) } else { None }).collect();
+            let calls: Vec<_> = ordinary
+                .iter()
+                .filter_map(|block| {
+                    if let ContentBlock::ToolCall { .. } = **block {
+                        Some(content_block_value(block))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             if !calls.is_empty() {
                 value["tool_calls"] = Value::Array(calls);
-                if ordinary.iter().filter_map(|block| block.as_text()).next().is_none() {
+                if ordinary
+                    .iter()
+                    .filter_map(|block| block.as_text())
+                    .next()
+                    .is_none()
+                {
                     value["content"] = Value::Null;
                 }
             }
@@ -392,10 +448,16 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             ordinary.clear();
         };
         for block in &message.content {
-            if matches!(block, ContentBlock::AnthropicThinking(_)) {
+            if matches!(
+                block,
+                ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_)
+            ) {
                 continue;
             }
-            if let ContentBlock::ToolResult { call_id, content, .. } = block {
+            if let ContentBlock::ToolResult {
+                call_id, content, ..
+            } = block
+            {
                 flush_ordinary(&mut ordinary, &mut output);
                 output.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
             } else {
@@ -403,8 +465,44 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             }
         }
         flush_ordinary(&mut ordinary, &mut output);
-        output
-    }));
+        if message.role == Role::Assistant {
+            let pending = pending_reasoning.take();
+            if output.is_empty() && (pending.is_some() || !reasoning.is_empty()) {
+                output.push(json!({"role":"assistant","content":null}));
+            }
+            if let Some(assistant) = output.first_mut() {
+                if let Some(text) = pending {
+                    attach_reasoning(assistant, &text);
+                }
+                for text in reasoning {
+                    attach_reasoning(assistant, text);
+                }
+            }
+            // Responses represents parallel calls as separate items. Merge
+            // adjacent call items into the same Chat assistant message.
+            if request.source_protocol == Protocol::OpenAIResponses
+                && let [call] = output.as_slice()
+                && call["content"].is_null()
+                && call.get("reasoning_content").is_none()
+                && let Some(calls) = call.get("tool_calls").and_then(Value::as_array)
+                && let Some(previous) = messages
+                    .last_mut()
+                    .filter(|item| item["role"] == "assistant")
+            {
+                if let Some(previous_calls) =
+                    previous.get_mut("tool_calls").and_then(Value::as_array_mut)
+                {
+                    previous_calls.extend(calls.iter().cloned());
+                } else {
+                    previous["tool_calls"] = Value::Array(calls.clone());
+                }
+                continue;
+            }
+        } else {
+            pending_reasoning = None;
+        }
+        messages.extend(output);
+    }
     let mut value = json!({"model":model,"messages":messages,"stream":request.stream});
     let map = value.as_object_mut().unwrap();
     if let Some(n) = request.max_tokens {
@@ -466,6 +564,9 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             .ok_or("missing completion message")?,
     )?;
     let mut content = content_text(message.get("content").unwrap_or(&Value::Null))?;
+    if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
+        content.insert(0, ContentBlock::OpenAIReasoning(reasoning.into()));
+    }
     for call in message
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -519,9 +620,15 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             ContentBlock::Text(_)
                 | ContentBlock::ToolCall { .. }
                 | ContentBlock::AnthropicThinking(_)
+                | ContentBlock::OpenAIReasoning(_)
         )
     });
-    let mut message = json!({"role":"assistant","content":if has_media { Value::Array(response.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::AnthropicThinking(_))).map(content_block_value).collect()) } else { Value::String(response.text.clone()) }});
+    let mut message = json!({"role":"assistant","content":if has_media { Value::Array(response.content.iter().filter(|block| !matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect()) } else { Value::String(response.text.clone()) }});
+    for block in &response.content {
+        if let ContentBlock::OpenAIReasoning(reasoning) = block {
+            attach_reasoning(&mut message, reasoning);
+        }
+    }
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
         if response.text.is_empty() && !has_media {
@@ -540,6 +647,7 @@ pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> 
                 ContentBlock::Text(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
                 ContentBlock::ToolCall { id, name, arguments } => vec![(None, chunk(json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))],
                 ContentBlock::AnthropicThinking(_) => Vec::new(),
+                ContentBlock::OpenAIReasoning(text) => vec![(None, chunk(json!({"reasoning_content":text}), Value::Null))],
                 _ => vec![(None, chunk(json!({"content":[content_block_value(block)]}), Value::Null))],
             },
             StreamEvent::ToolCallStart { index, id, name } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}), Value::Null))],
@@ -582,6 +690,15 @@ pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String>
                         .unwrap_or("")
                         .into(),
                 });
+            }
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
+                    reasoning.into(),
+                )));
             }
             if let Some(text) = delta
                 .get("content")

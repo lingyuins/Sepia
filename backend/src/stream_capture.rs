@@ -42,7 +42,7 @@ impl ResponseBudget {
 fn block_bytes(block: &ContentBlock) -> usize {
     let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
     match block {
-        ContentBlock::Text(s) => s.len(),
+        ContentBlock::Text(s) | ContentBlock::OpenAIReasoning(s) => s.len(),
         ContentBlock::ToolCall {
             id,
             name,
@@ -90,6 +90,7 @@ pub(crate) fn response_state_bytes(event: &StreamEvent) -> usize {
             arguments: text, ..
         } => (text.len(), 0),
         StreamEvent::Content(ContentBlock::Text(text)) => (text.len(), 256),
+        StreamEvent::Content(ContentBlock::OpenAIReasoning(text)) => (text.len(), 0),
         StreamEvent::ToolCallStart { id, name, .. } => (id.len() + name.len(), 256),
         StreamEvent::Content(block @ ContentBlock::ToolCall { .. }) => (block_bytes(block), 256),
         StreamEvent::Content(block @ ContentBlock::AnthropicThinking(_)) => {

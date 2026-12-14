@@ -55,6 +55,8 @@ pub enum ContentBlock {
     },
     /// Opaque Anthropic thinking blocks are forwarded only to Anthropic peers.
     AnthropicThinking(Value),
+    /// Plaintext reasoning from an OpenAI-compatible endpoint. Never answer text.
+    OpenAIReasoning(String),
 }
 impl ContentBlock {
     pub fn text(value: impl Into<String>) -> Self {
@@ -199,6 +201,8 @@ pub struct ChatResponse {
     pub text: String,
     pub content: Vec<ContentBlock>,
     pub finish_reason: FinishReason,
+    pub native_responses_output: Option<Vec<Value>>,
+    pub native_incomplete_reason: Option<String>,
     /// Prompt tokens under the normalized inclusive convention: counts
     /// cached reads AND cache writes for every protocol (the Anthropic
     /// decoder adds its exclusive parts in).
@@ -230,6 +234,8 @@ impl ChatResponse {
             text,
             content,
             finish_reason,
+            native_responses_output: None,
+            native_incomplete_reason: None,
             input_tokens,
             output_tokens,
             cached_tokens: 0,

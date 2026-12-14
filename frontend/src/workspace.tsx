@@ -174,13 +174,19 @@ export type Settings = {
   proxyPoolEnabled: boolean
   singBoxPath: string
 }
-export const protocolTypes = ['openai', 'anthropic', 'gemini', 'openai-responses'] as const
-export type ProtocolType = typeof protocolTypes[number]
+export const openAIEndpointPolicies = {
+  openai: 'openaiMatchClient',
+  'openai-chat-first': 'openaiChatFirst',
+  'openai-responses': 'openaiResponsesFirst',
+  'openai-chat-only': 'openaiChatOnly',
+  'openai-responses-only': 'openaiResponsesOnly',
+} as const
+export type OpenAIEndpointPolicy = keyof typeof openAIEndpointPolicies
+export type ProtocolType = OpenAIEndpointPolicy | 'anthropic' | 'gemini'
 export function protocolOf(provider: Pick<Provider, 'type'>): ProtocolType {
   if (provider.type === 'anthropic' || provider.type === 'Anthropic') return 'anthropic'
   if (provider.type === 'gemini' || provider.type === 'Google AI') return 'gemini'
-  if (provider.type === 'openai-responses') return 'openai-responses'
-  return 'openai'
+  return Object.prototype.hasOwnProperty.call(openAIEndpointPolicies, provider.type) ? provider.type as OpenAIEndpointPolicy : 'openai'
 }
 
 const WorkspaceCtx = createContext<GatewayWorkspace | null>(null)

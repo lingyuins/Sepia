@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    http::{Response, StatusCode, header},
+    http::{HeaderMap, Response, StatusCode, header},
 };
 use futures_util::StreamExt;
 use serde_json::json;
@@ -23,10 +23,14 @@ pub fn protected_http_client(connect_seconds: u64) -> Result<reqwest::Client, St
 }
 pub fn outbound_protocol(provider: &Provider) -> Protocol {
     match provider.protocol {
-        crate::ProviderProtocol::OpenAI => Protocol::OpenAI,
+        crate::ProviderProtocol::OpenAI
+        | crate::ProviderProtocol::OpenAIChatFirst
+        | crate::ProviderProtocol::OpenAIChatOnly => Protocol::OpenAI,
         crate::ProviderProtocol::Anthropic => Protocol::Anthropic,
         crate::ProviderProtocol::Gemini => Protocol::Gemini,
-        crate::ProviderProtocol::OpenAIResponses => Protocol::OpenAIResponses,
+        crate::ProviderProtocol::OpenAIResponses | crate::ProviderProtocol::OpenAIResponsesOnly => {
+            Protocol::OpenAIResponses
+        }
     }
 }
 /// The protocol version segment a provider endpoint may already carry.
@@ -97,6 +101,142 @@ pub fn authorize(
 pub struct Timeouts {
     pub first_byte_seconds: u64,
     pub stream_idle_seconds: u64,
+}
+pub(crate) const PERSISTENT_TIMEOUT_SECONDS: u64 = 25 * 60 * 60;
+
+/// Once an upstream job is stored, dropping the local worker (e.g. on client
+/// cancellation) must also release the work on the submitting channel.
+struct PersistentPoll {
+    client: reqwest::Client,
+    secret: zeroize::Zeroizing<String>,
+    headers: HeaderMap,
+    url: String,
+    timeout: std::time::Duration,
+    active: bool,
+}
+
+impl Drop for PersistentPoll {
+    fn drop(&mut self) {
+        if self.active {
+            let client = self.client.clone();
+            let url = format!("{}/cancel", self.url);
+            let timeout = self.timeout;
+            let secret = self.secret.clone();
+            let headers = self.headers.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .post(url)
+                    .headers(headers)
+                    .bearer_auth(secret.as_str())
+                    .timeout(timeout)
+                    .send()
+                    .await;
+            });
+        }
+    }
+}
+
+pub(crate) async fn poll_persistent_response(
+    client: &reqwest::Client,
+    provider: &Provider,
+    secret: &str,
+    headers: HeaderMap,
+    response: reqwest::Response,
+    timeout: std::time::Duration,
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let failed = |message: &str| json!({"status":"failed","output":[],"error":{"code":"server_error","message":message}});
+    let Ok(mut value) = read_persistent_json(response).await else {
+        return failed("invalid upstream background submission response");
+    };
+    let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
+    if !active(&value) {
+        return value;
+    }
+    let Some(id) = value["id"].as_str().filter(|id| {
+        id.starts_with("resp_")
+            && id.len() <= 256
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }) else {
+        return failed("invalid upstream background response id");
+    };
+    let mut poll = PersistentPoll {
+        client: client.clone(),
+        secret: zeroize::Zeroizing::new(secret.to_owned()),
+        headers,
+        url: format!(
+            "{}/v1/responses/{id}",
+            api_base(&provider.endpoint, Protocol::OpenAIResponses)
+        ),
+        timeout,
+        active: true,
+    };
+    let wait = async {
+        while active(&value) {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let result = poll
+                .client
+                .get(&poll.url)
+                .headers(poll.headers.clone())
+                .bearer_auth(poll.secret.as_str())
+                .timeout(poll.timeout)
+                .send()
+                .await;
+            let Ok(response) = result else {
+                continue;
+            };
+            if response.status().is_server_error()
+                || response.status() == StatusCode::TOO_MANY_REQUESTS
+            {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err("upstream background polling rejected the request");
+            }
+            value = read_persistent_json(response).await?;
+        }
+        Ok(value)
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(PERSISTENT_TIMEOUT_SECONDS),
+        wait,
+    )
+    .await
+    {
+        Ok(Ok(value)) => {
+            poll.active = false;
+            value
+        }
+        Ok(Err(message)) => failed(message),
+        Err(_) => failed("upstream background polling timed out"),
+    }
+}
+
+pub(crate) async fn read_persistent_json(
+    mut response: reqwest::Response,
+) -> Result<serde_json::Value, &'static str> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "upstream background response interrupted")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
+            return Err("upstream background response exceeds 16 MiB");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid upstream background response")?;
+    if !matches!(
+        value["status"].as_str(),
+        Some("queued" | "in_progress" | "completed" | "incomplete" | "failed" | "cancelled")
+    ) {
+        return Err("unknown upstream background response status");
+    }
+    Ok(value)
 }
 impl Default for Timeouts {
     fn default() -> Self {
@@ -290,7 +430,14 @@ pub async fn json_response(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("failed");
                 let mut recorded = Vec::new();
-                if context.background {
+                if context.background && response.native_responses_output.is_some() {
+                    // Reconstruct one terminal replay event from the native
+                    // snapshot, including hosted tools and reasoning state.
+                    let event = format!("response.{status}");
+                    recorded.push(
+                        serde_json::json!({"type":event,"sequence_number":0,"response":value}),
+                    );
+                } else if context.background {
                     let mut encoder = crate::responses::StreamEncoder::with_context(
                         response.id.clone(),
                         response.model.clone(),

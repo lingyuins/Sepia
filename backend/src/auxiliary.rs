@@ -960,10 +960,7 @@ async fn forward(
                 Some(route) => crate::rewrite::merge(&provider.rewrite, &route.rewrite),
                 None => provider.rewrite.clone(),
             };
-            if !matches!(
-                provider.protocol,
-                ProviderProtocol::OpenAI | ProviderProtocol::OpenAIResponses
-            ) {
+            if !provider.protocol.is_openai() {
                 continue;
             }
             if !state

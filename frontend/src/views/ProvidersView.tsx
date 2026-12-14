@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
-import { useWorkspace, useTranslation, type Provider } from '../workspace'
+import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
 import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
@@ -20,14 +20,12 @@ export function ProvidersView() {
           ? t('teamChannels')
           : channelGroups.find((item) => item.id === id)?.name || t('noGroup')
 
-  const protocolLabel = (type: string) =>
-    type === 'anthropic'
-      ? t('anthropicCompatible')
-      : type === 'gemini'
-        ? t('geminiCompatible')
-        : type === 'openai-responses'
-          ? t('openaiResponsesCompatible')
-          : t('openaiCompatible')
+  const protocolLabel = (provider: Provider) => {
+    const protocol = protocolOf(provider)
+    if (protocol === 'anthropic') return t('anthropicCompatible')
+    if (protocol === 'gemini') return t('geminiCompatible')
+    return `${t('openaiCompatible')} · ${t(openAIEndpointPolicies[protocol])}`
+  }
 
   const [editing, setEditing] = useState<Provider | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -207,7 +205,7 @@ export function ProvidersView() {
                       </div>
                     </td>
                     <td className="provider-connection">
-                      {protocolLabel(provider.type)}
+                      {protocolLabel(provider)}
                       <code className="provider-endpoint" title={provider.endpoint}>
                         {provider.endpoint || '—'}
                       </code>

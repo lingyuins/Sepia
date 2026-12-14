@@ -3,7 +3,7 @@ import { Activity, AlertCircle, Check, Copy, Play, Plus, RefreshCw, Search, Sett
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
-import { protocolOf, useTranslation, useWorkspace, type ChannelGroup, type ProtocolType, type Provider, type ProviderEndpoint } from '../workspace'
+import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type ChannelGroup, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint } from '../workspace'
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
@@ -43,7 +43,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [name, setName] = useState('')
   const { channelGroups, setChannelGroups, notify } = useWorkspace()
   const t = useTranslation()
-  const [type, setType] = useState<ProtocolType>('openai')
+  const [family, setFamily] = useState<'openai' | 'anthropic' | 'gemini'>('openai')
+  const [openAIPolicy, setOpenAIPolicy] = useState<OpenAIEndpointPolicy>('openai')
+  const type = family === 'openai' ? openAIPolicy : family
   const [group, setGroup] = useState('official')
   const [mode, setMode] = useState<'single' | 'unified'>('single')
   const [endpointDrafts, setEndpointDrafts] = useState<EndpointDraft[]>(() => initialDrafts(provider).endpoints)
@@ -71,7 +73,13 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     const nextType = provider ? protocolOf(provider) : 'openai'
     const drafts = initialDrafts(provider)
     setName(provider?.name || '')
-    setType(nextType)
+    if (nextType === 'anthropic' || nextType === 'gemini') {
+      setFamily(nextType)
+      setOpenAIPolicy('openai')
+    } else {
+      setFamily('openai')
+      setOpenAIPolicy(nextType)
+    }
     setGroup(provider?.group || 'official')
     setMode(provider?.mode || 'single')
     setEndpointDrafts(drafts.endpoints)
@@ -100,9 +108,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
-  const changeType = (value: string) => {
-    setType(value as ProtocolType)
-  }
+  const clearProbes = () => setKeyDrafts((current) => current.map((key) => ({ ...key, probe: null })))
   const addModel = () => {
     const id = modelDraft.trim()
     if (!id) { notify(t('modelIdRequired')); return }
@@ -292,7 +298,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     { value: 'openai', label: t('openaiCompatible'), description: t('openaiProtocolHint'), badge: 'OpenAI' },
     { value: 'anthropic', label: t('anthropicCompatible'), description: t('anthropicProtocolHint'), badge: 'Claude' },
     { value: 'gemini', label: t('geminiCompatible'), description: t('geminiProtocolHint'), badge: 'Gemini' },
-    { value: 'openai-responses', label: t('openaiResponsesCompatible'), description: t('openaiResponsesProtocolHint'), badge: 'Responses' },
   ]
   const busy = testing || fetching || probing
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
@@ -362,7 +367,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       </div>
       <div className="channel-fields">
         <Field label={t('channelName')} value={name} onChange={setName} required placeholder={t('channelNamePlaceholder')} />
-        <Dropdown label={t('providerType')} value={type} options={protocolOptions} onChange={changeType} />
+        <div className={`provider-type-fields${family === 'openai' ? ' has-policy' : ''}`}>
+          <Dropdown label={t('providerType')} value={family} options={protocolOptions} onChange={(value) => { setFamily(value as typeof family); clearProbes() }} />
+          {family === 'openai' && <Dropdown label={t('openaiEndpointPolicy')} value={openAIPolicy} options={Object.entries(openAIEndpointPolicies).map(([value, label]) => ({ value, label: t(label) }))} onChange={(value) => { setOpenAIPolicy(value as OpenAIEndpointPolicy); clearProbes() }} />}
+        </div>
         <Dropdown label={t('channelGroup')} value={group} options={channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id), description: item.id === 'official' ? t('officialGroupHint') : item.id === 'free' ? t('freeGroupHint') : item.id === 'team' ? t('teamGroupHint') : item.description }))} onChange={setGroup} onCreate={() => setGroupOpen(true)} />
         <Dropdown label={t('channelMode')} value={mode} options={[{ value: 'single', label: t('singleChannel'), description: t('singleChannelHint') }, { value: 'unified', label: t('unifiedChannel'), description: t('unifiedChannelHint') }]} onChange={(value) => setMode(value as 'single' | 'unified')} />
         <Dropdown label={t('proxyPoolBinding')} value={proxyPoolId === null ? 'direct' : String(proxyPoolId)} options={[{ value: 'direct', label: t('proxyPoolDirect'), description: t('proxyPoolDirectHint') }, ...proxyPools.map((pool) => ({ value: String(pool.id), label: pool.name, description: t('proxyPoolEntryCount', { count: pool.entry_count }) }))]} onChange={(value) => setProxyPoolId(value === 'direct' ? null : Number(value))} />

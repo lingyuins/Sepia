@@ -31,6 +31,12 @@ pub enum ProviderProtocol {
     Gemini,
     #[serde(rename = "openai-responses")]
     OpenAIResponses,
+    #[serde(rename = "openai-chat-first")]
+    OpenAIChatFirst,
+    #[serde(rename = "openai-chat-only")]
+    OpenAIChatOnly,
+    #[serde(rename = "openai-responses-only")]
+    OpenAIResponsesOnly,
 }
 impl ProviderProtocol {
     pub fn as_str(self) -> &'static str {
@@ -39,16 +45,33 @@ impl ProviderProtocol {
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::OpenAIResponses => "openai-responses",
+            Self::OpenAIChatFirst => "openai-chat-first",
+            Self::OpenAIChatOnly => "openai-chat-only",
+            Self::OpenAIResponsesOnly => "openai-responses-only",
         }
     }
-    fn parse(value: &str) -> Result<Self, String> {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "openai" => Ok(Self::OpenAI),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" => Ok(Self::Gemini),
             "openai-responses" => Ok(Self::OpenAIResponses),
+            "openai-chat-first" => Ok(Self::OpenAIChatFirst),
+            "openai-chat-only" => Ok(Self::OpenAIChatOnly),
+            "openai-responses-only" => Ok(Self::OpenAIResponsesOnly),
             _ => Err("unknown provider protocol".into()),
         }
+    }
+
+    pub fn is_openai(self) -> bool {
+        matches!(
+            self,
+            Self::OpenAI
+                | Self::OpenAIResponses
+                | Self::OpenAIChatFirst
+                | Self::OpenAIChatOnly
+                | Self::OpenAIResponsesOnly
+        )
     }
 }
 fn provider_key_models(

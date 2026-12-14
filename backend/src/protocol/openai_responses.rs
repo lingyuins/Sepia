@@ -60,8 +60,8 @@ fn input_part(block: &ContentBlock) -> Result<Value, String> {
         ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
             Err("tool items are encoded as standalone input items".into())
         }
-        ContentBlock::AnthropicThinking(_) => {
-            Err("Anthropic thinking blocks are omitted from Responses inputs".into())
+        ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => {
+            Err("reasoning must be encoded separately from Responses message content".into())
         }
     }
 }
@@ -102,6 +102,10 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         for block in &message.content {
             match block {
                 ContentBlock::AnthropicThinking(_) => continue,
+                ContentBlock::OpenAIReasoning(text) => {
+                    flush(&mut pending_text, &mut input);
+                    input.push(crate::responses::reasoning_item(None, text));
+                }
                 ContentBlock::ToolCall {
                     id,
                     name,
@@ -219,14 +223,14 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     Ok(value)
 }
 
-fn output_items(root: &Map<String, Value>) -> Result<Vec<ContentBlock>, String> {
+fn output_items(root: &Map<String, Value>, persistent: bool) -> Result<Vec<ContentBlock>, String> {
     let mut content = Vec::new();
-    for item in root
+    for value in root
         .get("output")
         .and_then(Value::as_array)
         .ok_or("missing response output")?
     {
-        let item = object(item)?;
+        let item = object(value)?;
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
                 for part in item
@@ -263,8 +267,12 @@ fn output_items(root: &Map<String, Value>) -> Result<Vec<ContentBlock>, String> 
                         .into(),
                 });
             }
-            // Reasoning summaries are not part of the shared content model.
-            Some("reasoning") => {}
+            Some("reasoning") => {
+                if let Some(text) = super::openai::reasoning_item_text(value) {
+                    content.push(ContentBlock::OpenAIReasoning(text));
+                }
+            }
+            _ if persistent => {} // Native output is kept verbatim for Responses clients.
             kind => {
                 return Err(format!(
                     "unsupported_feature: output item {}",
@@ -283,7 +291,7 @@ fn response_finish(root: &Map<String, Value>, has_tool_call: bool) -> FinishReas
             .and_then(|details| details.get("reason"))
             .and_then(Value::as_str)
         {
-            Some("max_output_tokens") => FinishReason::Length,
+            Some("max_output_tokens" | "reasoning_deadline_exceeded") => FinishReason::Length,
             Some("content_filter") => FinishReason::ContentFilter,
             _ => FinishReason::Other,
         },
@@ -294,6 +302,14 @@ fn response_finish(root: &Map<String, Value>, has_tool_call: bool) -> FinishReas
 }
 
 pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
+    decode(value, false)
+}
+
+pub(crate) fn decode_persistent_response(value: Value) -> Result<ChatResponse, String> {
+    decode(value, true)
+}
+
+fn decode(mut value: Value, persistent: bool) -> Result<ChatResponse, String> {
     let root = object(&value)?;
     if matches!(
         root.get("status").and_then(Value::as_str),
@@ -301,7 +317,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     ) {
         return Err("upstream response is not complete".into());
     }
-    let content = output_items(root)?;
+    let content = output_items(root, persistent)?;
     let has_tool_call = content
         .iter()
         .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
@@ -323,6 +339,15 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             response.cache_write_tokens,
             response.reasoning_tokens,
         ) = usage_details(usage);
+    }
+    if persistent {
+        response.native_incomplete_reason = value
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Value::Array(items) = value["output"].take() {
+            response.native_responses_output = Some(items);
+        }
     }
     Ok(response)
 }
@@ -393,7 +418,15 @@ pub fn decode_sse(
             });
         }
         Some("response.output_item.added") | Some("response.output_item.done") => {
-            let item = object(root.get("item").ok_or("missing output item")?)?;
+            let value = root.get("item").ok_or("missing output item")?;
+            let item = object(value)?;
+            if root["type"] == "response.output_item.done"
+                && !state.reasoning_seen.contains(&output_index)
+                && let Some(text) = super::openai::reasoning_item_text(value)
+            {
+                state.reasoning_seen.insert(output_index);
+                output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(text)));
+            }
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
                 let added =
                     root.get("type").and_then(Value::as_str) == Some("response.output_item.added");
@@ -464,6 +497,24 @@ pub fn decode_sse(
             if !delta.is_empty() {
                 state.text_delta_seen.insert(output_index);
                 output.push(StreamEvent::Delta(delta));
+            }
+        }
+        Some("response.reasoning_text.delta") => {
+            let delta = text(root.get("delta"))?;
+            if !delta.is_empty() {
+                state.reasoning_seen.insert(output_index);
+                output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(delta)));
+            }
+        }
+        Some("response.reasoning_text.done") => {
+            if !state.reasoning_seen.contains(&output_index)
+                && let Some(full) = root.get("text").and_then(Value::as_str)
+                && !full.is_empty()
+            {
+                state.reasoning_seen.insert(output_index);
+                output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
+                    full.into(),
+                )));
             }
         }
         Some("response.output_text.done") => {

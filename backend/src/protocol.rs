@@ -7,6 +7,7 @@ mod openai_responses;
 use serde_json::Value;
 
 pub use model::*;
+pub(crate) use openai_responses::decode_persistent_response;
 
 #[derive(Default)]
 pub struct AnthropicState {
@@ -25,6 +26,7 @@ pub struct ResponsesState {
     next_call: usize,
     pending_arguments: std::collections::BTreeMap<usize, String>,
     text_delta_seen: std::collections::BTreeSet<usize>,
+    reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
 }
 

@@ -119,6 +119,312 @@ async fn gateway(store: &Store) -> SocketAddr {
 }
 
 #[tokio::test]
+async fn explicit_openai_endpoint_policy_applies_to_inference_and_probes() {
+    for (policy, inbound, working, expected) in [
+        (
+            ProviderProtocol::OpenAIChatOnly,
+            "/v1/responses",
+            "/responses",
+            vec!["/v1/chat/completions"],
+        ),
+        (
+            ProviderProtocol::OpenAIResponsesOnly,
+            "/v1/chat/completions",
+            "/chat/completions",
+            vec!["/v1/responses"],
+        ),
+        (
+            ProviderProtocol::OpenAIChatFirst,
+            "/v1/responses",
+            "/responses",
+            vec!["/v1/chat/completions", "/v1/responses"],
+        ),
+        (
+            ProviderProtocol::OpenAIResponses,
+            "/v1/chat/completions",
+            "/chat/completions",
+            vec!["/v1/responses", "/v1/chat/completions"],
+        ),
+    ] {
+        let (upstream, hits) = dual_upstream(working).await;
+        let (store, key, _directory) =
+            store_with_route("endpoint-policy.db", policy, upstream).await;
+        let address = gateway(&store).await;
+        let client = reqwest::Client::new();
+        let inbound_body = if inbound.ends_with("/responses") {
+            json!({"model":"chat","input":"ping","store":false})
+        } else {
+            json!({"model":"chat","messages":[{"role":"user","content":"ping"}]})
+        };
+        let response = client
+            .post(format!("http://{address}{inbound}"))
+            .bearer_auth(&key)
+            .json(&inbound_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().is_success(),
+            expected.len() == 2,
+            "{policy:?}"
+        );
+        let paths: Vec<_> = std::mem::take(&mut *hits.0.lock().unwrap())
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(paths, expected, "{policy:?}");
+
+        let provider = &store.providers().await.unwrap()[0];
+        store
+            .bootstrap("admin", "test-admin-pass", "bootstrap", "bootstrap")
+            .await
+            .unwrap();
+        let token = store.login("admin", "test-admin-pass").await.unwrap().0;
+        let response = client
+            .post(format!(
+                "http://{address}/api/v1/providers/{}/probe",
+                provider.id
+            ))
+            .header("cookie", format!("sepia_session={token}"))
+            .json(&json!({"model":"upstream-model"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{policy:?}: {}",
+            response.status()
+        );
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(
+            value["result"]["ok"],
+            expected.len() == 2,
+            "{policy:?}: {value}"
+        );
+        let paths: Vec<_> = hits
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(paths, expected, "{policy:?}");
+    }
+}
+
+#[tokio::test]
+async fn persistent_reasoning_polls_native_background_and_replays_native_output() {
+    use axum::{Json, http::HeaderMap, routing::get};
+    let upstream = serve(Router::new()
+        .route("/v1/responses", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer first-secret");
+            assert_eq!(body["model"], "upstream-model");
+            assert_eq!(body["reasoning"]["experimental"]["persistent"]["deadline"], "24h");
+            assert_eq!(body["tools"], json!([{"type":"clock"}]));
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(body["background"], true);
+            assert_eq!(body["store"], true);
+            assert!(body.get("previous_response_id").is_none());
+                let first = body["input"] == "first";
+            if !first {
+                assert_eq!(body["input"][1]["type"], "reasoning_deadline");
+                assert_eq!(body["input"][2]["encrypted_content"], "sealed");
+                assert_eq!(body["input"][3]["phase"], "final_answer");
+            }
+            Json(json!({"status":"queued","id":if first {"resp_first"} else {"resp_next"}}))
+        }))
+        .route("/v1/responses/{id}", get(|headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>| async move {
+            assert_eq!(headers["authorization"], "Bearer first-secret");
+            Json(if id == "resp_first" {
+                json!({"id":id,"status":"completed","output":[{"type":"reasoning_deadline","deadline":"2030-01-01T00:00:00Z"},{"type":"reasoning","summary":[],"encrypted_content":"sealed"},{"type":"message","id":"msg_first","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"answer"}]}],"usage":{"input_tokens":10,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":15}}})
+            } else {
+                json!({"id":id,"status":"incomplete","output":[],"incomplete_details":{"reason":"reasoning_deadline_exceeded"}})
+            })
+        }))).await;
+    let (store, key, _directory) = store_with_route(
+        "persistent.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let mut body = json!({"model":"chat","input":"first","background":true,"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]});
+    for expected in ["completed", "incomplete"] {
+        let queued: Value = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+        let id = queued["id"].as_str().unwrap();
+        assert!(!matches!(id, "resp_first" | "resp_next"));
+        let value = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let value: Value = client
+                    .get(format!("http://{address}/v1/responses/{id}"))
+                    .bearer_auth(&key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if !matches!(value["status"].as_str(), Some("queued" | "in_progress")) {
+                    break value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(value["status"], expected, "{value}");
+        if expected == "completed" {
+            assert_eq!(value["output"][0]["type"], "reasoning_deadline");
+            assert_eq!(value["output"][1]["encrypted_content"], "sealed");
+            assert_eq!(value["output"][2]["phase"], "final_answer");
+            assert_eq!(
+                value["usage"]["output_tokens_details"]["reasoning_tokens"],
+                15
+            );
+        } else {
+            assert_eq!(
+                value["incomplete_details"]["reason"],
+                "reasoning_deadline_exceeded"
+            );
+        }
+        body["previous_response_id"] = id.into();
+        body["input"] = "next".into();
+    }
+}
+
+#[tokio::test]
+async fn persistent_reasoning_never_reaches_dual_endpoint_channels() {
+    let (upstream, hits) = dual_upstream("/responses").await;
+    let (store, key, _directory) = store_with_route(
+        "persistent-strict.db",
+        ProviderProtocol::OpenAIResponses,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let response = reqwest::Client::new().post(format!("http://{address}/v1/responses")).bearer_auth(key)
+        .json(&json!({"model":"chat","input":"ping","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}]}))
+        .send().await.unwrap();
+    assert!(!response.status().is_success());
+    assert!(hits.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deepseek_chat_reasoning_survives_tool_round_trip_via_responses() {
+    use axum::Json;
+    let upstream = serve(Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        if body["messages"].as_array().unwrap().len() > 1 {
+            assert_eq!(body["messages"][1]["reasoning_content"], "Check weather");
+            assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "weather_1");
+            assert_eq!(body["messages"][2]["tool_call_id"], "weather_1");
+            return Json(json!({"choices":[{"message":{"reasoning_content":"Use result","content":"Sunny"},"finish_reason":"stop"}]})).into_response();
+        }
+        let frames = [
+            json!({"choices":[{"delta":{"reasoning_content":"Check "}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"weather"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"weather_1","function":{"name":"weather","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+        ];
+        let stream: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
+        ([ ("content-type", "text/event-stream") ], stream).into_response()
+    }))).await;
+    let (store, key, _directory) = store_with_route(
+        "deepseek-chat.db",
+        ProviderProtocol::OpenAIChatOnly,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/responses");
+    let tools = json!([{"type":"function","name":"weather","parameters":{"type":"object"}}]);
+    let sse = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"Weather?","tools":tools,"stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let events: Vec<Value> = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let terminal = &events.last().unwrap()["response"];
+    assert_eq!(terminal["status"], "completed");
+    assert_eq!(terminal["output"][0]["content"][0]["text"], "Check weather");
+    assert_eq!(terminal["output"][1]["call_id"], "weather_1");
+    let next: Value = client.post(url).bearer_auth(key).json(&json!({"model":"chat","previous_response_id":terminal["id"],"input":[{"type":"function_call_output","call_id":"weather_1","output":"sunny"}],"tools":tools})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(next["output"][0]["content"][0]["type"], "reasoning_text");
+    assert_eq!(next["output"][0]["content"][0]["text"], "Use result");
+    assert_eq!(next["output"][1]["content"][0]["text"], "Sunny");
+}
+
+#[tokio::test]
+async fn deepseek_responses_reasoning_streams_as_chat_reasoning_without_duplication() {
+    use axum::Json;
+    let upstream = serve(Router::new().route("/v1/responses", post(|Json(body): Json<Value>| async move {
+        assert_eq!(body["input"][1]["content"][0]["text"], "Earlier reasoning");
+        assert_eq!(body["input"][1]["type"], "reasoning");
+        assert_eq!(body["input"][2]["content"][0]["text"], "Earlier answer");
+        let reasoning = json!({"id":"rs_up","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Think first"}]});
+        let frames = [
+            json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"Think "}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"first"}),
+            json!({"type":"response.reasoning_text.done","output_index":0,"text":"Think first"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.output_text.delta","output_index":1,"delta":"Answer"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[reasoning]}}),
+        ];
+        let stream: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
+        ([ ("content-type", "text/event-stream") ], stream).into_response()
+    }))).await;
+    let (store, key, _directory) = store_with_route(
+        "deepseek-responses.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let body = reqwest::Client::new().post(format!("http://{address}/v1/chat/completions")).bearer_auth(key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"First"},{"role":"assistant","reasoning_content":"Earlier reasoning","content":"Earlier answer"},{"role":"user","content":"Next"}]}))
+        .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    let deltas: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let field = |key: &str| {
+        deltas
+            .iter()
+            .filter_map(|frame| frame["choices"][0]["delta"][key].as_str())
+            .collect::<String>()
+    };
+    assert_eq!(field("reasoning_content"), "Think first");
+    assert_eq!(field("content"), "Answer");
+}
+
+#[tokio::test]
 async fn chat_request_retries_to_responses_on_responses_only_upstream() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) =

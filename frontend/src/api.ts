@@ -1,8 +1,8 @@
 import type { KeyPolicy, KeyPolicyDraft } from './key-policy'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
-import type { AttemptRecord, Plugin, Provider, RequestRecord, RouteRule } from './workspace'
+import type { AttemptRecord, Plugin, ProtocolType, Provider, RequestRecord, RouteRule } from './workspace'
 import { clampWeight, normalizeRouteStrategy } from './route-strategy.ts'
-type ProviderProtocol = 'openai' | 'anthropic' | 'gemini' | 'openai-responses'
+type ProviderProtocol = ProtocolType
 // Rewrite rule shapes are identical on the wire and in the UI; only the
 // container field names differ (snake_case vs camelCase).
 type WireRewrite = { headers?: HeaderRule[]; param_replace?: ParamReplaceRule[]; prompt_replace?: PromptReplaceRule[]; param_defaults?: ParamDefaultRule[] }

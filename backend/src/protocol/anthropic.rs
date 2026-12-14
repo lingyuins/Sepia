@@ -282,13 +282,14 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error})
         }
         ContentBlock::AnthropicThinking(value) => value.clone(),
+        ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
-    let messages = request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":anthropic_role(message.role),"content":message.content.iter().map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>();
+    let messages = request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":anthropic_role(message.role),"content":message.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>();
     let mut value = json!({"model":model,"messages":messages,"max_tokens":request.max_tokens.unwrap_or(1024),"stream":request.stream});
     let map = value.as_object_mut().unwrap();
     if let Some(text) = &request.system {
@@ -362,7 +363,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     Ok(response)
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
-    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
+    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
 }
 #[derive(Default)]
 pub struct Encoder {
@@ -444,6 +445,7 @@ impl Encoder {
                     };
                     output.push((Some("content_block_delta"), json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
                 }
+                StreamEvent::Content(ContentBlock::OpenAIReasoning(_)) => {}
                 StreamEvent::Content(block) => {
                     self.close_text(&mut output);
                     let index = self.start_block(&mut output, content_block_value(block));

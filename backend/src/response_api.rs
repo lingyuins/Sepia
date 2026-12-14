@@ -154,6 +154,11 @@ pub async fn create_response(
             .map(|id| json!({"id":id}))
             .unwrap_or(Value::Null);
     }
+    if crate::responses::persistent_reasoning(&body)
+        && let Err(message) = crate::responses::validate_persistent_request(&body)
+    {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let id = uuid::Uuid::new_v4().simple().to_string();
     let id_for_task = id.clone();
     let background_inbound = crate::server::InboundProtocol::OpenAIResponses;
