@@ -243,3 +243,21 @@ test('scope edits follow stored key identity, never draft position', () => {
     [{ id: 11, models: null }],
   )
 })
+
+test('provider save includes stored key scopes and removals beside new address keys', () => {
+  const provider = mapProvider({
+    ...remoteProvider,
+    keys: [{ id: 11, models: null, endpoint_id: 21 }, { id: 12, models: null, endpoint_id: 21 }],
+    endpoints: [{ id: 21, endpoint: remoteProvider.endpoint, keys: [{ id: 11, models: null }, { id: 12, models: null }] }],
+  })
+  const drafts = [
+    { storedId: 12, endpointId: 21, value: '', models: ['local-model'] },
+    { endpointId: 21, value: 'new-secret', models: null },
+  ]
+  const wire = providerInput(provider, drafts, [11])
+  assert.deepEqual(wire.key_updates, [{ id: 12, models: ['local-model'] }])
+  assert.deepEqual(wire.removed_key_ids, [11])
+  assert.deepEqual(wire.endpoints[0].secrets, ['new-secret'])
+  assert.deepEqual(providerInput(provider, drafts, []).removed_key_ids, [])
+  assert.equal('key_updates' in providerInput(provider, drafts), false)
+})

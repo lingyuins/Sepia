@@ -37,31 +37,39 @@ impl Store {
         key_id: i64,
         policy: &ClientPolicy,
     ) -> Result<(), String> {
-        for network in &policy.ip_whitelist {
-            if network.parse::<IpAddr>().is_err() && ipnet::IpNet::from_str(network).is_err() {
-                return Err("invalid IP whitelist".into());
-            }
-        }
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
+        Self::set_client_policy_tx(&mut tx, key_id, policy).await?;
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn set_client_policy_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        key_id: i64,
+        policy: &ClientPolicy,
+    ) -> Result<(), String> {
+        for network in &policy.ip_whitelist {
+            if network.parse::<IpAddr>().is_err() && ipnet::IpNet::from_str(network).is_err() {
+                return Err("invalid IP whitelist".into());
+            }
+        }
         for id in &policy.model_groups {
             if *id == ALL_ROUTES_GROUP_ID {
                 continue;
             }
             let exists = sqlx::query("SELECT id FROM model_groups WHERE id = ?")
                 .bind(id)
-                .fetch_optional(&mut tx)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             if exists.is_none() {
                 return Err("model group not found".into());
             }
         }
-        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut tx).await.map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn client_policy(&self, key_id: i64) -> Result<ClientPolicy, String> {

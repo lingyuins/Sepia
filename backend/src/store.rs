@@ -6,6 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, any::AnyPoolOptions};
+use std::collections::HashSet;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -16,11 +17,26 @@ pub struct ProviderEndpointSave {
     pub keys: Vec<(String, Option<Vec<String>>)>,
 }
 
+pub struct ProviderCreateOptions<'a> {
+    pub enabled: bool,
+    pub group: &'a str,
+    pub proxy_pool_id: Option<i64>,
+    pub endpoints: &'a [ProviderEndpointSave],
+}
+
 pub struct RouteCreateOptions<'a> {
     pub enabled: bool,
     pub strategy: &'a str,
     pub weights: &'a [i64],
     pub max_attempts: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct ClientKeySaveOptions<'a> {
+    pub mcp_enabled: Option<bool>,
+    pub mcp_write: Option<bool>,
+    pub enabled: Option<bool>,
+    pub policy: Option<&'a crate::policy::ClientPolicy>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -977,6 +993,59 @@ impl Store {
         enabled: bool,
         group: &str,
     ) -> Result<Provider, String> {
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let id = self
+            .insert_provider_tx(&mut transaction, input, keys, key_store, enabled, group)
+            .await?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        self.provider(id).await
+    }
+
+    pub async fn create_provider_configuration(
+        &self,
+        input: NewProvider,
+        options: ProviderCreateOptions<'_>,
+        key_store: &KeyStore,
+    ) -> Result<(i64, i64), String> {
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let id = self
+            .insert_provider_tx(
+                &mut transaction,
+                input,
+                None,
+                None,
+                options.enabled,
+                options.group,
+            )
+            .await?;
+        sqlx::query("UPDATE providers SET proxy_pool_id = ? WHERE id = ?")
+            .bind(options.proxy_pool_id)
+            .bind(id)
+            .execute(&mut transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::save_provider_endpoints_tx(&mut transaction, id, options.endpoints, key_store)
+            .await?;
+        let key_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM provider_keys WHERE provider_id = ? AND disabled = 0",
+        )
+        .bind(id)
+        .fetch_one(&mut transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok((id, key_count))
+    }
+
+    async fn insert_provider_tx(
+        &self,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+        input: NewProvider,
+        keys: Option<ProviderKeys<'_>>,
+        key_store: Option<&KeyStore>,
+        enabled: bool,
+        group: &str,
+    ) -> Result<i64, String> {
         if input.name.trim().is_empty() || input.models.is_empty() {
             return Err("provider name and models required".into());
         }
@@ -986,9 +1055,8 @@ impl Store {
                 return Err("provider endpoint must be HTTP(S)".into());
             }
         }
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES ('official', 'Official', 'Built-in provider group') ON CONFLICT(id) DO NOTHING")
-            .execute(&mut transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
         let endpoint = input.endpoint.trim_end_matches('/');
@@ -1001,7 +1069,7 @@ impl Store {
         let param_defaults =
             serde_json::to_string(&input.rewrite.param_defaults).map_err(|e| e.to_string())?;
         let id = crate::database::insert_id(
-            &mut transaction,
+            &mut *transaction,
             self.pool.kind(),
             sqlx::query(
                 "INSERT INTO providers (name, protocol, endpoint, plugin_id, mode, headers, param_replace, prompt_replace, param_defaults, enabled, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1021,7 +1089,7 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?;
         let endpoint_id = crate::database::insert_id(
-            &mut transaction,
+            &mut *transaction,
             self.pool.kind(),
             sqlx::query(
                 "INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, 0)",
@@ -1035,14 +1103,14 @@ impl Store {
             sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
                 .bind(id)
                 .bind(model)
-                .execute(&mut transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         // A model added after the last metadata sync must not wait for the
         // next sync to get its reference prices: backfill from the stored
         // catalog in the same transaction (configured prices stay untouched).
-        Self::backfill_new_models(&mut transaction, id, &input.models).await?;
+        Self::backfill_new_models(transaction, id, &input.models).await?;
         if let (Some((secret, key_scopes)), Some(key_store)) = (keys, key_store) {
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
             sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
@@ -1051,12 +1119,11 @@ impl Store {
                 .bind(ciphertext)
                 .bind(provider_key_models(key_scopes, secret)?)
                 .bind(endpoint_id)
-                .execute(&mut transaction)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        transaction.commit().await.map_err(|e| e.to_string())?;
-        self.provider(id).await
+        Ok(id)
     }
     pub async fn provider(&self, id: i64) -> Result<Provider, String> {
         self.providers()
@@ -1246,42 +1313,50 @@ impl Store {
         input: crate::updates::ProviderUpdate<'_>,
         endpoints: Option<&[ProviderEndpointSave]>,
         key_scopes: &[(String, Vec<String>)],
+        key_updates: &[(i64, Option<Vec<String>>)],
+        removed_key_ids: &[i64],
         key_store: &KeyStore,
     ) -> Result<(), String> {
         let id = input.id;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
-        if let Some(endpoints) = endpoints {
-            let addresses: Vec<_> = endpoints
-                .iter()
-                .map(|entry| (entry.id, entry.endpoint.as_str()))
-                .collect();
-            let stored = Self::sync_provider_endpoints_tx(&mut tx, id, &addresses).await?;
-            for (entry, endpoint) in endpoints.iter().zip(stored) {
-                let existing = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND endpoint_id = ?")
-                    .bind(id).bind(endpoint.id).fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
-                let mut secrets = Vec::with_capacity(existing.len());
-                for row in existing {
-                    secrets.push(key_store.decrypt(
-                        &row.get::<String, _>("nonce"),
-                        &row.get::<String, _>("ciphertext"),
-                    )?);
-                }
-                for (secret, models) in &entry.keys {
-                    if secrets
-                        .iter()
-                        .any(|existing| existing.as_str() == secret.as_str())
-                    {
-                        continue;
-                    }
-                    let (nonce, ciphertext) = key_store.encrypt(secret)?;
-                    sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
-                        .bind(id).bind(nonce).bind(ciphertext)
-                        .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
-                        .bind(endpoint.id).execute(&mut tx).await.map_err(|e| e.to_string())?;
-                    secrets.push(zeroize::Zeroizing::new(secret.clone()));
-                }
+        for key_id in key_updates
+            .iter()
+            .map(|(key_id, _)| key_id)
+            .chain(removed_key_ids)
+        {
+            let belongs = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM provider_keys WHERE id = ? AND provider_id = ?",
+            )
+            .bind(key_id)
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if belongs.is_none() {
+                return Err("provider key not found".into());
             }
+        }
+        let updated_key_ids: HashSet<i64> = key_updates.iter().map(|(key_id, _)| *key_id).collect();
+        let removed_ids: HashSet<i64> = removed_key_ids.iter().copied().collect();
+        if updated_key_ids.len() != key_updates.len()
+            || removed_ids.len() != removed_key_ids.len()
+            || removed_key_ids
+                .iter()
+                .any(|key_id| updated_key_ids.contains(key_id))
+        {
+            return Err("duplicate provider key change".into());
+        }
+        for key_id in removed_key_ids {
+            sqlx::query("DELETE FROM provider_keys WHERE id = ? AND provider_id = ?")
+                .bind(key_id)
+                .bind(id)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(endpoints) = endpoints {
+            Self::save_provider_endpoints_tx(&mut tx, id, endpoints, key_store).await?;
         }
         if !key_scopes.is_empty() {
             let keys = sqlx::query(
@@ -1309,7 +1384,72 @@ impl Store {
                 }
             }
         }
+        for (key_id, models) in key_updates {
+            let exists = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM provider_keys WHERE id = ? AND provider_id = ?",
+            )
+            .bind(key_id)
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if exists.is_none() {
+                return Err("provider key address was removed".into());
+            }
+            sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ? AND provider_id = ?")
+                .bind(
+                    models
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
+                )
+                .bind(key_id)
+                .bind(id)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    async fn save_provider_endpoints_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        id: i64,
+        endpoints: &[ProviderEndpointSave],
+        key_store: &KeyStore,
+    ) -> Result<(), String> {
+        let addresses: Vec<_> = endpoints
+            .iter()
+            .map(|entry| (entry.id, entry.endpoint.as_str()))
+            .collect();
+        let stored = Self::sync_provider_endpoints_tx(tx, id, &addresses).await?;
+        for (entry, endpoint) in endpoints.iter().zip(stored) {
+            let existing = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND endpoint_id = ?")
+                .bind(id).bind(endpoint.id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+            let mut secrets = Vec::with_capacity(existing.len());
+            for row in existing {
+                secrets.push(key_store.decrypt(
+                    &row.get::<String, _>("nonce"),
+                    &row.get::<String, _>("ciphertext"),
+                )?);
+            }
+            for (secret, models) in &entry.keys {
+                if secrets
+                    .iter()
+                    .any(|existing| existing.as_str() == secret.as_str())
+                {
+                    continue;
+                }
+                let (nonce, ciphertext) = key_store.encrypt(secret)?;
+                sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
+                    .bind(id).bind(nonce).bind(ciphertext)
+                    .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
+                    .bind(endpoint.id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+                secrets.push(zeroize::Zeroizing::new(secret.clone()));
+            }
+        }
+        Ok(())
     }
     pub async fn append_provider_endpoint(
         &self,
@@ -1655,8 +1795,8 @@ impl Store {
                 "INSERT INTO routes (slug, name, description, patterns, is_default, list_members, position, headers, param_replace, prompt_replace, param_defaults) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&input.slug)
-            .bind(input.name)
-            .bind(input.description)
+            .bind(&input.name)
+            .bind(&input.description)
             .bind(serde_json::to_string(&input.patterns).map_err(|e| e.to_string())?)
             .bind(input.is_default)
             .bind(input.list_members)
@@ -1673,16 +1813,18 @@ impl Store {
         } else {
             input.candidates
         };
-        for (position, (provider_id, model)) in candidates.into_iter().enumerate() {
+        let mut weights = Vec::with_capacity(candidates.len());
+        for (position, (provider_id, model)) in candidates.iter().enumerate() {
             let weight = options
                 .as_ref()
                 .and_then(|options| options.weights.get(position))
                 .copied()
                 .unwrap_or(1)
                 .clamp(1, 100);
+            weights.push(weight);
             sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider_id).bind(model).bind(position as i64).bind(weight).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
-        let updated_keys = if let Some(options) = options {
+        let updated_keys = if let Some(options) = &options {
             sqlx::query(
                 "UPDATE routes SET enabled = ?, strategy = ?, max_attempts = ? WHERE id = ?",
             )
@@ -1697,13 +1839,25 @@ impl Store {
         } else {
             0
         };
+        let route = Route {
+            id,
+            slug: input.slug,
+            name: input.name,
+            description: input.description,
+            patterns: input.patterns,
+            is_default: input.is_default,
+            list_members: input.list_members,
+            enabled: options.as_ref().is_none_or(|options| options.enabled),
+            candidates,
+            strategy: options
+                .as_ref()
+                .map_or("priority", |options| options.strategy)
+                .to_string(),
+            max_attempts: options.as_ref().and_then(|options| options.max_attempts),
+            weights,
+            rewrite: input.rewrite,
+        };
         transaction.commit().await.map_err(|e| e.to_string())?;
-        let route = self
-            .routes()
-            .await?
-            .into_iter()
-            .find(|route| route.id == id)
-            .ok_or("route not saved")?;
         Ok((route, updated_keys))
     }
     /// Sets the route's ordering strategy and per-candidate weights.
@@ -1859,7 +2013,26 @@ impl Store {
         mcp_write: Option<bool>,
         keys: &KeyStore,
     ) -> Result<i64, String> {
-        let (read, write) = resolved_mcp_grants(mcp_enabled, mcp_write, false, false)?;
+        self.create_copyable_client_key_configuration(
+            input,
+            ClientKeySaveOptions {
+                mcp_enabled,
+                mcp_write,
+                ..Default::default()
+            },
+            keys,
+        )
+        .await
+    }
+
+    pub async fn create_copyable_client_key_configuration(
+        &self,
+        input: UpsertClientKey,
+        options: ClientKeySaveOptions<'_>,
+        keys: &KeyStore,
+    ) -> Result<i64, String> {
+        let (read, write) =
+            resolved_mcp_grants(options.mcp_enabled, options.mcp_write, false, false)?;
         let expires_at = validated_expiration(input.expires_at.as_deref())?;
         let plaintext = match validated_client_secret(input.secret.as_deref())? {
             Some(secret) => secret,
@@ -1867,7 +2040,7 @@ impl Store {
         };
         let (nonce, ciphertext) = keys.encrypt(&plaintext)?;
         let query = sqlx::query(
-            "INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, mcp_enabled, mcp_write, client_key_nonce, client_key_ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO client_keys (token_hash, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, mcp_enabled, mcp_write, client_key_nonce, client_key_ciphertext, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(token_hash(&plaintext))
         // A copyable key is revealed in full, so it never needs a partial
@@ -1883,8 +2056,10 @@ impl Store {
         .bind(read)
         .bind(write)
         .bind(nonce)
-        .bind(ciphertext);
-        crate::database::insert_id(&self.pool, self.pool.kind(), query)
+        .bind(ciphertext)
+        .bind(options.enabled.unwrap_or(true));
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let id = crate::database::insert_id(&mut tx, self.pool.kind(), query)
             .await
             .map_err(|error| {
                 if is_unique_violation(&error) {
@@ -1892,7 +2067,12 @@ impl Store {
                 } else {
                     error.to_string()
                 }
-            })
+            })?;
+        if let Some(policy) = options.policy {
+            Self::set_client_policy_tx(&mut tx, id, policy).await?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(id)
     }
     /// Reveals a copyable key's plaintext for a fresh second-factor check.
     /// `None` means the row keeps no reversible secret (legacy hash-only keys
@@ -1965,6 +2145,24 @@ impl Store {
         mcp_enabled: Option<bool>,
         mcp_write: Option<bool>,
     ) -> Result<(), String> {
+        self.update_client_key_configuration(
+            id,
+            input,
+            ClientKeySaveOptions {
+                mcp_enabled,
+                mcp_write,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn update_client_key_configuration(
+        &self,
+        id: i64,
+        input: UpsertClientKey,
+        options: ClientKeySaveOptions<'_>,
+    ) -> Result<(), String> {
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -1978,8 +2176,8 @@ impl Store {
                 .map_err(|e| e.to_string())?
                 .ok_or("client key not found")?;
         let (read, write) = resolved_mcp_grants(
-            mcp_enabled,
-            mcp_write,
+            options.mcp_enabled,
+            options.mcp_write,
             stored.get("mcp_enabled"),
             stored.get("mcp_write"),
         )?;
@@ -2003,6 +2201,17 @@ impl Store {
             .execute(&mut transaction)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(policy) = options.policy {
+            Self::set_client_policy_tx(&mut transaction, id, policy).await?;
+        }
+        if let Some(enabled) = options.enabled {
+            sqlx::query("UPDATE client_keys SET enabled = ? WHERE id = ?")
+                .bind(enabled)
+                .bind(id)
+                .execute(&mut transaction)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         transaction.commit().await.map_err(|e| e.to_string())
     }
     /// Appends a newly created route's slug to every enabled client key whose

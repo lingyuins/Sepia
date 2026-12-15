@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
-import { ApiError, api, keyScopeChanges, providerInput, type ProviderKeyDraft } from '../api'
+import { api, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -47,38 +47,13 @@ export function ProvidersView() {
 
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     const existing = providers.some((item) => item.id === provider.id)
-    const input = providerInput(provider, keys)
+    const input = providerInput(provider, keys, existing ? removedKeyIds : undefined)
     await run(() =>
       api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
         method: existing ? 'PUT' : 'POST',
         body: JSON.stringify(input),
       }), ['providers', 'routes'],
     )
-    if (existing) {
-      // The provider PUT runs first and already reconciles addresses: a
-      // unified→single save cascades away dropped addresses and their keys,
-      // so a removed key may already be gone — a 404 here is success, not an
-      // error. Recorded history keeps its attempts (no FK on provider_key_id).
-      for (const keyId of removedKeyIds) {
-        try {
-          await run(() =>
-            api(`/api/v1/providers/${provider.id}/keys/${keyId}`, { method: 'DELETE' }), ['providers'],
-          )
-        } catch (cause) {
-          if (!(cause instanceof ApiError && cause.status === 404)) throw cause
-        }
-      }
-      // Both modes persist new keys atomically with their address identities.
-      // Stored keys only need a separate model-scope update.
-      for (const change of keyScopeChanges(provider.keyScopes || [], keys)) {
-        await run(() =>
-          api(`/api/v1/providers/${provider.id}/keys/${change.id}/models`, {
-            method: 'PUT',
-            body: JSON.stringify({ models: change.models }),
-          }), ['providers'],
-        )
-      }
-    }
     setDialogOpen(false)
     setEditing(null)
     notify(

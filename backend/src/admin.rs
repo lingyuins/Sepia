@@ -184,6 +184,10 @@ pub struct ProviderInput {
     secrets: Vec<String>,
     #[serde(default)]
     key_models: Vec<KeyModelsInput>,
+    #[serde(default)]
+    key_updates: Vec<ProviderKeyUpdateInput>,
+    #[serde(default)]
+    removed_key_ids: Vec<i64>,
     #[serde(default = "default_group")]
     group_id: String,
     #[serde(default = "default_true")]
@@ -227,6 +231,11 @@ pub struct ProviderPreviewInput {
 pub struct KeyModelsInput {
     secret: String,
     models: Vec<String>,
+}
+#[derive(Deserialize, Clone)]
+struct ProviderKeyUpdateInput {
+    id: i64,
+    models: Option<Vec<String>>,
 }
 #[derive(Deserialize, Clone)]
 pub struct ProviderEndpointInput {
@@ -340,6 +349,10 @@ pub struct KeyInput {
     mcp_enabled: Option<bool>,
     #[serde(default)]
     mcp_write: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    policy: Option<crate::policy::ClientPolicy>,
 }
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
@@ -762,7 +775,9 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     // Prices/contexts feed cost-optimized and context-fit ordering.
-    let _ = state.snapshots.refresh(&state.store).await;
+    if let Err(response) = refresh_runtime_after_write(&state, &["providers", "routes"]).await {
+        return response;
+    }
     let (_, fetched_at) = state.store.catalog_meta().await.unwrap_or((None, None));
     Json(json!({"count": entries.len(), "prices_filled": prices_filled, "source": source_label, "sources": sources, "warnings": warnings, "fetched_at": fetched_at}))
         .into_response()
@@ -919,6 +934,8 @@ async fn create_provider(
         secret,
         secrets,
         key_models,
+        key_updates,
+        removed_key_ids,
         group_id,
         enabled,
         plugin_id,
@@ -930,6 +947,12 @@ async fn create_provider(
         prompt_replace,
         param_defaults,
     } = input;
+    if !key_updates.is_empty() || !removed_key_ids.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "new providers cannot modify stored keys",
+        );
+    }
     let rewrite = crate::rewrite::RewriteConfig {
         headers,
         param_replace,
@@ -1079,9 +1102,42 @@ async fn create_provider(
         }
         models = discovered;
     }
+    let first_keys = std::iter::once(secret)
+        .chain(secrets.into_iter().filter(|secret| !secret.is_empty()))
+        .map(|secret| {
+            let models = key_scopes
+                .iter()
+                .find(|(key, _)| key == &secret)
+                .map(|(_, models)| models.clone());
+            (secret, models)
+        })
+        .collect();
+    let mut endpoint_saves = vec![crate::store::ProviderEndpointSave {
+        id: None,
+        endpoint: endpoint.clone(),
+        keys: first_keys,
+    }];
+    endpoint_saves.extend(extra_endpoints.into_iter().map(|entry| {
+        crate::store::ProviderEndpointSave {
+            id: None,
+            endpoint: entry.endpoint,
+            keys: entry
+                .secrets
+                .into_iter()
+                .map(|secret| {
+                    let models = entry
+                        .key_models
+                        .iter()
+                        .find(|scope| scope.secret == secret)
+                        .map(|scope| scope.models.clone());
+                    (secret, models)
+                })
+                .collect(),
+        }
+    }));
     match state
         .store
-        .create_provider(
+        .create_provider_configuration(
             NewProvider {
                 name,
                 protocol,
@@ -1091,81 +1147,23 @@ async fn create_provider(
                 mode: mode.clone(),
                 rewrite: rewrite.clone(),
             },
-            &secret,
-            &key_scopes,
+            crate::store::ProviderCreateOptions {
+                enabled,
+                group: &group_id,
+                proxy_pool_id: proxy_pool_id.flatten(),
+                endpoints: &endpoint_saves,
+            },
             &state.keys,
         )
         .await
     {
-        Ok(provider) => {
-            if let Err(message) = state
-                .store
-                .update_provider(ProviderUpdate {
-                    id: provider.id,
-                    name: &provider.name,
-                    protocol: provider.protocol,
-                    endpoint: &provider.endpoint,
-                    models: &provider.models,
-                    group: &group_id,
-                    enabled,
-                    plugin_id: plugin_id.as_deref(),
-                    mode: &mode,
-                    proxy_pool_id: proxy_pool_id.flatten(),
-                    rewrite: &rewrite,
-                })
-                .await
+        Ok((provider_id, key_count)) => {
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
-                return error(StatusCode::BAD_REQUEST, message);
+                return response;
             }
-            for additional_secret in secrets.iter().filter(|additional_secret| {
-                !additional_secret.is_empty() && **additional_secret != secret
-            }) {
-                let scope = key_scopes
-                    .iter()
-                    .find(|(key, _)| key == additional_secret)
-                    .map(|(_, models)| models.as_slice());
-                if let Err(message) = state
-                    .store
-                    .add_provider_key(provider.id, additional_secret, scope, None, &state.keys)
-                    .await
-                {
-                    return error(StatusCode::BAD_REQUEST, message);
-                }
-            }
-            for entry in &extra_endpoints {
-                let endpoint_id = match state
-                    .store
-                    .append_provider_endpoint(provider.id, &entry.endpoint)
-                    .await
-                {
-                    Ok(id) => id,
-                    Err(message) => return error(StatusCode::BAD_REQUEST, message),
-                };
-                for entry_secret in &entry.secrets {
-                    let scope = entry
-                        .key_models
-                        .iter()
-                        .find(|scoped| scoped.secret == *entry_secret)
-                        .map(|scoped| scoped.models.as_slice());
-                    if let Err(message) = state
-                        .store
-                        .add_provider_key(
-                            provider.id,
-                            entry_secret,
-                            scope,
-                            Some(endpoint_id),
-                            &state.keys,
-                        )
-                        .await
-                    {
-                        return error(StatusCode::BAD_REQUEST, message);
-                    }
-                }
-            }
-            if let Err(message) = state.snapshots.refresh(&state.store).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-            }
-            Json(json!({"id":provider.id,"key_count":provider.key_count})).into_response()
+            Json(json!({"id":provider_id,"key_count":key_count})).into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -1173,6 +1171,22 @@ async fn create_provider(
 async fn routes(State(state): State<AppState>) -> Response {
     match state.store.routes().await { Ok(routes) => Json(json!(routes.into_iter().map(|route| json!({"id":route.id,"slug":route.slug,"name":route.name,"description":route.description,"patterns":route.patterns,"is_default":route.is_default,"list_members":route.list_members,"enabled":route.enabled,"candidates":route.candidates,"strategy":route.strategy,"weights":route.weights,"max_attempts":route.max_attempts,"headers":route.rewrite.headers,"param_replace":route.rewrite.param_replace,"prompt_replace":route.rewrite.prompt_replace,"param_defaults":route.rewrite.param_defaults})).collect::<Vec<_>>())).into_response(), Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message) }
 }
+
+async fn refresh_runtime_after_write(
+    state: &AppState,
+    domains: &[&'static str],
+) -> Result<(), Response> {
+    if let Err(message) = state.snapshots.refresh(&state.store).await {
+        eprintln!("management: runtime snapshot refresh failed: {message}");
+        state.events.publish(domains);
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInput>) -> Response {
     let rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers,
@@ -1207,51 +1221,41 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
             "route max_attempts must be an integer between 0 and 64 (0 = unlimited)",
         );
     }
-    match state
+    let result = state
         .store
-        .create_route(NewRoute {
-            slug: input.slug,
-            name: input.name,
-            description: input.description,
-            patterns: input.patterns,
-            provider_id,
-            model,
-            is_default: input.is_default,
-            list_members: input.list_members,
-            candidates: input.candidates,
-            rewrite,
-        })
-        .await
-    {
-        Ok(route) => {
-            if let Err(message) = state.store.set_route_enabled(route.id, input.enabled).await {
-                return error(StatusCode::BAD_REQUEST, message);
+        .create_route_with_options(
+            NewRoute {
+                slug: input.slug,
+                name: input.name,
+                description: input.description,
+                patterns: input.patterns,
+                provider_id,
+                model,
+                is_default: input.is_default,
+                list_members: input.list_members,
+                candidates: input.candidates,
+                rewrite,
+            },
+            crate::store::RouteCreateOptions {
+                enabled: input.enabled,
+                strategy,
+                weights: &weights,
+                max_attempts: input.max_attempts.flatten(),
+            },
+        )
+        .await;
+    match result {
+        Ok((route, updated_keys)) => {
+            let domains: &[&'static str] = if updated_keys > 0 {
+                &["routes", "keys"]
+            } else {
+                &["routes"]
+            };
+            if let Err(response) = refresh_runtime_after_write(&state, domains).await {
+                return response;
             }
-            if let Err(message) = state
-                .store
-                .set_route_strategy(route.id, strategy, &weights)
-                .await
-            {
-                return error(StatusCode::BAD_REQUEST, message);
-            }
-            if let Err(message) = state
-                .store
-                .set_route_max_attempts(route.id, input.max_attempts.flatten())
-                .await
-            {
-                return error(StatusCode::BAD_REQUEST, message);
-            }
-            if let Err(message) = state.snapshots.refresh(&state.store).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-            }
-            match state
-                .store
-                .auto_grant_route_slug(route.id, &route.slug)
-                .await
-            {
-                Ok(updated) if updated > 0 => state.events.publish(&["keys"]),
-                Ok(_) => {}
-                Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+            if updated_keys > 0 {
+                state.events.publish(&["keys"]);
             }
             Json(json!({"id":route.id})).into_response()
         }
@@ -1360,6 +1364,11 @@ async fn update_provider(
         .iter()
         .map(|entry| (entry.secret.clone(), entry.models.clone()))
         .collect();
+    let key_updates: Vec<_> = input
+        .key_updates
+        .into_iter()
+        .map(|entry| (entry.id, entry.models))
+        .collect();
     match state
         .store
         .save_provider_configuration(
@@ -1378,12 +1387,18 @@ async fn update_provider(
             },
             endpoint_saves.as_deref(),
             &key_scopes,
+            &key_updates,
+            &input.removed_key_ids,
             &state.keys,
         )
         .await
     {
         Ok(()) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
+            {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -1413,7 +1428,7 @@ async fn update_route(
     }
     match state
         .store
-        .update_route(
+        .update_route_with_max_attempts(
             id,
             crate::updates::RouteUpdate {
                 slug: &input.slug,
@@ -1428,16 +1443,14 @@ async fn update_route(
                 weights: input.weights.as_deref(),
                 rewrite: &rewrite,
             },
+            input.max_attempts,
         )
         .await
     {
         Ok(()) => {
-            if let Some(max_attempts) = input.max_attempts
-                && let Err(message) = state.store.set_route_max_attempts(id, max_attempts).await
-            {
-                return error(StatusCode::BAD_REQUEST, message);
+            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+                return response;
             }
-            let _ = state.snapshots.refresh(&state.store).await;
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -1462,9 +1475,10 @@ pub(crate) async fn client_keys_value(state: &AppState) -> Result<Vec<Value>, St
     Ok(records)
 }
 async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) -> Response {
-    match state
+    let policy = input.policy;
+    let result = state
         .store
-        .create_copyable_client_key(
+        .create_copyable_client_key_configuration(
             UpsertClientKey {
                 name: input.name,
                 models: input.models,
@@ -1475,12 +1489,16 @@ async fn create_key(State(state): State<AppState>, Json(input): Json<KeyInput>) 
                 expires_at: input.expires_at,
                 secret: input.secret,
             },
-            input.mcp_enabled,
-            input.mcp_write,
+            crate::store::ClientKeySaveOptions {
+                mcp_enabled: input.mcp_enabled,
+                mcp_write: input.mcp_write,
+                enabled: input.enabled,
+                policy: policy.as_ref(),
+            },
             &state.keys,
         )
-        .await
-    {
+        .await;
+    match result {
         Ok(id) => Json(json!({"id":id})).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -1631,9 +1649,10 @@ async fn update_key(
     Path(id): Path<i64>,
     Json(input): Json<KeyInput>,
 ) -> Response {
+    let policy = input.policy;
     if let Err(message) = state
         .store
-        .update_client_key_with_mcp(
+        .update_client_key_configuration(
             id,
             UpsertClientKey {
                 name: input.name,
@@ -1645,8 +1664,12 @@ async fn update_key(
                 expires_at: input.expires_at,
                 secret: None,
             },
-            input.mcp_enabled,
-            input.mcp_write,
+            crate::store::ClientKeySaveOptions {
+                mcp_enabled: input.mcp_enabled,
+                mcp_write: input.mcp_write,
+                enabled: input.enabled,
+                policy: policy.as_ref(),
+            },
         )
         .await
     {
@@ -1978,7 +2001,11 @@ async fn delete_provider_key(
 ) -> Response {
     match state.store.delete_provider_key(id, key_id).await {
         Ok(true) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
+            {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "provider key not found"),
@@ -1988,7 +2015,11 @@ async fn delete_provider_key(
 async fn delete_provider(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_provider(id).await {
         Ok(true) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
+            {
+                return response;
+            }
             Json(json!({"deleted": true})).into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "provider not found"),
@@ -2009,7 +2040,11 @@ async fn set_price(State(state): State<AppState>, Json(input): Json<PriceInput>)
         .await
     {
         Ok(()) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
+            {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -2128,8 +2163,8 @@ async fn update_settings(
         return error(StatusCode::BAD_REQUEST, message);
     }
     let retention_changed = input.contains_key("body_retention_days");
-    if let Err(message) = state.snapshots.refresh(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+    if let Err(response) = refresh_runtime_after_write(&state, &["settings"]).await {
+        return response;
     }
     // Apply a new retention window immediately instead of waiting for the
     // next hourly sweep; the sweep publishes the requests/analytics hint.
@@ -2242,7 +2277,11 @@ async fn provider_enabled(
         .unwrap_or(false);
     match state.store.set_provider_enabled(id, enabled).await {
         Ok(()) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) =
+                refresh_runtime_after_write(&state, &["providers", "routes"]).await
+            {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -2259,7 +2298,9 @@ async fn route_enabled(
         .unwrap_or(false);
     match state.store.set_route_enabled(id, enabled).await {
         Ok(()) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -2268,7 +2309,9 @@ async fn route_enabled(
 async fn delete_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_route(id).await {
         Ok(()) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+                return response;
+            }
             StatusCode::OK.into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
@@ -2277,7 +2320,9 @@ async fn delete_route(State(state): State<AppState>, Path(id): Path<i64>) -> Res
 async fn delete_all_routes(State(state): State<AppState>) -> Response {
     match state.store.delete_all_routes().await {
         Ok(deleted) => {
-            let _ = state.snapshots.refresh(&state.store).await;
+            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+                return response;
+            }
             Json(json!({ "deleted": deleted })).into_response()
         }
         Err(message) => error(StatusCode::BAD_REQUEST, message),

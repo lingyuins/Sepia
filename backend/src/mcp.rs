@@ -1137,7 +1137,7 @@ fn definitions() -> Vec<McpTool> {
                 let strategy = args.optional_non_empty_str("strategy")?;
                 state
                     .store
-                    .update_route(
+                    .update_route_with_max_attempts(
                         id,
                         crate::updates::RouteUpdate {
                             slug,
@@ -1152,11 +1152,9 @@ fn definitions() -> Vec<McpTool> {
                             weights: weights.as_deref(),
                             rewrite: &existing.rewrite,
                         },
+                        max_attempts,
                     )
                     .await?;
-                if let Some(max_attempts) = max_attempts {
-                    state.store.set_route_max_attempts(id, max_attempts).await?;
-                }
                 publish(&state, &["routes"]).await?;
                 let route = state
                     .store

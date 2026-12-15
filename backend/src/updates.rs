@@ -229,6 +229,17 @@ impl Store {
         self.provider(id).await
     }
     pub async fn update_route(&self, id: i64, input: RouteUpdate<'_>) -> Result<(), String> {
+        self.update_route_with_max_attempts(id, input, None).await
+    }
+
+    /// Updates the route and, when supplied, its attempt-budget override in
+    /// the same transaction as the candidates and strategy.
+    pub async fn update_route_with_max_attempts(
+        &self,
+        id: i64,
+        input: RouteUpdate<'_>,
+        max_attempts: Option<Option<i64>>,
+    ) -> Result<(), String> {
         let RouteUpdate {
             slug,
             name,
@@ -247,33 +258,39 @@ impl Store {
         {
             return Err(format!("unknown route strategy: {strategy}"));
         }
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        type StoredRoute = (String, Vec<(i64, String, i64)>);
-        let stored: Option<StoredRoute> = if strategy.is_none() || weights.is_none() {
-            let strategy: String = sqlx::query_scalar("SELECT strategy FROM routes WHERE id = ?")
+        if max_attempts
+            .is_some_and(|value| value.is_some_and(|attempts| !(0..=64).contains(&attempts)))
+        {
+            return Err(
+                "route max_attempts must be an integer between 0 and 64 (0 = unlimited)".into(),
+            );
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let (stored_strategy, stored_max_attempts): (String, Option<i64>) =
+            sqlx::query_as("SELECT strategy, max_attempts FROM routes WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("unknown route")?;
-            let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        let stored_weights: Vec<(i64, String, i64)> = if weights.is_none() {
+            sqlx::query_as(
                 "SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ?",
             )
             .bind(id)
             .fetch_all(&mut tx)
             .await
-            .map_err(|e| e.to_string())?;
-            Some((strategy, rows))
+            .map_err(|e| e.to_string())?
         } else {
-            None
+            Vec::new()
         };
-        let strategy = strategy.unwrap_or_else(|| {
-            stored
-                .as_ref()
-                .map(|(strategy, _)| strategy.as_str())
-                .unwrap_or("priority")
-        });
-        sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, enabled = ?, strategy = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?").bind(slug).bind(name).bind(description).bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?).bind(is_default).bind(list_members).bind(enabled).bind(strategy).bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?).bind(id).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        let strategy = strategy.unwrap_or(&stored_strategy);
+        let max_attempts = max_attempts.unwrap_or(stored_max_attempts);
+        sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, enabled = ?, strategy = ?, max_attempts = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?").bind(slug).bind(name).bind(description).bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?).bind(is_default).bind(list_members).bind(enabled).bind(strategy).bind(max_attempts).bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?).bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?).bind(id).execute(&mut tx).await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM route_candidates WHERE route_id = ?")
             .bind(id)
             .execute(&mut tx)
@@ -282,15 +299,12 @@ impl Store {
         for (position, (provider, model)) in candidates.iter().enumerate() {
             let weight = match weights {
                 Some(weights) => weights.get(position).copied().unwrap_or(1),
-                None => stored
-                    .as_ref()
-                    .and_then(|(_, rows)| {
-                        rows.iter()
-                            .find(|(saved_provider, saved_model, _)| {
-                                saved_provider == provider && saved_model == model
-                            })
-                            .map(|(_, _, weight)| *weight)
+                None => stored_weights
+                    .iter()
+                    .find(|(saved_provider, saved_model, _)| {
+                        saved_provider == provider && saved_model == model
                     })
+                    .map(|(_, _, weight)| *weight)
                     .unwrap_or(1),
             }
             .clamp(1, 100);

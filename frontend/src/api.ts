@@ -149,9 +149,31 @@ function rewriteWire(source: RewriteSource): WireRewrite {
     param_defaults: (source.paramDefaults || []).map(({ field, value }) => ({ field, value })),
   }
 }
-export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = []) {
+export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = [], removedKeyIds?: number[]) {
   const entered = keyDrafts.filter((key) => key.value.trim())
-  const base = { name: provider.name, protocol: provider.type, endpoint: provider.endpoint, models: provider.modelsList, secret: entered[0]?.value.trim() || '', secrets: entered.map((key) => key.value.trim()), key_models: entered.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })), group_id: provider.group, enabled: provider.enabled, mode: provider.mode, proxy_pool_id: provider.proxyPoolId ?? null, ...(provider.pluginId ? { plugin_id: provider.pluginId } : {}), ...rewriteWire(provider) }
+  const base = {
+    name: provider.name,
+    protocol: provider.type,
+    endpoint: provider.endpoint,
+    models: provider.modelsList,
+    secret: entered[0]?.value.trim() || '',
+    secrets: entered.map((key) => key.value.trim()),
+    key_models: entered
+      .filter((key) => key.models !== null)
+      .map((key) => ({ secret: key.value.trim(), models: key.models })),
+    group_id: provider.group,
+    enabled: provider.enabled,
+    mode: provider.mode,
+    proxy_pool_id: provider.proxyPoolId ?? null,
+    ...(provider.pluginId ? { plugin_id: provider.pluginId } : {}),
+    ...rewriteWire(provider),
+    ...(removedKeyIds
+      ? {
+          key_updates: keyScopeChanges(provider.keyScopes || [], keyDrafts),
+          removed_key_ids: removedKeyIds,
+        }
+      : {}),
+  }
   if (!provider.endpoints.length) return base
   const active = provider.mode === 'unified' ? provider.endpoints : provider.endpoints.slice(0, 1)
   const endpoints = active.map((entry) => {
@@ -164,7 +186,8 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
 // Scope edits of already-stored keys are matched by stored key id, never by
 // draft position: adding or removing keys shifts positions and would otherwise
 // rewrite the wrong key's model scope. Only blank (already stored) keys with a
-// changed scope need a PUT; entered keys persist their scope on creation.
+// changed scope are included in the provider save; entered keys persist their
+// scope with their address in that same request.
 export function keyScopeChanges(
   scopes: { id: number; models: string[] | null }[],
   drafts: ProviderKeyDraft[],
@@ -182,20 +205,31 @@ function expirationDraft(value: string | null): string {
   const part = (value: number) => String(value).padStart(2, '0')
   return `${date.getFullYear()}-${part(date.getMonth() + 1)}-${part(date.getDate())}T${part(date.getHours())}:${part(date.getMinutes())}`
 }
-export function keyInput(policy: KeyPolicy, original?: ApiClientKey) {
+export function keyInput(policy: KeyPolicy, original?: ApiClientKey, providers?: Provider[]) {
   // Unchanged minute-precision UI values must retain the original seconds and
   // offset, especially for expired keys whose metadata is still editable.
   const expiresAt = original && policy.expiresAt === (expirationDraft(original.expires_at) || null)
     ? original.expires_at
     : policy.expiresAt ? new Date(policy.expiresAt).toISOString() : null
-  return { name: policy.name, models: policy.models, token_limit: policy.tokenLimit || 0, max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000), rpm: policy.rpm, tpm: policy.tpm, expires_at: expiresAt, mcp_enabled: policy.mcpEnabled === true, mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true }
+  return {
+    name: policy.name,
+    models: policy.models,
+    token_limit: policy.tokenLimit || 0,
+    max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000),
+    rpm: policy.rpm,
+    tpm: policy.tpm,
+    expires_at: expiresAt,
+    mcp_enabled: policy.mcpEnabled === true,
+    mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true,
+    ...(providers ? { enabled: policy.enabled, policy: policyInput(policy, providers) } : {}),
+  }
 }
 // Creation is the only request that may carry key material. Metadata edits
 // reuse `keyInput`, which never emits `secret`, even when the original key is
 // hash-only and its plaintext is unknown. A blank custom value omits `secret`
 // so the gateway generates random key material.
-export function keyCreateInput(policy: KeyPolicy) {
-  const input = keyInput(policy)
+export function keyCreateInput(policy: KeyPolicy, providers?: Provider[]) {
+  const input = keyInput(policy, undefined, providers)
   return policy.customValue ? { ...input, secret: policy.customValue } : input
 }
 // Prefills the edit dialog from a stored key. Scope entries are split back

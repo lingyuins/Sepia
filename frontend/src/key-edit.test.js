@@ -79,6 +79,27 @@ test('an edited key round-trips to the same wire metadata', () => {
   assert.deepEqual(policyWire.excluded_providers, stored.excluded_providers)
 })
 
+test('one client-key save carries metadata, access policy and enabled state', () => {
+  const draft = keyEditDraft(stored, ['smart-route'], new Map([[2, 'Upstream B']]))
+  const policy = parseKeyPolicy({ ...draft, customValue: 'management-test-key' })
+  const wire = keyInput(policy, stored, providers)
+  assert.equal(wire.enabled, false)
+  assert.equal(wire.name, stored.name)
+  assert.equal(wire.expires_at, stored.expires_at)
+  assert.equal('secret' in wire, false)
+  assert.deepEqual(wire.policy, {
+    ip_whitelist: stored.ip_whitelist,
+    model_quotas: stored.model_quotas,
+    allowed_groups: stored.allowed_groups,
+    model_groups: stored.model_groups,
+    excluded_providers: stored.excluded_providers,
+  })
+  const created = keyCreateInput(policy, providers)
+  assert.equal(created.secret, 'management-test-key')
+  assert.equal(created.enabled, false)
+  assert.deepEqual(created.policy, wire.policy)
+})
+
 test('MCP write access never survives without read access', () => {
   // A stored key whose read grant was revoked must not keep write access,
   // and the wire must never carry write without read.

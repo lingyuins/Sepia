@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
-import { api, keyCreateInput, keyEditDraft, keyInput, policyInput } from '../api'
+import { api, keyCreateInput, keyEditDraft, keyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
 import { LiveRefreshCoalescer } from '../live-refresh'
@@ -101,54 +101,23 @@ export function KeysView() {
   }, [usageRefresh])
 
   const createKey = async (policy: KeyPolicy) => {
-    const created = await run(() =>
+    const body = keyCreateInput(policy, providers)
+    await run(() =>
       api<{ id: number }>('/api/v1/keys', {
         method: 'POST',
-        body: JSON.stringify(keyCreateInput(policy)),
+        body: JSON.stringify(body),
       }), ['keys'],
     )
-    try {
-      await run(() =>
-        api(`/api/v1/keys/${created.id}/policy`, {
-          method: 'POST',
-          body: JSON.stringify(policyInput(policy, providers)),
-        }), ['keys'],
-      )
-    } catch (cause) {
-      await run(() => api(`/api/v1/keys/${created.id}/revoke`, { method: 'POST' }), ['keys']).catch(
-        () => undefined,
-      )
-      throw cause
-    }
-    if (!policy.enabled) {
-      await run(() =>
-        api(`/api/v1/keys/${created.id}/enabled`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled: false }),
-        }), ['keys'],
-      )
-    }
     setNewKeyOpen(false)
     notify(t('keyGenerated'))
   }
 
   const updateKey = async (id: number, policy: KeyPolicy) => {
+    const body = keyInput(policy, clientKeys.find((key) => key.id === id), providers)
     await run(() =>
       api(`/api/v1/keys/${id}`, {
         method: 'PUT',
-        body: JSON.stringify(keyInput(policy, clientKeys.find((key) => key.id === id))),
-      }), ['keys'],
-    )
-    await run(() =>
-      api(`/api/v1/keys/${id}/policy`, {
-        method: 'POST',
-        body: JSON.stringify(policyInput(policy, providers)),
-      }), ['keys'],
-    )
-    await run(() =>
-      api(`/api/v1/keys/${id}/enabled`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled: policy.enabled }),
+        body: JSON.stringify(body),
       }), ['keys'],
     )
     setEditingKeyId(null)
