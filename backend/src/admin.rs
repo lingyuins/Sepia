@@ -1541,7 +1541,7 @@ fn parse_page(
 fn parse_log_time_range(
     query: &std::collections::HashMap<String, String>,
 ) -> Result<(Option<String>, Option<String>), &'static str> {
-    let parse = |key: &str| -> Result<Option<String>, &'static str> {
+    let parse = |key: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>, &'static str> {
         query
             .get(key)
             .map(|raw| {
