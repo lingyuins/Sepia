@@ -775,7 +775,7 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     // Prices/contexts feed cost-optimized and context-fit ordering.
-    if let Err(response) = refresh_runtime_after_write(&state, &["providers", "routes"]).await {
+    if let Some(response) = refresh_runtime_after_write(&state, &["providers", "routes"]).await {
         return response;
     }
     let (_, fetched_at) = state.store.catalog_meta().await.unwrap_or((None, None));
@@ -1159,7 +1159,7 @@ async fn create_provider(
         .await
     {
         Ok((provider_id, key_count)) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -1176,16 +1176,16 @@ async fn routes(State(state): State<AppState>) -> Response {
 async fn refresh_runtime_after_write(
     state: &AppState,
     domains: &[&'static str],
-) -> Result<(), Response> {
+) -> Option<Response> {
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
         state.events.publish(domains);
-        return Err(error(
+        return Some(error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot",
         ));
     }
-    Ok(())
+    None
 }
 
 async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInput>) -> Response {
@@ -1252,7 +1252,7 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
             } else {
                 &["routes"]
             };
-            if let Err(response) = refresh_runtime_after_write(&state, domains).await {
+            if let Some(response) = refresh_runtime_after_write(&state, domains).await {
                 return response;
             }
             if updated_keys > 0 {
@@ -1395,7 +1395,7 @@ async fn update_provider(
         .await
     {
         Ok(()) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -1449,7 +1449,7 @@ async fn update_route(
         .await
     {
         Ok(()) => {
-            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+            if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
                 return response;
             }
             StatusCode::OK.into_response()
@@ -2102,7 +2102,7 @@ async fn delete_provider_key(
 ) -> Response {
     match state.store.delete_provider_key(id, key_id).await {
         Ok(true) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -2116,7 +2116,7 @@ async fn delete_provider_key(
 async fn delete_provider(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_provider(id).await {
         Ok(true) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -2141,7 +2141,7 @@ async fn set_price(State(state): State<AppState>, Json(input): Json<PriceInput>)
         .await
     {
         Ok(()) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -2264,7 +2264,7 @@ async fn update_settings(
         return error(StatusCode::BAD_REQUEST, message);
     }
     let retention_changed = input.contains_key("body_retention_days");
-    if let Err(response) = refresh_runtime_after_write(&state, &["settings"]).await {
+    if let Some(response) = refresh_runtime_after_write(&state, &["settings"]).await {
         return response;
     }
     // Apply a new retention window immediately instead of waiting for the
@@ -2428,7 +2428,7 @@ async fn provider_enabled(
         .unwrap_or(false);
     match state.store.set_provider_enabled(id, enabled).await {
         Ok(()) => {
-            if let Err(response) =
+            if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
                 return response;
@@ -2449,7 +2449,7 @@ async fn route_enabled(
         .unwrap_or(false);
     match state.store.set_route_enabled(id, enabled).await {
         Ok(()) => {
-            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+            if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
                 return response;
             }
             StatusCode::OK.into_response()
@@ -2460,7 +2460,7 @@ async fn route_enabled(
 async fn delete_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_route(id).await {
         Ok(()) => {
-            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+            if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
                 return response;
             }
             StatusCode::OK.into_response()
@@ -2471,7 +2471,7 @@ async fn delete_route(State(state): State<AppState>, Path(id): Path<i64>) -> Res
 async fn delete_all_routes(State(state): State<AppState>) -> Response {
     match state.store.delete_all_routes().await {
         Ok(deleted) => {
-            if let Err(response) = refresh_runtime_after_write(&state, &["routes"]).await {
+            if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
                 return response;
             }
             Json(json!({ "deleted": deleted })).into_response()
