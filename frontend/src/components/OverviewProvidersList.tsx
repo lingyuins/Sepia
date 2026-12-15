@@ -71,7 +71,7 @@ export function OverviewProvidersList({
   stats: Pick<ApiAnalytics, 'by_provider' | 'by_provider_series' | 'window'> | null
   period: string
   onOpen: () => void
-  onAdd: () => void
+  onAdd?: () => void
 }) {
   const t = useTranslation()
   const locale = useLocale()
@@ -107,7 +107,7 @@ export function OverviewProvidersList({
         {providers.length === 0 ? (
           <div className="empty-state compact-empty">
             <strong>{t('noProvidersYet')}</strong>
-            <button type="button" className="button secondary" onClick={onAdd}>
+            <button type="button" className="button secondary" disabled={!onAdd} onClick={onAdd}>
               <Plus size={15} />
               {t('addProvider')}
             </button>

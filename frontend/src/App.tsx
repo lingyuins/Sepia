@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useWorkspace, useTranslation, type RequestRecord } from './workspace'
-import { api, providerInput } from './api'
+import { api, mapRequest, providerInput, type ApiRequest } from './api'
+import { useLiveRead } from './use-live-read'
+import { isActiveStatus } from './status'
 import { ProviderDialog } from './components/Provider'
 import { Modal } from './components/UI'
 import { CommandPalette, Logo, Sidebar, Topbar } from './components/AppShell'
@@ -25,7 +27,7 @@ import { RequestDetails } from './components/RequestDetails'
 const resolveHashPage = (): Page => resolvePage(window.location.hash)
 
 function App() {
-  const { settings, providers, requests, notify, run, version } = useWorkspace()
+  const { settings, providers, requests, notify, run, version, session } = useWorkspace()
   const t = useTranslation()
 
   const [page, setPage] = useState<Page>(resolveHashPage)
@@ -35,11 +37,15 @@ function App() {
   const [helpOpen, setHelpOpen] = useState(false)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null)
-  // The details dialog follows the live workspace row: an in-flight request
-  // keeps updating (status, provider, tokens) until its terminal record lands.
-  const selectedLive = selectedRequest
-    ? requests.find((row) => row.id === selectedRequest.id) ?? selectedRequest
-    : null
+  const activeId = selectedRequest && isActiveStatus(selectedRequest.status) ? selectedRequest.id : null
+  const latest = activeId ? requests.find((row) => row.id === activeId) : undefined
+  const { data: historical } = useLiveRead<ApiRequest>(
+    activeId && !latest ? '/api/v1/requests/' + encodeURIComponent(activeId) : null, requests,
+  )
+  useEffect(() => {
+    const row = latest ?? (historical && mapRequest(historical))
+    if (row) setSelectedRequest((current) => current?.id === row.id && isActiveStatus(current.status) ? row : current)
+  }, [latest, historical])
 
   // `query` seeds a destination view (`#Insights?group=client` from the routing
   // map's client cards); every other navigation writes the bare page hash.
@@ -118,7 +124,7 @@ function App() {
       </main>
 
       <ProviderDialog
-        open={addProvider}
+        open={Boolean(session?.can_edit) && addProvider}
         onClose={() => setAddProvider(false)}
         onSave={async (provider, keys) => {
           await run(() =>
@@ -145,7 +151,7 @@ function App() {
         description={t('requestDetailsSubtitle')}
         size="request-details-dialog"
       >
-        {selectedLive && <RequestDetails request={selectedLive} />}
+        {selectedRequest && <RequestDetails request={selectedRequest} />}
       </Modal>
 
       <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />

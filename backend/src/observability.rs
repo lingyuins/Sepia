@@ -73,6 +73,37 @@ pub struct McpAuditRecord {
     pub client_ip: Option<String>,
     pub created_at: String,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestPage {
+    pub items: Vec<RequestRecord>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct McpAuditPage {
+    pub items: Vec<McpAuditRecord>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub tools: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequestFilters<'a> {
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub provider: Option<&'a str>,
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditFilters<'a> {
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub tool: Option<&'a str>,
+    pub only_failed: bool,
+}
 pub struct NewAttempt<'a> {
     pub request_id: &'a str,
     pub provider_id: Option<i64>,
@@ -376,21 +407,55 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| McpAuditRecord {
-                id: row.get("id"),
-                client_key_id: row.get("client_key_id"),
-                key_name: row.get("key_name"),
-                tool: row.get("tool"),
-                write: row.get("write"),
-                ok: row.get("ok"),
-                error: row.get("error"),
-                args_summary: row.get("args_summary"),
-                client_ip: row.get("client_ip"),
-                created_at: row.get("created_at"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(audit_row).collect())
+    }
+    pub async fn mcp_audit_page(
+        &self,
+        page: i64,
+        page_size: i64,
+        filters: AuditFilters<'_>,
+    ) -> Result<McpAuditPage, String> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1).saturating_mul(page_size);
+        let mut count =
+            sqlx::QueryBuilder::<sqlx::Any>::new("SELECT COUNT(*) FROM mcp_audit WHERE 1 = 1");
+        push_audit_filters(&mut count, filters);
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
+            "SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit WHERE 1 = 1",
+        );
+        push_audit_filters(&mut query, filters);
+        query
+            .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+            .push_bind(page_size)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let items = rows.into_iter().map(audit_row).collect();
+        let mut tools = sqlx::query_scalar::<_, String>(
+            "SELECT tool FROM mcp_audit GROUP BY tool ORDER BY MAX(id) DESC LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        tools.sort();
+        Ok(McpAuditPage {
+            items,
+            total,
+            page,
+            page_size,
+            tools,
+        })
     }
     /// Same window, batching and inter-batch pause contract as `prune_requests`;
     /// 0 keeps forever.
@@ -493,28 +558,71 @@ impl Store {
         Ok(row.map(|row| (row.get("request_body"), row.get("response_body"))))
     }
     pub async fn requests(&self) -> Result<Vec<RequestRecord>, String> {
-        self.request_records(None).await
+        self.request_records(None, None, RequestFilters::default())
+            .await
+    }
+
+    pub async fn requests_page(
+        &self,
+        page: i64,
+        page_size: i64,
+        filters: RequestFilters<'_>,
+    ) -> Result<RequestPage, String> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1).saturating_mul(page_size);
+        let mut count = sqlx::QueryBuilder::<sqlx::Any>::new(
+            "SELECT COUNT(*) FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE 1 = 1",
+        );
+        push_request_filters(&mut count, filters);
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let items = self
+            .request_records(None, Some((page_size, offset)), filters)
+            .await?;
+        Ok(RequestPage {
+            items,
+            total,
+            page,
+            page_size,
+        })
     }
 
     pub async fn request_record(&self, id: &str) -> Result<Option<RequestRecord>, String> {
-        Ok(self.request_records(Some(id)).await?.pop())
+        Ok(self
+            .request_records(Some(id), None, RequestFilters::default())
+            .await?
+            .pop())
     }
 
-    async fn request_records(&self, id: Option<&str>) -> Result<Vec<RequestRecord>, String> {
-        let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
-            "SELECT r.id, r.protocol, COALESCE((SELECT a.model FROM attempts a WHERE a.request_id = r.id \
-             AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1), r.model) model, \
+    async fn request_records(
+        &self,
+        id: Option<&str>,
+        page: Option<(i64, i64)>,
+        filters: RequestFilters<'_>,
+    ) -> Result<Vec<RequestRecord>, String> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Any>::new("SELECT r.id, r.protocol, COALESCE(");
+        query.push(SERVING_MODEL).push(", r.model) model, \
              r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, \
              r.latency_ms, r.created_at, r.client_ip, r.user_agent, COALESCE(r.first_byte_ms, \
              (SELECT a.latency_ms FROM attempts a WHERE a.request_id = r.id AND a.status = 'streaming' \
              ORDER BY a.id DESC LIMIT 1)) first_byte_ms, r.cached_tokens, r.cache_write_tokens, \
-             r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, \
-             (SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id \
-             AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1) provider, k.name key \
+             r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, ").push(SERVING_PROVIDER).push(" provider, k.name key \
              FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id",
         );
         if let Some(id) = id {
             query.push(" WHERE r.id = ").push_bind(id);
+        } else if let Some((limit, offset)) = page {
+            query.push(" WHERE 1 = 1");
+            push_request_filters(&mut query, filters);
+            query
+                .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
         } else {
             query.push(" ORDER BY r.created_at DESC LIMIT 200");
         }
@@ -590,5 +698,108 @@ impl Store {
             }
         }
         Ok(records)
+    }
+}
+
+const SERVING_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+const SERVING_PROVIDER: &str = "(SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+
+fn push_request_filters<'a>(
+    query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    filters: RequestFilters<'a>,
+) {
+    if let Some(from) = filters.from {
+        query.push(" AND r.created_at >= ").push_bind(from);
+    }
+    if let Some(to) = filters.to {
+        query.push(" AND r.created_at <= ").push_bind(to);
+    }
+    if let Some(status) = filters.status {
+        query.push(" AND r.status = ").push_bind(status);
+    }
+    if let Some(provider) = filters.provider {
+        query
+            .push(" AND ")
+            .push(SERVING_PROVIDER)
+            .push(" = ")
+            .push_bind(provider);
+    }
+    if let Some(search) = filters.search {
+        push_contains(
+            query,
+            search,
+            &[
+                "r.id",
+                "r.model",
+                "r.route",
+                "k.name",
+                SERVING_PROVIDER,
+                SERVING_MODEL,
+            ],
+        );
+    }
+}
+
+fn push_audit_filters<'a>(
+    query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    filters: AuditFilters<'a>,
+) {
+    if let Some(from) = filters.from {
+        query.push(" AND created_at >= ").push_bind(from);
+    }
+    if let Some(to) = filters.to {
+        query.push(" AND created_at <= ").push_bind(to);
+    }
+    if let Some(tool) = filters.tool {
+        query.push(" AND tool = ").push_bind(tool);
+    }
+    if filters.only_failed {
+        query.push(" AND ok = ").push_bind(false);
+    }
+    if let Some(search) = filters.search {
+        push_contains(
+            query,
+            search,
+            &["tool", "key_name", "args_summary", "error", "client_ip"],
+        );
+    }
+}
+fn push_contains(query: &mut sqlx::QueryBuilder<'_, sqlx::Any>, search: &str, columns: &[&str]) {
+    if search.is_empty() {
+        return;
+    }
+    let literal = search
+        .to_lowercase()
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    let pattern = format!("%{literal}%");
+    query.push(" AND (");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            query.push(" OR ");
+        }
+        query
+            .push("LOWER(")
+            .push(*column)
+            .push(") LIKE ")
+            .push_bind(pattern.clone())
+            .push(" ESCAPE '!'");
+    }
+    query.push(")");
+}
+
+fn audit_row(row: sqlx::any::AnyRow) -> McpAuditRecord {
+    McpAuditRecord {
+        id: row.get("id"),
+        client_key_id: row.get("client_key_id"),
+        key_name: row.get("key_name"),
+        tool: row.get("tool"),
+        write: row.get("write"),
+        ok: row.get("ok"),
+        error: row.get("error"),
+        args_summary: row.get("args_summary"),
+        client_ip: row.get("client_ip"),
+        created_at: row.get("created_at"),
     }
 }

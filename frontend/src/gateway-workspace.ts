@@ -143,21 +143,21 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [live, notify])
   const login = useCallback(async (username: string, password: string) => {
     ++sequence.current
-    const info = await api<ConsoleSession>('/api/v1/auth/login', {
+    await api('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    setSession({ username: info.username, role: info.role, can_edit: info.role !== 'viewer' })
+    setSession(await api<ConsoleSession>('/api/v1/auth/session'))
     setInitialization(true)
     await refresh()
   }, [refresh])
   const loginWithPasskey = useCallback(async (credential: Record<string, unknown>, challenge: string) => {
     ++sequence.current
-    const info = await api<ConsoleSession>('/api/v1/auth/passkey/login/finish', {
+    await api('/api/v1/auth/passkey/login/finish', {
       method: 'POST',
       body: JSON.stringify({ challenge, credential }),
     })
-    setSession({ username: info.username, role: info.role, can_edit: info.role !== 'viewer' })
+    setSession(await api<ConsoleSession>('/api/v1/auth/session'))
     setInitialization(true)
     await refresh()
   }, [refresh])

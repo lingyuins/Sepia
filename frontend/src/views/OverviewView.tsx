@@ -5,6 +5,7 @@
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeftRight, Clock, History, KeyRound, LayoutGrid, Plus, Receipt, RefreshCw, Trophy } from 'lucide-react'
+import { useLiveRead } from '../use-live-read'
 import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { api, type ApiAnalytics } from '../api'
@@ -103,7 +104,7 @@ export function OverviewView({
   onAdd: () => void
   onNotify: (message: string) => void
 }) {
-  const { analytics, clientKeys, refresh, settings } = useWorkspace()
+  const { analytics, clientKeys, requests, refresh, settings, session } = useWorkspace()
   const t = useTranslation()
   const endpoint = gatewayUrl(settings)
 
@@ -141,8 +142,6 @@ export function OverviewView({
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
   const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
-  const [keyUsage, setKeyUsage] = useState<Record<number, KeyUsageRow> | null>(null)
-  const [keyUsageFailed, setKeyUsageFailed] = useState(false)
   const [reloadTick, setReloadTick] = useState(0)
   const sequence = useRef(0)
   const readWindow = useRef<string | null>(null)
@@ -213,25 +212,16 @@ export function OverviewView({
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
   }, [period, range, keyFilter, dimension, analytics.requests, analytics.successful, analytics.cost_micros, reloadTick])
 
-  // Quota counters are window independent; they follow the key list, a manual
-  // reload and the tab coming back, not every request.
-  useEffect(() => {
-    let cancelled = false
-    api<KeyUsageResponse>('/api/v1/keys/usage?period=30%20days')
-      .then((response) => {
-        if (cancelled) return
-        const next: Record<number, KeyUsageRow> = {}
-        for (const row of response.keys) next[row.key_id] = row
-        setKeyUsage(next)
-        setKeyUsageFailed(false)
-      })
-      .catch(() => {
-        if (!cancelled) setKeyUsageFailed(true)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [clientKeys.length, reloadTick])
+  const quotaRevision = useMemo(() => ({ clientKeys, requests, reloadTick }), [clientKeys, requests, reloadTick])
+  const { data: quotas, failed: keyUsageFailed } = useLiveRead<KeyUsageResponse>(
+    '/api/v1/keys/usage?period=30%20days', quotaRevision,
+  )
+  const keyUsage = useMemo(() => {
+    if (!quotas) return null
+    const next: Record<number, KeyUsageRow> = {}
+    for (const row of quotas.keys) next[row.key_id] = row
+    return next
+  }, [quotas])
 
   // A tab that comes back reads the window again: events may have been missed while it was hidden.
   useEffect(() => {
@@ -500,7 +490,7 @@ export function OverviewView({
       <button type="button" className="icon-button ov-tool" aria-label={t('refresh')} title={t('refresh')} disabled={refreshing} onClick={refreshData}>
         <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
       </button>
-      <button type="button" className="button primary" onClick={onAdd}>
+      <button type="button" className="button primary" disabled={!session?.can_edit} onClick={onAdd}>
         <Plus size={15} />
         {t('addProvider')}
       </button>
@@ -553,7 +543,7 @@ export function OverviewView({
           />
         )
       case 'providers':
-        return <OverviewProvidersList providers={providers} stats={stats} period={period} onOpen={() => navigate('Providers')} onAdd={onAdd} />
+        return <OverviewProvidersList providers={providers} stats={stats} period={period} onOpen={() => navigate('Providers')} onAdd={session?.can_edit ? onAdd : undefined} />
     }
   }
 

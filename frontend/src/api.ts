@@ -10,6 +10,7 @@ type WireRewrite = { headers?: HeaderRule[]; param_replace?: ParamReplaceRule[];
 export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; models: string[]; key_count: number; enabled: boolean; group_id: string; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[]; max_attempts?: number | null } & WireRewrite
 export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[] }
+export type ApiRequestPage = { items: ApiRequest[]; total: number; page: number; page_size: number }
 export type ApiLiveRequest = { request_id: string; input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; output_chars?: number }
 export type ApiLiveRequests = { requests: ApiLiveRequest[] }
 export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
@@ -165,7 +166,7 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
     enabled: provider.enabled,
     mode: provider.mode,
     proxy_pool_id: provider.proxyPoolId ?? null,
-    ...(provider.pluginId ? { plugin_id: provider.pluginId } : {}),
+    ...(provider.pluginId !== undefined ? { plugin_id: provider.pluginId } : {}),
     ...rewriteWire(provider),
     ...(removedKeyIds
       ? {

@@ -41,13 +41,14 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
 
 export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
-  const { channelGroups, setChannelGroups, notify } = useWorkspace()
+  const { channelGroups, setChannelGroups, plugins, notify } = useWorkspace()
   const t = useTranslation()
   const [family, setFamily] = useState<'openai' | 'anthropic' | 'gemini'>('openai')
   const [openAIPolicy, setOpenAIPolicy] = useState<OpenAIEndpointPolicy>('openai')
   const type = family === 'openai' ? openAIPolicy : family
   const [group, setGroup] = useState('official')
   const [mode, setMode] = useState<'single' | 'unified'>('single')
+  const [pluginId, setPluginId] = useState('')
   const [endpointDrafts, setEndpointDrafts] = useState<EndpointDraft[]>(() => initialDrafts(provider).endpoints)
   const [enabled, setEnabled] = useState(provider?.enabled ?? true)
   const [testing, setTesting] = useState(false)
@@ -82,6 +83,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     }
     setGroup(provider?.group || 'official')
     setMode(provider?.mode || 'single')
+    setPluginId(provider?.pluginId || '')
     setEndpointDrafts(drafts.endpoints)
     setEnabled(provider?.enabled ?? true)
     setKeyDrafts(drafts.keys)
@@ -108,6 +110,12 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
+  const pluginAdapters = plugins.filter((item) => item.enabled && item.events.includes('provider.fetch'))
+  const selectedPlugin = pluginAdapters.find((item) => item.id === pluginId)
+  const bindingChanged = Boolean(provider && (provider.pluginId || '') !== pluginId)
+  const canDiscover = !bindingChanged && (!pluginId || selectedPlugin?.events.includes('provider.models'))
+  const pluginHint = bindingChanged ? 'pluginBindingChanged' : !selectedPlugin ? 'pluginUnavailable'
+    : canDiscover ? 'pluginProviderHint' : 'pluginModelsUnavailable'
   const clearProbes = () => setKeyDrafts((current) => current.map((key) => ({ ...key, probe: null })))
   const addModel = () => {
     const id = modelDraft.trim()
@@ -122,11 +130,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // addresses only participate in inference failover.
   const discoverKey = (key: KeyDraft, address: string) => {
     const secret = key.value.trim()
-    if (provider && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address, proxyPoolId }, key.storedId, secret || undefined)
+    if (provider && !bindingChanged && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address, proxyPoolId }, key.storedId, secret || undefined)
     if (!secret) return Promise.reject(new Error(t('apiKeyRequired')))
     return api<{ models: string[] }>('/api/v1/providers/test', {
       method: 'POST',
-      body: JSON.stringify({ protocol: type, endpoint: address, secret, proxy_pool_id: proxyPoolId }),
+      body: JSON.stringify({ protocol: type, endpoint: address, secret, plugin_id: pluginId || undefined, proxy_pool_id: proxyPoolId }),
     }).then((result) => result.models)
   }
   const runFetch = async () => {
@@ -144,7 +152,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     } finally { setFetching(false) }
   }
   const openFetch = () => {
-    if (!endpoint.trim()) { notify(t('modelsRequired')); return }
+    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (!provider && !firstKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     setFetchQuery('')
     setFetchOpen(true)
@@ -158,7 +166,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const toggleSelected = (model: string) => setSelectedModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model])
   const testKeys = async () => {
-    if (!endpoint.trim()) { notify(t('modelsRequired')); return }
+    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     setTesting(true)
     try {
@@ -187,7 +195,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const probeKeys = async () => {
     if (!provider) { notify(t('probeSaveFirst')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
-    if (!endpoint.trim()) { notify(t('modelsRequired')); return }
+    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     setProbing(true)
     try {
       const results = await Promise.all(firstKeys.map(async (key) => {
@@ -245,6 +253,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     event.preventDefault()
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
+    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (mode === 'unified' && endpointDrafts.some((entry) => !entry.endpoint.trim())) { notify(t('endpointRequired')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
     const rewriteIssues = validateRewrite(rewrite)
@@ -255,6 +264,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       const activeDrafts = mode === 'unified' ? endpointDrafts : endpointDrafts.slice(0, 1)
       const activeIds = new Set(activeDrafts.map((entry) => entry.id))
       const submitKeys = keyDrafts.filter((key) => activeIds.has(key.endpointId) && (key.configured || key.value.trim()))
+      if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
+        notify(t('apiKeyRequired'))
+        return
+      }
       const removed = provider ? [...removedKeyIds] : []
       if (provider && mode === 'single') {
         for (const key of keyDrafts) {
@@ -262,7 +275,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         }
       }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: provider?.pluginId, proxyPoolId, ...rewrite }
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, ...rewrite }
       await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? -key.endpointId })), removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -299,6 +312,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     { value: 'anthropic', label: t('anthropicCompatible'), description: t('anthropicProtocolHint'), badge: 'Claude' },
     { value: 'gemini', label: t('geminiCompatible'), description: t('geminiProtocolHint'), badge: 'Gemini' },
   ]
+  const selectPlugin = (nextId: string) => {
+    setPluginId(nextId)
+    setKeyDrafts((current) => current.map((key) => ({ ...key, check: null, error: null, probe: null })))
+    setEndpointDrafts((current) => current.map((entry) => {
+      if (entry.endpoint && entry.endpoint !== `plugin://${pluginId}`) return entry
+      return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
+    }))
+  }
   const busy = testing || fetching || probing
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
   const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
@@ -344,7 +365,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     <button
       type="button"
       className="button text-button"
-      disabled={busy || !endpoint.trim() || (!provider && !testDrafts.some((key) => key.value.trim()))}
+      disabled={busy || !canDiscover || (!pluginId && !endpoint.trim()) || (!provider && !testDrafts.some((key) => key.value.trim()))}
       onClick={testKeys}
     >
       <Play size={13} />{testing ? t('keyTesting') : t('testKeys')}
@@ -355,6 +376,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <Plus size={14} />{t('addKey')}
     </button>
   )
+  if (!open) return null
   return <>{!groupOpen && !modelSettingsOpen && !fetchOpen && <Modal open={open} onClose={onClose} title={provider ? t('manageProvider', { name: provider.name }) : t('connectProviderTitle')} description={t('providerDialogSubtitle')} descriptionTip size="channel-dialog">
     <form className="channel-form" onSubmit={submit}>
       <div className="channel-scroll">
@@ -367,6 +389,26 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       </div>
       <div className="channel-fields">
         <Field label={t('channelName')} value={name} onChange={setName} required placeholder={t('channelNamePlaceholder')} />
+        <Dropdown
+          label={t('providerConnectionType')}
+          value={pluginId}
+          options={[
+            { value: '', label: t('httpProvider') },
+            ...(provider?.pluginId && !pluginAdapters.some((item) => item.id === provider.pluginId)
+              ? [{ value: provider.pluginId, label: provider.pluginId, description: t('pluginUnavailable') }]
+              : []),
+            ...pluginAdapters.map((item) => ({
+              value: item.id,
+              label: item.name,
+              description: item.id,
+            })),
+          ]}
+          onChange={selectPlugin}
+          disabled={busy}
+        />
+        {(pluginId || bindingChanged) && (
+          <p className="setting-note plugin-provider-hint">{t(pluginHint)}</p>
+        )}
         <div className={`provider-type-fields${family === 'openai' ? ' has-policy' : ''}`}>
           <Dropdown label={t('providerType')} value={family} options={protocolOptions} onChange={(value) => { setFamily(value as typeof family); clearProbes() }} />
           {family === 'openai' && <Dropdown label={t('openaiEndpointPolicy')} value={openAIPolicy} options={Object.entries(openAIEndpointPolicies).map(([value, label]) => ({ value, label: t(label) }))} onChange={(value) => { setOpenAIPolicy(value as OpenAIEndpointPolicy); clearProbes() }} />}
@@ -404,14 +446,17 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
               </div>
             )}
             <div className="channel-connection-fields">
-              <Field label={t('baseUrl')} type="url" value={entry.endpoint} onChange={(value) => updateEndpoint(entry.id, value)} placeholder="https://api.example.com" hint={t('baseUrlHint')} />
+              <Field label={t('baseUrl')} type={pluginId ? 'text' : 'url'} value={entry.endpoint}
+                onChange={(value) => updateEndpoint(entry.id, value)}
+                placeholder={pluginId ? 'plugin://' + pluginId : 'https://api.example.com'}
+                hint={pluginId ? t('pluginProviderHint') : t('baseUrlHint')} />
               <div className="key-manager">
                 <div className="key-manager-heading">
                   {keyLabel}
                   <div className="key-manager-actions">
                     {mode === 'single' && testButton}
                     {mode === 'single' && provider && (
-                      <button type="button" className="button text-button" disabled={busy || !models.length} onClick={probeKeys}>
+                      <button type="button" className="button text-button" disabled={busy || bindingChanged || (!!pluginId && !selectedPlugin) || !models.length} onClick={probeKeys}>
                         <Activity size={13} />{probing ? t('keyProbing') : t('probeKeys')}
                       </button>
                     )}
@@ -446,7 +491,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         <div className="model-toolbar">
           <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
-          <button type="button" className="button secondary" disabled={busy} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
+          <button type="button" className="button secondary" disabled={busy || !canDiscover} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
           <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setModelSettingsOpen(true)}><Settings2 size={13} />{t('keyModelScope')}</button>
         </div>
         <div className={`model-chip-list ${models.length ? '' : 'is-empty'}`}>

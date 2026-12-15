@@ -18,7 +18,7 @@ export function SystemView() {
   const { settings, version, session, providers, routes, plugins, clientKeys } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
-  const isAdmin = session?.role === 'admin'
+  const isAdmin = session?.role === 'admin' && session.can_edit
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null)
   const [updatePhase, setUpdatePhase] = useState<'idle' | 'checking' | 'applying' | 'restarting'>('idle')
   const [updateError, setUpdateError] = useState('')

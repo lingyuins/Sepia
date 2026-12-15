@@ -117,6 +117,8 @@ test('preserves the plugin binding through provider map and save payloads', () =
   const pluginProvider = mapProvider({ ...remoteProvider, plugin_id: 'echo' })
   assert.equal(pluginProvider.pluginId, 'echo')
   assert.equal(providerInput(pluginProvider).plugin_id, 'echo')
+  assert.equal(providerInput({ ...pluginProvider, pluginId: 'other' }).plugin_id, 'other')
+  assert.equal(providerInput({ ...pluginProvider, pluginId: null }).plugin_id, null)
   // Plain HTTP providers keep the wire shape unchanged (no plugin_id key).
   assert.equal(mapProvider(remoteProvider).pluginId, undefined)
   assert.equal('plugin_id' in providerInput(mapProvider(remoteProvider)), false)

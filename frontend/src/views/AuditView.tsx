@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useState } from 'react'
 import { CheckCircle2, ChevronRight, Filter, RefreshCw, Search, XCircle } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
-import { api } from '../api'
+import { useLogPage } from '../components/LogPage'
 import { formatRequestDateTime } from '../analytics'
 import { SectionHeading, StatusText, Toggle, InfoTip } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -19,8 +19,8 @@ type AuditRecord = {
   client_ip: string | null
   created_at: string
 }
-
-const AUDIT_LIMIT = 200
+type AuditPage = { items: AuditRecord[]; total: number; page: number; page_size: number; tools: string[] }
+const AUDIT_PAGE_SIZE = 25
 
 // The MCP audit trail is its own destination (the reference console lists it
 // under Records): one row per tool call, including unauthorized writes and
@@ -28,43 +28,17 @@ const AUDIT_LIMIT = 200
 export function AuditView() {
   const t = useTranslation()
   const locale = useLocale()
-  const [records, setRecords] = useState<AuditRecord[]>([])
-  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [revision, setRevision] = useState(0)
+  const load = () => setRevision((value) => value + 1)
   const [query, setQuery] = useState('')
   const [onlyFailed, setOnlyFailed] = useState(false)
-  const [tool, setTool] = useState('all')
-
-  const load = useCallback(async () => {
-    setState('loading')
-    try {
-      setRecords(await api<AuditRecord[]>(`/api/v1/audit?limit=${AUDIT_LIMIT}`))
-      setState('ready')
-    } catch {
-      setState('error')
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-  }, [load])
-
-  const tools = useMemo(
-    () => [...new Set(records.map((record) => record.tool))].sort((a, b) => a.localeCompare(b)),
-    [records],
+  const [tool, setTool] = useState('')
+  const { result, loading, failed, timeFields, pagination, filtered, clearTime, setPage } = useLogPage<AuditPage>(
+    '/api/v1/audit', AUDIT_PAGE_SIZE, { search: query.trim(), tool, only_failed: onlyFailed ? 'true' : '' }, revision,
   )
-
-  const visible = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    return records.filter((record) => {
-      if (onlyFailed && record.ok) return false
-      if (tool !== 'all' && record.tool !== tool) return false
-      if (!needle) return true
-      return [record.tool, record.key_name, record.args_summary, record.error ?? '', record.client_ip ?? '']
-        .join(' ')
-        .toLowerCase()
-        .includes(needle)
-    })
-  }, [records, query, onlyFailed, tool])
+  const tools = result?.tools ?? (tool ? [tool] : [])
+  const records = result?.items ?? []
+  const total = result?.total ?? 0
 
   return (
     <>
@@ -73,8 +47,8 @@ export function AuditView() {
         title={t('audit')}
         description={t('auditSubtitle')}
         action={
-          <button type="button" className="button secondary" disabled={state === 'loading'} onClick={() => void load()}>
-            <RefreshCw size={15} className={state === 'loading' ? 'spin' : ''} />
+          <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>
+            <RefreshCw size={15} className={loading ? 'spin' : ''} />
             {t('refresh')}
           </button>
         }
@@ -87,7 +61,7 @@ export function AuditView() {
             <input
               type="search"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => { setQuery(event.target.value); setPage(1) }}
               placeholder={t('auditSearchPlaceholder')}
               aria-label={t('auditSearchPlaceholder')}
             />
@@ -99,29 +73,30 @@ export function AuditView() {
             label={t('auditTool')}
             value={tool}
             options={[
-              { value: 'all', label: t('auditAllTools') },
+              { value: '', label: t('auditAllTools') },
               ...tools.map((name) => ({ value: name, label: name })),
             ]}
-            onChange={setTool}
+            onChange={(value) => { setTool(value); setPage(1) }}
           />
           <label className="audit-failures">
-            <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => setOnlyFailed((value) => !value)} />
+            <Toggle label={t('auditOnlyFailed')} checked={onlyFailed} onChange={() => { setOnlyFailed((value) => !value); setPage(1) }} />
             {t('auditOnlyFailed')}
           </label>
+          {timeFields}
           <span className="toolbar-count tabular">
-            {t('auditCount', { count: visible.length })}
+            {t('auditCount', { count: total })}
             <InfoTip text={t('auditWindowNote')} />
           </span>
         </div>
 
-        {state === 'error' ? (
+        {failed ? (
           <div className="empty-state">
             <p>{t('auditLoadFailed')}</p>
             <button type="button" className="button" onClick={() => void load()}>
               {t('retry')}
             </button>
           </div>
-        ) : visible.length ? (
+        ) : records.length ? (
           <table className="management-table audit-table">
             <thead>
               <tr>
@@ -135,7 +110,7 @@ export function AuditView() {
               </tr>
             </thead>
             <tbody>
-              {visible.map((record) => (
+              {records.map((record) => (
                 <tr key={record.id}>
                   <td className="audit-time mono">{formatRequestDateTime(record.created_at, locale)}</td>
                   <td className="audit-tool"><code>{record.tool}</code></td>
@@ -169,23 +144,19 @@ export function AuditView() {
               ))}
             </tbody>
           </table>
-        ) : state === 'ready' && (
+        ) : result && (
           <div className="empty-state">
-            {records.length === 0 ? t('auditEmpty') : (
-              <>
-                {t('auditNoMatch')}
-                <button type="button" className="button text-button" onClick={() => {
-                  setQuery('')
-                  setTool('all')
-                  setOnlyFailed(false)
-                }}>
-                  {t('clearFilters')}
-                </button>
-              </>
-            )}
+            {filtered ? t('auditNoMatch') : t('auditEmpty')}
+            {filtered && <button type="button" className="button text-button" onClick={() => {
+              setQuery('')
+              setTool('')
+              setOnlyFailed(false)
+              clearTime()
+            }}>{t('clearFilters')}</button>}
           </div>
         )}
-        {state === 'loading' && <div className="empty-state compact-empty">{t('loading')}</div>}
+        {loading && <div className="empty-state compact-empty">{t('loading')}</div>}
+        {pagination}
       </section>
     </>
   )

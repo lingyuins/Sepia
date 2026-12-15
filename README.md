@@ -61,7 +61,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 领域 | 能力 |
 | --- | --- |
 | 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、统一多渠道地址故障转移、启停与分组；内置请求改写（静态请求头、参数正则替换、参数默认值、系统提示词替换） |
-| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移；全局或逐路由设置尝试预算（0 = 无限，仅重试可恢复失败，全部端点不支持时结束）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
+| 智能路由 | 按模型或模式匹配路由；十种内置策略（顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移；全局与逐路由尝试预算均为 0–64（全局默认 3，路由默认继承；0 仅对可恢复失败无限重试）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
@@ -501,7 +501,10 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 - 打开详情，选择原始模型变体、参考来源和目标渠道，点击「采用此来源价格」预填价格，确认保存后只更新该渠道的所选变体。缺项和缓存零价保留渠道当前值。仅有输入价时也可预填，若渠道尚无输出价，需补充正数才能保存。输入价或输出价明确为零时，草稿显示 `0`，需改为正价才能保存。来源切换或取消编辑不会写入价格。`$0` 表示来源明确报零价，`—` 表示缺少报价。
 - 综合记录以 models.dev 为基础，OpenRouter 提供的正价格和上下文优先，LiteLLM 补缺。前两源都不可用时，LiteLLM 独立提供目录。同步按供应商和原始模型 ID 分别回填，先查精确名称，再查去前缀的名称和归一化名称。免费、批量和折扣标记只匹配精确 ID。输入输出两项都为空时才回填这对价格，缓存读写分别补空。已填价格会保留，归一化规则在下次同步或新增模型时用于价格匹配。
 - 管理接口响应支持 gzip；大型模型目录不再以未压缩 JSON 穿过反向代理。若代理仍返回 502，请同时检查网关与代理日志，并确认代理没有剥离或改写 `Accept-Encoding` / `Content-Encoding`。
-- 请求页仅保留搜索、供应商/状态筛选、刷新、日志与分页，范围为最近 200 条；CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
+- 查看者可以查询记录，但不能编辑或启停供应商、路由，也不能安装插件。管理密钥和插件仍需要管理员权限。
+- 在供应商的「连接方式」中可选择 HTTP 或声明了 `provider.fetch` 的已启用插件。没有 `provider.models` 时手动添加模型 ID。切换连接会沿用已有密钥，确认地址和绑定后先保存再测试。
+- 请求与审计页支持保留期内的服务端搜索、分页和本地时间范围筛选，概览密钥额度随请求事件更新。CSV/JSON 导出与清空全部历史位于「设置 → 常规」。导出仅含最近 200 条，清空会删除网关全部历史（包括尝试与正文），两者范围不同。
+- 全局与逐路由的 `max_attempts` 均接受整数 0–64。全局默认 3，1–64 表示包括首次调用在内的尝试上限；路由更新时省略该字段保留原值，传 `null` 恢复继承。
 - 文本推理在向客户端打开流之前遇到上游 HTTP 错误，会在剩余尝试预算内继续其他端点与候选；预算按实际上游尝试计数，不是模型数，双端点和密钥轮换也会消耗次数。预算耗尽会记录明确原因，未尝试的候选不代表失效；已打开的流不会中途切换模型。0 表示对可恢复失败继续轮询，全部为终止类错误时仍会结束。
 - 请求详情在宽屏分三栏：左侧按顺序显示尝试记录和错误，中间显示请求信息、Token 用量和最终状态，右侧显示已保存正文；窄屏按摘要、尝试、正文纵向排列。正文默认折叠，展开才读取；大正文只渲染有限预览，复制和下载保留完整已记录内容（不恢复服务端已截断的部分）。
 - 请求卡片只显示状态，不重复展开错误。启用「记录请求与响应正文」后，新请求的尝试记录会在 HTTP 状态和端点下显示可提取的上游错误消息（限长，遮盖本次使用的 API 密钥）。没有上游消息或未开启记录时，仍显示网关诊断；历史记录不会补录。
@@ -559,6 +562,8 @@ cargo fmt --manifest-path backend/Cargo.toml --check
 cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
+
+浏览器冒烟测试：将 `SEPIA_SMOKE_GATEWAY` 设为与源码匹配的网关可执行文件绝对路径，运行 `npm run smoke --prefix frontend`。默认使用已安装的 Chrome，也可用 `SEPIA_SMOKE_BROWSER` 指定 Chromium 可执行文件。脚本启动临时 SQLite 网关、Vite 和本地上游，不编译 Rust，不使用现有网关数据。
 
 本地调试确实需要编译时，优先使用可删除的专用 target 目录，并关闭增量缓存和调试符号：
 
@@ -643,7 +648,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Area | What you can do |
 | --- | --- |
 | Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, unified multi-address channels with address failover, enablement, and groups; built-in request rewriting (static headers, regex parameter replacement, parameter defaults, system-prompt replacement) |
-| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) with failover; global or per-route attempt budgets (0 = unlimited for recoverable failures, not endless retries of unsupported endpoints); multi-key rotation, cooldowns, and final upstream-model recording; real per-candidate inference probes |
+| Routing | Match routes by model or pattern; ten built-in strategies (priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) with failover; global and per-route attempt budgets of 0–64 (global default 3; routes inherit by default; 0 retries recoverable failures without a cap); multi-key rotation, cooldowns, and final upstream-model recording; real per-candidate inference probes |
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
@@ -1058,7 +1063,10 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 - In model details, select the original variant, source and target channel. **Use source prices** prefills the editor. Missing fields and zero cache rates keep the channel’s existing values. You can use an input-only quote and add a positive output price if the channel has none. Explicit zero input or output prices appear as `0` in the draft and require positive values before saving. Saving updates only the selected variant on the target channel. Switching sources and cancelling do not write. `$0` means an explicit zero quote and `—` means a missing quote.
 - The merged catalog starts with models.dev. Positive prices and context windows from OpenRouter take priority. LiteLLM fills gaps and supplies the catalog if both other feeds fail. Sync fills each provider and original model ID independently, checking the exact ID before the prefix-stripped and normalized names. Free, batch and discounted variants require exact IDs. Input and output fill only when both are unset. Cache read and write fill independently. Updated normalization rules apply on the next sync or model addition.
 - Management responses support gzip, including large model catalogs. If a reverse proxy still returns 502, inspect both gateway and proxy logs and ensure the proxy does not strip or rewrite `Accept-Encoding` / `Content-Encoding`.
-- Requests is a log-only page with search, provider/status filters, refresh and pagination over the latest 200 rows. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.
+- Viewers can inspect records but cannot edit or toggle providers and routes or install plugins. Key and plugin management still require an administrator.
+- Under Connection type, choose HTTP or an enabled plugin declaring `provider.fetch`. Enter model IDs manually if it lacks `provider.models`. Changing the connection reuses configured keys; confirm the address and binding, then save before testing.
+- Requests and Audit search and paginate retained records on the server, with local date/time filters. Overview key quotas refresh on request events. CSV/JSON export and clear-all history live in Settings → General. Exports contain only the latest 200 records; clear-all removes every retained request with its attempts and bodies, so these actions have different scopes.
+- Global and per-route `max_attempts` accept integers 0–64. The global default is 3. A limit of 1–64 includes the first call. On route updates, omit the field to preserve its value or send `null` to inherit the global setting.
 - Before opening the downstream stream, text inference continues through other endpoints and candidates after upstream HTTP errors while the attempt budget remains. The budget counts upstream attempts, not models: alternate endpoints and key rotation consume it too. Exhaustion is recorded explicitly; untried candidates are not failed candidates. An open stream never switches models midway. Zero repeats recoverable failures, but an all-terminal-error round still ends.
 - Request details on wide screens use three columns: ordered attempts and their errors on the left, request summary and final status in the middle, and saved bodies on the right. Narrow dialogs stack summary, attempts, then bodies. Recorded request/response bodies start collapsed and load only when expanded. Large bodies render a bounded preview; copying and downloading retain the full recorded content, not any portion already truncated by the server.
 - Request cards show status without repeating error details. With request and response body logging enabled, new attempts show a bounded upstream error message below the HTTP status and endpoint when one can be extracted, with the API keys used for the attempt masked. Gateway diagnostics remain visible without a captured message; past requests are not backfilled.
@@ -1116,6 +1124,8 @@ cargo fmt --manifest-path backend/Cargo.toml --check
 cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path backend/Cargo.toml
 ```
+
+Browser smoke test: point `SEPIA_SMOKE_GATEWAY` at the absolute path of a matching gateway binary and run `npm run smoke --prefix frontend`. It uses installed Chrome or the Chromium executable specified by `SEPIA_SMOKE_BROWSER`. The test starts an isolated SQLite gateway, Vite and a local upstream without compiling Rust or using existing gateway data.
 
 When local compilation is necessary, prefer a disposable target directory and disable incremental caches and debug symbols:
 

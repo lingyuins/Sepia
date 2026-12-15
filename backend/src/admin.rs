@@ -192,8 +192,8 @@ pub struct ProviderInput {
     group_id: String,
     #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(default)]
-    plugin_id: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    plugin_id: Option<Option<String>>,
     /// Outbound proxy pool binding: omitted keeps the stored value (create:
     /// direct), null clears it, a value binds the pool.
     #[serde(default, deserialize_with = "double_option")]
@@ -947,6 +947,7 @@ async fn create_provider(
         prompt_replace,
         param_defaults,
     } = input;
+    let plugin_id = plugin_id.flatten();
     if !key_updates.is_empty() || !removed_key_ids.is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1286,10 +1287,10 @@ async fn update_provider(
         },
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    // An omitted plugin_id keeps the stored binding: console edits never
-    // unbind a plugin-backed provider, and dropping it would silently turn
-    // the channel into a plain HTTP provider.
-    let plugin_id = input.plugin_id.clone().or(existing.plugin_id.clone());
+    let plugin_id = input
+        .plugin_id
+        .clone()
+        .unwrap_or(existing.plugin_id.clone());
     // Proxy pool binding is three-state: omitted preserves the stored binding,
     // null clears it, a value binds (validated to exist).
     let proxy_pool_id = match input.proxy_pool_id {
@@ -1511,6 +1512,57 @@ fn range_bounds(query: &std::collections::HashMap<String, String>) -> (Option<&s
         query.get("to").map(String::as_str),
     )
 }
+fn parse_page(
+    query: &std::collections::HashMap<String, String>,
+    default_size: i64,
+) -> Result<(i64, i64), &'static str> {
+    let page = match query.get("page") {
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "page must be an integer")?,
+        None => 1,
+    };
+    let page_size = match query.get("page_size") {
+        Some(raw) => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "page_size must be an integer")?,
+        None => default_size,
+    };
+    if page < 1 {
+        return Err("page must be at least 1");
+    }
+    if !(1..=100).contains(&page_size) {
+        return Err("page_size must be between 1 and 100");
+    }
+    Ok((page, page_size))
+}
+fn parse_log_time_range(
+    query: &std::collections::HashMap<String, String>,
+) -> Result<(Option<String>, Option<String>), &'static str> {
+    let parse = |key: &str| -> Result<Option<String>, &'static str> {
+        query
+            .get(key)
+            .map(|raw| {
+                chrono::DateTime::parse_from_rfc3339(raw)
+                    .map(|value| value.with_timezone(&chrono::Utc))
+                    .map_err(|_| "from and to must be RFC 3339 timestamps")
+            })
+            .transpose()
+    };
+    let from = parse("from")?;
+    let to = parse("to")?;
+    if let (Some(from), Some(to)) = (&from, &to)
+        && from > to
+    {
+        return Err("from must be before or equal to to");
+    }
+    Ok((
+        from.map(|time| time.to_rfc3339()),
+        to.map(|time| time.to_rfc3339()),
+    ))
+}
 /// Optional `key_id` scope. `Err(None)` = malformed id (400); `Err(Some(id))`
 /// = a well-formed id that no longer exists (404), so a stale console filter
 /// never silently reads as zero traffic on the wrong subject.
@@ -1690,7 +1742,49 @@ async fn revoke_key(State(state): State<AppState>, Path(id): Path<i64>) -> Respo
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn requests(State(state): State<AppState>) -> Response {
+async fn requests(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let paginated = [
+        "page",
+        "page_size",
+        "from",
+        "to",
+        "search",
+        "status",
+        "provider",
+    ]
+    .iter()
+    .any(|key| query.contains_key(*key));
+    if paginated {
+        let (page, page_size) = match parse_page(&query, 25) {
+            Ok(page) => page,
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        };
+        let (from, to) = match parse_log_time_range(&query) {
+            Ok(range) => range,
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        };
+        return match state
+            .store
+            .requests_page(
+                page,
+                page_size,
+                crate::observability::RequestFilters {
+                    from: from.as_deref(),
+                    to: to.as_deref(),
+                    search: query.get("search").map(String::as_str),
+                    status: query.get("status").map(String::as_str),
+                    provider: query.get("provider").map(String::as_str),
+                },
+            )
+            .await
+        {
+            Ok(requests) => Json(requests).into_response(),
+            Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+    }
     match state.store.requests().await {
         Ok(requests) => Json(json!(requests)).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -1701,6 +1795,13 @@ async fn requests(State(state): State<AppState>) -> Response {
 /// a request is active; terminal accounting always comes from `/requests`.
 async fn requests_live(State(state): State<AppState>) -> Response {
     Json(json!({ "requests": state.live.snapshot() })).into_response()
+}
+async fn request_record(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.request_record(&id).await {
+        Ok(Some(record)) => Json(record).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "request not found"),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 async fn attempts(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.store.attempts(&id).await {
@@ -2224,6 +2325,56 @@ async fn audit(
     State(state): State<AppState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
+    let paginated = [
+        "page",
+        "page_size",
+        "from",
+        "to",
+        "search",
+        "tool",
+        "only_failed",
+    ]
+    .iter()
+    .any(|key| query.contains_key(*key));
+    if paginated {
+        if query.contains_key("limit") {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "use page_size instead of limit for paginated audit queries",
+            );
+        }
+        let (page, page_size) = match parse_page(&query, 50) {
+            Ok(page) => page,
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        };
+        let (from, to) = match parse_log_time_range(&query) {
+            Ok(range) => range,
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        };
+        let only_failed = match query.get("only_failed").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return error(StatusCode::BAD_REQUEST, "only_failed must be true or false"),
+        };
+        return match state
+            .store
+            .mcp_audit_page(
+                page,
+                page_size,
+                crate::observability::AuditFilters {
+                    from: from.as_deref(),
+                    to: to.as_deref(),
+                    search: query.get("search").map(String::as_str),
+                    tool: query.get("tool").map(String::as_str),
+                    only_failed,
+                },
+            )
+            .await
+        {
+            Ok(records) => Json(records).into_response(),
+            Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+    }
     let limit = match query.get("limit") {
         Some(raw) => match raw.trim().parse::<i64>() {
             // SQLite treats LIMIT -1 as "no limit"; a negative value must
@@ -2817,6 +2968,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/audit", get(audit))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/live", get(requests_live))
+        .route("/requests/{id}", get(request_record))
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
         .route("/plugins", get(list_plugins))

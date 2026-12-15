@@ -354,6 +354,135 @@ async fn audit_endpoint_lists_newest_first_and_rejects_a_bad_limit() {
 }
 
 #[tokio::test]
+async fn retained_logs_page_and_filter_before_limiting() {
+    let (base, client, store, directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("ops")).await.unwrap();
+    let provider = seed_provider(&store, "all", &["served_%", "served-ab"]).await;
+    let mut ids = Vec::new();
+    for (model, tool, ok) in [("served_%", "all", false), ("served-ab", "read", true)] {
+        ids.push(
+            seed_success(
+                &store,
+                key.id,
+                provider,
+                "public",
+                model,
+                SeedUsage {
+                    input: 1,
+                    output: 2,
+                    cost: 0,
+                },
+            )
+            .await,
+        );
+        store
+            .record_mcp_call(McpCall {
+                client_key_id: Some(key.id),
+                key_name: "ops",
+                tool,
+                write: false,
+                ok,
+                error: (!ok).then_some("failure_100%"),
+                args_summary: "{}",
+                client_ip: None,
+            })
+            .await
+            .unwrap();
+    }
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("usage-audit.db").display()
+    ))
+    .await
+    .unwrap();
+    for table in ["requests", "mcp_audit"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET created_at = '2020-01-01T00:00:00.500+00:00'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let first = ids[0].clone();
+    ids.sort();
+    for (path, id) in [("requests", json!(ids[0])), ("audit", json!(1))] {
+        let url = format!("{base}/api/v1/{path}");
+        let page: Value = get_as(&client, format!("{url}?page=2&page_size=1&from=2020-01-01T01:00:00.500%2B01:00&to=2020-01-01T00:00:00.500Z"), &admin).await.json().await.unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["page"], 2);
+        assert_eq!(page["page_size"], 1);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["id"], id);
+        for filter in [
+            "from=2020-01-01T00:00:00.501Z",
+            "to=2020-01-01T00:00:00.499Z",
+        ] {
+            let empty: Value = get_as(&client, format!("{url}?{filter}"), &admin)
+                .await
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(empty["total"], 0);
+            assert_eq!(empty["items"], json!([]));
+        }
+        for bad in [
+            "page=0",
+            "page_size=101",
+            "from=yesterday",
+            "from=2020-01-02T00:00:00Z&to=2020-01-01T00:00:00Z",
+        ] {
+            assert_eq!(
+                get_as(&client, format!("{url}?{bad}"), &admin)
+                    .await
+                    .status(),
+                400
+            );
+        }
+        let legacy: Value = get_as(&client, url, &admin).await.json().await.unwrap();
+        assert!(legacy.is_array());
+    }
+    let requests: Value = get_as(
+        &client,
+        format!("{base}/api/v1/requests?search=SERVED_%25&provider=all&status=success"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(requests["total"], 1);
+    assert_eq!(requests["items"][0]["id"], first);
+    let detail: Value = get_as(&client, format!("{base}/api/v1/requests/{first}"), &admin)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail, requests["items"][0]);
+    let audit: Value = get_as(
+        &client,
+        format!("{base}/api/v1/audit?only_failed=true&tool=all&search=100%25"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(audit["total"], 1);
+    assert_eq!(audit["tools"], json!(["all", "read"]));
+    assert_eq!(audit["items"][0]["ok"], false);
+    for bad in ["limit=10&page=2", "only_failed=invalid"] {
+        assert_eq!(
+            get_as(&client, format!("{base}/api/v1/audit?{bad}"), &admin)
+                .await
+                .status(),
+            400
+        );
+    }
+}
+
+#[tokio::test]
 async fn viewer_role_reads_both_endpoints() {
     let (base, client, _store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bot,
-  ChevronLeft,
   ChevronRight,
   Filter,
   RefreshCw,
@@ -11,7 +10,7 @@ import {
 import { useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
 import { ProviderCell, StatusBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
-import { api, type ApiLiveRequests } from '../api'
+import { api, mapRequest, type ApiLiveRequests, type ApiRequestPage } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import { isActiveStatus, requestStatuses, statusMeta } from '../status'
 import {
@@ -22,6 +21,7 @@ import {
   type LiveRequestProgress,
 } from '../request-live'
 import { themeSkin } from '../theme'
+import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
 
 export function RequestsTable({
@@ -115,34 +115,27 @@ export function RequestsTable({
 }
 
 export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => void }) {
-  const { requests, notify, refresh, settings } = useWorkspace()
+  const { requests: workspaceRequests, providers, notify, refresh, settings } = useWorkspace()
   const t = useTranslation()
   const [query, setQuery] = useState('')
-  const [provider, setProvider] = useState('All providers')
-  const [status, setStatus] = useState('All statuses')
-  const [page, setPage] = useState(1)
-  const pageSize = 8
+  const [provider, setProvider] = useState('')
+  const [status, setStatus] = useState('')
+  const { result, loading, failed, timeFields, pagination, filtered, clearTime, setPage } = useLogPage<ApiRequestPage>(
+    '/api/v1/requests', 8, { search: query.trim(), provider, status }, workspaceRequests,
+  )
+  const rows = useMemo(() => result?.items.map(mapRequest) ?? [], [result])
   const octopus = themeSkin(settings.theme) === 'octopus'
-
-  // The request list is period-independent; analytics/overview period pickers
-  // may have left the shared snapshot on a narrower window. Re-read the
-  // unfiltered latest records whenever this page opens.
-  useEffect(() => {
-    refresh(undefined, ['requests']).catch((cause) =>
-      notify(cause instanceof Error ? cause.message : String(cause)),
-    )
-  }, [])
 
   // Live log stream (Issue #10): while any row is in flight, one 1 s clock
   // drives the elapsed counters AND the progress poll — the gateway keeps
   // only the latest snapshot per stream, so a faster poll would just re-read
   // fresher numbers at a cost the display cannot show. Nothing runs without
   // active rows or while the tab is hidden.
-  const active = hasActiveRequests(requests)
+  const active = hasActiveRequests(rows)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [live, setLive] = useState<Map<string, LiveRequestProgress>>(new Map())
-  const requestsRef = useRef(requests)
-  requestsRef.current = requests
+  const requestsRef = useRef(rows)
+  requestsRef.current = rows
 
   useEffect(() => {
     if (!active) {
@@ -186,22 +179,6 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
     }
   }, [active, refresh])
 
-  const filtered = useMemo(
-    () =>
-      requests.filter(
-        (row) =>
-          `${row.model} ${row.requestedModel} ${row.route} ${row.provider} ${row.key} ${row.id}`
-            .toLowerCase()
-            .includes(query.toLowerCase()) &&
-          (provider === 'All providers' || row.provider === provider) &&
-          (status === 'All statuses' || row.status === status),
-      ),
-    [requests, query, provider, status],
-  )
-
-  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
-  const currentPage = Math.min(page, pages)
-
   return (
     <section className="requests-full glass-panel">
       <div className="request-filters">
@@ -220,7 +197,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
             <button
               type="button"
               className="icon-button"
-              onClick={() => setQuery('')}
+              onClick={() => { setQuery(''); setPage(1) }}
               aria-label={t('clearSearch')}
             >
               <X size={13} />
@@ -235,11 +212,8 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           label={t('allProviders')}
           value={provider}
           options={[
-            { value: 'All providers', label: t('allProviders') },
-            ...Array.from(new Set(requests.map((row) => row.provider))).map((item) => ({
-              value: item,
-              label: item,
-            })),
+            { value: '', label: t('allProviders') },
+            ...providers.map((item) => ({ value: item.name, label: item.name })),
           ]}
           onChange={(value) => {
             setProvider(value)
@@ -253,7 +227,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           label={t('allStatuses')}
           value={status}
           options={[
-            { value: 'All statuses', label: t('allStatuses') },
+            { value: '', label: t('allStatuses') },
             ...requestStatuses.map((value) => ({
               value,
               label: t(statusMeta(value).labelKey),
@@ -265,23 +239,32 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           }}
         />
 
+        {timeFields}
+        {filtered && <button type="button" className="button text-button" onClick={() => {
+          setQuery('')
+          setProvider('')
+          setStatus('')
+          clearTime()
+        }}>{t('clearFilters')}</button>}
         <button
           type="button"
           className="button secondary request-refresh"
           onClick={() => {
-            refresh(undefined, ['requests', 'analytics']).catch((cause) =>
-              notify(cause instanceof Error ? cause.message : String(cause)),
-            )
+            void refresh(undefined, ['requests', 'analytics'], { background: true }).catch((cause) =>
+              notify(cause instanceof Error ? cause.message : String(cause)))
           }}
+          disabled={loading}
         >
           <RefreshCw size={14} />
           {t('refresh')}
         </button>
       </div>
 
-      {octopus ? (
+      {failed && <div role="alert" className="empty-state">{t('requestLoadFailed')}</div>}
+      {!result && loading && <div className="empty-state">{t('loading')}</div>}
+      {result && (octopus ? (
         <RequestLogCards
-          rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
+          rows={rows}
           onSelect={onSelect}
           isDark={settings.theme !== 'Octopus light'}
           live={live}
@@ -289,42 +272,13 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
         />
       ) : (
         <RequestsTable
-          rows={filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)}
+          rows={rows}
           onSelect={onSelect}
           live={live}
           nowMs={nowMs}
         />
-      )}
-
-      <div className="table-pagination tabular">
-        <span>
-          {filtered.length ? (currentPage - 1) * pageSize + 1 : 0}–
-          {Math.min(currentPage * pageSize, filtered.length)} / {filtered.length}
-        </span>
-        <div>
-          <button
-            type="button"
-            className="icon-button"
-            disabled={currentPage === 1}
-            onClick={() => setPage(currentPage - 1)}
-            aria-label={t('previousPage')}
-          >
-            <ChevronLeft size={15} />
-          </button>
-          <span>
-            {currentPage} / {pages}
-          </span>
-          <button
-            type="button"
-            className="icon-button"
-            disabled={currentPage === pages}
-            onClick={() => setPage(currentPage + 1)}
-            aria-label={t('nextPage')}
-          >
-            <ChevronRight size={15} />
-          </button>
-        </div>
-      </div>
+      ))}
+      {pagination}
     </section>
   )
 }

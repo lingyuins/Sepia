@@ -187,7 +187,8 @@ function PluginUi({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) 
 }
 
 export function PluginsView() {
-  const { plugins, notify, run } = useWorkspace()
+  const { plugins, notify, run, session } = useWorkspace()
+  const canManage = session?.role === 'admin' && session.can_edit
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [installOpen, setInstallOpen] = useState(false)
@@ -274,6 +275,7 @@ export function PluginsView() {
           <button
             type="button"
             className="button primary"
+            disabled={!canManage}
             onClick={() => setInstallOpen(true)}
           >
             <PackagePlus size={16} />
@@ -341,6 +343,7 @@ export function PluginsView() {
 
               <footer className="plugin-card-actions">
                 <Toggle
+                  disabled={!canManage || busyId === plugin.id}
                   checked={plugin.enabled}
                   onChange={() => void toggle(plugin)}
                   label={plugin.enabled ? t('disablePlugin') : t('enablePlugin')}
@@ -350,6 +353,7 @@ export function PluginsView() {
                     type="button"
                     className="button text-button"
                     title={t('pluginConfigure')}
+                    disabled={!canManage}
                     onClick={() => setConfigTarget(plugin)}
                   >
                     <Settings2 size={15} />
@@ -360,6 +364,7 @@ export function PluginsView() {
                       type="button"
                       className="button text-button"
                       title={t('pluginOpenUi')}
+                      disabled={!canManage}
                       onClick={() => setUiTarget(plugin)}
                     >
                       <Upload size={15} />
@@ -370,7 +375,7 @@ export function PluginsView() {
                     type="button"
                     className="button text-button plugin-danger"
                     title={t('uninstall')}
-                    disabled={busyId === plugin.id}
+                    disabled={!canManage || busyId === plugin.id}
                     onClick={() => setUninstallTarget(plugin)}
                   >
                     <Trash2 size={15} />
@@ -384,7 +389,7 @@ export function PluginsView() {
       )}
 
       <Modal
-        open={installOpen}
+        open={canManage && installOpen}
         onClose={() => setInstallOpen(false)}
         title={t('installPlugin')}
         description={t('installDescription')}
@@ -420,7 +425,7 @@ export function PluginsView() {
       </Modal>
 
       <Modal
-        open={configTarget !== null}
+        open={canManage && configTarget !== null}
         onClose={() => setConfigTarget(null)}
         title={configTarget ? `${t('pluginConfigure')} · ${configTarget.name}` : ''}
         description={t('pluginConfigDescription')}
@@ -431,7 +436,7 @@ export function PluginsView() {
       </Modal>
 
       <Modal
-        open={uiTarget !== null}
+        open={canManage && uiTarget !== null}
         onClose={() => setUiTarget(null)}
         title={uiTarget ? uiTarget.uiTitle || uiTarget.name : ''}
         size="route-dialog"
@@ -440,7 +445,7 @@ export function PluginsView() {
       </Modal>
 
       <Modal
-        open={uninstallTarget !== null}
+        open={canManage && uninstallTarget !== null}
         onClose={() => setUninstallTarget(null)}
         title={t('uninstallPlugin')}
         description={

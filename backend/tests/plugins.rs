@@ -760,9 +760,6 @@ async fn plugin_backed_provider_discovers_and_serves() {
         body["choices"][0]["message"]["content"],
         "plugin pong [plugin]"
     );
-    // Console PUTs omit plugin_id (the editor never shows the binding) and
-    // may carry an empty endpoint: the save must keep the plugin binding and
-    // the stored address row instead of 400ing or degrading to plain HTTP.
     let updated = client
         .put(format!("{base}/api/v1/providers/{provider_id}"))
         .header("cookie", &cookie)
@@ -800,6 +797,29 @@ async fn plugin_backed_provider_discovers_and_serves() {
         chat.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
         "plugin pong [plugin]"
     );
+    for binding in [Value::Null, json!("echo")] {
+        let updated = client
+            .put(format!("{base}/api/v1/providers/{provider_id}"))
+            .header("cookie", &cookie)
+            .json(&json!({"name":"plugin-prov","protocol":"openai","endpoint":"http://127.0.0.1:9/v1","secret":"","models":["plugin-chat"],"plugin_id":binding}))
+            .send().await.unwrap();
+        assert_eq!(updated.status(), 200, "{}", updated.text().await.unwrap());
+        let listed: Vec<Value> = client
+            .get(format!("{base}/api/v1/providers"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let saved = listed
+            .iter()
+            .find(|provider| provider["id"] == provider_id)
+            .unwrap();
+        assert_eq!(saved["plugin_id"], binding);
+        assert_eq!(saved["key_count"], 1);
+    }
 }
 
 #[tokio::test]

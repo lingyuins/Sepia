@@ -32,6 +32,7 @@ import { ModelAvatar } from '../model-brand'
 export function RouteCards({
   routes,
   isDark,
+  canEdit,
   onToggle,
   onEdit,
   onDelete,
@@ -41,6 +42,7 @@ export function RouteCards({
 }: {
   routes: RouteRule[]
   isDark: boolean
+  canEdit: boolean
   onToggle: (route: RouteRule, enabled: boolean) => void
   onEdit: (route: RouteRule) => void
   onDelete: (route: RouteRule) => void
@@ -104,6 +106,7 @@ export function RouteCards({
               <button
                 type="button"
                 className="icon-button"
+                disabled={!canEdit}
                 aria-label={t('testRoute')}
                 title={t('testRoute')}
                 onClick={(event) => {
@@ -124,6 +127,7 @@ export function RouteCards({
                       <button
                         key={id}
                         type="button"
+                        disabled={!canEdit}
                         title={t(strategyDescriptionKey(id))}
                         className={route.strategy === id ? 'selected' : ''}
                         onClick={() => {
@@ -142,6 +146,7 @@ export function RouteCards({
                   <span>{t('routeMaxAttempts')}<InfoTip size={12} text={t('routeMaxAttemptsHint')} /></span>
                   <Dropdown
                     variant="compact"
+                    disabled={!canEdit}
                     label={t('routeMaxAttempts')}
                     value={attemptBudgetValue(route.maxAttempts)}
                     options={[
@@ -162,6 +167,7 @@ export function RouteCards({
                       onDragOver={(event) => event.preventDefault()}
                       onDrop={(event) => {
                         event.preventDefault()
+                        if (!canEdit) return
                         const source = Number(event.dataTransfer.getData('text/plain'))
                         if (!Number.isInteger(source) || source === index || source < 0 || source >= candidates.length) return
                         const next = [...candidates]
@@ -173,7 +179,7 @@ export function RouteCards({
                       <span className="route-card-index tabular">{index + 1}</span>
                       <span
                         className="route-card-grip"
-                        draggable
+                        draggable={canEdit}
                         onDragStart={(event) => event.dataTransfer.setData('text/plain', String(index))}
                         aria-hidden="true"
                       >
@@ -190,6 +196,7 @@ export function RouteCards({
                           max={100}
                           defaultValue={candidate.weight}
                           className="route-card-weight tabular"
+                          disabled={!canEdit}
                           aria-label={t('candidateWeightNamed', { name: candidate.model })}
                           onBlur={(event) => {
                             const weight = clampWeight(Number(event.target.value) || 1)
@@ -207,7 +214,7 @@ export function RouteCards({
                         <button
                           type="button"
                           className="icon-button"
-                          disabled={index === 0}
+                          disabled={!canEdit || index === 0}
                           title={t('moveCandidateUp', { name: candidate.model })}
                           aria-label={t('moveCandidateUp', { name: candidate.model })}
                           onClick={() => move(index, -1)}
@@ -217,7 +224,7 @@ export function RouteCards({
                         <button
                           type="button"
                           className="icon-button"
-                          disabled={index === candidates.length - 1}
+                          disabled={!canEdit || index === candidates.length - 1}
                           title={t('moveCandidateDown', { name: candidate.model })}
                           aria-label={t('moveCandidateDown', { name: candidate.model })}
                           onClick={() => move(index, 1)}
@@ -228,6 +235,7 @@ export function RouteCards({
                           type="button"
                           className="icon-button"
                           title={t('removeCandidate', { name: candidate.model })}
+                          disabled={!canEdit}
                           aria-label={t('removeCandidate', { name: candidate.model })}
                           onClick={() =>
                             onPersist(route, { candidates: candidates.filter((item) => item.id !== candidate.id) })
@@ -244,6 +252,7 @@ export function RouteCards({
                 )}
                 <div className="route-card-foot">
                   <Toggle
+                    disabled={!canEdit}
                     checked={route.active}
                     onChange={() => onToggle(route, !route.active)}
                     label={t('toggleNamed', { name: route.name })}
@@ -252,6 +261,7 @@ export function RouteCards({
                     <button
                       type="button"
                       className="icon-button"
+                      disabled={!canEdit}
                       aria-label={t('editNamed', { name: route.name })}
                       onClick={() => onEdit(route)}
                     >
@@ -268,6 +278,7 @@ export function RouteCards({
                     <button
                       type="button"
                       className="icon-button danger-icon"
+                      disabled={!canEdit}
                       aria-label={t('deleteNamed', { name: route.name })}
                       onClick={() => onDelete(route)}
                     >

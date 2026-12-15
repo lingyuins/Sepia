@@ -40,7 +40,7 @@ export type Provider = {
   modelsFetchedAt?: string
   keyCount?: number
   keyScopes?: ProviderKeyScope[]
-  pluginId?: string
+  pluginId?: string | null
   proxyPoolId?: number | null
   headers?: HeaderRule[]
   paramReplace?: ParamReplaceRule[]

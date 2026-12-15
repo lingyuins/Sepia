@@ -27,7 +27,7 @@ export function KeysView() {
   const { clientKeys, providers, routes, requests, analytics, notify, run, session } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
-  const isAdmin = session?.role === 'admin'
+  const isAdmin = session?.role === 'admin' && session.can_edit
   const [copyingKeyId, setCopyingKeyId] = useState<number | null>(null)
   const [newKeyOpen, setNewKeyOpen] = useState(false)
   const [editingKeyId, setEditingKeyId] = useState<number | null>(null)
@@ -294,18 +294,18 @@ export function KeysView() {
         </div>
       </section>
 
-      <KeyPolicyDialog open={newKeyOpen} onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
+      <KeyPolicyDialog open={isAdmin && newKeyOpen} onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
 
       <KeyPolicyDialog
         key={editingKeyId ?? 'edit'}
-        open={editingKey !== null}
+        open={isAdmin && editingKey !== null}
         onClose={() => setEditingKeyId(null)}
         onCreate={(policy) => updateKey(editingKeyId!, policy)}
         initial={editingDraft}
       />
 
       <KeyCopyDialog
-        open={copyingKeyId !== null}
+        open={isAdmin && copyingKeyId !== null}
         keyId={copyingKeyId}
         keyName={clientKeys.find((key) => key.id === copyingKeyId)?.name ?? ''}
         onClose={() => setCopyingKeyId(null)}
@@ -316,7 +316,7 @@ export function KeysView() {
       />
 
       <Modal
-        open={deletingKeyId !== null}
+        open={isAdmin && deletingKeyId !== null}
         onClose={() => setDeletingKeyId(null)}
         title={t('deleteKeyTitle')}
         description={t('deleteKeyDescription', {

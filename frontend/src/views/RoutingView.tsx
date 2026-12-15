@@ -581,7 +581,8 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
 }
 
 export function RoutingView() {
-  const { routes, run, notify, requests, providers, settings } = useWorkspace()
+  const { routes, run, notify, requests, providers, settings, session } = useWorkspace()
+  const canEdit = Boolean(session?.can_edit)
   const { t, strategyName } = useRouteMeta()
   const [editing, setEditing] = useState<RouteRule | null>(null)
   const [open, setOpen] = useState(false)
@@ -677,6 +678,7 @@ export function RoutingView() {
   }
 
   const persistRoute = (route: RouteRule, patch: Partial<RouteRule>) => {
+    if (!canEdit) return
     const next = { ...route, ...patch }
     // Candidate edits may legally empty a route (update_route accepts zero
     // candidates); only strategy/weight edits go through the same guard.
@@ -710,11 +712,11 @@ export function RoutingView() {
         description={t('routingSubtitle')}
         action={
           <>
-            <button type="button" className="button secondary" onClick={() => setAiOpen(true)}>
+            <button type="button" className="button secondary" disabled={!canEdit} onClick={() => setAiOpen(true)}>
               <Sparkles size={16} />
               {t('aiGenerateTitle')}
             </button>
-            <button type="button" className="button primary" onClick={() => setOpen(true)}>
+            <button type="button" className="button primary" disabled={!canEdit} onClick={() => setOpen(true)}>
               <Plus size={16} />
               {t('createRoute')}
             </button>
@@ -738,6 +740,7 @@ export function RoutingView() {
           {filtered.length ? (
             <RouteCards
               routes={filtered}
+              canEdit={canEdit}
               isDark={settings.theme !== 'Octopus light'}
               onToggle={(route, enabled) => updateRoute(route.id, enabled)}
               onEdit={(route) => {
@@ -835,6 +838,7 @@ export function RoutingView() {
                 </code>
               </div>
               <Toggle
+                disabled={!canEdit}
                 checked={selectedRoute.active}
                 onChange={() => updateRoute(selectedRoute.id, !selectedRoute.active)}
                 label={t('toggleNamed', { name: selectedRoute.name })}
@@ -862,6 +866,7 @@ export function RoutingView() {
                 <button
                   type="button"
                   className="button secondary"
+                  disabled={!canEdit}
                   onClick={() => void runRouteTest(selectedRoute)}
                 >
                   <Play size={14} />
@@ -887,6 +892,7 @@ export function RoutingView() {
                     setEditing(selectedRoute)
                     setOpen(true)
                   }}
+                  disabled={!canEdit}
                   aria-label={t('editNamed', { name: selectedRoute.name })}
                 >
                   <Pencil size={15} />
@@ -895,6 +901,7 @@ export function RoutingView() {
                   type="button"
                   className="icon-button danger-icon"
                   onClick={() => setDeleting(selectedRoute)}
+                  disabled={!canEdit}
                   aria-label={t('deleteNamed', { name: selectedRoute.name })}
                 >
                   <Trash2 size={15} />
@@ -913,7 +920,7 @@ export function RoutingView() {
       )}
 
       <Modal
-        open={open}
+        open={canEdit && open}
         onClose={close}
         title={editing ? t('refineRoute') : t('createSmarterRoute')}
         description={t('routeDialogSubtitle')}
@@ -924,7 +931,7 @@ export function RoutingView() {
       </Modal>
 
       <Modal
-        open={!!deleting}
+        open={canEdit && !!deleting}
         onClose={() => setDeleting(null)}
         title={t('removeRouteTitle')}
         description={t('removeRouteDescription')}
@@ -949,7 +956,7 @@ export function RoutingView() {
       </Modal>
 
       <Modal
-        open={!!testing}
+        open={canEdit && !!testing}
         onClose={closeTest}
         title={t('routeTestTitle')}
         description={t('routeTestNote')}
@@ -1010,7 +1017,7 @@ export function RoutingView() {
         </div>
       </Modal>
 
-      <AiRouteDialog open={aiOpen} onClose={() => setAiOpen(false)} />
+      <AiRouteDialog open={canEdit && aiOpen} onClose={() => setAiOpen(false)} />
     </>
   )
 }

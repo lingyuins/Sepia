@@ -181,7 +181,7 @@ export default function SettingsView() {
   const t = useTranslation()
   const locale = useLocale()
   const [tab, setTab] = useState<SettingsTab>('General')
-  const isAdmin = session?.role === 'admin'
+  const isAdmin = session?.role === 'admin' && session.can_edit
   const [localDraft, setDraft] = useState(settings)
   const baseline = useRef(settings)
   const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)

@@ -8,7 +8,8 @@ import { Dropdown } from '../components/Dropdown'
 import { enabledFirst } from '../management-list'
 
 export function ProvidersView() {
-  const { providers, notify, routes, channelGroups, run, session } = useWorkspace()
+  const { providers, notify, routes, channelGroups, run, session, plugins } = useWorkspace()
+  const canEdit = Boolean(session?.can_edit)
   const t = useTranslation()
 
   const groupLabel = (id: string) =>
@@ -93,6 +94,7 @@ export function ProvidersView() {
           <button
             type="button"
             className="button primary"
+            disabled={!canEdit}
             onClick={() => {
               setEditing(null)
               setDialogOpen(true)
@@ -181,6 +183,11 @@ export function ProvidersView() {
                     </td>
                     <td className="provider-connection">
                       {protocolLabel(provider)}
+                      {provider.pluginId && (
+                        <span className="management-meta" title={provider.pluginId}>
+                          {plugins.find((plugin) => plugin.id === provider.pluginId)?.name || provider.pluginId}
+                        </span>
+                      )}
                       <code className="provider-endpoint" title={provider.endpoint}>
                         {provider.endpoint || '—'}
                       </code>
@@ -198,6 +205,7 @@ export function ProvidersView() {
                         <button
                           type="button"
                           className="icon-button"
+                          disabled={!canEdit}
                           aria-label={t('editNamed', { name: provider.name })}
                           title={t('editNamed', { name: provider.name })}
                           onClick={() => {
@@ -210,6 +218,7 @@ export function ProvidersView() {
                         <Toggle
                           checked={provider.enabled}
                           label={t('toggleNamed', { name: provider.name })}
+                          disabled={!canEdit}
                           onChange={() =>
                             run(() =>
                               api(`/api/v1/providers/${provider.id}/enabled`, {
@@ -226,7 +235,7 @@ export function ProvidersView() {
                           className="icon-button danger-icon"
                           aria-label={t('removeNamed', { name: provider.name })}
                           title={t('removeProvider')}
-                          disabled={!session?.can_edit}
+                          disabled={!canEdit}
                           onClick={() => setDeleting(provider)}
                         >
                           <Trash2 size={15} />
@@ -262,7 +271,7 @@ export function ProvidersView() {
 
       <ProviderDialog
         key={editing?.id || 'new'}
-        open={dialogOpen}
+        open={canEdit && dialogOpen}
         onClose={() => {
           setDialogOpen(false)
           setEditing(null)
@@ -285,7 +294,7 @@ export function ProvidersView() {
           ).models
         }
         onDelete={
-          editing && session?.can_edit
+          editing && canEdit
             ? () => {
                 setDeleting(editing)
                 setDialogOpen(false)
@@ -295,7 +304,7 @@ export function ProvidersView() {
       />
 
       <Modal
-        open={!!deleting}
+        open={canEdit && !!deleting}
         onClose={() => { if (!removing) setDeleting(null) }}
         title={t('removeNamed', { name: deleting?.name || '' })}
         description={t('removeProviderWarning')}
