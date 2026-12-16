@@ -1599,6 +1599,249 @@ impl Store {
             })
             .collect()
     }
+    pub async fn provider_model_sync_state(
+        &self,
+        provider_id: i64,
+    ) -> Result<(bool, Option<String>, String), String> {
+        let row = sqlx::query(
+            "SELECT enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?",
+        )
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(row.map_or((false, None, String::new()), |row| {
+            (
+                row.get("enabled"),
+                row.get("last_attempt_at"),
+                row.get("last_error"),
+            )
+        }))
+    }
+
+    pub async fn set_provider_model_sync(
+        &self,
+        provider_id: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO provider_model_sync (provider_id, enabled) VALUES (?, ?) ON CONFLICT(provider_id) DO UPDATE SET enabled = excluded.enabled",
+        )
+        .bind(provider_id)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Provider ids whose hourly discovery is enabled and due. RFC3339 string
+    /// ordering matches the stored timestamps on every supported SQL backend.
+    pub async fn due_provider_model_syncs(&self) -> Result<Vec<i64>, String> {
+        let cutoff = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        sqlx::query_scalar(
+            "SELECT sync.provider_id FROM provider_model_sync sync JOIN providers p ON p.id = sync.provider_id WHERE sync.enabled = ? AND p.enabled = ? AND (sync.last_attempt_at IS NULL OR sync.last_attempt_at <= ?) ORDER BY sync.provider_id",
+        )
+        .bind(true)
+        .bind(true)
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    pub async fn begin_provider_model_sync(&self, provider_id: i64) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO provider_model_sync (provider_id, enabled, last_attempt_at, last_error) VALUES (?, ?, ?, ?) ON CONFLICT(provider_id) DO NOTHING",
+        )
+        .bind(provider_id)
+        .bind(false)
+        .bind(now)
+        .bind("sync in progress")
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "UPDATE provider_model_sync SET last_attempt_at = ?, last_error = ? WHERE provider_id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind("sync in progress")
+        .bind(provider_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn finish_provider_model_sync(
+        &self,
+        provider_id: i64,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE provider_model_sync SET last_error = ? WHERE provider_id = ?")
+            .bind(error.unwrap_or_default())
+            .bind(provider_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Credentials for catalog discovery on the provider's first address.
+    /// Unified providers share one catalog and intentionally probe only that
+    /// address; disabled keys are never returned.
+    pub async fn provider_discovery_credentials(
+        &self,
+        provider_id: i64,
+        key_store: &KeyStore,
+    ) -> Result<Vec<(i64, String, Option<Vec<String>>)>, String> {
+        let endpoint_id = self
+            .provider_endpoints(provider_id)
+            .await?
+            .first()
+            .map(|endpoint| endpoint.id);
+        let rows = match endpoint_id {
+            Some(endpoint_id) => sqlx::query(
+                "SELECT id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND (endpoint_id IS NULL OR endpoint_id = ?) AND disabled = ? ORDER BY id",
+            )
+            .bind(provider_id)
+            .bind(endpoint_id)
+            .bind(false)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?,
+            None => sqlx::query(
+                "SELECT id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND disabled = ? ORDER BY id",
+            )
+            .bind(provider_id)
+            .bind(false)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?,
+        };
+        rows.into_iter()
+            .map(|row| {
+                let models: Option<String> = row.get("models");
+                Ok((
+                    row.get("id"),
+                    key_store
+                        .decrypt(row.get("nonce"), row.get("ciphertext"))?
+                        .to_string(),
+                    models
+                        .map(|models| {
+                            serde_json::from_str(&models).map_err(|error| error.to_string())
+                        })
+                        .transpose()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Adds discovered models without removing existing configuration, then
+    /// appends each model to enabled routes whose patterns match it. Existing
+    /// route candidates and their order/weights are preserved.
+    pub async fn apply_discovered_provider_models(
+        &self,
+        provider_id: i64,
+        models: &[String],
+    ) -> Result<(usize, usize), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("SELECT id FROM providers WHERE id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("provider not found")?;
+        let mut existing: HashSet<String> =
+            sqlx::query_scalar("SELECT model FROM provider_models WHERE provider_id = ?")
+                .bind(provider_id)
+                .fetch_all(&mut tx)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect();
+        let mut newly_added = Vec::new();
+        for model in models
+            .iter()
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty())
+        {
+            if existing.insert(model.to_string()) {
+                sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
+                    .bind(provider_id)
+                    .bind(model)
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                newly_added.push(model.to_string());
+            }
+        }
+        Self::backfill_new_models(&mut tx, provider_id, &newly_added).await?;
+
+        // Fill matching route candidates from the complete saved provider
+        // catalog, not just this sync's delta. This repairs routes that already
+        // had a matching pattern but were missing candidates for old models.
+        let mut catalog: Vec<_> = existing.into_iter().collect();
+        catalog.sort();
+        let routes = sqlx::query("SELECT id, patterns FROM routes ORDER BY position")
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut added_candidates = 0usize;
+        for route in routes {
+            let patterns: Vec<String> =
+                serde_json::from_str(route.get("patterns")).map_err(|error| error.to_string())?;
+            let route_id: i64 = route.get("id");
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT model FROM route_candidates WHERE route_id = ? AND provider_id = ?",
+            )
+            .bind(route_id)
+            .bind(provider_id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            let mut present: HashSet<String> = candidates.into_iter().collect();
+            let mut position: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM route_candidates WHERE route_id = ?",
+            )
+            .bind(route_id)
+            .fetch_one(&mut tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            for model in &catalog {
+                if present.contains(model)
+                    || !patterns
+                        .iter()
+                        .any(|pattern| crate::server::glob(pattern, model))
+                {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(route_id)
+                .bind(provider_id)
+                .bind(model)
+                .bind(position)
+                .bind(1i64)
+                .execute(&mut tx)
+                .await
+                .map_err(|error| error.to_string())?;
+                present.insert(model.clone());
+                position += 1;
+                added_candidates += 1;
+            }
+        }
+        let added_models = newly_added.len();
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok((added_models, added_candidates))
+    }
+
     pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
         // Same configured-price gate as billing (`quota::PRICED_GATE`): both
         // prices > 0. Input-only sync fills stay display-only in the catalog.

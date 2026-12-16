@@ -639,10 +639,50 @@ async fn providers(State(state): State<AppState>) -> Response {
             Ok(endpoints) => endpoints,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"mode":mode,"headers":provider.rewrite.headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        let sync = match state.store.provider_model_sync_state(provider.id).await {
+            Ok(sync) => sync,
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"headers":provider.rewrite.headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
     }
     Json(output).into_response()
 }
+#[derive(Deserialize)]
+struct ProviderModelSyncInput {
+    enabled: bool,
+}
+
+async fn set_provider_model_sync(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ProviderModelSyncInput>,
+) -> Response {
+    match state.store.provider(id).await {
+        Ok(_) => {}
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+    match state.store.set_provider_model_sync(id, input.enabled).await {
+        Ok(()) => {
+            state.events.publish(&["providers"]);
+            Json(json!({"enabled":input.enabled})).into_response()
+        }
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+async fn sync_provider_models(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match crate::model_sync::sync_provider(&state, id).await {
+        Ok(result) => Json(
+            json!({"added_models":result.added_models,"added_candidates":result.added_candidates,"models":result.models}),
+        )
+        .into_response(),
+        Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+
 async fn sync_model_metadata(State(state): State<AppState>) -> Response {
     let source = state.metadata_source.clone();
     let client = state.http();
@@ -2996,6 +3036,11 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/routes/{id}", axum::routing::put(update_route))
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/probe", post(probe_provider))
+        .route(
+            "/providers/{id}/model-sync",
+            axum::routing::put(set_provider_model_sync),
+        )
+        .route("/providers/{id}/models/sync", post(sync_provider_models))
         .route("/routes/{id}/test", post(test_route))
         .route(
             "/providers/{id}/keys",

@@ -320,33 +320,59 @@ fn start_background(state: &AppState) {
         state.proxies.clone(),
         state.data_directory.clone(),
     );
+    let proxy_state = state.clone();
     tokio::spawn(async move {
         let Ok(client) = sepia_gateway::proxy_feed::feed_client() else {
             return;
         };
         loop {
-            if let Some(activity) = state.maintenance().try_activity() {
-                if let Ok(due) = state.store.due_proxy_subscriptions().await {
+            if let Some(activity) = proxy_state.maintenance().try_activity() {
+                if let Ok(due) = proxy_state.store.due_proxy_subscriptions().await {
                     for subscription in due {
                         let before =
-                            pool_entry_fingerprint(&state.store, subscription.pool_id).await;
-                        if let Err(message) = state
+                            pool_entry_fingerprint(&proxy_state.store, subscription.pool_id).await;
+                        if let Err(message) = proxy_state
                             .store
-                            .refresh_proxy_subscription(subscription.id, &client, &state.keys)
+                            .refresh_proxy_subscription(subscription.id, &client, &proxy_state.keys)
                             .await
                         {
                             eprintln!("proxy subscription sweep failed: {message}");
                             continue;
                         }
                         if before
-                            != pool_entry_fingerprint(&state.store, subscription.pool_id).await
+                            != pool_entry_fingerprint(&proxy_state.store, subscription.pool_id)
+                                .await
                         {
-                            state.events.publish(&["providers", "routes"]);
+                            proxy_state.events.publish(&["providers", "routes"]);
                         }
                     }
                 }
-                if let Ok(ids) = state.store.proxy_entry_ids().await {
-                    state.proxies.prune_clients(&ids);
+                if let Ok(ids) = proxy_state.store.proxy_entry_ids().await {
+                    proxy_state.proxies.prune_clients(&ids);
+                }
+                drop(activity);
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            if let Some(activity) = state.maintenance().try_activity() {
+                match state.store.due_provider_model_syncs().await {
+                    Ok(provider_ids) => {
+                        for provider_id in provider_ids {
+                            if let Err(message) =
+                                sepia_gateway::model_sync::sync_provider(&state, provider_id).await
+                            {
+                                eprintln!(
+                                    "provider model sync failed for {provider_id}: {message}"
+                                );
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        eprintln!("provider model sync schedule read failed: {message}")
+                    }
                 }
                 drop(activity);
             }

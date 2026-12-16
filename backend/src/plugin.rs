@@ -792,7 +792,7 @@ impl UiDocumentBuilder<'_> {
         if replacements.is_empty() {
             return tag.to_string();
         }
-        replacements.sort_by(|left, right| right.0.cmp(&left.0));
+        replacements.sort_by_key(|left| std::cmp::Reverse(left.0));
         let mut result = tag.to_string();
         for (start, end, replacement) in replacements {
             result.replace_range(start..end, &replacement);
@@ -890,11 +890,11 @@ impl UiDocumentBuilder<'_> {
                 let src =
                     attr_decoded(tag, &parsed.attrs, "src").map(|value| value.trim().to_string());
                 let mut handled = false;
-                if let Some(src) = src.as_deref() {
-                    if let Some(target) = resolve_bundle_path(entry_path, src)
-                        && self.entries.contains_key(&target)
-                    {
-                        if is_module && self.js_sources.contains_key(&target) {
+                if let Some(src) = src.as_deref()
+                    && let Some(target) = resolve_bundle_path(entry_path, src)
+                    && self.entries.contains_key(&target)
+                {
+                    if is_module && self.js_sources.contains_key(&target) {
                             needs_import_map = true;
                             let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
                             out.push_str(&open);
@@ -920,8 +920,8 @@ impl UiDocumentBuilder<'_> {
                             };
                             out.push_str(&content);
                             out.push_str("</script>");
-                            handled = true;
                         }
+                        handled = true;
                     }
                 }
                 if handled {
@@ -1451,13 +1451,11 @@ fn tokenize_js(source: &str) -> Vec<JsToken> {
                 };
                 continue;
             }
-            if regex_allowed {
-                if let Some(end) = scan_js_regex(bytes, i) {
-                    tokens.push(JsToken::plain(JsTokenKind::Other, i, end));
-                    i = end;
-                    regex_allowed = false;
-                    continue;
-                }
+            if regex_allowed && let Some(end) = scan_js_regex(bytes, i) {
+                tokens.push(JsToken::plain(JsTokenKind::Other, i, end));
+                i = end;
+                regex_allowed = false;
+                continue;
             }
         }
         if byte == b'\'' || byte == b'"' {
@@ -1468,9 +1466,7 @@ fn tokenize_js(source: &str) -> Vec<JsToken> {
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
                     i = (i + 2).min(bytes.len());
-                } else if bytes[i] == quote {
-                    break;
-                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                } else if bytes[i] == quote || bytes[i] == b'\n' || bytes[i] == b'\r' {
                     break;
                 } else {
                     i += 1;
@@ -1783,7 +1779,7 @@ fn rewrite_module_specifiers(
     if replacements.is_empty() {
         return (source.to_string(), false);
     }
-    replacements.sort_by(|left, right| right.0.cmp(&left.0));
+    replacements.sort_by_key(|left| std::cmp::Reverse(left.0));
     let mut output = source.to_string();
     for (start, end, replacement) in replacements {
         output.replace_range(start..end, &replacement);

@@ -20,6 +20,8 @@ test('maps real backend records to existing UI shapes', () => {
   assert.equal(mapProvider(remoteProvider).id, 7)
   assert.equal(mapProvider(remoteProvider).keyCount, 2)
   assert.equal(mapProvider(remoteProvider).models, 1)
+  assert.equal(mapProvider(remoteProvider).autoSyncModels, false)
+  assert.equal(mapProvider({ ...remoteProvider, auto_sync_models: true, model_sync_last_attempt_at: '2026-12-16T12:00:00Z', model_sync_last_error: '' }).autoSyncModels, true)
   assert.equal(mapRoute(remoteRoute, [mapProvider(remoteProvider)]).slug, 'chat')
   assert.equal(mapRoute(remoteRoute, [mapProvider(remoteProvider)]).name, 'Chat route')
   assert.equal(mapRoute(remoteRoute, [mapProvider(remoteProvider)]).description, 'Real description')

@@ -1332,6 +1332,38 @@ kbd { font-family: var(--font-mono); }
 .channel-fields .field-label { margin: 0 0 6px; }
 .channel-dialog .field, .channel-dialog .dropdown-selected strong, .channel-dialog .dropdown-option-copy strong { font-size: 14px; }
 .channel-dialog .dropdown-option-copy small { overflow-wrap: anywhere; }
+.provider-model-sync {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.provider-model-sync-copy {
+  display: grid;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.provider-model-sync-copy small {
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+@media (max-width: 560px) {
+  .provider-model-sync {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .provider-model-sync-copy {
+    flex-basis: calc(100% - 60px);
+  }
+  .provider-model-sync > .button {
+    margin-left: auto;
+  }
+}
+
 .channel-dialog .channel-connections, .channel-dialog .model-manager { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 8px; }
 .channel-connection-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); gap: 16px; }
 .channel-connection-fields > .form-field .field-label { min-height: 40px; margin: 0; }

@@ -63,6 +63,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [groupDeleteTarget, setGroupDeleteTarget] = useState<ChannelGroup | null>(null)
   const [groupDeleteError, setGroupDeleteError] = useState('')
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
+  const [autoSyncModels, setAutoSyncModels] = useState(provider?.autoSyncModels ?? false)
+  const [modelSyncBusy, setModelSyncBusy] = useState(false)
   const [modelDraft, setModelDraft] = useState('')
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
@@ -94,6 +96,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setEnabled(provider?.enabled ?? true)
     setKeyDrafts(drafts.keys)
     setModels([...(provider?.modelsList || [])])
+    setAutoSyncModels(provider?.autoSyncModels ?? false)
+    setModelSyncBusy(false)
     setModelDraft('')
     setModelSettingsOpen(false)
     setFetchOpen(false)
@@ -111,7 +115,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setTesting(false)
     setRewrite(rewriteOf(provider))
     setProxyPoolId(provider?.proxyPoolId ?? null)
-  }, [open, provider])
+  }, [open, provider?.id])
   useEffect(() => {
     if (!open) return
     let active = true
@@ -170,6 +174,35 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setFetchQuery('')
     setFetchOpen(true)
     void runFetch()
+  }
+  const toggleAutoSyncModels = async (checked: boolean) => {
+    if (!provider) return
+    setModelSyncBusy(true)
+    try {
+      await run(() => api(`/api/v1/providers/${provider.id}/model-sync`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: checked }),
+      }), ['providers'])
+      setAutoSyncModels(checked)
+      notify(checked ? t('providerModelAutoSyncEnabled') : t('providerModelAutoSyncDisabled'))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setModelSyncBusy(false)
+    }
+  }
+  const syncModelsNow = async () => {
+    if (!provider) return
+    setModelSyncBusy(true)
+    try {
+      const result = await run(() => api<{ added_models: number; added_candidates: number; models: string[] }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
+      setModels((current) => [...new Set([...current, ...result.models])])
+      notify(t('providerModelSyncComplete', { models: result.added_models, routes: result.added_candidates }))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setModelSyncBusy(false)
+    }
   }
   const applyFetch = () => {
     if (!selectedModels.length) return
@@ -288,7 +321,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         }
       }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, ...rewrite }
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, ...rewrite }
       await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? -key.endpointId })), removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -542,6 +575,17 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           </div>)}
         </div>}
       </section>
+      {provider && <section className="settings-card provider-model-sync">
+        <div className="provider-model-sync-copy">
+          <strong>{t('providerModelAutoSync')}</strong>
+          <small>{t('providerModelAutoSyncHint')}</small>
+          {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
+        </div>
+        <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
+        <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
+          <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+        </button>
+      </section>}
       <section className="model-manager">
         <div className="channel-section-title">
           <h3>{t('modelManagement')}<span className="model-count tabular">{models.length}</span></h3>

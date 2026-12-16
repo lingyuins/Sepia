@@ -503,7 +503,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 - 金额预留和结算采用本次尝试准入时实际渠道与原始模型的价格。切换渠道会重新核算预留。后续调价、补价或删除模型不会改写历史费用和计价覆盖。新记录即使费用舍入为零也能记录计价状态。旧记录缺少该状态，仅将有正费用的成功记录计入已计价。
 - 供应商健康按各次尝试的实际结果统计。在途和取消请求不计入失败。删除客户端密钥后，历史费用仍计入账单并单独汇总。同名密钥的趋势按 ID 区分。
-- 在供应商编辑器中可以修改自定义渠道分组名称，删除前须解除供应商和密钥策略的引用。获取模型与测试使用当前草稿的静态请求头。AI 生成路由时会列出跳过的失效服务，其他可用服务继续工作。
+- 在供应商编辑器中可以修改自定义渠道分组名称，删除前须解除供应商和密钥策略的引用。获取模型与测试使用当前草稿的静态请求头。已保存供应商可开启每小时自动获取上游模型；新模型会加入名称匹配的路由候选，现有模型不会因一次上游漏报而被自动删除。AI 生成路由时会列出跳过的失效服务，其他可用服务继续工作。
 - 辅助请求遇到 429 时，在尝试预算内优先轮换同一地址的可用密钥。已绑定的异步任务仍使用原提交密钥。
 
 - 手机上可在「设置 → 导航」选择 Sepia 侧边抽屉或 Octopus 图文底栏。左右滑动底栏可以查看其他页面。窄屏下，请求记录按字段分行显示，创建和调整路由时可在模型目录下方查看已选模型，用上下箭头调整顺序。
@@ -1080,7 +1080,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 - Amount reservations and settlement use the selected provider and original model prices captured at admission. Switching channels adjusts the reservation. Later price changes or model removal leave historical charges and coverage intact. New records retain pricing status even when the cost rounds to zero. For older records without this flag, only positive charges on successful requests count as priced.
 - Provider health reflects each attempt’s own outcome. Failure counts exclude active and cancelled requests. Bills retain a separate subtotal for deleted keys. Trends distinguish identically named keys by ID.
-- Rename custom channel groups in the provider editor. Remove provider and key policy references before deleting a group. Discovery and tests use the current draft headers. AI route generation reports skipped services and continues with available ones.
+- Rename custom channel groups in the provider editor. Remove provider and key policy references before deleting a group. Discovery and tests use the current draft headers. Saved providers can check the upstream catalog hourly; new models are added to matching route candidates, while existing models are never removed because of a transient omission. AI route generation reports skipped services and continues with available ones.
 - Auxiliary requests try another eligible key at the same address after a 429 within the attempt budget. Bound async tasks keep their original key.
 
 - On phones, choose the Sepia drawer or the Octopus bottom bar in Settings → Navigation. Swipe the bar horizontally to reach more pages. On narrow screens, request records show labeled fields on separate lines. When creating or editing a route, use the arrows below the model catalog to reorder selected models.

@@ -35,6 +35,9 @@ export type Provider = {
   endpoints: ProviderEndpoint[]
   group: string
   modelsList: string[]
+  autoSyncModels?: boolean
+  modelSyncLastAttemptAt?: string | null
+  modelSyncLastError?: string
   routeOnly?: boolean
   fetchModels?: boolean
   modelsFetchedAt?: string

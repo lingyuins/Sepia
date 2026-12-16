@@ -21,7 +21,7 @@ const directory = await mkdtemp(join(tmpdir(), 'sepia-smoke-'))
 const upstream = createServer((request, response) => {
   request.resume()
   response.setHeader('content-type', 'application/json')
-  if (request.url === '/v1/models') return response.end(JSON.stringify({ data: [{ id: 'smoke-model' }] }))
+  if (request.url === '/v1/models') return response.end(JSON.stringify({ data: [{ id: 'smoke-model' }, { id: 'smoke-model-v2' }] }))
   if (request.url !== '/v1/chat/completions') return response.writeHead(404).end('{}')
   response.end(JSON.stringify({
     id: 'chatcmpl-smoke', object: 'chat.completion', model: 'smoke-model',
@@ -137,13 +137,30 @@ try {
     name: 'Source', protocol: 'openai', endpoint, secret: randomBytes(16).toString('hex'), models: ['smoke-model'],
   })
   const route = await management(page, 'routes', {
-    name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-model'], candidates: [[provider.id, 'smoke-model']],
+    name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model']],
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
   await page.reload()
   await page.locator('.nav-item').first().waitFor()
   await edit(page, 'Providers', 'Channel name', 'Source', provider.id)
+  await navigate(page, 'Providers')
+  await button(page, 'Edit Source edited').click()
+  const providerDialog = page.getByRole('dialog')
+  const draftModel = 'smoke-unsaved-model'
+  const modelInput = providerDialog.getByPlaceholder('Model ID')
+  await modelInput.fill(draftModel)
+  await providerDialog.getByRole('button', { name: 'Add model' }).click()
+  await providerDialog.getByRole('switch', { name: 'Automatically sync model catalog' }).click()
+  await providerDialog.getByText(draftModel, { exact: true }).waitFor()
+  await providerDialog.getByRole('button', { name: 'Sync now' }).click()
+  await providerDialog.getByText('smoke-model-v2', { exact: true }).waitFor()
+  await providerDialog.getByText(draftModel, { exact: true }).waitFor()
+  const syncedRoute = (await management(page, 'routes')).find((item) => item.id === route.id)
+  assert(syncedRoute.candidates.some(([, model]) => model === 'smoke-model-v2'))
+  await page.keyboard.press('Escape')
+  await providerDialog.waitFor({ state: 'hidden' })
+  console.log('Automatic model sync and matching-route candidate passed')
   await edit(page, 'Routing', 'Route name', 'Group', route.id)
   await edit(page, 'Keys', 'Key name', 'Quota', key.id)
   await checkViewer()

@@ -2219,6 +2219,8 @@ async fn provider_test_and_probe_use_draft_static_headers_without_persisting() {
     use sepia_gateway::server::app;
     use std::sync::{Arc, Mutex};
 
+    type RecordedDraftHeaders = Arc<Mutex<Vec<(String, String, String, String)>>>;
+
     fn header(headers: &HeaderMap, name: &str) -> String {
         headers
             .get(name)
@@ -2226,9 +2228,7 @@ async fn provider_test_and_probe_use_draft_static_headers_without_persisting() {
             .unwrap_or("")
             .to_string()
     }
-    fn last_recorded(
-        recorded: &Arc<Mutex<Vec<(String, String, String, String)>>>,
-    ) -> (String, String, String, String) {
+    fn last_recorded(recorded: &RecordedDraftHeaders) -> (String, String, String, String) {
         recorded.lock().unwrap().last().cloned().unwrap()
     }
 
