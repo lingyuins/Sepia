@@ -2790,6 +2790,28 @@ async fn set_plugin_enabled(
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
+    let event = if enabled {
+        "plugin.enabled"
+    } else {
+        "plugin.disabled"
+    };
+    if record.enabled != enabled && record.manifest.has_event(event) {
+        let runtime = state.plugins.read().await;
+        let selection = crate::plugin::host_http_client(&state).await;
+        if let Err(message) = crate::plugin::invoke_with_selection(
+            &state,
+            &runtime,
+            &selection,
+            &record,
+            event,
+            json!({}),
+            None,
+        )
+        .await
+        {
+            eprintln!("plugin {id} {event} failed: {message}");
+        }
+    }
     StatusCode::OK.into_response()
 }
 async fn set_plugin_config(
@@ -2905,19 +2927,37 @@ async fn plugin_rpc(
         None
     };
     let runtime = state.plugins.read().await;
+    let session = runtime.sessions.get(&id);
+    let _serial = match session {
+        Some(hub) => Some(hub.rpc.lock().await),
+        None => None,
+    };
+    let mut payload = json!({"path": path, "body": input});
+    if session.is_some() {
+        let scheme = if state.secure_cookie
+            || headers
+                .get(header::ORIGIN)
+                .is_some_and(|o| o.as_bytes().starts_with(b"https://"))
+            || state.trusted_proxy
+                && headers
+                    .get("x-forwarded-proto")
+                    .is_some_and(|p| p == "https")
+        {
+            "https"
+        } else {
+            "http"
+        };
+        if let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) {
+            payload["origin"] = json!(format!("{scheme}://{host}"));
+        }
+    }
     let selection = crate::plugin::host_http_client(&state).await;
     match crate::plugin::invoke_with_selection(
-        &state,
-        &runtime,
-        &selection,
-        &record,
-        "http.rpc",
-        json!({"path": path, "body": input}),
-        admin,
+        &state, &runtime, &selection, &record, "http.rpc", payload, admin,
     )
     .await
     {
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }
 }

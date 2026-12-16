@@ -261,6 +261,8 @@ pub struct Overrides {
 pub struct RelayError {
     pub message: String,
     pub proxy_fault: bool,
+    /// A session is offline or busy. A reconnect can restore it immediately.
+    pub session_unavailable: bool,
 }
 impl std::fmt::Display for RelayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -272,6 +274,7 @@ impl RelayError {
         Self {
             message: message.into(),
             proxy_fault: false,
+            session_unavailable: false,
         }
     }
     pub fn transport(error: &reqwest::Error) -> Self {
@@ -282,6 +285,7 @@ impl RelayError {
                 "upstream unavailable".into()
             },
             proxy_fault: error.is_connect(),
+            session_unavailable: false,
         }
     }
 }

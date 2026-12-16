@@ -69,6 +69,15 @@ For either log, supplying a pagination or filter parameter selects the paginated
 
 Provider creation accepts `plugin_id`. On PUT, omitting it preserves the binding, a string selects a plugin and explicit `null` switches to HTTP. The console lists enabled `provider.fetch` plugins and keeps the current binding visible when unavailable.
 
+## Reverse sessions for provider plugins
+
+Declare `session` and `provider` permissions and subscribe to `provider.models` and `provider.fetch`. The host sends the provider descriptor and secret, plus `model`, `protocol` and `stream` for inference. Return `{"session":"<id>"}` to select one of the plugin's own peers or `{"error":"..."}` to reject the request. The host retains the final rewritten request and streams the response through normal protocol handling. Ordinary providers without `session` keep their existing JSON ABI. Supported upstream paths are `GET /v1/models` and `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages`.
+
+- `session.issue` and `session.revoke` take `{"id":"<32 lowercase hex characters>"}` in an administrator `http.rpc` with `rpc:write`. Issue returns a new `token` once. Either operation disconnects the current peer. Store the token only on the connector. RPC payloads include the gateway `origin` when Host is present.
+- `session.list` returns `sessions` with `id`, `connected_at`, `latency_ms` (null until measured), `in_flight` and `max_concurrency`. Optional `session.connected` and `session.disconnected` events carry `id`. Use the list as the authority after reconnects. Optional `plugin.enabled` and `plugin.disabled` events report administrative toggles.
+- Connect to `/plugins/{plugin-id}/connect` over WSS with Bearer authentication, subprotocol `sepia-session-v1` and no browser Origin. A binary message carries one kind byte, one big-endian unsigned 64-bit request ID and up to 32 KiB of payload. Send HELLO (1, ID zero) within 10 seconds with JSON `{"version":1,"max_concurrency":4,"max_request_bytes":16777216}`. Serve at most 32 concurrent requests, each at most 16 MiB. Reply to WebSocket pings.
+- Host sends REQUEST (2) with JSON `method`, `path` and `header` (string arrays), then zero or more DATA (3) frames and END (4). IDs increase within a connection. Return RESPONSE (5) with JSON `status` and `header`, then raw body chunks (6) and COMPLETE (7), or ERROR (8). On CANCEL (9) or disconnect, abort the local request. Never replay requests across connections.
+
 ## Verification
 
 The Release workflow’s `verify` job creates disposable PostgreSQL 16, MySQL 8.0 and Redis 7 service containers. Only its backend test step receives the three URLs below. Missing variables in a local run mean **not verified**, even when the test runner reports success.

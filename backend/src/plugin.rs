@@ -7,7 +7,7 @@
 //! kv/secret/http/log capabilities, permission-checked per manifest. Execution
 //! is bounded by fuel (work) and an epoch deadline (wall clock); linear memory
 //! is capped. No WASI is provided, so outbound network only flows through the
-//! audited host http capability.
+//! audited host http capability. Reverse sessions are owned by the host.
 
 use crate::{KeyStore, Store, store::PluginRecord};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,10 @@ pub const EVENTS: &[&str] = &[
     "provider.fetch",
     "provider.models",
     "plugin.migrate",
+    "plugin.enabled",
+    "plugin.disabled",
+    "session.connected",
+    "session.disconnected",
     "http.rpc",
 ];
 pub const PERMISSIONS: &[&str] = &[
@@ -52,6 +56,7 @@ pub const PERMISSIONS: &[&str] = &[
     "rpc:read",
     "rpc:write",
     "admin",
+    "session",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +153,10 @@ impl Manifest {
             && !self.permissions.iter().any(|p| p == "relay:write")
         {
             return Err("relay rewrite events require relay:write permission".into());
+        }
+        if self.events.iter().any(|e| e.starts_with("session.")) && !self.has_permission("session")
+        {
+            return Err("session events require session permission".into());
         }
         if self.events.iter().any(|e| e.starts_with("provider."))
             && !self.permissions.iter().any(|p| p == "provider")
@@ -1789,6 +1798,7 @@ fn rewrite_module_specifiers(
 pub struct PluginRuntime {
     engine: Engine,
     modules: HashMap<String, Module>,
+    pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
 }
 impl PluginRuntime {
     pub fn new() -> Result<Self, String> {
@@ -1800,6 +1810,7 @@ impl PluginRuntime {
         Ok(Self {
             engine,
             modules: HashMap::new(),
+            sessions: HashMap::new(),
         })
     }
     pub fn validate_module(&self, wasm: &[u8]) -> Result<(), String> {
@@ -1810,18 +1821,39 @@ impl PluginRuntime {
 
     pub async fn reload(&mut self, store: &Store) -> Result<(), String> {
         let mut modules = HashMap::new();
+        let mut sessions = HashMap::new();
         for record in store.plugin_records().await? {
             if record.status == "uninstalling" {
                 continue;
             }
             match Module::new(&self.engine, &record.wasm) {
                 Ok(module) => {
+                    if record.enabled && record.manifest.has_permission("session") {
+                        let hub = self
+                            .sessions
+                            .get(&record.id)
+                            .filter(|hub| hub.sha256 == record.sha256)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                Arc::new(crate::plugin_session::Hub::new(record.sha256))
+                            });
+                        sessions.insert(record.id.clone(), hub);
+                    }
                     modules.insert(record.id, module);
                 }
                 Err(error) => {
                     eprintln!("plugin {} quarantined: {error}", record.id);
                     store.set_plugin_enabled(&record.id, false, "error").await?;
                 }
+            }
+        }
+        for (id, old) in std::mem::replace(&mut self.sessions, sessions) {
+            if !self
+                .sessions
+                .get(&id)
+                .is_some_and(|hub| Arc::ptr_eq(&old, hub))
+            {
+                old.close().await;
             }
         }
         self.modules = modules;
@@ -1926,6 +1958,12 @@ impl PluginRuntime {
             return Err("plugin input exceeds 1 MiB".into());
         }
         let host = HostState {
+            session: self
+                .sessions
+                .get(&plugin_id)
+                .filter(|hub| hub.sha256 == record.sha256 && manifest.has_permission("session"))
+                .cloned(),
+            session_write: event == "http.rpc" && manifest.has_permission("rpc:write"),
             store: store.clone(),
             keys: keys.clone(),
             http: http.clone(),
@@ -2051,6 +2089,8 @@ fn write_input(
 }
 
 struct HostState {
+    session: Option<Arc<crate::plugin_session::Hub>>,
+    session_write: bool,
     store: Store,
     keys: KeyStore,
     http: reqwest::Client,
@@ -2155,7 +2195,19 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let handle = state.runtime.clone();
     let connect_fault = state.connect_fault.clone();
     let proxy_health = state.proxy_health.clone();
-    let outcome = if capability == "admin.request" {
+    let outcome = if capability.starts_with("session.") {
+        match &state.session {
+            Some(hub) => handle.block_on(hub.capability(
+                &store,
+                &keys,
+                &plugin_id,
+                capability,
+                payload,
+                state.session_write,
+            )),
+            None => Err("permission session not granted or plugin inactive".into()),
+        }
+    } else if capability == "admin.request" {
         let admin = state.admin.clone();
         handle.block_on(host_admin(admin, &manifest, payload))
     } else {
@@ -2216,6 +2268,9 @@ async fn dispatch_capability(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if required == "secret" && key.starts_with("session:") {
+        return Err("reserved session credential".into());
+    }
     match capability {
         "kv.get" => Ok(json!({ "value": store.plugin_kv_get(plugin_id, &key).await? })),
         "kv.set" => {
@@ -2887,6 +2942,11 @@ pub async fn provider_models(
             ));
         }
         let runtime = state.plugins.read().await;
+        if record.manifest.has_permission("session")
+            && crate::relay::outbound_protocol(provider) == crate::protocol::Protocol::Gemini
+        {
+            return Err("unsupported session protocol".into());
+        }
         let output = runtime
             .invoke_tracked(
                 &state.store,
@@ -2904,6 +2964,43 @@ pub async fn provider_models(
             )
             .await
             .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        if record.manifest.has_permission("session") {
+            let hub = runtime
+                .sessions
+                .get(&plugin_id)
+                .cloned()
+                .ok_or("session plugin inactive")?;
+            drop(runtime);
+            let id = session_target(&output)?;
+            let response = hub
+                .request(
+                    id,
+                    None,
+                    None,
+                    &[],
+                    std::time::Duration::from_secs(10),
+                    false,
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(format!("session catalog HTTP {}", response.status()));
+            }
+            let bytes = read_host_response(response, "session catalog exceeds 1 MiB").await?;
+            let catalog: Value =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid session model list")?;
+            let models: Vec<String> = catalog["data"]
+                .as_array()
+                .ok_or("invalid session model list")?
+                .iter()
+                .filter_map(|entry| entry["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if models.is_empty() {
+                return Err("session returned no models".into());
+            }
+            return Ok(models);
+        }
         let models = output
             .get("models")
             .and_then(Value::as_array)
@@ -2959,6 +3056,7 @@ pub async fn provider_fetch(
     let plugin_error = |message: String| crate::relay::RelayError {
         message,
         proxy_fault: connect_fault.load(std::sync::atomic::Ordering::SeqCst),
+        session_unavailable: false,
     };
     let plugin_id = provider
         .plugin_id
@@ -2979,6 +3077,57 @@ pub async fn provider_fetch(
         )));
     }
     let runtime = state.plugins.read().await;
+    if record.manifest.has_permission("session") {
+        // The guest selects a connection using bounded metadata. Never copy
+        // prompts, images or response chunks through the guest's JSON ABI.
+        let output = runtime
+            .invoke_tracked(
+                &state.store,
+                &state.keys,
+                &selection.client,
+                &record,
+                "provider.fetch",
+                json!({"provider":provider_descriptor(provider), "secret":secret,
+            "model":model, "protocol":protocol_label(protocol), "stream":request.stream}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(plugin_error)?;
+        let hub = runtime
+            .sessions
+            .get(&plugin_id)
+            .cloned()
+            .ok_or_else(|| plugin_error("session plugin inactive".into()))?;
+        drop(runtime);
+        let id = session_target(&output).map_err(plugin_error)?;
+        let body = match final_body {
+            Some(body) => body,
+            None => {
+                let mut body = crate::protocol::encode_request(protocol, request, &request.model)
+                    .map_err(plugin_error)?;
+                crate::rewrite::apply_params(&mut body, rewrite, protocol);
+                body
+            }
+        };
+        let budget =
+            std::time::Duration::from_secs(state.snapshots.get().first_byte_timeout_seconds);
+        return hub
+            .request(
+                id,
+                Some(protocol),
+                Some(body),
+                headers,
+                budget,
+                request.stream,
+            )
+            .await
+            .map_err(|message| crate::relay::RelayError {
+                session_unavailable: true,
+                ..crate::relay::RelayError::upstream(message)
+            });
+    }
     // Reuse the caller's selection; only actual host sends may change health.
     let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let started = std::time::Instant::now();
@@ -3042,6 +3191,15 @@ pub async fn provider_fetch(
         .body(body)
         .map(reqwest::Response::from)
         .map_err(|error| plugin_error(format!("plugin response: {error}")))
+}
+
+fn session_target(output: &Value) -> Result<&str, String> {
+    output["session"].as_str().ok_or_else(|| {
+        output["error"]
+            .as_str()
+            .unwrap_or("session not selected")
+            .to_owned()
+    })
 }
 
 struct ProviderFetchTarget<'a> {

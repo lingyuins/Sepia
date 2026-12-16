@@ -21,6 +21,7 @@ pub mod model_sync;
 pub mod normalize;
 pub mod observability;
 pub mod plugin;
+mod plugin_session;
 pub mod policy;
 pub mod probe;
 pub mod protocol;

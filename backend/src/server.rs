@@ -186,6 +186,10 @@ fn body_limit_bytes() -> usize {
 
 pub fn app(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/plugins/{plugin}/connect",
+            get(crate::plugin_session::connect),
+        )
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(openai))
         .route("/v1/responses", post(openai_responses))
@@ -1122,7 +1126,9 @@ pub async fn relay(
                                 // would strand single-key providers for 60 s and
                                 // defeat proxy rotation. Direct connect failures
                                 // keep the existing cooldown semantics.
-                                if !(selection.entry_id.is_some() && error.proxy_fault) {
+                                if !(error.session_unavailable
+                                    || selection.entry_id.is_some() && error.proxy_fault)
+                                {
                                     state.key_health.lock().await.cooldowns.insert(
                                         key_id,
                                         chrono::Utc::now() + chrono::Duration::seconds(60),

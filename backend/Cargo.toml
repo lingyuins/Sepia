@@ -8,7 +8,7 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 async-stream = "0.3"
 arc-swap = "1"
-axum = { version = "0.8", features = ["macros", "multipart"] }
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 base64 = "0.22"
 data-encoding = "2"
 chrono = { version = "0.4", features = ["serde"] }
@@ -32,9 +32,10 @@ semver = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "any", "sqlite", "postgres", "mysql", "chrono", "migrate", "macros"] }
 sqlx-core = { version = "=0.8.6", default-features = false, features = ["any"] }
 redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
+subtle = "2"
 thiserror = "2"
 tar = "0.4"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs", "process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs", "process", "sync"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "limit"] }
 url = "2"
