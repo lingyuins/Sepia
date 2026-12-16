@@ -882,6 +882,7 @@ async fn forward(
                 &state.routing_stats,
                 &crate::strategy::OrderContext {
                     route_id: route.id,
+                    conversation: None,
                     prices: &snapshot.prices,
                     contexts: &snapshot.contexts,
                     estimated_tokens: input_estimate,

@@ -502,6 +502,9 @@ pub struct StreamContext {
     /// failed (observability is best-effort) — the legacy insert path runs.
     pub attempt_id: Option<i64>,
     pub routing_stats: std::sync::Arc<crate::strategy::RoutingStats>,
+    /// Conversation the request belongs to, when the route's strategy keeps
+    /// a conversation memory.
+    pub conversation: Option<crate::strategy::Conversation>,
     pub route_id: i64,
     pub request_id: String,
     pub provider_id: i64,
@@ -937,6 +940,12 @@ pub(crate) fn stream_response(
         // Sticky/latency telemetry only once the stream actually finished;
         // headers alone never marked this candidate successful.
         routing_stats.record(route_id, provider_id, &model, status == "success", first_byte_ms);
+        routing_stats.record_conversation(
+            context.conversation,
+            provider_id,
+            &model,
+            status == "success",
+        );
         let capture_truncation = capture.truncation();
         let response = capture.into_content().map(|content| {
             let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);

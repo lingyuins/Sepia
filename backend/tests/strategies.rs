@@ -1,10 +1,11 @@
-use axum::{Router, routing::post};
+use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     server::{AppState, app},
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
@@ -21,21 +22,48 @@ async fn serve(router: Router) -> SocketAddr {
     address
 }
 
+/// The upstream answer carrying `tag`: one completion, or the same text as
+/// SSE chunks when the gateway asked for a stream.
+fn tagged_answer(tag: &'static str, stream: bool) -> axum::response::Response {
+    let frame = |delta: Value, finish: Value| json!({"id":"chatcmpl-1","object":"chat.completion.chunk","model":"upstream-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    if !stream {
+        return axum::Json(json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": "upstream-model",
+            "choices": [{"index":0,"message":{"role":"assistant","content":tag},"finish_reason":"stop"}],
+            "usage": {"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+        }))
+        .into_response();
+    }
+    let chunk = |value: Value| format!("data: {value}\n\n");
+    let body = [
+        chunk(frame(
+            json!({"role":"assistant","content":tag}),
+            Value::Null,
+        )),
+        chunk(frame(json!({}), json!("stop"))),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
+
 /// Upstream that answers with its own tag and records every hit.
 async fn tagged_upstream(tag: &'static str, hits: Arc<Mutex<Vec<&'static str>>>) -> SocketAddr {
-    serve(Router::new().fallback(post(move || {
-        let hits = hits.clone();
-        async move {
-            hits.lock().unwrap().push(tag);
-            axum::Json(json!({
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "model": "upstream-model",
-                "choices": [{"index":0,"message":{"role":"assistant","content":tag},"finish_reason":"stop"}],
-                "usage": {"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
-            }))
-        }
-    })))
+    serve(
+        Router::new().fallback(post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = hits.clone();
+            async move {
+                hits.lock().unwrap().push(tag);
+                tagged_answer(tag, body["stream"] == true)
+            }
+        })),
+    )
     .await
 }
 
@@ -417,4 +445,179 @@ async fn strategy_and_weights_round_trip_through_management_api() {
     let route = &routes.as_array().unwrap()[0];
     assert_eq!(route["strategy"], "least-used");
     assert_eq!(route["weights"], json!([100, 1]));
+}
+
+/// Upstream that answers with its own tag, or 500 while `failing` is set.
+async fn flaky_upstream(
+    tag: &'static str,
+    hits: Arc<Mutex<Vec<&'static str>>>,
+    failing: Arc<AtomicBool>,
+) -> SocketAddr {
+    serve(
+        Router::new().fallback(post(move |axum::Json(body): axum::Json<Value>| {
+            let hits = hits.clone();
+            let failing = failing.clone();
+            async move {
+                hits.lock().unwrap().push(tag);
+                if failing.load(Ordering::Relaxed) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "overloaded").into_response();
+                }
+                tagged_answer(tag, body["stream"] == true)
+            }
+        })),
+    )
+    .await
+}
+
+async fn chat_history(
+    address: SocketAddr,
+    key: &str,
+    first: &str,
+    turns: usize,
+    stream: bool,
+) -> String {
+    let mut messages = vec![json!({"role":"user","content":first})];
+    for _ in 0..turns {
+        messages.push(json!({"role":"assistant","content":"earlier answer"}));
+        messages.push(json!({"role":"user","content":"continue"}));
+    }
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","stream":stream,"messages":messages}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.text().await.unwrap()
+}
+
+/// The default strategy keeps each conversation on the candidate that served
+/// it: a failed candidate fails over, the conversation then sticks to the
+/// candidate that took over, and a new conversation starts from the saved
+/// order again — for JSON and streaming requests alike.
+#[tokio::test]
+async fn conversation_sticky_keeps_the_serving_candidate_per_conversation() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let failing = Arc::new(AtomicBool::new(true));
+    let first = flaky_upstream("first", hits.clone(), failing.clone()).await;
+    let second = tagged_upstream("second", hits.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("conversation.db"))
+        .await
+        .unwrap();
+    let a = provider(&store, "alpha", first).await;
+    let b = provider(&store, "beta", second).await;
+    // No strategy given: the route starts on the default.
+    let route = store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: a,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(a, "upstream-model".into()), (b, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(route.strategy, "conversation-sticky");
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let other_key = store
+        .create_client_key(UpsertClientKey {
+            name: "other".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+
+    // First turn: alpha fails, beta takes over.
+    assert!(
+        chat_history(address, &key, "topic one", 0, false)
+            .await
+            .contains("second")
+    );
+    // Later turns of the same conversation go straight to beta.
+    assert!(
+        chat_history(address, &key, "topic one", 1, false)
+            .await
+            .contains("second")
+    );
+    // Alpha recovered, but this conversation stays on beta.
+    failing.store(false, Ordering::Relaxed);
+    let body = chat_history(address, &key, "topic one", 2, false).await;
+    assert!(
+        body.contains("second"),
+        "expected beta, got {body}; hits {:?}",
+        *hits.lock().unwrap()
+    );
+    // A new conversation starts again from the saved order.
+    assert!(
+        chat_history(address, &key, "topic two", 0, false)
+            .await
+            .contains("first")
+    );
+    // Another client key's conversation with the same first message is a
+    // different conversation and also starts from the saved order.
+    assert!(
+        chat_history(address, &other_key, "topic one", 0, false)
+            .await
+            .contains("first")
+    );
+    // The failing candidate is tried on both of its endpoints before beta.
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [
+            "first", "first", "second", "second", "second", "first", "first"
+        ]
+    );
+
+    // Streams keep the same memory: a failing first candidate fails over,
+    // then the conversation's next stream starts on the candidate that served.
+    hits.lock().unwrap().clear();
+    failing.store(true, Ordering::Relaxed);
+    assert!(
+        chat_history(address, &key, "stream topic", 0, true)
+            .await
+            .contains("second")
+    );
+    failing.store(false, Ordering::Relaxed);
+    assert!(
+        chat_history(address, &key, "stream topic", 1, true)
+            .await
+            .contains("second")
+    );
+    assert!(
+        chat_history(address, &key, "stream topic", 2, false)
+            .await
+            .contains("second")
+    );
+    assert_eq!(
+        *hits.lock().unwrap(),
+        ["first", "first", "second", "second", "second"]
+    );
 }

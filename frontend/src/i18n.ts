@@ -895,6 +895,8 @@ export const translations = {
   listMemberModels: ['Also list member models', '也列出成员模型', 'メンバーモデルも表示'],
   listGroupOnly: ['Only list this group', '只列出本组', 'このグループのみ表示'],
   modelListHint: ['Choose whether the gateway model list exposes individual members alongside this route group.', '选择网关模型列表是否在路由组之外同时显示成员模型。', 'ゲートウェイのモデルリストにグループとメンバーモデルの両方を表示するか選択します。'],
+  strategyConversationSticky: ['Conversation sticky', '会话粘滞', '会話スティッキー'],
+  strategyConversationStickyDescription: ['Try candidates in list order; within one conversation (same client key and first user message) keep using the candidate that succeeded until it fails. A new conversation starts from the top of the list.', '按列表顺序尝试候选；同一会话（相同客户端密钥和首条用户消息）内持续使用最近成功的候选，直到它失败。新会话重新从列表顶部开始。', 'リスト順に候補を試し、同じ会話（同一クライアントキーと最初のユーザーメッセージ）では成功した候補を失敗するまで使い続けます。新しい会話はリストの先頭から始まります。'],
   strategyPriority: ['Priority', '优先级', '優先順位'],
   strategyPriorityDescription: ['Try enabled candidates from top to bottom until one succeeds.', '按从上到下的顺序尝试启用的候选，直到成功。', '有効な候補を上から順に成功するまで試行します。'],
   strategyWeighted: ['Weighted', '加权随机', '重み付けランダム'],

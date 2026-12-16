@@ -69,7 +69,7 @@ test('generated route rule persists through routeInput with ordered candidates',
   assert.equal(rule.candidates[0].provider, 'Alpha')
   assert.equal(rule.candidates[1].provider, 'Beta')
   assert.equal(rule.active, true)
-  assert.equal(rule.strategy, 'Failover')
+  assert.equal(rule.strategy, 'conversation-sticky')
   assert.deepEqual(rule.candidates.map((candidate) => [candidate.provider, candidate.model]), [['Alpha', 'gpt-x'], ['Beta', 'gpt-x']])
   const wire = routeInput(rule, providers)
   assert.deepEqual(wire.candidates, [[1, 'gpt-x'], [2, 'gpt-x']])

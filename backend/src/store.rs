@@ -2124,6 +2124,14 @@ impl Store {
             .map_err(|e| e.to_string())?;
             Self::auto_grant_route_slug_tx(&mut transaction, id, &input.slug).await?
         } else {
+            // The column default predates the current default strategy: store
+            // the default explicitly, as the options path does.
+            sqlx::query("UPDATE routes SET strategy = ? WHERE id = ?")
+                .bind(crate::strategy::DEFAULT_STRATEGY)
+                .bind(id)
+                .execute(&mut transaction)
+                .await
+                .map_err(|e| e.to_string())?;
             0
         };
         let route = Route {
@@ -2138,7 +2146,9 @@ impl Store {
             candidates,
             strategy: options
                 .as_ref()
-                .map_or("priority", |options| options.strategy)
+                .map_or(crate::strategy::DEFAULT_STRATEGY, |options| {
+                    options.strategy
+                })
                 .to_string(),
             max_attempts: options.as_ref().and_then(|options| options.max_attempts),
             weights,

@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ROUTE_STRATEGY_IDS, clampWeight, isRouteStrategy, normalizeRouteStrategy, strategyDescriptionKey, strategyLabelKey, strategyUsesWeights } from './route-strategy.ts'
+import { DEFAULT_ROUTE_STRATEGY, ROUTE_STRATEGY_IDS, clampWeight, isRouteStrategy, normalizeRouteStrategy, strategyDescriptionKey, strategyLabelKey, strategyUsesWeights } from './route-strategy.ts'
 
 test('exposes exactly the gateway strategy ids', () => {
-  assert.deepEqual([...ROUTE_STRATEGY_IDS], ['priority', 'weighted', 'round-robin', 'random', 'p2c', 'least-used', 'cost-optimized', 'latency', 'context-fit', 'sticky'])
+  assert.deepEqual([...ROUTE_STRATEGY_IDS], ['conversation-sticky', 'priority', 'weighted', 'round-robin', 'random', 'p2c', 'least-used', 'cost-optimized', 'latency', 'context-fit', 'sticky'])
   assert.ok(ROUTE_STRATEGY_IDS.every(isRouteStrategy))
   assert.equal(isRouteStrategy('fusion'), false)
 })
 
-test('unknown and legacy strategy values fall back to priority', () => {
-  assert.equal(normalizeRouteStrategy(undefined), 'priority')
-  assert.equal(normalizeRouteStrategy(''), 'priority')
+test('missing strategy values take the default and unknown or legacy ones fall back to priority', () => {
+  assert.equal(normalizeRouteStrategy(undefined), DEFAULT_ROUTE_STRATEGY)
+  assert.equal(normalizeRouteStrategy(''), DEFAULT_ROUTE_STRATEGY)
+  assert.equal(normalizeRouteStrategy('conversation-sticky'), DEFAULT_ROUTE_STRATEGY)
   assert.equal(normalizeRouteStrategy('fusion'), 'priority')
   assert.equal(normalizeRouteStrategy('Failover'), 'priority')
   assert.equal(normalizeRouteStrategy('Smart routing'), 'priority')

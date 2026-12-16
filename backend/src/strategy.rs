@@ -9,9 +9,14 @@
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Strategy applied when a route is created without one.
+pub const DEFAULT_STRATEGY: &str = "conversation-sticky";
 
 /// Wire identifiers, in UI display order.
-pub const STRATEGY_IDS: [&str; 10] = [
+pub const STRATEGY_IDS: [&str; 11] = [
+    DEFAULT_STRATEGY,
     "priority",
     "weighted",
     "round-robin",
@@ -26,6 +31,9 @@ pub const STRATEGY_IDS: [&str; 10] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
+    /// Saved order until a conversation's request succeeds, then that
+    /// conversation keeps its successful candidate first until it fails.
+    ConversationSticky,
     /// Saved order; drain the first candidate before the next.
     Priority,
     /// Weighted random order without replacement (weight per candidate).
@@ -49,9 +57,45 @@ pub enum Strategy {
     Sticky,
 }
 
+/// Identity of one conversation for `Strategy::ConversationSticky`. The
+/// gateway is stateless — every turn resends the whole history — so a
+/// conversation is recognised by its first user message, scoped to the
+/// client key and route that serve it. `None` for requests without user
+/// text (they always take the saved order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Conversation {
+    client_key_id: i64,
+    route_id: i64,
+    first_message: u64,
+}
+
+impl Conversation {
+    pub fn new(
+        client_key_id: i64,
+        route_id: i64,
+        request: &crate::protocol::ChatRequest,
+    ) -> Option<Self> {
+        let first = request
+            .messages
+            .iter()
+            .find(|message| message.role == crate::protocol::Role::User)?;
+        if first.text.is_empty() {
+            return None;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&first.text, &mut hasher);
+        Some(Self {
+            client_key_id,
+            route_id,
+            first_message: std::hash::Hasher::finish(&hasher),
+        })
+    }
+}
+
 impl Strategy {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
+            DEFAULT_STRATEGY => Self::ConversationSticky,
             "priority" => Self::Priority,
             "weighted" => Self::Weighted,
             "round-robin" => Self::RoundRobin,
@@ -84,7 +128,15 @@ struct StatsInner {
     cursors: HashMap<i64, usize>,
     /// Last successful (provider, model) per route.
     last_good: HashMap<i64, (i64, String)>,
+    /// Last successful (provider, model) per conversation, with the time
+    /// of that success for idle expiry.
+    conversations: HashMap<Conversation, ((i64, String), Instant)>,
 }
+
+/// A conversation memory that has not been refreshed for this long is dropped.
+const CONVERSATION_TTL: Duration = Duration::from_secs(30 * 60);
+/// Upper bound on remembered conversations; the idlest is evicted first.
+const MAX_CONVERSATIONS: usize = 10_000;
 
 /// Latency sample charged for failed attempts so broken candidates sink
 /// below healthy ones without permanently excluding them.
@@ -147,6 +199,41 @@ impl RoutingStats {
         }
     }
 
+    /// Remembers the candidate that just served `conversation`, if the route
+    /// keeps a conversation memory and the attempt succeeded.
+    pub fn record_conversation(
+        &self,
+        conversation: Option<Conversation>,
+        provider_id: i64,
+        model: &str,
+        success: bool,
+    ) {
+        let Some(conversation) = conversation else {
+            return;
+        };
+        if !success {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.conversations.len() >= MAX_CONVERSATIONS {
+            inner
+                .conversations
+                .retain(|_, (_, at)| at.elapsed() < CONVERSATION_TTL);
+            if let Some(idlest) = inner
+                .conversations
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| *key)
+            {
+                inner.conversations.remove(&idlest);
+            }
+        }
+        inner.conversations.insert(
+            conversation,
+            ((provider_id, model.to_string()), Instant::now()),
+        );
+    }
+
     fn inflight(&self, provider_id: i64) -> u32 {
         self.inner
             .lock()
@@ -177,6 +264,20 @@ impl RoutingStats {
     fn last_good(&self, route_id: i64) -> Option<(i64, String)> {
         self.inner.lock().unwrap().last_good.get(&route_id).cloned()
     }
+
+    /// The candidate that last served this conversation, while the memory is
+    /// fresh; an expired memory is dropped on read.
+    fn conversation_good(&self, conversation: Conversation) -> Option<(i64, String)> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.conversations.get(&conversation) {
+            Some((last, at)) if at.elapsed() < CONVERSATION_TTL => Some(last.clone()),
+            Some(_) => inner
+                .conversations
+                .remove(&conversation)
+                .map(|(last, _)| last),
+            None => None,
+        }
+    }
 }
 
 pub struct InflightGuard {
@@ -193,6 +294,9 @@ impl Drop for InflightGuard {
 /// Per-request inputs the ordering needs beyond the candidate list.
 pub struct OrderContext<'a> {
     pub route_id: i64,
+    /// The conversation this request belongs to, for strategies with a
+    /// conversation memory; `None` otherwise.
+    pub conversation: Option<Conversation>,
     /// Configured channel prices (micros per token), only priced entries.
     pub prices: &'a HashMap<(i64, String), (i64, i64)>,
     /// Known context windows from synced Model Plaza metadata.
@@ -329,6 +433,16 @@ fn order_with(
                 ordered.swap(0, position);
             }
         }
+        Strategy::ConversationSticky => {
+            if let Some(last) = context
+                .conversation
+                .and_then(|key| stats.conversation_good(key))
+                && let Some(position) = ordered.iter().position(|candidate| *candidate == last)
+            {
+                // Rotate, so the candidates before it keep their saved order.
+                ordered[..=position].rotate_right(1);
+            }
+        }
     }
     ordered
 }
@@ -367,6 +481,7 @@ mod tests {
             std::sync::LazyLock::new(HashMap::new);
         OrderContext {
             route_id: 7,
+            conversation: None,
             prices: &PRICES,
             contexts: &CONTEXTS,
             estimated_tokens: 100,
@@ -526,6 +641,135 @@ mod tests {
         assert_eq!(ordered[1].1, "a"); // larger fitting
         assert_eq!(ordered[2].1, "d"); // unknown
         assert_eq!(ordered[3].1, "c"); // too small
+    }
+
+    #[test]
+    fn conversation_sticky_keeps_saved_order_until_a_conversation_succeeds() {
+        use crate::protocol::{ChatRequest, Message, Role};
+        let stats = RoutingStats::default();
+        let request = |first: &str| ChatRequest {
+            messages: vec![
+                Message::new(Role::System, "system"),
+                Message::new(Role::User, first),
+                Message::new(Role::Assistant, "earlier answer"),
+                Message::new(Role::User, "follow-up"),
+            ],
+            ..Default::default()
+        };
+        let talk = Conversation::new(3, 7, &request("first question")).unwrap();
+        let other_key = Conversation::new(4, 7, &request("first question")).unwrap();
+        let other_talk = Conversation::new(3, 7, &request("another question")).unwrap();
+        assert_ne!(talk, other_key);
+        assert_ne!(talk, other_talk);
+        // Only the first user message identifies the conversation: later
+        // turns and the same key's other conversation do not.
+        assert_eq!(
+            talk,
+            Conversation::new(3, 7, &request("first question")).unwrap()
+        );
+        assert!(Conversation::new(3, 7, &request("")).is_none());
+        assert!(Conversation::new(3, 7, &ChatRequest::default()).is_none());
+
+        // Without a memory, or for another conversation, the saved order stands.
+        let scoped = OrderContext {
+            conversation: Some(talk),
+            ..context()
+        };
+        assert_eq!(
+            order_with(
+                Strategy::ConversationSticky,
+                7,
+                &candidates(),
+                &[1; 4],
+                &stats,
+                &scoped,
+                &mut StdRng::seed_from_u64(0)
+            ),
+            candidates()
+        );
+
+        // A failure alone never moves a conversation; the success does, and
+        // only within its own key and conversation.
+        stats.record_conversation(Some(talk), 1, "a", false);
+        assert_eq!(
+            order_with(
+                Strategy::ConversationSticky,
+                7,
+                &candidates(),
+                &[1; 4],
+                &stats,
+                &scoped,
+                &mut StdRng::seed_from_u64(0)
+            ),
+            candidates()
+        );
+        stats.record_conversation(Some(talk), 3, "c", true);
+        for outside in [None, Some(other_key), Some(other_talk)] {
+            let outside = OrderContext {
+                conversation: outside,
+                ..context()
+            };
+            assert_eq!(
+                order_with(
+                    Strategy::ConversationSticky,
+                    7,
+                    &candidates(),
+                    &[1; 4],
+                    &stats,
+                    &outside,
+                    &mut StdRng::seed_from_u64(0)
+                ),
+                candidates()
+            );
+        }
+        let ordered = order_with(
+            Strategy::ConversationSticky,
+            7,
+            &candidates(),
+            &[1; 4],
+            &stats,
+            &scoped,
+            &mut StdRng::seed_from_u64(0),
+        );
+        assert_eq!(ordered[0], (3, "c".to_string()));
+        // Every other candidate keeps its saved order behind the sticky one.
+        assert_eq!(ordered[1..3], candidates()[0..2]);
+        assert_eq!(ordered[3], candidates()[3]);
+        // A later success on another candidate moves the conversation again.
+        stats.record_conversation(Some(talk), 2, "b", true);
+        let ordered = order_with(
+            Strategy::ConversationSticky,
+            7,
+            &candidates(),
+            &[1; 4],
+            &stats,
+            &scoped,
+            &mut StdRng::seed_from_u64(0),
+        );
+        assert_eq!(ordered[0], (2, "b".to_string()));
+    }
+
+    #[test]
+    fn conversation_memory_is_bounded() {
+        let stats = RoutingStats::default();
+        let talk = |index: u64| Conversation {
+            client_key_id: 1,
+            route_id: 7,
+            first_message: index,
+        };
+        for index in 0..MAX_CONVERSATIONS as u64 {
+            stats.record_conversation(Some(talk(index)), 1, "a", true);
+        }
+        assert_eq!(
+            stats.inner.lock().unwrap().conversations.len(),
+            MAX_CONVERSATIONS
+        );
+        // One more conversation evicts the idlest instead of growing.
+        stats.record_conversation(Some(talk(u64::MAX)), 1, "a", true);
+        let inner = stats.inner.lock().unwrap();
+        assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS);
+        assert!(inner.conversations.contains_key(&talk(u64::MAX)));
+        assert!(!inner.conversations.contains_key(&talk(0)));
     }
 
     #[test]

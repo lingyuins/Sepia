@@ -1,5 +1,6 @@
 import type { RouteCandidate, RouteRule } from './workspace'
 import { normalizeModelName, type CompiledRules } from './model-normalize.ts'
+import { DEFAULT_ROUTE_STRATEGY } from './route-strategy.ts'
 
 export type AiPoolService = {
   id: number
@@ -122,7 +123,7 @@ export function generatedRouteRule(route: GeneratedRoute, index: number): RouteR
     slug: route.slug,
     description: route.description,
     match: patterns[0],
-    strategy: 'Failover',
+    strategy: DEFAULT_ROUTE_STRATEGY,
     active: true,
     requests: '0',
     candidates,

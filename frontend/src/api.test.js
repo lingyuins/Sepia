@@ -43,7 +43,7 @@ test('serializes editor data for the real management API', () => {
   const provider = mapProvider(remoteProvider)
   const route = mapRoute(remoteRoute, [provider])
   assert.deepEqual(providerInput(provider, [{ value: 'secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'secret', secrets: ['secret'], key_models: [], group_id: 'official', enabled: true, mode: 'single', proxy_pool_id: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
-  assert.deepEqual(routeInput(route, [provider]), { slug: 'chat', name: 'Chat route', description: 'Real description', patterns: ['chat-*'], is_default: true, list_members: true, enabled: true, candidates: [[7, 'local-model']], strategy: 'priority', weights: [1], max_attempts: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
+  assert.deepEqual(routeInput(route, [provider]), { slug: 'chat', name: 'Chat route', description: 'Real description', patterns: ['chat-*'], is_default: true, list_members: true, enabled: true, candidates: [[7, 'local-model']], strategy: 'conversation-sticky', weights: [1], max_attempts: null, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })
   // Unspecified listing defaults to group-only so member models stay hidden.
   assert.equal(routeInput({ ...route, listMembers: undefined }, [provider]).list_members, false)
 })
@@ -78,9 +78,9 @@ test('round-trips strategy and per-candidate weights through the route API shape
   const input = routeInput(route, [provider])
   assert.equal(input.strategy, 'weighted')
   assert.deepEqual(input.weights, [70, 30])
-  // Legacy records without strategy/weights keep priority and unit weights.
+  // Legacy records without strategy/weights take the default strategy and unit weights.
   const legacy = mapRoute(remoteRoute, [provider])
-  assert.equal(legacy.strategy, 'priority')
+  assert.equal(legacy.strategy, 'conversation-sticky')
   assert.deepEqual(routeInput(legacy, [provider]).weights, [1])
 })
 

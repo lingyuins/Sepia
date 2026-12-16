@@ -1265,7 +1265,10 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
     let Some((provider_id, model)) = input.candidates.first().cloned() else {
         return error(StatusCode::BAD_REQUEST, "at least one candidate required");
     };
-    let strategy = input.strategy.as_deref().unwrap_or("priority");
+    let strategy = input
+        .strategy
+        .as_deref()
+        .unwrap_or(crate::strategy::DEFAULT_STRATEGY);
     if crate::strategy::Strategy::parse(strategy).is_none() {
         return error(
             StatusCode::BAD_REQUEST,

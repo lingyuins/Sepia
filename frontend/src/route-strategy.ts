@@ -2,7 +2,10 @@ import type { TranslationKey } from './i18n'
 
 // Wire ids mirror backend/src/strategy.rs STRATEGY_IDS. Unknown values fall
 // back to priority so legacy records and plugin-ordered routes keep working.
+export const DEFAULT_ROUTE_STRATEGY = 'conversation-sticky'
+
 export const ROUTE_STRATEGY_IDS = [
+  DEFAULT_ROUTE_STRATEGY,
   'priority', 'weighted', 'round-robin', 'random', 'p2c',
   'least-used', 'cost-optimized', 'latency', 'context-fit', 'sticky',
 ] as const
@@ -14,7 +17,7 @@ export function isRouteStrategy(value: string): value is RouteStrategyId {
 }
 
 export function normalizeRouteStrategy(value: string | undefined): RouteStrategyId {
-  if (!value) return 'priority'
+  if (!value) return DEFAULT_ROUTE_STRATEGY
   if (isRouteStrategy(value)) return value
   // Legacy UI labels mapped onto the built-in strategies.
   if (value === 'Failover' || value === 'Smart routing' || value === 'Sequential') return 'priority'
@@ -27,6 +30,7 @@ export function normalizeRouteStrategy(value: string | undefined): RouteStrategy
 }
 
 export const STRATEGY_LABEL_KEYS: Record<RouteStrategyId, TranslationKey> = {
+  'conversation-sticky': 'strategyConversationSticky',
   priority: 'strategyPriority',
   weighted: 'strategyWeighted',
   'round-robin': 'strategyRoundRobin',
@@ -40,6 +44,7 @@ export const STRATEGY_LABEL_KEYS: Record<RouteStrategyId, TranslationKey> = {
 }
 
 export const STRATEGY_DESCRIPTION_KEYS: Record<RouteStrategyId, TranslationKey> = {
+  'conversation-sticky': 'strategyConversationStickyDescription',
   priority: 'strategyPriorityDescription',
   weighted: 'strategyWeightedDescription',
   'round-robin': 'strategyRoundRobinDescription',

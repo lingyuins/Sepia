@@ -682,6 +682,11 @@ pub async fn relay(
         .collect();
     let input_estimate =
         crate::strategy::estimate_tokens(request.system.as_deref(), &request.messages);
+    // Only the conversation strategy keeps a per-conversation memory; other
+    // strategies order without one.
+    let conversation = (route.strategy == crate::strategy::DEFAULT_STRATEGY)
+        .then(|| crate::strategy::Conversation::new(client.id, route.id, &request))
+        .flatten();
     let candidates = crate::strategy::order(
         &route.strategy,
         route.id,
@@ -690,6 +695,7 @@ pub async fn relay(
         &state.routing_stats,
         &crate::strategy::OrderContext {
             route_id: route.id,
+            conversation,
             prices: &snapshot.prices,
             contexts: &snapshot.contexts,
             estimated_tokens: input_estimate,
@@ -1356,6 +1362,7 @@ pub async fn relay(
                                     live: state.live.clone(),
                                     attempt_id,
                                     routing_stats: state.routing_stats.clone(),
+                                    conversation,
                                     route_id: route.id,
                                     request_id,
                                     provider_id: provider.id,
@@ -1498,6 +1505,12 @@ pub async fn relay(
                             model,
                             upstream_succeeded,
                             first_byte_ms,
+                        );
+                        state.routing_stats.record_conversation(
+                            conversation,
+                            provider.id,
+                            model,
+                            upstream_succeeded,
                         );
                         let _ = state
                             .store
