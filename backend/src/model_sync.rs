@@ -5,7 +5,9 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct ModelSyncResult {
     pub added_models: usize,
+    pub removed_models: usize,
     pub added_candidates: usize,
+    pub removed_candidates: usize,
     pub models: Vec<String>,
 }
 
@@ -101,17 +103,22 @@ async fn discover_and_apply(
             }
         }
     }
-    if models.is_empty() {
-        return Err(first_error.unwrap_or_else(|| "provider returned no models".into()));
+    if let Some(message) = first_error {
+        return Err(message);
     }
-    let (added_models, added_candidates) = state
+    if models.is_empty() {
+        return Err("provider returned no models".into());
+    }
+    let (added_models, removed_models, added_candidates, removed_candidates) = state
         .store
         .apply_discovered_provider_models(provider_id, &models)
         .await?;
     let models = state.store.provider(provider_id).await?.models;
     Ok(ModelSyncResult {
         added_models,
+        removed_models,
         added_candidates,
+        removed_candidates,
         models,
     })
 }

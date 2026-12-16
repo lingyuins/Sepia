@@ -1,4 +1,4 @@
-use axum::{Json, Router, http::HeaderMap, routing::get};
+use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::get};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store,
     server::{AppState, app},
@@ -53,7 +53,86 @@ async fn admin(client: &reqwest::Client, address: SocketAddr) -> String {
 }
 
 #[tokio::test]
-async fn provider_model_sync_unions_saved_keys_and_adds_only_pattern_matches() {
+async fn provider_model_sync_does_not_prune_when_any_key_catalog_fails() {
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            if headers.get("authorization").unwrap().to_str().unwrap() == "Bearer second-key" {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":"temporary failure"})),
+                )
+                    .into_response();
+            }
+            Json(json!({"data":[{"id":"gpt-new"}]})).into_response()
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("model-sync-partial-failure.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "catalog partial failure".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["gpt-old".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "first-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .add_provider_key(provider.id, "second-key", None, None, &KeyStore::testing())
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "kept-route".into(),
+            name: "kept-route".into(),
+            description: String::new(),
+            patterns: vec!["gpt-*".into()],
+            provider_id: provider.id,
+            model: "gpt-old".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "gpt-old".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    let cookie = admin(&client, address).await;
+    let response = client
+        .post(format!(
+            "http://{address}/api/v1/providers/{}/models/sync",
+            provider.id
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["gpt-old"]
+    );
+    let routes = store.routes().await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].id, route.id);
+    assert_eq!(routes[0].candidates, [(provider.id, "gpt-old".into())]);
+}
+
+#[tokio::test]
+async fn provider_model_sync_reconciles_removed_and_matching_models() {
     let upstream = serve(Router::new().route(
         "/v1/models",
         get(|headers: HeaderMap| async move {
@@ -108,7 +187,14 @@ async fn provider_model_sync_unions_saved_keys_and_adds_only_pattern_matches() {
                 model: "existing".into(),
                 is_default: false,
                 list_members: false,
-                candidates: vec![(provider.id, "existing".into())],
+                candidates: if slug == "gpt-route" {
+                    vec![
+                        (provider.id, "existing".into()),
+                        (provider.id, "gpt-old".into()),
+                    ]
+                } else {
+                    vec![(provider.id, "existing".into())]
+                },
                 rewrite: Default::default(),
             })
             .await
@@ -150,12 +236,14 @@ async fn provider_model_sync_unions_saved_keys_and_adds_only_pattern_matches() {
         .send()
         .await
         .unwrap();
-    assert_eq!(synced.status(), 200, "{}", synced.text().await.unwrap());
+    assert_eq!(synced.status(), 200);
+    let sync_result: Value = synced.json().await.unwrap();
+    assert_eq!(sync_result["added_models"], 2);
+    assert_eq!(sync_result["removed_models"], 1);
+    assert_eq!(sync_result["added_candidates"], 2);
+    assert_eq!(sync_result["removed_candidates"], 1);
     let provider_after = store.provider(provider.id).await.unwrap();
-    assert_eq!(
-        provider_after.models,
-        ["claude-new", "existing", "gpt-new", "gpt-old"]
-    );
+    assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(
         store
             .provider_model_sync_state(provider.id)
@@ -172,8 +260,7 @@ async fn provider_model_sync_unions_saved_keys_and_adds_only_pattern_matches() {
             .candidates,
         [
             (provider.id, "existing".into()),
-            (provider.id, "gpt-new".into()),
-            (provider.id, "gpt-old".into())
+            (provider.id, "gpt-new".into())
         ]
     );
     assert_eq!(
@@ -203,17 +290,19 @@ async fn provider_model_sync_unions_saved_keys_and_adds_only_pattern_matches() {
         .await
         .unwrap();
     assert_eq!(repeated.status(), 200);
+    let repeated_result: Value = repeated.json().await.unwrap();
+    assert_eq!(repeated_result["added_models"], 0);
+    assert_eq!(repeated_result["removed_models"], 0);
+    assert_eq!(repeated_result["added_candidates"], 0);
+    assert_eq!(repeated_result["removed_candidates"], 0);
     let routes = store.routes().await.unwrap();
     assert_eq!(
         routes
             .iter()
             .map(|route| route.candidates.len())
             .sum::<usize>(),
-        6
+        5
     );
-    assert_eq!(
-        provider_after.models,
-        ["claude-new", "existing", "gpt-new", "gpt-old"]
-    );
+    assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(store.due_provider_model_syncs().await.unwrap().is_empty());
 }

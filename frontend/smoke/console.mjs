@@ -134,10 +134,10 @@ try {
     : await chromium.launch({ channel: 'chrome', args: launchArgs }).catch(() => chromium.launch({ args: launchArgs }))
   const page = await login('admin')
   const provider = await management(page, 'providers', {
-    name: 'Source', protocol: 'openai', endpoint, secret: randomBytes(16).toString('hex'), models: ['smoke-model'],
+    name: 'Source', protocol: 'openai', endpoint, secret: randomBytes(16).toString('hex'), models: ['smoke-model', 'smoke-old'],
   })
   const route = await management(page, 'routes', {
-    name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model']],
+    name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model'], [provider.id, 'smoke-old']],
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
@@ -158,6 +158,7 @@ try {
   await providerDialog.getByText(draftModel, { exact: true }).waitFor()
   const syncedRoute = (await management(page, 'routes')).find((item) => item.id === route.id)
   assert(syncedRoute.candidates.some(([, model]) => model === 'smoke-model-v2'))
+  assert(!syncedRoute.candidates.some(([, model]) => model === 'smoke-old'))
   await page.keyboard.press('Escape')
   await providerDialog.waitFor({ state: 'hidden' })
   console.log('Automatic model sync and matching-route candidate passed')

@@ -676,7 +676,7 @@ async fn set_provider_model_sync(
 async fn sync_provider_models(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match crate::model_sync::sync_provider(&state, id).await {
         Ok(result) => Json(
-            json!({"added_models":result.added_models,"added_candidates":result.added_candidates,"models":result.models}),
+            json!({"added_models":result.added_models,"removed_models":result.removed_models,"added_candidates":result.added_candidates,"removed_candidates":result.removed_candidates,"models":result.models}),
         )
         .into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),

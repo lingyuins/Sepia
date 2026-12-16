@@ -1738,14 +1738,15 @@ impl Store {
             .collect()
     }
 
-    /// Adds discovered models without removing existing configuration, then
-    /// appends each model to enabled routes whose patterns match it. Existing
-    /// route candidates and their order/weights are preserved.
+    /// Replaces a provider catalog with the complete union returned by all
+    /// enabled discovery keys. Removed models and their candidates for this
+    /// provider are pruned; matching routes are then filled from the new set.
+    /// Other providers' candidates and empty pattern routes remain untouched.
     pub async fn apply_discovered_provider_models(
         &self,
         provider_id: i64,
         models: &[String],
-    ) -> Result<(usize, usize), String> {
+    ) -> Result<(usize, usize, usize, usize), String> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -1757,7 +1758,7 @@ impl Store {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("provider not found")?;
-        let mut existing: HashSet<String> =
+        let existing: HashSet<String> =
             sqlx::query_scalar("SELECT model FROM provider_models WHERE provider_id = ?")
                 .bind(provider_id)
                 .fetch_all(&mut tx)
@@ -1765,29 +1766,58 @@ impl Store {
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .collect();
-        let mut newly_added = Vec::new();
-        for model in models
+        let mut catalog: Vec<String> = models
             .iter()
             .map(|model| model.trim())
             .filter(|model| !model.is_empty())
-        {
-            if existing.insert(model.to_string()) {
-                sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
+            .map(str::to_owned)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        catalog.sort();
+        if catalog.is_empty() {
+            return Err(
+                "refusing to replace a provider catalog with an empty discovery result".into(),
+            );
+        }
+        let current: HashSet<String> = existing;
+        let desired: HashSet<String> = catalog.iter().cloned().collect();
+        let mut removed: Vec<_> = current.difference(&desired).cloned().collect();
+        removed.sort();
+        let mut removed_candidates = 0usize;
+        for model in &removed {
+            removed_candidates +=
+                sqlx::query("DELETE FROM route_candidates WHERE provider_id = ? AND model = ?")
                     .bind(provider_id)
                     .bind(model)
                     .execute(&mut tx)
                     .await
-                    .map_err(|error| error.to_string())?;
-                newly_added.push(model.to_string());
+                    .map_err(|error| error.to_string())?
+                    .rows_affected() as usize;
+            sqlx::query("DELETE FROM provider_models WHERE provider_id = ? AND model = ?")
+                .bind(provider_id)
+                .bind(model)
+                .execute(&mut tx)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let mut newly_added = Vec::new();
+        for model in &catalog {
+            if current.contains(model) {
+                continue;
             }
+            sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
+                .bind(provider_id)
+                .bind(model)
+                .execute(&mut tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            newly_added.push(model.clone());
         }
         Self::backfill_new_models(&mut tx, provider_id, &newly_added).await?;
 
-        // Fill matching route candidates from the complete saved provider
-        // catalog, not just this sync's delta. This repairs routes that already
-        // had a matching pattern but were missing candidates for old models.
-        let mut catalog: Vec<_> = existing.into_iter().collect();
-        catalog.sort();
+        // Fill matching route candidates from the complete authoritative
+        // provider catalog, repairing matching routes missing older candidates.
         let routes = sqlx::query("SELECT id, patterns FROM routes ORDER BY position")
             .fetch_all(&mut tx)
             .await
@@ -1838,8 +1868,14 @@ impl Store {
             }
         }
         let added_models = newly_added.len();
+        let removed_models = removed.len();
         tx.commit().await.map_err(|error| error.to_string())?;
-        Ok((added_models, added_candidates))
+        Ok((
+            added_models,
+            removed_models,
+            added_candidates,
+            removed_candidates,
+        ))
     }
 
     pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {

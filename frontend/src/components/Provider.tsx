@@ -195,9 +195,12 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!provider) return
     setModelSyncBusy(true)
     try {
-      const result = await run(() => api<{ added_models: number; added_candidates: number; models: string[] }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
-      setModels((current) => [...new Set([...current, ...result.models])])
-      notify(t('providerModelSyncComplete', { models: result.added_models, routes: result.added_candidates }))
+      const result = await run(() => api<{ added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[] }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
+      setModels((current) => [...new Set([
+        ...result.models,
+        ...current.filter((model) => !provider.modelsList.includes(model)),
+      ])])
+      notify(t('providerModelSyncComplete', { added: result.added_models, removed: result.removed_models, routesAdded: result.added_candidates, routesRemoved: result.removed_candidates }))
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
