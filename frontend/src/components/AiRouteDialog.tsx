@@ -6,8 +6,6 @@ import { Field, Modal } from './UI'
 import { filterGeneratedRoutes, buildFamilyHints, generatedRouteRule, type GenerateResponse } from '../ai-pool'
 import { compileNormalizeRules } from '../model-normalize'
 
-type GeneratedState = { routes: GenerateResponse['routes']; errors: string[]; batches: number; services: number }
-
 export function AiRouteDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { providers, routes, settings, run, refresh, notify } = useWorkspace()
   const t = useTranslation()
@@ -15,7 +13,7 @@ export function AiRouteDialog({ open, onClose }: { open: boolean; onClose: () =>
   const [batchSize, setBatchSize] = useState('10')
   const [running, setRunning] = useState(false)
   const [error, setError] = useState('')
-  const [result, setResult] = useState<GeneratedState | null>(null)
+  const [result, setResult] = useState<GenerateResponse | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [applying, setApplying] = useState(false)
   const visible = result ? filterGeneratedRoutes(result.routes, providers, routes.map((route) => route.slug || '')) : []
@@ -28,7 +26,7 @@ export function AiRouteDialog({ open, onClose }: { open: boolean; onClose: () =>
     try {
       const families = buildFamilyHints(providers, compileNormalizeRules({ routerPrefixes: settings.normalizePrefixes, functionalSuffixes: settings.normalizeSuffixes, explicitMappings: settings.normalizeMappings }))
       const response = await api<GenerateResponse>('/api/v1/ai/routes/generate', { method: 'POST', body: JSON.stringify({ instruction: instruction.trim(), batch_size: size, families }) })
-      setResult({ routes: response.routes, errors: response.errors, batches: response.batches, services: response.services })
+      setResult(response)
       setSelected(new Set(filterGeneratedRoutes(response.routes, providers, routes.map((route) => route.slug || '')).map((route) => route.slug)))
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setRunning(false) }
@@ -74,6 +72,9 @@ export function AiRouteDialog({ open, onClose }: { open: boolean; onClose: () =>
     {error && <p className="route-test-error" role="alert">{error}</p>}
     {result && <div className="route-test-result ai-generate-result">
       <p className="route-section-hint">{t('aiGenerateSummary', { batches: result.batches, services: result.services, count: visible.length })}</p>
+      {result.skipped.length > 0 && <div className="route-test-error" role="status">
+        {result.skipped.map((service) => <p key={service.id}>{t('aiSkippedService', { name: service.name })} · {service.reason}</p>)}
+      </div>}
       {result.errors.map((message, index) => <p className="route-test-error" key={index}>{message}</p>)}
       {visible.map((route) => <label className="test-step ai-route-proposal" key={route.slug}>
         <input type="checkbox" checked={selected.has(route.slug)} onChange={() => toggle(route.slug)} aria-label={route.name || route.slug} />

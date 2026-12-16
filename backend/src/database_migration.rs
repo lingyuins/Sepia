@@ -84,6 +84,7 @@ const OPTIONAL_TABLES: &[&str] = &["admin_totp", "model_source_metadata"];
 const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
     ("client_keys", "client_key_nonce"),
     ("client_keys", "client_key_ciphertext"),
+    ("requests", "priced"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.

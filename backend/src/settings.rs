@@ -538,10 +538,7 @@ impl Store {
         // `latency_ms` averages every TERMINAL request (failed/cancelled
         // included; in-flight rows carry a placeholder 0 that would drag the
         // mean down); `successful_latency_ms` is the success-only mean.
-        // Pricing coverage shares billing's dual-price GATE (`quota.rs`
-        // `PRICED_GATE`) but resolves the row by the serving attempt's
-        // provider + upstream model, while `model_cost` bills by model name
-        // across channels — same gate, different row selection.
+        // Coverage follows the recorded settlement, never today's catalog.
         // PostgreSQL cannot sum booleans and MySQL widens integer sums, so the
         // boolean aggregates are explicit CASE expressions and every integer
         // sum is pinned by `int_sum`; `avg_f64` pins the means for the same
@@ -551,13 +548,26 @@ impl Store {
         let sum = |expression: &str| int_sum(kind, expression);
         let avg = |expression: &str| avg_f64(kind, expression);
         let success = "CASE WHEN r.status = 'success' THEN 1 ELSE 0 END";
+        // The totals split arrivals into the categories the console shows:
+        // in-flight rows (`pending`/`routing`), cancelled requests, terminal
+        // failures (every other non-success terminal status), and successes.
+        let failed = "CASE WHEN r.status NOT IN ('success', 'cancelled', 'pending', 'routing') THEN 1 ELSE 0 END";
+        let cancelled = "CASE WHEN r.status = 'cancelled' THEN 1 ELSE 0 END";
+        let in_flight = "CASE WHEN r.status IN ('pending', 'routing') THEN 1 ELSE 0 END";
+        // Provider success rates read the ATTEMPT status: an attempt that
+        // failed on one channel and succeeded on another credits only the
+        // channel that actually succeeded.
+        let successful_attempt = "CASE WHEN a.status = 'success' THEN 1 ELSE 0 END";
         let priced_exists = crate::quota::PRICED_EXISTS;
         let totals_measures = format!(
-            "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros, {successful} successful, COALESCE({latency_ms}, 0.0) latency_ms, COALESCE({successful_latency_ms}, 0.0) successful_latency_ms, {priced_requests} priced_requests, {unpriced_requests} unpriced_requests",
+            "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros, {successful} successful, {failed} failed, {cancelled} cancelled, {in_flight} in_flight, COALESCE({latency_ms}, 0.0) latency_ms, COALESCE({successful_latency_ms}, 0.0) successful_latency_ms, {priced_requests} priced_requests, {unpriced_requests} unpriced_requests",
             input_tokens = sum("r.input_tokens"),
             output_tokens = sum("r.output_tokens"),
             cost_micros = sum("r.cost_micros"),
             successful = sum(success),
+            failed = sum(failed),
+            cancelled = sum(cancelled),
+            in_flight = sum(in_flight),
             latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
             successful_latency_ms = avg("CASE WHEN r.status = 'success' THEN r.latency_ms END"),
             priced_requests = sum(&format!("CASE WHEN {priced_exists} THEN 1 ELSE 0 END")),
@@ -590,9 +600,11 @@ impl Store {
         );
         // Provider health keeps failed attempts (they are the failure signal behind
         // the success-rate column) but skips cancelled requests entirely.
-        // `attempts` counts attempt rows; `requests`/`successful_requests` count
-        // distinct client requests. The attempt-level `successful` compat key was
-        // dropped once the console read the split columns.
+        // `attempts` counts attempt rows; `successful_attempts` counts attempt
+        // rows whose own status is `success`; `requests` counts distinct client
+        // requests that reached the provider, and `successful_requests` counts
+        // those with at least one successful attempt on this channel (a
+        // failover request that succeeded elsewhere is not a success here).
         let provider_predicates = concat_predicates(
             &[
                 "a.provider_id IS NOT NULL",
@@ -602,19 +614,19 @@ impl Store {
             &predicates,
         );
         let by_provider_sql = format!(
-            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN r.status = 'success' THEN a.request_id END) successful_requests, {successful_attempts} successful_attempts, COALESCE({latency_ms}, 0.0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY a.provider_id",
+            "SELECT a.provider_id, COUNT(*) attempts, COUNT(DISTINCT a.request_id) requests, COUNT(DISTINCT CASE WHEN a.status = 'success' THEN a.request_id END) successful_requests, {successful_attempts} successful_attempts, COALESCE({latency_ms}, 0.0) latency_ms FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY a.provider_id",
             where_clause(&provider_predicates),
-            successful_attempts = sum(success),
+            successful_attempts = sum(successful_attempt),
             latency_ms = avg("a.latency_ms"),
         );
         // Per-provider trend rows use exactly the `series` bucket keys; empty
         // buckets are omitted (the console zero-fills them client-side).
-        // `successful_attempts` counts attempts of requests that finally
-        // succeeded, so each bar can carry its own success rate.
+        // `successful_attempts` counts the successful attempt rows themselves,
+        // so each bar carries its own true attempt success rate.
         let by_provider_series_sql = format!(
             "SELECT {bucket} time, a.provider_id, COUNT(*) attempts, {successful_attempts} successful_attempts FROM attempts a JOIN requests r ON r.id = a.request_id{} GROUP BY time, a.provider_id ORDER BY time, a.provider_id",
             where_clause(&provider_predicates),
-            successful_attempts = sum(success),
+            successful_attempts = sum(successful_attempt),
         );
         // Route performance must be aggregated over the whole window instead of the
         // newest request page, so routes whose recent traffic fell out of that page
@@ -635,6 +647,9 @@ impl Store {
                 "output_tokens": row.get::<i64, _>("output_tokens"),
                 "cost_micros": row.get::<i64, _>("cost_micros"),
                 "successful": row.get::<i64, _>("successful"),
+                "failed": row.get::<i64, _>("failed"),
+                "cancelled": row.get::<i64, _>("cancelled"),
+                "in_flight": row.get::<i64, _>("in_flight"),
                 "latency_ms": row.get::<f64, _>("latency_ms"),
                 "successful_latency_ms": row.get::<f64, _>("successful_latency_ms"),
                 "priced_requests": row.get::<i64, _>("priced_requests"),

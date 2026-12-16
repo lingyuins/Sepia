@@ -6,13 +6,9 @@ use uuid::Uuid;
 /// a channel counts as priced only when BOTH prices are > 0 (a cache-only
 /// sync row must never look priced).
 pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_micros > 0";
-/// Whether request row `r` was served by a channel with configured prices —
-/// the same `PRICED_GATE` `model_cost` bills with, resolved through the FINAL
-/// SUCCESSFUL attempt's provider + upstream model. Failed/cancelled requests
-/// (no serving attempt) are unpriced, and so are in-flight (`pending`/`routing`)
-/// requests: their `streaming` placeholder must not reclassify coverage totals
-/// before the terminal outcome bills them.
-pub(crate) const PRICED_EXISTS: &str = "EXISTS(SELECT 1 FROM provider_models pm WHERE r.status NOT IN ('pending','routing') AND pm.provider_id = (SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND pm.model = (SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success','streaming') ORDER BY a.id DESC LIMIT 1) AND input_price_micros > 0 AND output_price_micros > 0)";
+/// Old rows have no coverage snapshot. Only a positive recorded charge proves
+/// pricing for them. Never let edits to the catalog change historical counts.
+pub(crate) const PRICED_EXISTS: &str = "r.status = 'success' AND COALESCE(r.priced, CASE WHEN r.cost_micros > 0 THEN 1 ELSE 0 END) = 1";
 
 async fn check_model_quota(
     connection: &mut crate::database::DatabaseTransaction<'_>,
@@ -104,6 +100,12 @@ impl ModelPricing {
             / 1_000_000) as i64
     }
 
+    /// All live protocols normalize cache reads and writes into input tokens.
+    pub(crate) fn charge(self, input: u64, output: u64, cached: u64, written: u64) -> Option<i64> {
+        self.configured
+            .then(|| self.cost(input, output, cached, written, true))
+    }
+
     fn estimate(self, input_tokens: i64, output_tokens: i64) -> Result<i64, String> {
         if !self.configured {
             return Err("amount quota requires model pricing".into());
@@ -117,12 +119,27 @@ impl ModelPricing {
 
 async fn model_pricing(
     connection: &mut crate::database::DatabaseTransaction<'_>,
+    provider_id: Option<i64>,
     model: &str,
 ) -> Result<ModelPricing, String> {
-    // Preserve the dual-positive gate and highest combined channel price,
-    // selecting all cache terms from that same row, not per-column maxima.
-    let row = sqlx::query(&format!("SELECT input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} ORDER BY (CAST(input_price_micros AS REAL) + output_price_micros) DESC LIMIT 1"))
-        .bind(model).fetch_optional(connection).await.map_err(|e| e.to_string())?;
+    // Only standalone estimates can lack a provider. A routed attempt must
+    // never borrow another provider's quote, even for an unpriced model.
+    let selector = if provider_id.is_some() {
+        "AND provider_id = ?"
+    } else {
+        "ORDER BY (CAST(input_price_micros AS REAL) + output_price_micros) DESC, provider_id LIMIT 1"
+    };
+    let sql = format!(
+        "SELECT input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE model = ? AND {PRICED_GATE} {selector}"
+    );
+    let mut query = sqlx::query(&sql).bind(model);
+    if let Some(id) = provider_id {
+        query = query.bind(id);
+    }
+    let row = query
+        .fetch_optional(connection)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(row
         .map(|row| ModelPricing {
             input: row.get("input_price_micros"),
@@ -140,7 +157,7 @@ async fn estimate_model_cost(
     input_tokens: i64,
     output_tokens: i64,
 ) -> Result<i64, String> {
-    model_pricing(connection, model)
+    model_pricing(connection, None, model)
         .await?
         .estimate(input_tokens, output_tokens)
 }
@@ -318,6 +335,7 @@ impl Store {
     pub async fn reassign_quota_model(
         &self,
         reservation: &str,
+        provider_id: i64,
         model: &str,
     ) -> Result<ModelPricing, String> {
         let mut tx = self
@@ -348,7 +366,7 @@ impl Store {
         let old_cost: i64 = row.get("amount_micros");
         let mut cost = 0;
         let limit: i64 = row.get("max_amount_micros");
-        let pricing = model_pricing(&mut tx, model).await?;
+        let pricing = model_pricing(&mut tx, Some(provider_id), model).await?;
         if limit > 0 {
             cost = pricing.estimate(row.get("input_estimate"), row.get("output_estimate"))?;
             let spent: i64 = sqlx::query_scalar(
@@ -460,7 +478,7 @@ impl Store {
     }
     pub async fn model_pricing(&self, model: &str) -> Result<ModelPricing, String> {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let pricing = model_pricing(&mut transaction, model).await?;
+        let pricing = model_pricing(&mut transaction, None, model).await?;
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(pricing)
     }
@@ -509,8 +527,26 @@ impl Store {
         if cache_write_price_micros < 0 {
             return Err("cache write price cannot be negative".into());
         }
-        sqlx::query("UPDATE provider_models SET input_price_micros = ?, output_price_micros = ?, cache_read_price_micros = ?, cache_write_price_micros = ? WHERE provider_id = ? AND model = ?").bind(input_price_micros).bind(output_price_micros).bind(cache_read_price_micros).bind(cache_write_price_micros).bind(provider_id).bind(model).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let result = sqlx::query("UPDATE provider_models SET input_price_micros = ?, output_price_micros = ?, cache_read_price_micros = ?, cache_write_price_micros = ? WHERE provider_id = ? AND model = ?")
+            .bind(input_price_micros).bind(output_price_micros).bind(cache_read_price_micros).bind(cache_write_price_micros).bind(provider_id).bind(model).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        // An unchanged MySQL update may also report zero affected rows.
+        if result.rows_affected() == 0
+            && sqlx::query("SELECT 1 FROM provider_models WHERE provider_id = ? AND model = ?")
+                .bind(provider_id)
+                .bind(model)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        {
+            return Err("provider model not found".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())
     }
     pub async fn amount_used(&self, key_id: i64) -> Result<i64, String> {
         Ok(sqlx::query("SELECT COALESCE(SUM(amount_micros), 0) FROM quota_usage WHERE client_key_id = ? AND period = ?").bind(key_id).bind(Utc::now().format("%Y%m%d").to_string()).fetch_one(&self.pool).await.map_err(|e| e.to_string())?.get(0))
@@ -522,12 +558,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn admitted_pricing_keeps_one_maximum_channel_and_survives_catalog_deletion() {
+    async fn admitted_pricing_follows_channel_reassignment_and_survives_catalog_deletion() {
         for budget in [0, 100] {
             let directory = tempfile::tempdir().unwrap();
             let store = Store::connect(&directory.path().join("pricing.db"))
                 .await
                 .unwrap();
+            let mut channels = Vec::new();
             for (name, input, output, read, write) in [
                 ("lower", 4_000_000, 1_000_000, 4_000_000, 4_000_000),
                 ("highest", 2_000_000, 5_000_000, 500_000, 3_000_000),
@@ -552,6 +589,7 @@ mod tests {
                     .unwrap();
                 sqlx::query("UPDATE provider_models SET input_price_micros = ?, output_price_micros = ?, cache_read_price_micros = ?, cache_write_price_micros = ? WHERE provider_id = ?")
                     .bind(input).bind(output).bind(read).bind(write).bind(provider.id).execute(&store.pool).await.unwrap();
+                channels.push(provider.id);
             }
             let key = store
                 .create_client_key(crate::UpsertClientKey {
@@ -567,7 +605,28 @@ mod tests {
                 .await
                 .unwrap();
             let reservation = store.reserve_route_quota(key.id, 1, 1).await.unwrap();
-            let pricing = store.reassign_quota_model(&reservation, "m").await.unwrap();
+            let low = store
+                .reassign_quota_model(&reservation, channels[0], "m")
+                .await
+                .unwrap();
+            assert_eq!(low.charge(10, 4, 2, 1), Some(44));
+            assert_eq!(
+                store.amount_used(key.id).await.unwrap(),
+                if budget > 0 { 5 } else { 0 }
+            );
+            let partial = store
+                .reassign_quota_model(&reservation, channels[2], "m")
+                .await;
+            if budget > 0 {
+                assert_eq!(partial.unwrap_err(), "amount quota requires model pricing");
+                assert_eq!(store.amount_used(key.id).await.unwrap(), 5);
+            } else {
+                assert_eq!(partial.unwrap().charge(10, 4, 2, 1), None);
+            }
+            let pricing = store
+                .reassign_quota_model(&reservation, channels[1], "m")
+                .await
+                .unwrap();
             assert_eq!(
                 store.amount_used(key.id).await.unwrap(),
                 if budget > 0 { 7 } else { 0 }
@@ -609,6 +668,7 @@ mod tests {
             ..pricing
         };
         assert_eq!(tiny.cost(1, 0, 0, 0, true), 0);
+        assert_eq!(tiny.charge(1, 0, 0, 0), Some(0));
         assert_eq!(tiny.estimate(1, 0).unwrap(), 1);
         assert_eq!(ModelPricing::default().cost(14, 5, 8, 4, true), 0);
         assert_eq!(

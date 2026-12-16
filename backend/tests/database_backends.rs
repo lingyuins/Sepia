@@ -503,7 +503,7 @@ async fn backend_contract(backend: Backend) {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 7, 3, 1_234, 42)
+        .finish_request_with_cost(&request, "success", 7, 3, Some(1_234), 42)
         .await
         .unwrap();
     let analytics = store
@@ -518,6 +518,9 @@ async fn backend_contract(backend: Backend) {
     assert_eq!(analytics["input_tokens"].as_i64(), Some(7));
     assert_eq!(analytics["output_tokens"].as_i64(), Some(3));
     assert_eq!(analytics["cost_micros"].as_i64(), Some(1_234));
+    assert_eq!(analytics["priced_requests"], 1);
+    assert_eq!(analytics["by_provider"][0]["successful_attempts"], 1);
+    assert_eq!(analytics["by_provider"][0]["attempts"], 2);
     assert_eq!(analytics["successful"].as_i64(), Some(1));
     assert_eq!(analytics["coverage"]["has_usage"].as_bool(), Some(true));
     let by_route = analytics["by_route"].as_array().unwrap();

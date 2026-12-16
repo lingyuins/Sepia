@@ -3,6 +3,21 @@ use std::collections::HashSet;
 
 use crate::{ProviderProtocol, Store};
 
+/// Store-level guard for route candidate weights: a supplied non-empty list
+/// must cover every candidate. Management handlers also reject an explicit
+/// empty list; direct store callers treat it as omitted (preserving rows).
+pub(crate) fn validate_route_weights(
+    candidates: usize,
+    weights: Option<&[i64]>,
+) -> Result<(), String> {
+    if let Some(weights) = weights
+        && !weights.is_empty()
+        && weights.len() != candidates
+    {
+        return Err("weights must match candidates".into());
+    }
+    Ok(())
+}
 pub struct RouteUpdate<'a> {
     pub slug: &'a str,
     pub name: &'a str,
@@ -265,6 +280,8 @@ impl Store {
                 "route max_attempts must be an integer between 0 and 64 (0 = unlimited)".into(),
             );
         }
+        validate_route_weights(candidates.len(), weights)?;
+        let weights = weights.filter(|weights| !weights.is_empty());
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")

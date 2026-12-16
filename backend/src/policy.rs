@@ -26,6 +26,12 @@ pub struct ModelGroup {
 /// recomputed on each read so new routes and candidates are granted live.
 /// Id -1 can never collide with a SQLite rowid; it is never stored.
 pub const ALL_ROUTES_GROUP_ID: i64 = -1;
+/// Built-in channel groups ship with the console (localized labels and
+/// hints); they can never be renamed or deleted.
+pub const BUILTIN_CHANNEL_GROUP_IDS: &[&str] = &["official", "free", "team"];
+pub fn is_builtin_channel_group(id: &str) -> bool {
+    BUILTIN_CHANNEL_GROUP_IDS.contains(&id)
+}
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct ModelQuota {
     pub rpm: i64,
@@ -132,7 +138,148 @@ impl Store {
             .collect()
     }
     pub async fn set_group(&self, id: &str, name: &str, description: &str) -> Result<(), String> {
-        sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description").bind(id).bind(name).bind(description).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err("channel group id required".into());
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("channel group name required".into());
+        }
+        let description = description.trim();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::ensure_unique_channel_group_name_tx(&mut tx, id, name).await?;
+        sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description").bind(id).bind(name).bind(description).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    async fn ensure_unique_channel_group_name_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        id: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let rows = sqlx::query("SELECT id, name FROM channel_groups")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let wanted = name.to_lowercase();
+        if !is_builtin_channel_group(id) && matches!(wanted.as_str(), "official" | "free" | "team")
+        {
+            return Err("channel group name already exists".into());
+        }
+        for row in rows {
+            let existing_id: String = row.get("id");
+            if existing_id == id {
+                continue;
+            }
+            let existing_name: String = row.get("name");
+            if existing_name.to_lowercase() == wanted {
+                return Err("channel group name already exists".into());
+            }
+        }
+        Ok(())
+    }
+    /// Renames an existing custom channel group. The id never changes, so key
+    /// policies that allow the group keep pointing at the same identity.
+    pub async fn update_channel_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<crate::store::ChannelGroup, String> {
+        if is_builtin_channel_group(id) {
+            return Err("built-in channel group cannot be edited".into());
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("channel group name required".into());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let existing = sqlx::query("SELECT description FROM channel_groups WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(existing) = existing else {
+            return Err("channel group not found".into());
+        };
+        let stored_description: String = existing.get("description");
+        let description = match description {
+            Some(value) => value.trim().to_string(),
+            None => stored_description,
+        };
+        Self::ensure_unique_channel_group_name_tx(&mut tx, id, name).await?;
+        sqlx::query("UPDATE channel_groups SET name = ?, description = ? WHERE id = ?")
+            .bind(name)
+            .bind(&description)
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(crate::store::ChannelGroup {
+            id: id.to_string(),
+            name: name.to_string(),
+            description,
+        })
+    }
+    /// Deletes a custom channel group only when no provider and no client-key
+    /// policy references it. Checking both in the transaction keeps grants
+    /// from silently losing (or widening) their meaning.
+    pub async fn delete_channel_group(&self, id: &str) -> Result<(), String> {
+        if is_builtin_channel_group(id) {
+            return Err("built-in channel group cannot be deleted".into());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let exists: Option<String> =
+            sqlx::query_scalar("SELECT id FROM channel_groups WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if exists.is_none() {
+            return Err("channel group not found".into());
+        }
+        let provider = sqlx::query("SELECT id FROM providers WHERE group_id = ? LIMIT 1")
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if provider.is_some() {
+            return Err("channel group is referenced by a provider".into());
+        }
+        let policies = sqlx::query("SELECT allowed_groups FROM client_key_policies")
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for row in policies {
+            let allowed: Vec<String> =
+                serde_json::from_str(row.get("allowed_groups")).map_err(|e| e.to_string())?;
+            if allowed.iter().any(|group| group == id) {
+                return Err("channel group is referenced by a client key policy".into());
+            }
+        }
+        let result = sqlx::query("DELETE FROM channel_groups WHERE id = ?")
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("channel group not found".into());
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn set_provider_group(&self, provider_id: i64, group_id: &str) -> Result<(), String> {

@@ -263,10 +263,22 @@ impl Store {
         status: &str,
         input_tokens: u64,
         output_tokens: u64,
-        cost_micros: i64,
+        cost_micros: Option<i64>,
         latency_ms: i64,
     ) -> Result<(), String> {
-        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, latency_ms = ? WHERE id = ?").bind(status).bind(input_tokens as i64).bind(output_tokens as i64).bind(cost_micros).bind(latency_ms).bind(request_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        // A configured channel may round to zero micros. Persist its coverage
+        // with the outcome, even when the catalog changed during the request.
+        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, priced = ?, latency_ms = ? WHERE id = ?")
+            .bind(status)
+            .bind(input_tokens as i64)
+            .bind(output_tokens as i64)
+            .bind(cost_micros.unwrap_or_default())
+            .bind(i64::from(cost_micros.is_some()))
+            .bind(latency_ms)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
     /// True when the request exists with a NULL client_key_id — the state a

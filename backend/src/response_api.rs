@@ -32,6 +32,7 @@ impl Drop for ResponseTaskGuard {
 fn response_id(id: &str) -> String {
     id.strip_prefix("resp_").unwrap_or(id).to_string()
 }
+const INPUT_ITEM_CURSOR_PREFIX: &str = "sepia_input_item_position:";
 fn with_response_id(mut value: Value) -> Value {
     if let Some(id) = value.get("id").and_then(Value::as_str).map(str::to_owned)
         && !id.starts_with("resp_")
@@ -79,9 +80,7 @@ pub async fn create_response(
     if let Some(id) = previous {
         match state.store.response(client.id, &response_id(id)).await {
             Ok(Some(previous)) => {
-                if previous.response_json.is_none()
-                    || terminal(&previous.status) && previous.status != "completed"
-                {
+                if previous.status != "completed" || previous.response_json.is_none() {
                     return error(StatusCode::BAD_REQUEST, "previous response is not complete");
                 }
                 // request_json stores the normalized, expanded input used for
@@ -431,20 +430,60 @@ pub async fn input_items(
         .get("order")
         .map(|order| order != "asc")
         .unwrap_or(true);
-    let mut items = stored.input_items;
-    if descending {
-        items.reverse();
-    }
-    if let Some(after) = query.get("after")
-        && let Some(position) = items
+    let items = stored.input_items;
+    let count = items.len();
+    let unique_index = |id: &str| {
+        let mut matches = items
             .iter()
-            .position(|item| item.get("id").and_then(Value::as_str) == Some(after))
-    {
-        items = items.into_iter().skip(position + 1).collect();
-    }
-    let has_more = items.len() > limit;
-    let data: Vec<_> = items.into_iter().take(limit).collect();
-    Json(json!({"object":"list","data":data,"first_id":data.first().and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),"last_id":data.last().and_then(|item| item.get("id")).cloned().unwrap_or(Value::Null),"has_more":has_more})).into_response()
+            .enumerate()
+            .filter(|(_, item)| item.get("id").and_then(Value::as_str) == Some(id));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    };
+    let order: Vec<usize> = if descending {
+        (0..count).rev().collect()
+    } else {
+        (0..count).collect()
+    };
+    let cursor_for =
+        |original_index: usize| match items[original_index].get("id").and_then(Value::as_str) {
+            Some(id)
+                if !id.is_empty()
+                    && !id.starts_with(INPUT_ITEM_CURSOR_PREFIX)
+                    && unique_index(id).is_some() =>
+            {
+                id.to_owned()
+            }
+            _ => format!("{INPUT_ITEM_CURSOR_PREFIX}{original_index}"),
+        };
+    let start = if let Some(after) = query.get("after") {
+        let original_index = after
+            .strip_prefix(INPUT_ITEM_CURSOR_PREFIX)
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&index| index < count)
+            .or_else(|| unique_index(after));
+        let Some(original_index) = original_index else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid or ambiguous input item cursor",
+            );
+        };
+        if descending {
+            count - original_index
+        } else {
+            original_index + 1
+        }
+    } else {
+        0
+    };
+    let end = (start + limit).min(order.len());
+    let data: Vec<Value> = order[start..end]
+        .iter()
+        .map(|&index| items[index].clone())
+        .collect();
+    let first_id = (start < end).then(|| cursor_for(order[start]));
+    let last_id = (start < end).then(|| cursor_for(order[end - 1]));
+    Json(json!({"object":"list","data":data,"first_id":first_id,"last_id":last_id,"has_more":end < order.len()})).into_response()
 }
 pub async fn create_conversation(
     State(state): State<AppState>,

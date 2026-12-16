@@ -80,7 +80,7 @@ impl RequestGuard {
         status: &str,
         input_tokens: u64,
         output_tokens: u64,
-        cost_micros: i64,
+        cost_micros: Option<i64>,
     ) -> Result<(), String> {
         if self
             .state
@@ -95,7 +95,7 @@ impl RequestGuard {
             .settle_quota_amount(
                 &self.reservation,
                 (input_tokens + output_tokens) as i64,
-                cost_micros,
+                cost_micros.unwrap_or_default(),
             )
             .await?
         {

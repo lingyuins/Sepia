@@ -806,7 +806,7 @@ pub async fn relay(
                                 .flatten()
                                 .is_some_and(|response| response.cancel_requested)
                         {
-                            let _ = guard.complete("cancelled", 0, 0, 0).await;
+                            let _ = guard.complete("cancelled", 0, 0, None).await;
                             return error(StatusCode::CONFLICT, "response was cancelled");
                         }
                         if max_attempts != 0 && attempts_used >= max_attempts {
@@ -871,7 +871,7 @@ pub async fn relay(
                         attempted_keys.push(key_id);
                         let pricing = match state
                             .store
-                            .reassign_quota_model(guard.reservation(), model)
+                            .reassign_quota_model(guard.reservation(), provider.id, model)
                             .await
                         {
                             Ok(pricing) => pricing,
@@ -880,7 +880,7 @@ pub async fn relay(
                                     quota_error = Some(message);
                                     continue 'candidates;
                                 }
-                                let _ = guard.complete("failed", 0, 0, 0).await;
+                                let _ = guard.complete("failed", 0, 0, None).await;
                                 return error(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     "quota unavailable",
@@ -1439,7 +1439,7 @@ pub async fn relay(
                                         false,
                                         first_byte_ms,
                                     );
-                                    let _ = guard.complete("failed", 0, 0, 0).await;
+                                    let _ = guard.complete("failed", 0, 0, None).await;
                                     return error(StatusCode::BAD_GATEWAY, message);
                                 }
                             };
@@ -1509,13 +1509,11 @@ pub async fn relay(
                                 decoded.reasoning_tokens,
                             )
                             .await;
-                        let cost = pricing.cost(
+                        let cost = pricing.charge(
                             decoded.input_tokens,
                             decoded.output_tokens,
                             decoded.cached_tokens,
                             decoded.cache_write_tokens,
-                            // Shared-model input includes both cache categories.
-                            true,
                         );
                         let input_tokens = decoded.input_tokens;
                         let output_tokens = decoded.output_tokens;
@@ -1639,7 +1637,7 @@ pub async fn relay(
         }
     }
     if let Some(message) = quota_error {
-        let _ = guard.complete("quota_denied", 0, 0, 0).await;
+        let _ = guard.complete("quota_denied", 0, 0, None).await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
     if let Some(remaining) = budget_stopped {
@@ -1669,10 +1667,10 @@ pub async fn relay(
             },
         )
         .await;
-        let _ = guard.complete("failed", 0, 0, 0).await;
+        let _ = guard.complete("failed", 0, 0, None).await;
         return error(StatusCode::SERVICE_UNAVAILABLE, message);
     }
-    let _ = guard.complete("failed", 0, 0, 0).await;
+    let _ = guard.complete("failed", 0, 0, None).await;
     // Every candidate that could produce an attempt did so and failed; the
     // upstreams answered, so this must not read as "all channels unavailable".
     let message = if attempts_used == 0 && persistent.is_some() {

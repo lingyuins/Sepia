@@ -249,7 +249,15 @@ function HeatPopup({
 
 type HeatPopupTarget = { day: string; element: HTMLElement }
 
-export function OverviewTokenHeatmap({ days }: { days: TokenHeatDay[] }) {
+export function OverviewTokenHeatmap({
+  days,
+  failed = false,
+  onRetry,
+}: {
+  days: TokenHeatDay[]
+  failed?: boolean
+  onRetry?: () => void
+}) {
   const t = useTranslation()
   const locale = useLocale()
   const { settings } = useWorkspace()
@@ -782,8 +790,14 @@ export function OverviewTokenHeatmap({ days }: { days: TokenHeatDay[] }) {
           )}
         </div>
 
+        {failed && (
+          <div className={days.length ? 'ov-heat-alert' : 'ov-heat-empty'} role="alert">
+            <span>{t('dashHeatLoadError')}</span>
+            {onRetry && <button type="button" className="button secondary ov-heat-alert-retry" onClick={onRetry}>{t('retry')}</button>}
+          </div>
+        )}
         {days.length === 0 ? (
-          <div className="ov-heat-empty">{t('loading')}</div>
+          !failed && <div className="ov-heat-empty">{t('loading')}</div>
         ) : (
           <>
             {view === '3d' && failure && (

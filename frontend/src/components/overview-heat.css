@@ -472,6 +472,10 @@
   font-size: var(--ov-text-caption);
   text-align: center;
 }
+.ov-heat-empty .ov-heat-alert-retry {
+  margin-left: 10px;
+  vertical-align: middle;
+}
 
 /* The anchored readout. Sepia has no shared tooltip primitive, so this is the small local
    equivalent of OMCP's TooltipReadout: a heading, then label/value rows. */

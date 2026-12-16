@@ -15,6 +15,7 @@ import {
   formatPerRequest,
   formatPercent,
   formatRateCompact,
+  failedRequests,
   formatRateExact,
   formatTokensCompact,
   moveOverviewWidget,
@@ -270,6 +271,13 @@ test('a provider strip scales each bucket against the row own peak and carries i
   assert.deepEqual(providerActivity('24 hours', rows, 3, now)[23], { time: '2026-12-05T09:00:00Z', attempts: 0, successful: 0, fill: 0, tone: 'neutral', failedShare: 0 })
 })
 
+test('failed requests exclude cancelled and in-flight rows', () => {
+  assert.equal(failedRequests({ requests: 10, successful: 6, failed: 2, cancelled: 1, in_flight: 1 }), 2)
+  // A gateway without the explicit breakdown still removes reported categories.
+  assert.equal(failedRequests({ requests: 10, successful: 6, cancelled: 2, in_flight: 1 }), 1)
+  assert.equal(failedRequests({ requests: 3, successful: 3 }), 0)
+})
+
 test('a success rate reads on the one published band', () => {
   assert.equal(successRateTone(null), 'neutral')
   assert.equal(successRateTone(0.8), 'success')
@@ -322,13 +330,15 @@ test('board preferences round-trip and fall back when the browser hands back jun
   assert.equal(readOverviewPrefs(storage).range, null)
 })
 
-test('provider group health weights raw request counts and attempt latency samples', () => {
+test('provider group health weights true attempt success and latency samples', () => {
   const rows = [
     { provider_id: 1, requests: 999, successful_requests: 999, attempts: 1998, successful_attempts: 1998, latency_ms: 100 },
     { provider_id: 2, requests: 1, successful_requests: 0, attempts: 1, successful_attempts: 0, latency_ms: 1000 },
     { provider_id: 3, requests: 1000, successful_requests: 0, attempts: 1000, successful_attempts: 0, latency_ms: 10000 },
   ]
-  assert.deepEqual(providerGroupMetrics([1, 2], rows), { requests: 1000, success: 0.999, latency: 100.45022511255628 })
+  // Request-level success would be 999/1000; health reads the successful
+  // attempts over all attempts instead.
+  assert.deepEqual(providerGroupMetrics([1, 2], rows), { requests: 1000, success: 1998 / 1999, latency: 100.45022511255628 })
   assert.deepEqual(providerGroupMetrics([9], rows), { requests: 0, success: null, latency: null })
   assert.deepEqual(providerGroupMetrics([1], undefined), { requests: 0, success: null, latency: null })
 })

@@ -292,6 +292,13 @@ async fn inflight_stream_announces_resolves_provider_and_reports_live_progress()
         .await
         .unwrap();
     assert_eq!(analytics["by_provider"].as_array().unwrap().len(), 0);
+    // The in-flight request is an arrival, but not a success, failure or
+    // cancellation while it is still pending/routing.
+    assert_eq!(analytics["requests"], json!(1));
+    assert_eq!(analytics["successful"], json!(0));
+    assert_eq!(analytics["failed"], json!(0));
+    assert_eq!(analytics["cancelled"], json!(0));
+    assert_eq!(analytics["in_flight"], json!(1));
     let usage: Value = client
         .get(format!("{base}/api/v1/usage?period=all&group_by=key"))
         .header("cookie", &cookie)
@@ -368,6 +375,13 @@ async fn inflight_stream_announces_resolves_provider_and_reports_live_progress()
         .await
         .unwrap();
     assert_eq!(analytics["by_provider"][0]["attempts"], json!(1));
+    assert_eq!(analytics["by_provider"][0]["successful_attempts"], json!(1));
+    assert_eq!(analytics["by_provider"][0]["successful_requests"], json!(1));
+    assert_eq!(analytics["requests"], json!(1));
+    assert_eq!(analytics["successful"], json!(1));
+    assert_eq!(analytics["failed"], json!(0));
+    assert_eq!(analytics["cancelled"], json!(0));
+    assert_eq!(analytics["in_flight"], json!(0));
 }
 
 #[tokio::test]
@@ -379,6 +393,7 @@ async fn client_disconnect_cancels_the_streaming_placeholder_and_clears_live() {
     let state = AppState::for_testing(store.clone()).await;
     let base = format!("http://{}", serve(app(state.clone())).await);
     let client = reqwest::Client::new();
+    let cookie = login(&client, &base).await;
 
     let mut response = client
         .post(format!("{base}/v1/chat/completions"))
@@ -403,6 +418,23 @@ async fn client_disconnect_cancels_the_streaming_placeholder_and_clears_live() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status, "cancelled");
     assert!(state.live.snapshot().is_empty());
+    // A client cancellation is its own category: neither a failure nor an
+    // in-flight request, and its cancelled attempt carries no provider health.
+    let analytics: Value = client
+        .get(format!("{base}/api/v1/analytics?period=all"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(analytics["requests"], json!(1));
+    assert_eq!(analytics["successful"], json!(0));
+    assert_eq!(analytics["failed"], json!(0));
+    assert_eq!(analytics["cancelled"], json!(1));
+    assert_eq!(analytics["in_flight"], json!(0));
+    assert_eq!(analytics["by_provider"].as_array().unwrap().len(), 0);
 }
 
 /// One active stream plus one completed request: terminal aggregates must see
@@ -476,6 +508,14 @@ async fn active_stream_does_not_pollute_aggregates_beside_a_completed_request() 
     assert_eq!(analytics["by_provider"][0]["attempts"], json!(1));
     assert_eq!(analytics["by_provider"][0]["requests"], json!(1));
     assert_eq!(analytics["by_provider"][0]["successful_attempts"], json!(1));
+    assert_eq!(analytics["by_provider"][0]["successful_requests"], json!(1));
+    // The active stream is counted as an arrival and in flight, never as a
+    // failure: the completed request is the only success.
+    assert_eq!(analytics["requests"], json!(2));
+    assert_eq!(analytics["successful"], json!(1));
+    assert_eq!(analytics["failed"], json!(0));
+    assert_eq!(analytics["cancelled"], json!(0));
+    assert_eq!(analytics["in_flight"], json!(1));
     // Coverage: only the completed request is priced; the active one is not
     // classified until its terminal outcome bills it.
     assert_eq!(analytics["priced_requests"], json!(1));
@@ -519,6 +559,13 @@ async fn active_stream_does_not_pollute_aggregates_beside_a_completed_request() 
         .unwrap();
     assert_eq!(analytics["by_provider"][0]["attempts"], json!(2));
     assert_eq!(analytics["by_provider"][0]["requests"], json!(2));
+    assert_eq!(analytics["by_provider"][0]["successful_attempts"], json!(2));
+    assert_eq!(analytics["by_provider"][0]["successful_requests"], json!(2));
+    assert_eq!(analytics["requests"], json!(2));
+    assert_eq!(analytics["successful"], json!(2));
+    assert_eq!(analytics["failed"], json!(0));
+    assert_eq!(analytics["cancelled"], json!(0));
+    assert_eq!(analytics["in_flight"], json!(0));
     assert_eq!(analytics["priced_requests"], json!(2));
     assert_eq!(analytics["unpriced_requests"], json!(0));
 }

@@ -237,3 +237,111 @@ async fn conversation_pages_report_real_cursors_and_remaining_items() {
         }
     }
 }
+
+#[tokio::test]
+async fn response_input_items_paginate_without_ids_and_with_duplicate_ids() {
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let idless: Vec<Value> = (0..7)
+        .map(|index| json!({"type":"message","role":"user","content":format!("no-id-{index}")}))
+        .collect();
+    let duplicated: Vec<Value> = (0..7)
+        .map(|index| {
+            json!({"type":"message","id":"same-id","role":"user","content":format!("dup-{index}")})
+        })
+        .collect();
+    let unique: Vec<Value> = (0..7)
+        .map(|index| {
+            json!({"type":"message","id":format!("item-{index}"),"role":"user","content":format!("unique-{index}")})
+        })
+        .collect();
+    for (label, input, unique_ids) in [
+        ("idless", idless, false),
+        ("duplicated", duplicated, false),
+        ("unique", unique, true),
+    ] {
+        let response = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{label}");
+        let response: Value = response.json().await.unwrap();
+        let id = response["id"].as_str().unwrap();
+        for order in ["asc", "desc"] {
+            let mut after: Option<String> = None;
+            let mut received: Vec<Value> = Vec::new();
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                assert!(pages <= input.len() + 1, "{label} {order} did not advance");
+                let mut params = vec![("order", order.to_string()), ("limit", "2".into())];
+                if let Some(after) = &after {
+                    params.push(("after", after.clone()));
+                }
+                let page: Value = client
+                    .get(format!("http://{address}/v1/responses/{id}/input_items"))
+                    .bearer_auth(&key)
+                    .query(&params)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let data = page["data"].as_array().unwrap().clone();
+                assert!(!data.is_empty(), "{label} {order}");
+                if unique_ids {
+                    assert_eq!(page["first_id"], data.first().unwrap()["id"]);
+                    assert_eq!(page["last_id"], data.last().unwrap()["id"]);
+                } else {
+                    assert!(
+                        page["first_id"]
+                            .as_str()
+                            .is_some_and(|cursor| !cursor.is_empty()),
+                        "{label} {order} first cursor"
+                    );
+                    assert!(
+                        page["last_id"]
+                            .as_str()
+                            .is_some_and(|cursor| !cursor.is_empty()),
+                        "{label} {order} last cursor"
+                    );
+                }
+                received.extend(data);
+                assert_eq!(
+                    page["has_more"],
+                    received.len() < input.len(),
+                    "{label} {order}"
+                );
+                after = page["last_id"].as_str().map(str::to_owned);
+                if !page["has_more"].as_bool().unwrap() {
+                    break;
+                }
+            }
+            let expected: Vec<Value> = if order == "asc" {
+                input.clone()
+            } else {
+                input.iter().rev().cloned().collect()
+            };
+            assert_eq!(received, expected, "{label} {order}");
+            let after = after.expect("a cursor after the last page");
+            let empty: Value = client
+                .get(format!("http://{address}/v1/responses/{id}/input_items"))
+                .bearer_auth(&key)
+                .query(&[("order", order), ("after", after.as_str())])
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(empty["data"], json!([]), "{label} {order}");
+            assert_eq!(empty["has_more"], false, "{label} {order}");
+            assert!(empty["first_id"].is_null(), "{label} {order}");
+            assert!(empty["last_id"].is_null(), "{label} {order}");
+        }
+    }
+}

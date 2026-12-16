@@ -16,6 +16,9 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     services:
       postgres:
         image: postgres:16-alpine
@@ -63,12 +66,32 @@ jobs:
       - run: npm run build --prefix frontend
       - run: cargo fmt --manifest-path backend/Cargo.toml --check
       - run: cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+      - name: Build gateway binary once for lifecycle verification
+        run: cargo build --manifest-path backend/Cargo.toml --locked
+      - name: Install pinned sing-box for real tunnel tests
+        shell: bash
+        run: node scripts/fetch-sing-box.mjs
       - name: Run backend tests against dedicated SQL and Redis services
         env:
           SEPIA_TEST_POSTGRES_URL: postgres://postgres:postgres-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sepia_test
           SEPIA_TEST_MYSQL_URL: mysql://root:mysql-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/sepia_test
           SEPIA_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/0
+          SEPIA_TEST_SING_BOX: ${{ runner.temp }}/sing-box
         run: cargo test --manifest-path backend/Cargo.toml
+      - name: Install Chromium for browser smoke test
+        working-directory: frontend
+        run: node node_modules/playwright-core/cli.js install --with-deps chromium
+      - name: Run isolated browser console smoke test
+        working-directory: frontend
+        shell: bash
+        env:
+          SEPIA_SMOKE_GATEWAY: ${{ github.workspace }}/backend/target/debug/sepia-gateway
+        run: |
+          export SEPIA_SMOKE_BROWSER="$(node --input-type=module -e "import { chromium } from 'playwright-core'; console.log(chromium.executablePath())")"
+          test -x "$SEPIA_SMOKE_BROWSER"
+          npm run smoke
+      - name: Verify database switch and self-update across real process restarts
+        run: node scripts/verify-lifecycle.mjs
       - name: Require tag to match Cargo package version
         if: github.ref_type == 'tag'
         shell: bash

@@ -9,13 +9,16 @@ import {
   formatShare,
   rankUsageGroups,
   reasoningShare,
+  receiptKeyGroups,
   shareOf,
   successRate,
   totalTokens,
   usageIdentity,
   usageLabel,
   usageMetricValue,
+  usageSeriesIdentity,
   usageSeriesValue,
+  usageTrendGroups,
 } from './usage.ts'
 
 const group = {
@@ -60,6 +63,74 @@ test('derived rates return null instead of dividing by zero', () => {
 test('a missing id or label never renders as the string undefined', () => {
   assert.equal(usageLabel({ ...group, key: undefined }, 'key'), '')
   assert.equal(usageIdentity({ ...group, client_key_id: null }, 'key'), null)
+})
+
+test('series identity separates same-name keys and disambiguates their legends', () => {
+  const row = (time, key, client_key_id, requests, input_tokens = 0) => ({
+    time,
+    requests,
+    input_tokens,
+    output_tokens: 0,
+    cached_tokens: 0,
+    reasoning_tokens: 0,
+    cost_micros: 0,
+    key,
+    client_key_id,
+  })
+  const rows = [
+    row('2026-12-01T00:00:00Z', 'shared', 1, 3),
+    row('2026-12-02T00:00:00Z', 'shared', 1, 2),
+    row('2026-12-01T00:00:00Z', 'shared', 2, 1),
+    row('2026-12-01T00:00:00Z', 'unique', 3, 1),
+  ]
+  // Same display name, different key identity; same identity across buckets.
+  assert.notEqual(usageSeriesIdentity(rows[0], 'key'), usageSeriesIdentity(rows[2], 'key'))
+  assert.equal(usageSeriesIdentity(rows[0], 'key'), usageSeriesIdentity(rows[1], 'key'))
+  const { groups, hasOther } = usageTrendGroups(rows, 'key', (entry) => entry.requests, 6, 'UNKNOWN')
+  assert.equal(hasOther, false)
+  assert.deepEqual(groups.map((entry) => [entry.label, entry.name, entry.total]), [
+    ['shared', 'shared #1', 5],
+    ['shared', 'shared #2', 1],
+    ['unique', 'unique', 1],
+  ])
+  const limited = usageTrendGroups(rows, 'key', (entry) => entry.requests, 2, 'UNKNOWN')
+  assert.equal(limited.groups.length, 2)
+  assert.equal(limited.hasOther, true)
+  // Label-identified dimensions still merge by label.
+  const models = usageTrendGroups(
+    [{ ...rows[0], model: 'm' }, { ...rows[2], model: 'm' }],
+    'model',
+    (entry) => entry.requests,
+    6,
+    'UNKNOWN',
+  )
+  assert.deepEqual(models, {
+    groups: [{ key: 'model:m', label: 'm', name: 'm', identity: null, total: 4 }],
+    hasOther: false,
+  })
+  const unnamed = usageTrendGroups(
+    [row('2026-12-01T00:00:00Z', '', 4, 2)],
+    'key',
+    (entry) => entry.requests,
+    6,
+    'UNKNOWN',
+  )
+  assert.equal(unnamed.groups[0].name, 'UNKNOWN')
+})
+
+test('an unfiltered receipt keeps the deleted-key group and its cost lines', () => {
+  const deleted = {
+    ...group,
+    key: '(deleted key)',
+    client_key_id: null,
+    cost_micros: 84,
+    models: [{ model: 'gpt-x', requests: 2, input_tokens: 10, output_tokens: 5, cost_micros: 84 }],
+  }
+  const groups = [group, deleted]
+  assert.deepEqual(receiptKeyGroups(groups, null).map((entry) => entry.key), ['traffic', '(deleted key)'])
+  assert.deepEqual(receiptKeyGroups(groups, null)[1].models, deleted.models)
+  assert.deepEqual(receiptKeyGroups(groups, 7).map((entry) => entry.key), ['traffic'])
+  assert.deepEqual(receiptKeyGroups(undefined, null), [])
 })
 
 test('cost, share and metric formatting stay finite', () => {

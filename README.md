@@ -289,9 +289,13 @@ docker compose --env-file .env -f deploy/compose.mysql.yaml up -d
 docker compose --env-file .env -f deploy/compose.postgres.yaml -f deploy/compose.redis.yaml up -d
 ```
 
-systemd 示例默认以 `sepia` 用户运行、数据目录 `/var/lib/sepia`、监听 `127.0.0.1:5000`，数据库与 Redis 可指向本机或远程服务；环境文件按 `deploy/sepia.env.example` 安装为 `0600`，不要提交真实密钥。安装示例（用户、二进制路径与数据目录可按需调整）：
+systemd 示例以 `sepia` 用户运行，数据目录为 `/var/lib/sepia`，监听 `127.0.0.1:5000`。数据库与 Redis 可指向本机或远程服务。环境文件权限为 `0600`，不要提交真实密钥。首次安装前，将 `PACKAGE_DIR` 设为解压后同时含 `bin` 和 `frontend` 的 Linux 发布包目录，在源码根目录执行以下命令。手动升级时同步替换二进制与控制台资源，保留现有环境文件，确认 `SEPIA_FRONTEND_DIR` 指向 `/usr/local/share/sepia`。
 
 ```sh
+sudo install -m 0755 "${PACKAGE_DIR:?}/bin/sepia-gateway" /usr/local/bin/sepia-gateway
+sudo install -d -m 0755 /usr/local/share/sepia
+sudo cp -R "$PACKAGE_DIR/frontend/dist/." /usr/local/share/sepia/
+sudo chmod -R a+rX /usr/local/share/sepia
 sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
 sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
 sudo install -d -m 0750 /etc/sepia
@@ -352,6 +356,8 @@ curl http://127.0.0.1:5000/v1/responses \
 ```
 
 非后台 `store:false` 响应不能被后续读取；后台响应会保留轮询所需状态。响应 JSON 不包含 SDK 客户端便利属性 `output_text`。
+
+`previous_response_id` 只接受已完成的响应。网关重启后会将中断的任务标为 `failed`，不会自动重发。分页读取 `input_items` 时，请将上一页的 `last_id` 原样作为 `after` 传回，即使原输入没有 ID 或 ID 重复也能继续翻页。
 
 历史 `input` 数组中的 `type: "reasoning"` 项会按原顺序转发给 Responses 上游。DeepSeek 的明文思考在 Chat 的 `reasoning_content` 和 Responses 的 `reasoning_text` 之间转换，支持 JSON、流式增量和工具调用后的历史回传。推理摘要和 `encrypted_content` 作为 Responses 专用数据处理。参见 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)和 [Responses API](https://api-docs.deepseek.com/zh-cn/guides/responses_api/)。
 
@@ -495,6 +501,11 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 ### 控制台数据与资源
 
+- 金额预留和结算采用本次尝试准入时实际渠道与原始模型的价格。切换渠道会重新核算预留。后续调价、补价或删除模型不会改写历史费用和计价覆盖。新记录即使费用舍入为零也能记录计价状态。旧记录缺少该状态，仅将有正费用的成功记录计入已计价。
+- 供应商健康按各次尝试的实际结果统计。在途和取消请求不计入失败。删除客户端密钥后，历史费用仍计入账单并单独汇总。同名密钥的趋势按 ID 区分。
+- 在供应商编辑器中可以修改自定义渠道分组名称，删除前须解除供应商和密钥策略的引用。获取模型与测试使用当前草稿的静态请求头。AI 生成路由时会列出跳过的失效服务，其他可用服务继续工作。
+- 辅助请求遇到 429 时，在尝试预算内优先轮换同一地址的可用密钥。已绑定的异步任务仍使用原提交密钥。
+
 - 手机上可在「设置 → 导航」选择 Sepia 侧边抽屉或 Octopus 图文底栏。左右滑动底栏可以查看其他页面。窄屏下，请求记录按字段分行显示，创建和调整路由时可在模型目录下方查看已选模型，用上下箭头调整顺序。
 - 模型广场保留完整目录数据，网格每页显示 48 个模型家族、列表每页显示 60 个；搜索和筛选后再分页。加载失败提供重试，不会把失败响应显示为空目录。
 - 升级后在模型广场点一次「同步模型数据」即可保存各源的独立记录。模型可按家族或厂商分组，支持供应商、分组、可用性与可路由状态筛选。在供应商页点击「查看模型」会清除其他筛选并打开该供应商的模型列表。
@@ -564,6 +575,10 @@ cargo test --manifest-path backend/Cargo.toml
 ```
 
 浏览器冒烟测试：将 `SEPIA_SMOKE_GATEWAY` 设为与源码匹配的网关可执行文件绝对路径，运行 `npm run smoke --prefix frontend`。默认使用已安装的 Chrome，也可用 `SEPIA_SMOKE_BROWSER` 指定 Chromium 可执行文件。脚本启动临时 SQLite 网关、Vite 和本地上游，不编译 Rust，不使用现有网关数据。
+
+Release 的 `verify` 任务还会运行浏览器冒烟测试、真实 sing-box 隧道测试和进程重启验证。本地复现隧道测试时，将 `SEPIA_TEST_SING_BOX` 指向本机可执行文件，再运行 `cargo test --manifest-path backend/Cargo.toml --lib tunnel::tests`。未设置时，依赖真实进程的用例会跳过。
+
+已有调试版网关和 `frontend/dist` 时，在仓库根目录运行 `node scripts/verify-lifecycle.mjs`。脚本使用临时 SQLite 数据库和本地发布源，验证切库后旧会话失效，再编译一个临时版本，验证应用内更新后会话、数据和新版控制台可用。若使用了自定义 `CARGO_TARGET_DIR`，运行脚本时请保持相同设置。
 
 本地调试确实需要编译时，优先使用可删除的专用 target 目录，并关闭增量缓存和调试符号：
 
@@ -851,9 +866,13 @@ docker compose --env-file .env -f deploy/compose.mysql.yaml up -d
 docker compose --env-file .env -f deploy/compose.postgres.yaml -f deploy/compose.redis.yaml up -d
 ```
 
-The systemd example runs as user `sepia` with data in `/var/lib/sepia`, listens on `127.0.0.1:5000`, and can point at local or remote database and Redis servers; install `deploy/sepia.env.example` as a `0600` environment file and never commit real secrets. Installation example (adjust the user, binary path, and data directory as needed):
+The systemd example runs as user `sepia` with data in `/var/lib/sepia`, listens on `127.0.0.1:5000`, and supports local or remote database and Redis servers. Keep the environment file at `0600` and never commit real secrets. For a first install, set `PACKAGE_DIR` to the extracted Linux release directory containing both `bin` and `frontend`. Run these commands from the source checkout. On manual upgrades replace both the binary and console files, preserve the environment file and check that `SEPIA_FRONTEND_DIR` points to `/usr/local/share/sepia`.
 
 ```sh
+sudo install -m 0755 "${PACKAGE_DIR:?}/bin/sepia-gateway" /usr/local/bin/sepia-gateway
+sudo install -d -m 0755 /usr/local/share/sepia
+sudo cp -R "$PACKAGE_DIR/frontend/dist/." /usr/local/share/sepia/
+sudo chmod -R a+rX /usr/local/share/sepia
 sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
 sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
 sudo install -d -m 0750 /etc/sepia
@@ -914,6 +933,8 @@ curl http://127.0.0.1:5000/v1/responses \
 ```
 
 A non-background `store:false` response cannot be retrieved later. Background responses retain the state required for polling. Response JSON does not include the SDK convenience property `output_text`.
+
+Only completed responses can be used as `previous_response_id`. On restart Sepia marks interrupted work as `failed` without resubmitting it. When paging through `input_items`, pass the previous page’s `last_id` unchanged as `after`, including for inputs with missing or repeated IDs.
 
 Native Responses upstreams receive historical `type: "reasoning"` items in their original order. Sepia maps DeepSeek's plaintext reasoning between Chat `reasoning_content` and Responses `reasoning_text` in JSON, streaming deltas, and tool-call history. Summaries and `encrypted_content` are specific to Responses. See [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/) and [Responses API](https://api-docs.deepseek.com/guides/responses_api/).
 
@@ -1057,6 +1078,11 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 ### Console data and assets
 
+- Amount reservations and settlement use the selected provider and original model prices captured at admission. Switching channels adjusts the reservation. Later price changes or model removal leave historical charges and coverage intact. New records retain pricing status even when the cost rounds to zero. For older records without this flag, only positive charges on successful requests count as priced.
+- Provider health reflects each attempt’s own outcome. Failure counts exclude active and cancelled requests. Bills retain a separate subtotal for deleted keys. Trends distinguish identically named keys by ID.
+- Rename custom channel groups in the provider editor. Remove provider and key policy references before deleting a group. Discovery and tests use the current draft headers. AI route generation reports skipped services and continues with available ones.
+- Auxiliary requests try another eligible key at the same address after a 429 within the attempt budget. Bound async tasks keep their original key.
+
 - On phones, choose the Sepia drawer or the Octopus bottom bar in Settings → Navigation. Swipe the bar horizontally to reach more pages. On narrow screens, request records show labeled fields on separate lines. When creating or editing a route, use the arrows below the model catalog to reorder selected models.
 - Model Plaza keeps the complete catalog and paginates after filtering: 48 model families per grid page or 60 per list page. Load failures offer retry instead of presenting an empty catalog.
 - After upgrading, run **Sync model data** once to save individual source records. Group by family or vendor and filter by provider, group, availability and routability. On the Providers tab, **View models** clears other filters and opens the selected provider’s model list.
@@ -1126,6 +1152,10 @@ cargo test --manifest-path backend/Cargo.toml
 ```
 
 Browser smoke test: point `SEPIA_SMOKE_GATEWAY` at the absolute path of a matching gateway binary and run `npm run smoke --prefix frontend`. It uses installed Chrome or the Chromium executable specified by `SEPIA_SMOKE_BROWSER`. The test starts an isolated SQLite gateway, Vite and a local upstream without compiling Rust or using existing gateway data.
+
+The Release `verify` job also runs the browser smoke test, real sing-box tunnel tests and process restart checks. To run the tunnel tests locally, point `SEPIA_TEST_SING_BOX` at a native executable and run `cargo test --manifest-path backend/Cargo.toml --lib tunnel::tests`. Without it, cases that require the real process skip.
+
+With a debug gateway and `frontend/dist` already built, run `node scripts/verify-lifecycle.mjs` from the repository root. It uses disposable SQLite databases and a loopback release source to check that switching databases invalidates the old session. It then builds a temporary version and checks the session, data and updated console after an in-app update. Keep the same `CARGO_TARGET_DIR` if you used a custom build directory.
 
 When local compilation is necessary, prefer a disposable target directory and disable incremental caches and debug symbols:
 

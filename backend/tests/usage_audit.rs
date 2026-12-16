@@ -180,7 +180,7 @@ async fn usage_endpoint_passes_the_store_shape_through() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 100, 50, 900, 20)
+        .finish_request_with_cost(&request, "success", 100, 50, Some(900), 20)
         .await
         .unwrap();
 
@@ -520,7 +520,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&ok, 40, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&ok, "success", 10, 5, 1, 100)
+        .finish_request_with_cost(&ok, "success", 10, 5, Some(1), 100)
         .await
         .unwrap();
     let ok2 = store
@@ -529,7 +529,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&ok2, 60, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&ok2, "success", 10, 5, 1, 200)
+        .finish_request_with_cost(&ok2, "success", 10, 5, Some(1), 200)
         .await
         .unwrap();
     // A failed request carries a first-byte value too; it must not drag the
@@ -540,7 +540,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&bad, 5, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&bad, "failed", 0, 0, 0, 900)
+        .finish_request_with_cost(&bad, "failed", 0, 0, None, 900)
         .await
         .unwrap();
     let body: Value = get_as(
@@ -579,7 +579,7 @@ async fn usage_series_buckets_match_analytics_series_keys() {
             .await
             .unwrap();
         store
-            .finish_request_with_cost(&request, "success", 10, 5, 42, 25)
+            .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
             .await
             .unwrap();
     }
@@ -661,7 +661,7 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&fresh, "success", 100, 60, 1, 20)
+        .finish_request_with_cost(&fresh, "success", 100, 60, Some(1), 20)
         .await
         .unwrap();
     let stale = store
@@ -669,7 +669,7 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&stale, "success", 100, 60, 1, 20)
+        .finish_request_with_cost(&stale, "success", 100, 60, Some(1), 20)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -782,7 +782,7 @@ async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
             .await
             .unwrap();
         store
-            .finish_request_with_cost(&request, "success", 10, 5, 1, 10)
+            .finish_request_with_cost(&request, "success", 10, 5, Some(1), 10)
             .await
             .unwrap();
     }
@@ -919,7 +919,14 @@ async fn seed_success(
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", input, output, cost, 20)
+        .finish_request_with_cost(
+            &request,
+            "success",
+            input,
+            output,
+            (cost > 0).then_some(cost),
+            20,
+        )
         .await
         .unwrap();
     request
@@ -1392,7 +1399,41 @@ async fn analytics_reports_pricing_coverage_and_gateway_wide_coverage() {
     .unwrap();
     assert_eq!(filtered["coverage"], analytics["coverage"]);
     assert_eq!(filtered["priced_requests"], 1);
-    let _ = priced_request;
+    store.delete_provider(priced).await.unwrap();
+    assert_eq!(
+        store.analytics_for("all", None, None, None).await.unwrap()["priced_requests"],
+        1
+    );
+    store
+        .set_model_price(unpriced, "m", 1, 1, 0, 0)
+        .await
+        .unwrap();
+    let rounded = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&rounded, "success", 1, 0, Some(0), 1)
+        .await
+        .unwrap();
+    let updated = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(updated["priced_requests"], 2);
+    assert_eq!(updated["unpriced_requests"], 2);
+    assert_eq!(updated["cost_micros"], 200);
+    assert_eq!(
+        store
+            .request_record(&priced_request)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_micros,
+        200
+    );
+    let stale_price = client.post(format!("{base}/api/v1/models/pricing"))
+        .header("cookie", &admin)
+        .json(&json!({"provider_id":priced,"model":"m","input_price_micros":1,"output_price_micros":1}))
+        .send().await.unwrap();
+    assert_eq!(stale_price.status(), 400);
 }
 
 #[tokio::test]
@@ -1429,7 +1470,7 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
             .unwrap();
     }
     store
-        .finish_request_with_cost(&request, "success", 10, 5, 42, 60)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 60)
         .await
         .unwrap();
     store
@@ -1442,7 +1483,7 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&stale, "success", 1, 1, 1, 10)
+        .finish_request_with_cost(&stale, "success", 1, 1, Some(1), 10)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()

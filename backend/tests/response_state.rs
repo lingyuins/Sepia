@@ -1307,3 +1307,309 @@ async fn reasoning_input_survives_native_replay_and_chat_fallback_for_json_and_s
         }
     }
 }
+
+#[tokio::test]
+async fn previous_response_requires_completed_status_even_with_json_body() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { reply("continued") }),
+    );
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let request = json!({"model":"chat","input":[{"role":"user","content":"first"}]});
+    let input = vec![
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}),
+    ];
+    store
+        .create_response(
+            1,
+            "queued-orphan",
+            "chat",
+            true,
+            None,
+            None,
+            &request,
+            &input,
+        )
+        .await
+        .unwrap();
+    store
+        .create_response(1, "inflight", "chat", true, None, None, &request, &input)
+        .await
+        .unwrap();
+    store
+        .update_response_json(
+            1,
+            "inflight",
+            "in_progress",
+            &json!({"id":"resp_inflight","object":"response","status":"in_progress","output":[]}),
+        )
+        .await
+        .unwrap();
+    store
+        .create_response(1, "failed-json", "chat", true, None, None, &request, &input)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_response(
+                1,
+                "failed-json",
+                "failed",
+                &json!({"id":"resp_failed-json","status":"failed","error":{"code":"server_error","message":"failed"}}),
+                &[],
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    store
+        .create_response(
+            1,
+            "cancelled-json",
+            "chat",
+            true,
+            None,
+            None,
+            &request,
+            &input,
+        )
+        .await
+        .unwrap();
+    store
+        .update_response_json(
+            1,
+            "cancelled-json",
+            "in_progress",
+            &json!({"id":"resp_cancelled-json","status":"in_progress","output":[]}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .request_response_cancel(1, "cancelled-json")
+            .await
+            .unwrap()
+    );
+    store
+        .create_response(
+            1,
+            "incomplete-json",
+            "chat",
+            true,
+            None,
+            None,
+            &request,
+            &input,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_response(
+                1,
+                "incomplete-json",
+                "incomplete",
+                &json!({"id":"resp_incomplete-json","status":"incomplete"}),
+                &[],
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    let client = reqwest::Client::new();
+    for id in [
+        "resp_queued-orphan",
+        "resp_inflight",
+        "resp_failed-json",
+        "resp_cancelled-json",
+        "resp_incomplete-json",
+    ] {
+        let rejected = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","previous_response_id":id,"input":"next"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "{id}");
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["error"]["message"],
+            "previous response is not complete",
+            "{id}"
+        );
+    }
+    let completed_output = vec![
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"prior"}]}),
+    ];
+    store
+        .create_response(
+            1,
+            "completed-ok",
+            "chat",
+            false,
+            None,
+            None,
+            &request,
+            &input,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_response(
+                1,
+                "completed-ok",
+                "completed",
+                &json!({"id":"resp_completed-ok","object":"response","status":"completed","output":completed_output}),
+                &completed_output,
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    let accepted = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","previous_response_id":"resp_completed-ok","input":"next"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 200);
+    let accepted: Value = accepted.json().await.unwrap();
+    assert_eq!(accepted["status"], "completed");
+    assert_eq!(accepted["output"][0]["content"][0]["text"], "continued");
+}
+
+#[tokio::test]
+async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("orphan-responses.db");
+    let store = Store::connect(&path).await.unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "orphan-responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let key_id = key.id;
+    let request = json!({"model":"chat","store":true});
+    let input =
+        vec![json!({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]})];
+    for id in [
+        "queued-orphan",
+        "running-orphan",
+        "cancelled-kept",
+        "completed-kept",
+        "failed-kept",
+    ] {
+        store
+            .create_response(key_id, id, "chat", true, None, None, &request, &input)
+            .await
+            .unwrap();
+    }
+    store
+        .update_response_json(
+            key_id,
+            "running-orphan",
+            "in_progress",
+            &json!({"id":"resp_running-orphan","object":"response","status":"in_progress","output":[],"model":"chat"}),
+        )
+        .await
+        .unwrap();
+    store
+        .update_response_json(
+            key_id,
+            "cancelled-kept",
+            "in_progress",
+            &json!({"id":"resp_cancelled-kept","object":"response","status":"in_progress","output":[],"model":"chat"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .request_response_cancel(key_id, "cancelled-kept")
+            .await
+            .unwrap()
+    );
+    let completed_output = vec![
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}),
+    ];
+    assert!(
+        store
+            .update_response(
+                key_id,
+                "completed-kept",
+                "completed",
+                &json!({"id":"resp_completed-kept","object":"response","status":"completed","output":completed_output}),
+                &completed_output,
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .update_response(
+                key_id,
+                "failed-kept",
+                "failed",
+                &json!({"id":"resp_failed-kept","object":"response","status":"failed","error":{"code":"server_error","message":"previous failure"}}),
+                &[],
+                &[],
+            )
+            .await
+            .unwrap()
+    );
+    drop(store);
+    let restarted = Store::connect(&path).await.unwrap();
+    assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 2);
+    for id in ["queued-orphan", "running-orphan"] {
+        let stored = restarted.response(key_id, id).await.unwrap().unwrap();
+        assert_eq!(stored.status, "failed", "{id}");
+        let body = stored.response_json.expect("persisted failed body");
+        assert_eq!(body["status"], "failed", "{id}");
+        assert_eq!(body["error"]["code"], "server_error", "{id}");
+        assert!(body["error"]["message"].is_string(), "{id}");
+        assert!(!stored.cancel_requested, "{id}");
+        assert!(stored.output_items.is_empty(), "{id}");
+    }
+    let cancelled = restarted
+        .response(key_id, "cancelled-kept")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(cancelled.cancel_requested);
+    assert_eq!(
+        cancelled.response_json.as_ref().unwrap()["status"],
+        "cancelled"
+    );
+    let completed = restarted
+        .response(key_id, "completed-kept")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert_eq!(
+        completed.response_json.as_ref().unwrap()["output"],
+        json!(completed_output)
+    );
+    let failed = restarted
+        .response(key_id, "failed-kept")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(
+        failed.response_json.as_ref().unwrap()["error"]["message"],
+        "previous failure"
+    );
+    assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 0);
+}

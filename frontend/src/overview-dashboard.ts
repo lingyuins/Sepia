@@ -6,28 +6,28 @@
 import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
-import type { ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
+import type { ApiAnalyticsTotals, ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
 import type { TranslationKey } from './i18n'
 
 export const NO_READING = '—'
 
-/** Provider-attributed request success and attempt latency, before display rounding. */
+/** Provider-attributed request volume and true attempt success rate, before display rounding. */
 export function providerGroupMetrics(ids: readonly number[], rows: readonly ApiProviderAggregate[] | undefined) {
   const members = new Set(ids)
   let requests = 0
-  let successful = 0
+  let successfulAttempts = 0
   let attempts = 0
   let latencyTotal = 0
   for (const row of rows ?? []) {
     if (!members.has(row.provider_id)) continue
     requests += row.requests
-    successful += row.successful_requests
+    successfulAttempts += row.successful_attempts
     attempts += row.attempts
     latencyTotal += row.latency_ms * row.attempts
   }
   return {
     requests,
-    success: requests > 0 ? successful / requests : null,
+    success: attempts > 0 ? successfulAttempts / attempts : null,
     latency: attempts > 0 ? latencyTotal / attempts : null,
   }
 }
@@ -250,6 +250,19 @@ export function costCaption(costMicros: number, requests: number, priced?: numbe
   }
 }
 
+/**
+ * Failed requests in a window: terminal non-success outcomes, never the
+ * in-flight (`pending`/`routing`) or cancelled rows that `requests` also
+ * counts. Uses the gateway's breakdown when present; the fallback still
+ * subtracts the cancelled/in-flight counts a gateway reports.
+ */
+export function failedRequests(
+  totals: Pick<ApiAnalyticsTotals, 'requests' | 'successful' | 'failed' | 'cancelled' | 'in_flight'>,
+): number {
+  if (totals.failed !== undefined) return totals.failed
+  return Math.max(0, totals.requests - totals.successful - (totals.cancelled ?? 0) - (totals.in_flight ?? 0))
+}
+
 export type RankDimension = 'model' | 'upstream_model' | 'client'
 
 export const RANK_LIMIT = 5
@@ -468,8 +481,8 @@ export type ProviderBlock = { time: string; attempts: number; successful: number
  * One provider's window, bucket by bucket: the attempts in each bucket, the
  * height of its bar against the row's own busiest bucket (square root keeps a
  * quiet hour visible), and the bucket's OWN success verdict — the share of
- * attempts belonging to requests that finally succeeded — with the failed
- * share drawn as a dark cap on the bar's top.
+ * attempts whose own status succeeded — with the failed share drawn as a dark
+ * cap on the bar's top.
  */
 export function providerActivity(
   period: string,

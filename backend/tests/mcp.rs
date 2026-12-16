@@ -460,7 +460,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&retried, "success", 100, 50, 900, 20)
+        .finish_request_with_cost(&retried, "success", 100, 50, Some(900), 20)
         .await
         .unwrap();
     // A failed request contributes request counts, never tokens or cost.
@@ -470,7 +470,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .unwrap();
     store.set_request_route(&failed, "demo").await.unwrap();
     store
-        .finish_request_with_cost(&failed, "failed", 0, 0, 0, 5)
+        .finish_request_with_cost(&failed, "failed", 0, 0, None, 5)
         .await
         .unwrap();
     // A cancelled request is excluded from every usage group.
@@ -479,7 +479,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&cancelled, "cancelled", 0, 0, 0, 0)
+        .finish_request_with_cost(&cancelled, "cancelled", 0, 0, None, 0)
         .await
         .unwrap();
 
@@ -535,7 +535,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&twin_request, "success", 7, 3, 11, 4)
+        .finish_request_with_cost(&twin_request, "success", 7, 3, Some(11), 4)
         .await
         .unwrap();
     let split = store
@@ -1113,7 +1113,7 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
             .unwrap();
         gateway
             .store
-            .finish_request_with_cost(&request, "success", 10, 5, 0, 3)
+            .finish_request_with_cost(&request, "success", 10, 5, None, 3)
             .await
             .unwrap();
     }
@@ -1124,7 +1124,7 @@ async fn mcp_http_audits_unknown_tools_and_keeps_the_client_filter_readable() {
         .unwrap();
     gateway
         .store
-        .finish_request_with_cost(&denied, "denied", 0, 0, 0, 0)
+        .finish_request_with_cost(&denied, "denied", 0, 0, None, 0)
         .await
         .unwrap();
     let filtered = gateway
@@ -1732,11 +1732,11 @@ async fn mcp_channel_errors_find_recovered_attempts_and_drill_into_retained_logs
             .unwrap();
     }
     store
-        .finish_request_with_cost(&recovered, "success", 10, 5, 25, 74)
+        .finish_request_with_cost(&recovered, "success", 10, 5, Some(25), 74)
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&failed, "failed", 0, 0, 0, 74)
+        .finish_request_with_cost(&failed, "failed", 0, 0, None, 74)
         .await
         .unwrap();
     store
@@ -1949,7 +1949,7 @@ async fn mcp_read_tools_expose_the_console_surfaces() {
         .unwrap();
     gateway
         .store
-        .finish_request_with_cost(&request_id, "success", 10, 5, 25, 42)
+        .finish_request_with_cost(&request_id, "success", 10, 5, Some(25), 42)
         .await
         .unwrap();
     gateway

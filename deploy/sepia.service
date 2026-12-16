@@ -1,7 +1,11 @@
 # Sepia AI gateway systemd unit example.
 #
-# Create the service user once, install the binary at /usr/local/bin/sepia-gateway
-# (or adjust ExecStart), then:
+# From the source checkout, set PACKAGE_DIR to the extracted Linux release.
+# Install both the executable and the matching web console:
+#   sudo install -m 0755 "$PACKAGE_DIR/bin/sepia-gateway" /usr/local/bin/sepia-gateway
+#   sudo install -d -m 0755 /usr/local/share/sepia
+#   sudo cp -R "$PACKAGE_DIR/frontend/dist/." /usr/local/share/sepia/
+#   sudo chmod -R a+rX /usr/local/share/sepia
 #   sudo useradd --system --home /var/lib/sepia --shell /usr/sbin/nologin sepia
 #   sudo install -m 0644 deploy/sepia.service /etc/systemd/system/sepia.service
 #   sudo install -d -m 0750 /etc/sepia

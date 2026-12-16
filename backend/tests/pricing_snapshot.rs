@@ -100,9 +100,36 @@ async fn delete_during_request(path: &str, stream: bool) {
         })
         .await
         .unwrap();
+    // An unrelated channel with the same model must affect neither admission
+    // nor settlement, including cache terms. Its quote exceeds this key's budget.
+    let other = store
+        .create_provider(
+            NewProvider {
+                name: "other".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint,
+                models: vec!["priced".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "other-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(other.id, "priced", 100_000_000_000, 100_000_000_000, 0, 0)
+        .await
+        .unwrap();
     let (gateway, gateway_task) = serve(app(AppState::for_testing(store.clone()).await)).await;
     let pending = tokio::spawn(reqwest::Client::new().post(format!("http://{gateway}{path}")).bearer_auth(&key.plaintext).json(&json!({"model":"chat","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"input":"hi","stream":stream})).send());
-    entered_rx.recv().await.unwrap();
+    tokio::select! {
+        entry = entered_rx.recv() => entry.unwrap(),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("the selected channel fits the budget"),
+    }
+    store.delete_provider(other.id).await.unwrap();
     store
         .patch_provider(
             provider.id,
@@ -129,6 +156,23 @@ async fn delete_during_request(path: &str, stream: bool) {
     assert_eq!(records[0].status, "success");
     assert_eq!(records[0].cost_micros, 17);
     assert_eq!(store.amount_used(key.id).await.unwrap(), 17);
+    let totals = store.analytics_for("all", None, None, None).await.unwrap();
+    assert_eq!(totals["priced_requests"], 1);
+    assert_eq!(totals["cost_micros"], 17);
+    assert!(
+        store
+            .set_model_price(provider.id, "priced", 1, 1, 0, 0)
+            .await
+            .is_err()
+    );
+    store
+        .set_model_price(provider.id, "keep", 1, 1, 0, 0)
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "keep", 1, 1, 0, 0)
+        .await
+        .unwrap();
     gateway_task.abort();
     upstream_task.abort();
 }

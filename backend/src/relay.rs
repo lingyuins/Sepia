@@ -998,7 +998,7 @@ pub(crate) fn stream_response(
         }
         // Shared-model input is normalized to include cached + cache-write for
         // every upstream protocol (the Anthropic decoder adds the parts in).
-        let cost = context.pricing.cost(usage.0, usage.1, usage.2, usage.3, true);
+        let cost = context.pricing.charge(usage.0, usage.1, usage.2, usage.3);
         let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
         if !terminal_output.is_empty() { yield Ok(terminal_output); }
     };

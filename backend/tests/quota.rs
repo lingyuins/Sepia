@@ -127,7 +127,10 @@ async fn guard_settles_real_outcome_after_key_delete_but_fails_lost_reservations
         events.clone(),
     );
     // The upstream already succeeded: keep the real outcome, tokens and cost.
-    guard.complete("success", 100, 20, 2_800).await.unwrap();
+    guard
+        .complete("success", 100, 20, Some(2_800))
+        .await
+        .unwrap();
     let record = store.requests().await.unwrap().remove(0);
     assert_eq!(record.status, "success");
     assert_eq!(record.input_tokens, 100);
@@ -159,7 +162,10 @@ async fn guard_settles_real_outcome_after_key_delete_but_fails_lost_reservations
         events,
     );
     assert_eq!(
-        guard.complete("success", 100, 20, 2_800).await.unwrap_err(),
+        guard
+            .complete("success", 100, 20, Some(2_800))
+            .await
+            .unwrap_err(),
         "reservation not found"
     );
     assert_eq!(store.requests().await.unwrap().remove(0).status, "pending");
@@ -874,7 +880,7 @@ async fn model_reassignment_is_atomic_and_checks_split_budget_without_recharging
     assert_eq!(
         gateway
             .store
-            .reassign_quota_model(&a1, "candidate-b")
+            .reassign_quota_model(&a1, gateway.provider_id, "candidate-b")
             .await
             .unwrap_err(),
         "amount quota exceeded"
@@ -893,15 +899,19 @@ async fn model_reassignment_is_atomic_and_checks_split_budget_without_recharging
         .await
         .unwrap();
     let (one, two) = tokio::join!(
-        gateway.store.reassign_quota_model(&a1, "candidate-b"),
-        gateway.store.reassign_quota_model(&a2, "candidate-b")
+        gateway
+            .store
+            .reassign_quota_model(&a1, gateway.provider_id, "candidate-b"),
+        gateway
+            .store
+            .reassign_quota_model(&a2, gateway.provider_id, "candidate-b")
     );
     assert_eq!((one.is_ok() as u8) + (two.is_ok() as u8), 1);
     assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 7);
     let bound = if one.is_ok() { &a1 } else { &a2 };
     gateway
         .store
-        .reassign_quota_model(bound, "candidate-b")
+        .reassign_quota_model(bound, gateway.provider_id, "candidate-b")
         .await
         .unwrap();
     assert!(
@@ -1053,7 +1063,7 @@ async fn model_reassignment_checks_target_tpm_and_preserves_budget_on_denial() {
     assert_eq!(
         gateway
             .store
-            .reassign_quota_model(&reservation, "candidate-b")
+            .reassign_quota_model(&reservation, gateway.provider_id, "candidate-b")
             .await
             .unwrap_err(),
         "model quota exceeded"
@@ -1061,7 +1071,7 @@ async fn model_reassignment_checks_target_tpm_and_preserves_budget_on_denial() {
     assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 5);
     gateway
         .store
-        .reassign_quota_model(&reservation, "candidate-a")
+        .reassign_quota_model(&reservation, gateway.provider_id, "candidate-a")
         .await
         .unwrap();
     gateway

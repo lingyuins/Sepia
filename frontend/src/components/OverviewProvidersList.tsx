@@ -122,7 +122,9 @@ export function OverviewProvidersList({
           <>
             <div className="ov-provider-list">
               {visible.map(({ provider, stat }) => {
-                const rate = stat && stat.requests > 0 ? stat.successful_requests / stat.requests : null
+                // Health is the true attempt success rate, not the share of
+                // requests that finally succeeded after failover.
+                const rate = stat && stat.attempts > 0 ? stat.successful_attempts / stat.attempts : null
                 const blocks = activity.get(provider.id) ?? null
                 return (
                   <div

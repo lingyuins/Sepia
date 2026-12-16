@@ -54,6 +54,9 @@ async fn upstream() -> (SocketAddr, Hits) {
                 .await
                 .unwrap();
             hits.0.lock().unwrap().push((path.clone(), auth.clone()));
+            if auth == "Bearer rate-limited" {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
             if auth != "Bearer good-key" {
                 return (
                     axum::http::StatusCode::UNAUTHORIZED,
@@ -375,6 +378,60 @@ async fn auxiliary_json_routes_use_the_selected_model_before_rewriting() {
     for body in captured.iter() {
         assert_eq!(body["model"], "embed-wire");
         assert_eq!(body["input"], json!(["kept"]));
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_rate_limit_rotates_keys_within_the_attempt_budget() {
+    for (limit, expected) in [(1, 503), (2, 200)] {
+        let (upstream, hits) = upstream().await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("rate.db"))
+            .await
+            .unwrap();
+        let keys = KeyStore::testing();
+        let provider = store
+            .create_provider(
+                NewProvider {
+                    name: "aux".into(),
+                    protocol: ProviderProtocol::OpenAI,
+                    endpoint: format!("http://{upstream}"),
+                    models: vec!["rerank-model".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                "rate-limited",
+                &[],
+                &keys,
+            )
+            .await
+            .unwrap();
+        store
+            .add_provider_key(provider.id, "good-key", None, None, &keys)
+            .await
+            .unwrap();
+        default_route(&store, vec![(provider.id, "rerank-model".into())]).await;
+        store
+            .set_setting("max_attempts", &json!(limit))
+            .await
+            .unwrap();
+        let key = client_key(&store, vec!["*".into()]).await;
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/rerank"))
+            .bearer_auth(key)
+            .json(&json!({"model":"rerank-model","query":"q","documents":["a"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        let attempts = hits.0.lock().unwrap();
+        assert_eq!(attempts.len(), limit);
+        assert_eq!(attempts[0].1, "Bearer rate-limited");
+        if limit == 2 {
+            assert_eq!(attempts[1].1, "Bearer good-key");
+        }
     }
 }
 

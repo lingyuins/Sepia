@@ -226,6 +226,9 @@ pub struct ProviderPreviewInput {
     /// Preview discovery may run through a pool before the provider is saved.
     #[serde(default)]
     proxy_pool_id: Option<i64>,
+    /// Draft static request headers for this preview; omitted means none.
+    #[serde(default)]
+    headers: Option<Vec<crate::rewrite::HeaderRule>>,
 }
 #[derive(Deserialize, Clone)]
 pub struct KeyModelsInput {
@@ -250,6 +253,16 @@ pub struct ProviderEndpointInput {
 fn default_mode() -> String {
     "single".into()
 }
+/// Explicit weights (even an empty list) must cover every candidate; omitting
+/// the field (`None`) leaves stored weights or defaults untouched.
+fn validate_route_input_weights(candidates: usize, weights: Option<&[i64]>) -> Result<(), String> {
+    if let Some(weights) = weights
+        && weights.len() != candidates
+    {
+        return Err("weights must match candidates".into());
+    }
+    Ok(())
+}
 #[derive(Deserialize)]
 pub struct ProviderKeyModelsUpdate {
     models: Option<Vec<String>>,
@@ -269,6 +282,10 @@ pub struct ProviderTestInput {
     // forces direct, a value selects that pool for this probe only.
     #[serde(default, deserialize_with = "double_option")]
     proxy_pool_id: Option<Option<i64>>,
+    /// Draft static headers for this test/probe only: omitted keeps the
+    /// stored headers, an explicit empty list clears them.
+    #[serde(default)]
+    headers: Option<Vec<crate::rewrite::HeaderRule>>,
 }
 #[derive(Deserialize, Default)]
 pub struct ProviderProbeInput {
@@ -865,6 +882,13 @@ async fn preview_provider_models(
     State(state): State<AppState>,
     Json(input): Json<ProviderPreviewInput>,
 ) -> Response {
+    let rewrite = crate::rewrite::RewriteConfig {
+        headers: input.headers.unwrap_or_default(),
+        ..Default::default()
+    };
+    if let Err(message) = crate::rewrite::validate(&rewrite) {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let secret = if input.secret.trim().is_empty() {
         input
             .secrets
@@ -886,7 +910,7 @@ async fn preview_provider_models(
         enabled: false,
         plugin_id: input.plugin_id.clone(),
         proxy_pool_id: input.proxy_pool_id,
-        rewrite: Default::default(),
+        rewrite,
     };
     let snapshot = state.snapshots.get();
     let selection = state
@@ -1208,10 +1232,12 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
             format!("unknown route strategy: {strategy}"),
         );
     }
-    let weights = input.weights.unwrap_or_default();
-    if !weights.is_empty() && weights.len() != input.candidates.len() {
-        return error(StatusCode::BAD_REQUEST, "weights must match candidates");
+    if let Err(message) =
+        validate_route_input_weights(input.candidates.len(), input.weights.as_deref())
+    {
+        return error(StatusCode::BAD_REQUEST, message);
     }
+    let weights = input.weights.unwrap_or_default();
     // Validate the attempt budget BEFORE any write: a rejected value must not
     // leave a half-created route behind.
     if let Some(value) = input.max_attempts.flatten()
@@ -1417,6 +1443,11 @@ async fn update_route(
         param_defaults: input.param_defaults,
     };
     if let Err(message) = crate::rewrite::validate(&rewrite) {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
+    if let Err(message) =
+        validate_route_input_weights(input.candidates.len(), input.weights.as_deref())
+    {
         return error(StatusCode::BAD_REQUEST, message);
     }
     if let Some(Some(value)) = input.max_attempts
@@ -1928,6 +1959,16 @@ async fn resolve_test_target(
     mut provider: crate::Provider,
     input: ProviderTestInput,
 ) -> Result<(crate::Provider, String), Box<Response>> {
+    if let Some(headers) = input.headers {
+        let rewrite = crate::rewrite::RewriteConfig {
+            headers,
+            ..Default::default()
+        };
+        if let Err(message) = crate::rewrite::validate(&rewrite) {
+            return Err(Box::new(error(StatusCode::BAD_REQUEST, message)));
+        }
+        provider.rewrite.headers = rewrite.headers;
+    }
     if let Some(protocol) = input.protocol {
         provider.protocol = protocol;
     }
@@ -2405,6 +2446,16 @@ async fn set_group(
     let Some(id) = input.get("id").and_then(serde_json::Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "group id required");
     };
+    let id = id.trim();
+    if id.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "group id required");
+    }
+    if crate::policy::is_builtin_channel_group(id) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "built-in channel group cannot be modified",
+        );
+    }
     let Some(name) = input.get("name").and_then(serde_json::Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "group name required");
     };
@@ -2414,6 +2465,35 @@ async fn set_group(
         .unwrap_or("");
     match state.store.set_group(id, name, description).await {
         Ok(()) => StatusCode::OK.into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+#[derive(Deserialize)]
+struct ChannelGroupBody {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+async fn update_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ChannelGroupBody>,
+) -> Response {
+    match state
+        .store
+        .update_channel_group(&id, &body.name, body.description.as_deref())
+        .await
+    {
+        Ok(group) => Json(group).into_response(),
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+async fn delete_group(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.delete_channel_group(&id).await {
+        Ok(()) => Json(json!({"deleted":true})).into_response(),
+        Err(message) if message.contains("referenced") => error(StatusCode::CONFLICT, message),
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -2954,6 +3034,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/keys/{id}/policy", post(set_policy))
         .route("/keys/{id}/enabled", post(client_key_enabled))
         .route("/groups", get(groups).post(set_group))
+        .route(
+            "/groups/{id}",
+            axum::routing::put(update_group).delete(delete_group),
+        )
         .route("/model-groups", get(model_groups).post(create_model_group))
         .route(
             "/model-groups/{id}",

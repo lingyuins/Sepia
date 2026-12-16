@@ -46,6 +46,9 @@ export type WorkspaceData = {
 export const emptyAnalytics: ApiAnalytics = {
   requests: 0,
   successful: 0,
+  failed: 0,
+  cancelled: 0,
+  in_flight: 0,
   input_tokens: 0,
   output_tokens: 0,
   cost_micros: 0,
@@ -81,14 +84,16 @@ function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provid
   return providers.map((provider) => {
     const stat = stats.find((item) => item.provider_id === provider.id)
     // `requests` counts distinct client requests, `attempts` counts upstream
-    // attempts (failover retries included); success is request level.
+    // attempts (failover retries included); health is the true attempt
+    // success rate so a channel is not credited for failover elsewhere.
     const requests = stat?.requests || 0
+    const attempts = stat?.attempts || 0
     return {
       ...provider,
       latency: Math.round(stat?.latency_ms || 0),
       requests: String(requests),
-      attempts: String(stat?.attempts || 0),
-      success: requests ? `${((stat?.successful_requests || 0) / requests * 100).toFixed(2)}%` : '—',
+      attempts: String(attempts),
+      success: attempts ? `${((stat?.successful_attempts || 0) / attempts * 100).toFixed(2)}%` : '—',
     }
   })
 }

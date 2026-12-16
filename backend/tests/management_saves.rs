@@ -584,3 +584,82 @@ async fn management_snapshot_failure_reports_committed_changes_and_publishes_eve
         .unwrap();
     assert!(domains.contains(&"providers") && domains.contains(&"routes"));
 }
+
+#[tokio::test]
+async fn route_weight_validation_is_shared_and_omitted_weights_stay() {
+    let gateway = Gateway::start().await;
+    let provider = gateway.create_provider().await;
+    let base_route = json!({
+        "slug":"weighted", "name":"Weighted", "description":"", "patterns":["weighted"],
+        "candidates":[[provider,"m"]], "strategy":"weighted", "weights":[7]
+    });
+    let mut mismatched = base_route.clone();
+    mismatched["weights"] = json!([1, 2]);
+    let failed = gateway
+        .request(Method::POST, "/api/v1/routes")
+        .json(&mismatched)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    let mut empty_weights = base_route.clone();
+    empty_weights["weights"] = json!([]);
+    let failed = gateway
+        .request(Method::POST, "/api/v1/routes")
+        .json(&empty_weights)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    let created: Value = gateway
+        .request(Method::POST, "/api/v1/routes")
+        .json(&base_route)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("/api/v1/routes/{id}");
+    let updated = gateway
+        .request(Method::PUT, &path)
+        .json(&json!({
+            "slug":"weighted", "name":"Renamed", "description":"", "patterns":["weighted"],
+            "candidates":[[provider,"m"]], "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200);
+    let stored = gateway.store.route_by_id(id).await.unwrap().unwrap();
+    assert_eq!(stored.name, "Renamed");
+    assert_eq!(stored.weights, vec![7]);
+    let before = gateway.list("/api/v1/routes").await;
+    let failed = gateway
+        .request(Method::PUT, &path)
+        .json(&json!({
+            "slug":"weighted", "name":"Should not save", "description":"",
+            "patterns":["weighted"], "candidates":[[provider,"m"]],
+            "strategy":"weighted", "weights":[1, 2], "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    assert_eq!(gateway.list("/api/v1/routes").await, before);
+    let failed = gateway
+        .request(Method::PUT, &path)
+        .json(&json!({
+            "slug":"weighted", "name":"Should not save", "description":"",
+            "patterns":["weighted"], "candidates":[[provider,"m"]],
+            "strategy":"weighted", "weights":[], "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 400);
+    assert_eq!(gateway.list("/api/v1/routes").await, before);
+}

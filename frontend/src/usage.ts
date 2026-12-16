@@ -6,6 +6,18 @@ export type UsageDimension = 'key' | 'model' | 'upstream_model' | 'provider' | '
 
 export const usageDimensions: UsageDimension[] = ['key', 'model', 'upstream_model', 'provider', 'route', 'client']
 
+/** The dimension label and identity columns shared by usage aggregates and series rows. */
+export type UsageDimensionFields = {
+  key?: string
+  route?: string
+  provider?: string
+  model?: string
+  upstream_model?: string
+  client?: string
+  client_key_id?: number | null
+  provider_id?: number | null
+}
+
 export type UsageMeasures = {
   requests: number
   successful: number
@@ -133,16 +145,87 @@ export type UsageRoutingResponse = {
   cooldowns: { provider_key_id: number; until: string }[]
 }
 
-export function usageLabel(group: UsageGroup, dimension: UsageDimension): string {
+export function usageLabel(group: UsageDimensionFields, dimension: UsageDimension): string {
   return group[dimension] ?? ''
 }
 
 // `key` and `provider` rows carry a stable id; `model`, `route` and `client`
 // rows are identified by their label alone.
-export function usageIdentity(group: UsageGroup, dimension: UsageDimension): number | null {
+export function usageIdentity(
+  group: Pick<UsageDimensionFields, 'client_key_id' | 'provider_id'>,
+  dimension: UsageDimension,
+): number | null {
   if (dimension === 'key') return group.client_key_id ?? null
   if (dimension === 'provider') return group.provider_id ?? null
   return null
+}
+
+/** Identity key for a series row: ids for key/provider, display label otherwise. */
+export function usageSeriesIdentity(row: UsageSeriesRow, dimension: UsageDimension): string {
+  const identity = usageIdentity(row, dimension)
+  return identity === null ? `${dimension}:${usageLabel(row, dimension)}` : `${dimension}:id:${identity}`
+}
+
+export type UsageTrendGroup = {
+  key: string
+  label: string
+  /** Legend name; duplicate display labels get their numeric id appended. */
+  name: string
+  identity: number | null
+  total: number
+}
+
+/**
+ * Aggregates series rows by dimension identity (never display label alone),
+ * keeps the heaviest `limit` groups and names them for the chart legend. Two
+ * keys or providers sharing a display name stay separate bars and get their
+ * id appended so the legend can tell them apart.
+ */
+export function usageTrendGroups(
+  rows: readonly UsageSeriesRow[] | undefined,
+  dimension: UsageDimension,
+  value: (row: UsageSeriesRow) => number,
+  limit: number,
+  fallbackLabel: string,
+): { groups: UsageTrendGroup[]; hasOther: boolean } {
+  const totals = new Map<string, { label: string; identity: number | null; total: number }>()
+  for (const row of rows ?? []) {
+    const key = usageSeriesIdentity(row, dimension)
+    const entry = totals.get(key) ?? {
+      label: usageLabel(row, dimension),
+      identity: usageIdentity(row, dimension),
+      total: 0,
+    }
+    entry.total += value(row)
+    totals.set(key, entry)
+  }
+  const ordered = [...totals.entries()]
+    .sort((left, right) => right[1].total - left[1].total || left[1].label.localeCompare(right[1].label))
+    .slice(0, Math.max(0, limit))
+  const rawNames = ordered.map(([, entry]) => entry.label || fallbackLabel)
+  const counts = new Map<string, number>()
+  for (const name of rawNames) counts.set(name, (counts.get(name) ?? 0) + 1)
+  const groups = ordered.map(([key, entry], index): UsageTrendGroup => {
+    const raw = rawNames[index]!
+    const duplicate = (counts.get(raw) ?? 0) > 1
+    return {
+      key,
+      label: entry.label,
+      name: duplicate && entry.identity !== null ? `${raw} #${entry.identity}` : raw,
+      identity: entry.identity,
+      total: entry.total,
+    }
+  })
+  return { groups, hasOther: totals.size > groups.length }
+}
+
+/**
+ * Key-group rows shown on a receipt: unfiltered receipts keep every key row,
+ * including traffic detached from a hard-deleted key (client_key_id NULL); a
+ * selected key filter shows only that key's rows.
+ */
+export function receiptKeyGroups(groups: readonly UsageGroup[] | undefined, keyFilter: number | null): UsageGroup[] {
+  return (groups ?? []).filter((group) => keyFilter === null || group.client_key_id === keyFilter)
 }
 
 // The gateway normalizes every upstream protocol so `input_tokens` includes

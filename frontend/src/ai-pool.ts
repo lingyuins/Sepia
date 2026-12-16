@@ -105,7 +105,13 @@ export type GeneratedRoute = {
   candidates: { provider_id: number; provider: string; model: string }[]
 }
 
-export type GenerateResponse = { routes: GeneratedRoute[]; errors: string[]; batches: number; services: number }
+export type GenerateResponse = {
+  routes: GeneratedRoute[]
+  errors: string[]
+  skipped: { id: number; name: string; reason: string }[]
+  batches: number
+  services: number
+}
 
 export function generatedRouteRule(route: GeneratedRoute, index: number): RouteRule {
   const candidates: RouteCandidate[] = route.candidates.map((candidate, position) => ({ id: `ai-${index}-${position}`, provider: candidate.provider, model: candidate.model, enabled: true, weight: 1 }))

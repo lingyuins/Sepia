@@ -428,7 +428,7 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&done, "success", 1, 1, 0, 5)
+        .finish_request_with_cost(&done, "success", 1, 1, None, 5)
         .await
         .unwrap();
     // A fresh process opens the same database: the orphaned rows are

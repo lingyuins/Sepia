@@ -2096,7 +2096,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&ok, "success", 100, 50, 900, 20)
+        .finish_request_with_cost(&ok, "success", 100, 50, Some(900), 20)
         .await
         .unwrap();
     let bad = store
@@ -2104,7 +2104,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&bad, "failed", 10, 5, 100, 5)
+        .finish_request_with_cost(&bad, "failed", 10, 5, Some(100), 5)
         .await
         .unwrap();
     // One request outside the 30-day window: never counted in period usage.
@@ -2113,7 +2113,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&old, "success", 7, 7, 7, 7)
+        .finish_request_with_cost(&old, "success", 7, 7, Some(7), 7)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2208,4 +2208,542 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     assert_eq!(bad_period.status(), 400);
+}
+#[tokio::test]
+async fn provider_test_and_probe_use_draft_static_headers_without_persisting() {
+    use axum::{
+        Router,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use sepia_gateway::server::app;
+    use std::sync::{Arc, Mutex};
+
+    fn header(headers: &HeaderMap, name: &str) -> String {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+    fn last_recorded(
+        recorded: &Arc<Mutex<Vec<(String, String, String, String)>>>,
+    ) -> (String, String, String, String) {
+        recorded.lock().unwrap().last().cloned().unwrap()
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("provider-test-headers.db"))
+        .await
+        .unwrap();
+    store
+        .bootstrap("admin", "admin-pass", "test", "test")
+        .await
+        .unwrap();
+    let (session, _) = store.login("admin", "admin-pass").await.unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+    let models_recorded = recorded.clone();
+    let probe_recorded = recorded.clone();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            upstream,
+            Router::new()
+                .route(
+                    "/v1/models",
+                    get(move |headers: HeaderMap| {
+                        let recorded = models_recorded.clone();
+                        async move {
+                            recorded.lock().unwrap().push((
+                                "models".into(),
+                                header(&headers, "user-agent"),
+                                header(&headers, "x-draft"),
+                                header(&headers, "authorization"),
+                            ));
+                            Json(json!({"data":[{"id":"m"}]}))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move |headers: HeaderMap| {
+                        let recorded = probe_recorded.clone();
+                        async move {
+                            recorded.lock().unwrap().push((
+                                "probe".into(),
+                                header(&headers, "user-agent"),
+                                header(&headers, "x-draft"),
+                                header(&headers, "authorization"),
+                            ));
+                            Json(json!({
+                                "id":"chat-probe",
+                                "object":"chat.completion",
+                                "model":"m",
+                                "choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],
+                                "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .into_future(),
+    );
+
+    let state = AppState::for_testing(store.clone()).await;
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_address = gateway.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            gateway,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let base = format!("http://{gateway_address}");
+    let cookie = format!("sepia_session={session}");
+    let endpoint = format!("http://{upstream_address}/v1");
+
+    let created = client
+        .post(format!("{base}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"Header draft",
+            "protocol":"openai",
+            "endpoint":endpoint,
+            "models":["m"],
+            "secret":"saved-secret",
+            "group_id":"official",
+            "enabled":true,
+            "headers":[{"name":"User-Agent","value":"stored-agent"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
+    let provider_id = created.json::<Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // New-provider preview uses the draft header; the stored provider is
+    // created only by the explicit POST above, never by preview.
+    let preview = client
+        .post(format!("{base}/api/v1/providers/test"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "protocol":"openai",
+            "endpoint":endpoint,
+            "secret":"preview-secret",
+            "headers":[{"name":"X-Draft","value":"preview"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), 200, "{}", preview.text().await.unwrap());
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "models");
+    assert_ne!(last.1, "stored-agent");
+    assert_eq!(last.2, "preview");
+    assert_eq!(last.3, "Bearer preview-secret");
+
+    let before_reject = recorded.lock().unwrap().len();
+    let rejected = client
+        .post(format!("{base}/api/v1/providers/test"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "protocol":"openai",
+            "endpoint":endpoint,
+            "secret":"preview-secret",
+            "headers":[{"name":"Authorization","value":"Bearer override"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert_eq!(recorded.lock().unwrap().len(), before_reject);
+
+    // Saved provider discovery: omitted headers keep the stored static header.
+    let saved_omitted = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_omitted.status(),
+        200,
+        "{}",
+        saved_omitted.text().await.unwrap()
+    );
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "models");
+    assert_eq!(last.1, "stored-agent");
+    assert_eq!(last.2, "");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    // A draft header replaces the stored list for this test only.
+    let saved_draft = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"headers":[{"name":"X-Draft","value":"saved-draft"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_draft.status(),
+        200,
+        "{}",
+        saved_draft.text().await.unwrap()
+    );
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "models");
+    assert_ne!(last.1, "stored-agent");
+    assert_eq!(last.2, "saved-draft");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    // An explicit empty list clears stored headers for this test.
+    let saved_cleared = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"headers":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_cleared.status(),
+        200,
+        "{}",
+        saved_cleared.text().await.unwrap()
+    );
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "models");
+    assert_ne!(last.1, "stored-agent");
+    assert_eq!(last.2, "");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    let before_reject = recorded.lock().unwrap().len();
+    let saved_rejected = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"headers":[{"name":"X-Api-Key","value":"leak"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved_rejected.status(), 400);
+    assert_eq!(recorded.lock().unwrap().len(), before_reject);
+
+    // Inference probe: draft headers apply, omitted keeps stored, empty clears.
+    let probe_draft = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/probe"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model":"m",
+            "headers":[{"name":"X-Draft","value":"probe-draft"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_draft.status(),
+        200,
+        "{}",
+        probe_draft.text().await.unwrap()
+    );
+    let probe_body: Value = probe_draft.json().await.unwrap();
+    assert_eq!(probe_body["result"]["ok"], true, "{probe_body}");
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "probe");
+    assert_ne!(last.1, "stored-agent");
+    assert_eq!(last.2, "probe-draft");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    let probe_omitted = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/probe"))
+        .header("cookie", &cookie)
+        .json(&json!({"model":"m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_omitted.status(),
+        200,
+        "{}",
+        probe_omitted.text().await.unwrap()
+    );
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "probe");
+    assert_eq!(last.1, "stored-agent");
+    assert_eq!(last.2, "");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    let probe_cleared = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/probe"))
+        .header("cookie", &cookie)
+        .json(&json!({"model":"m","headers":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        probe_cleared.status(),
+        200,
+        "{}",
+        probe_cleared.text().await.unwrap()
+    );
+    let last = last_recorded(&recorded);
+    assert_eq!(last.0, "probe");
+    assert_ne!(last.1, "stored-agent");
+    assert_eq!(last.2, "");
+    assert_eq!(last.3, "Bearer saved-secret");
+
+    let before_reject = recorded.lock().unwrap().len();
+    let probe_rejected = client
+        .post(format!("{base}/api/v1/providers/{provider_id}/probe"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "model":"m",
+            "headers":[{"name":"Authorization","value":"Bearer override"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_rejected.status(), 400);
+    assert_eq!(recorded.lock().unwrap().len(), before_reject);
+
+    // Draft overrides never persist to the stored provider.
+    let listed: Value = client
+        .get(format!("{base}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed[0]["headers"],
+        json!([{"name":"User-Agent","value":"stored-agent"}])
+    );
+}
+
+#[tokio::test]
+async fn channel_groups_rename_and_delete_protect_builtin_and_references() {
+    use sepia_gateway::UpsertClientKey;
+    use sepia_gateway::policy::ClientPolicy;
+    use sepia_gateway::server::app;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("channel-groups.db"))
+        .await
+        .unwrap();
+    store
+        .bootstrap("admin", "admin-pass", "test", "test")
+        .await
+        .unwrap();
+    let (session, _) = store.login("admin", "admin-pass").await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_address = gateway.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            gateway,
+            app(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let base = format!("http://{gateway_address}");
+    let cookie = format!("sepia_session={session}");
+
+    let created = client
+        .post(format!("{base}/api/v1/groups"))
+        .header("cookie", &cookie)
+        .json(&json!({"id":"group-custom","name":"Shared","description":"team"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    for (id, name) in [("group-upper", "SHARED"), ("official", "Official copy")] {
+        let rejected = client
+            .post(format!("{base}/api/v1/groups"))
+            .header("cookie", &cookie)
+            .json(&json!({"id":id,"name":name,"description":""}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "create {id}/{name}");
+    }
+
+    let provider = client
+        .post(format!("{base}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"Grouped",
+            "protocol":"openai",
+            "endpoint":"http://127.0.0.1:9/v1",
+            "models":["m"],
+            "secret":"upstream-secret",
+            "group_id":"group-custom",
+            "enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(provider.status(), 200, "{}", provider.text().await.unwrap());
+    let provider_id = provider.json::<Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "policy-key".into(),
+            models: vec![],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let policy = ClientPolicy {
+        allowed_groups: vec!["group-custom".to_string()],
+        ..Default::default()
+    };
+    store.set_client_policy(key.id, &policy).await.unwrap();
+    assert!(store.provider_allowed(key.id, provider_id).await.unwrap());
+
+    // Renaming keeps the id, so provider membership and key-policy grants
+    // continue to mean the same group.
+    let mut events = state.events.subscribe();
+    let renamed = client
+        .put(format!("{base}/api/v1/groups/group-custom"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"Shared renamed","description":"updated"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 200);
+    let renamed: Value = renamed.json().await.unwrap();
+    assert_eq!(renamed["id"], "group-custom");
+    assert_eq!(renamed["name"], "Shared renamed");
+    assert_eq!(renamed["description"], "updated");
+    let domains = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(domains, vec!["groups"]);
+    assert_eq!(
+        store.provider(provider_id).await.unwrap().group_id,
+        "group-custom"
+    );
+    assert_eq!(
+        store.client_policy(key.id).await.unwrap().allowed_groups,
+        vec!["group-custom".to_string()]
+    );
+    assert!(store.provider_allowed(key.id, provider_id).await.unwrap());
+
+    for (method, path) in [
+        (reqwest::Method::PUT, "/api/v1/groups/official"),
+        (reqwest::Method::DELETE, "/api/v1/groups/official"),
+        (reqwest::Method::PUT, "/api/v1/groups/free"),
+        (reqwest::Method::DELETE, "/api/v1/groups/team"),
+    ] {
+        let request = if method == reqwest::Method::PUT {
+            client
+                .put(format!("{base}{path}"))
+                .header("cookie", &cookie)
+                .json(&json!({"name":"Renamed built-in","description":""}))
+        } else {
+            client
+                .delete(format!("{base}{path}"))
+                .header("cookie", &cookie)
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 400, "{method} {path}");
+    }
+    let missing_update = client
+        .put(format!("{base}/api/v1/groups/missing"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"Missing","description":""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_update.status(), 404);
+    let missing_delete = client
+        .delete(format!("{base}/api/v1/groups/missing"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_delete.status(), 404);
+
+    // A provider reference blocks deletion.
+    let referenced = client
+        .delete(format!("{base}/api/v1/groups/group-custom"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(referenced.status(), 409);
+    let listed: Value = client
+        .get(format!("{base}/api/v1/groups"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["id"] == "group-custom")
+    );
+
+    // Moving the provider away leaves the client-key policy pinning the
+    // group: deletion stays rejected instead of leaving a dangling grant.
+    store
+        .set_provider_group(provider_id, "official")
+        .await
+        .unwrap();
+    let policy_referenced = client
+        .delete(format!("{base}/api/v1/groups/group-custom"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(policy_referenced.status(), 409);
+
+    store
+        .set_client_policy(key.id, &ClientPolicy::default())
+        .await
+        .unwrap();
+    let deleted = client
+        .delete(format!("{base}/api/v1/groups/group-custom"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    let listed: Value = client
+        .get(format!("{base}/api/v1/groups"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|group| group["id"] != "group-custom")
+    );
 }

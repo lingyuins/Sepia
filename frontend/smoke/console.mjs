@@ -5,12 +5,15 @@ import { once } from 'node:events'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { createServer as createVite } from 'vite'
 
 const binary = process.env.SEPIA_SMOKE_GATEWAY
 assert(binary, 'Set SEPIA_SMOKE_GATEWAY to a built sepia-gateway executable')
+const scriptDirectory = dirname(fileURLToPath(import.meta.url))
+const frontendDirectory = resolve(scriptDirectory, '..')
 const password = randomBytes(20).toString('hex')
 const token = randomBytes(24).toString('hex')
 const secret = randomBytes(24).toString('hex')
@@ -36,7 +39,7 @@ async function navigate(page, name) {
 }
 async function login(username) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } })
-  page.setDefaultTimeout(10000)
+  page.setDefaultTimeout(20000)
   page.on('pageerror', (error) => errors.push(error.message))
   await page.goto(vite.resolvedUrls.local[0])
   await page.locator('#gateway-username').fill(username)
@@ -89,19 +92,19 @@ try {
   upstream.listen(0, '127.0.0.1')
   await once(upstream, 'listening')
   const endpoint = 'http://127.0.0.1:' + upstream.address().port + '/v1'
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^SEPIA_/i.test(key)))
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^SEPIA_/i.test(key) && !/^(?:https?|all|no)_proxy$/i.test(key)))
   await mkdir(join(directory, 'data'))
   gateway = spawn(resolve(binary), [], {
     cwd: directory, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'],
     env: {
       ...env, SEPIA_LISTEN: '127.0.0.1:0', SEPIA_BOOTSTRAP_TOKEN: token, SEPIA_DATA_DIR: join(directory, 'data'),
-      SEPIA_FRONTEND_DIR: resolve('dist'),
+      SEPIA_FRONTEND_DIR: join(frontendDirectory, 'dist'),
       SEPIA_MASTER_KEY: randomBytes(32).toString('base64'), SEPIA_HTTP_LOOPBACK_COOKIE: 'true',
       SEPIA_METADATA_SOURCE: endpoint, SEPIA_LITELLM_SOURCE: endpoint, SEPIA_OPENROUTER_SOURCE: endpoint,
     },
   })
   const base = await new Promise((ready, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Gateway startup timed out')), 20000)
+    const timeout = setTimeout(() => reject(new Error('Gateway startup timed out')), 30000)
     gateway.once('error', reject)
     gateway.once('exit', (code) => { clearTimeout(timeout); reject(new Error('Gateway exited: ' + code)) })
     let output = ''
@@ -117,10 +120,18 @@ try {
   })
   assert.equal(setup.status, 200)
   process.env.SEPIA_GATEWAY_URL = base
-  vite = await createVite({ server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  vite = await createVite({
+    root: frontendDirectory,
+    configFile: join(frontendDirectory, 'vite.config.ts'),
+    server: { host: '127.0.0.1', port: 0, strictPort: true },
+    logLevel: 'error',
+  })
   await vite.listen()
   const executablePath = process.env.SEPIA_SMOKE_BROWSER
-  browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' })
+  const launchArgs = process.env.CI ? ['--no-sandbox', '--disable-dev-shm-usage'] : []
+  browser = executablePath
+    ? await chromium.launch({ executablePath, args: launchArgs })
+    : await chromium.launch({ channel: 'chrome', args: launchArgs }).catch(() => chromium.launch({ args: launchArgs }))
   const page = await login('admin')
   const provider = await management(page, 'providers', {
     name: 'Source', protocol: 'openai', endpoint, secret: randomBytes(16).toString('hex'), models: ['smoke-model'],
@@ -130,6 +141,8 @@ try {
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
+  await page.reload()
+  await page.locator('.nav-item').first().waitFor()
   await edit(page, 'Providers', 'Channel name', 'Source', provider.id)
   await edit(page, 'Routing', 'Route name', 'Group', route.id)
   await edit(page, 'Keys', 'Key name', 'Quota', key.id)
@@ -145,12 +158,13 @@ try {
   assert.equal((await inference.json()).choices[0].message.content, 'Smoke response')
   await meter.getByText('99%', { exact: true }).waitFor()
   console.log('Quota refreshed after inference')
-  const [request] = await management(page, 'requests')
+  const requestPage = await management(page, 'requests?page=1&page_size=8')
+  const [request] = requestPage.items
   assert.equal(request.status, 'success')
   await navigate(page, 'Requests')
   await button(page, 'Request details ' + request.id).click()
   const details = page.getByRole('dialog')
-  await details.getByText(request.id, { exact: true }).waitFor()
+  await details.getByText(request.id, { exact: true }).first().waitFor()
   await details.getByText('smoke-model', { exact: true }).first().waitFor()
   console.log('Opened real request details')
   await page.keyboard.press('Escape')

@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ArrowDownRight, ArrowUpDown, ChevronDown, Coins, Gauge, Layers, Layers3, Route } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
-import { api } from '../api'
+import { useLiveRead } from '../use-live-read'
 import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerformanceRows, rankProviderTraffic, rankRoutePerformance, routeAggregate, type AnalyticsPeriod } from '../analytics'
 import { analyticsTrendBuckets, heatmapBuckets } from '../overview-heatmap'
 import { providerGroupMetrics } from '../overview-dashboard'
 import type { TranslationKey } from '../i18n'
-import { formatShare, usageSeriesValue, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
+import { formatShare, usageSeriesIdentity, usageSeriesValue, usageTrendGroups, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
 import { routeDisplayCandidates } from '../route-display'
 import { InfoTip, ProviderCell, SectionHeading } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -51,9 +51,6 @@ export function TrendsView() {
   const [showAllProviders, setShowAllProviders] = useState(false)
   const [dimension, setDimension] = useState<UsageDimension>('provider')
   const [trendMetric, setTrendMetric] = useState<TrendMetric>('requests')
-  const [seriesState, setSeriesState] = useState<'loading' | 'ready' | 'error'>('loading')
-  const [seriesRows, setSeriesRows] = useState<UsageSeriesResponse['series']>([])
-  const [seriesWindow, setSeriesWindow] = useState<UsageSeriesResponse['window']>(undefined)
   const [seriesAttempt, setSeriesAttempt] = useState(0)
   const periodLabel = t(analyticsPeriodLabelKey(period))
 
@@ -66,31 +63,15 @@ export function TrendsView() {
     )
   }, [])
 
-  // The per-dimension trend reads its own series endpoint because the analytics
-  // window has no per-label buckets. `analytics.requests` is a dependency so a
-  // shared refresh (period switch or SSE tick) reloads the stack too.
-  useEffect(() => {
-    let cancelled = false
-    setSeriesState('loading')
-    api<UsageSeriesResponse>(
-      `/api/v1/usage/series?period=${encodeURIComponent(period)}&group_by=${dimension}`,
-    )
-      .then((response) => {
-        if (cancelled) return
-        setSeriesRows(response.series ?? [])
-        setSeriesWindow(response.window)
-        setSeriesState('ready')
-      })
-      .catch(() => {
-        if (cancelled) return
-        setSeriesRows([])
-        setSeriesWindow(undefined)
-        setSeriesState('error')
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [period, dimension, seriesAttempt, analytics.requests])
+  // A terminal event may leave the arrival count unchanged. Refresh on each
+  // analytics snapshot and coalesce overlapping reads of the same series.
+  const revision = useMemo(() => ({ analytics, seriesAttempt }), [analytics, seriesAttempt])
+  const series = useLiveRead<UsageSeriesResponse>(
+    `/api/v1/usage/series?period=${encodeURIComponent(period)}&group_by=${dimension}`,
+    revision,
+  )
+  const seriesRows = series.data?.series ?? []
+  const seriesWindow = series.data?.window
 
   const data = analyticsTrendBuckets(period, analytics.series, new Date(), analytics.window).map((point) => ({
     ...point,
@@ -178,7 +159,8 @@ export function TrendsView() {
 
   // Stacked per-dimension trend: the series endpoint emits one row per bucket
   // and label, so the grid is rebuilt contiguous here and absent labels count
-  // as 0. Only the six heaviest labels stay separate; the tail shares `other`.
+  // as 0. Groups are keyed by identity (two keys can share a display name),
+  // only the six heaviest stay separate and the tail shares `other`.
   const trendBuckets = heatmapBuckets(
     period as AnalyticsPeriod,
     seriesRows.map((row) => ({ time: row.time, requests: row.requests })),
@@ -186,26 +168,24 @@ export function TrendsView() {
     undefined,
     seriesWindow,
   )
-  const trendTotals = new Map<string, number>()
-  for (const row of seriesRows) {
-    const label = row[dimension] ?? ''
-    trendTotals.set(label, (trendTotals.get(label) ?? 0) + trendValue(row, trendMetric))
-  }
-  const trendTop = [...trendTotals.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-  const trendKeys = new Map(trendTop.map(([label], index) => [label, `s${index}`]))
-  const hasOther = trendTotals.size > trendTop.length
-  const trendSeries: DimensionSeries[] = trendTop.map(([label], index) => ({
+  const { groups: trendGroups, hasOther } = usageTrendGroups(
+    seriesRows,
+    dimension,
+    (row) => trendValue(row, trendMetric),
+    6,
+    dimension === 'client' ? t('usageClientUnknown') : '—',
+  )
+  const trendKeys = new Map(trendGroups.map((group, index) => [group.key, `s${index}`]))
+  const trendSeries: DimensionSeries[] = trendGroups.map((group, index) => ({
     key: `s${index}`,
-    name: label || (dimension === 'client' ? t('usageClientUnknown') : '—'),
+    name: group.name,
     color: colors[index % colors.length],
   }))
   if (hasOther) {
     trendSeries.push({
       key: 'other',
       name: t('seriesOther'),
-      color: colors[trendTop.length % colors.length],
+      color: colors[trendGroups.length % colors.length],
     })
   }
   const trendRowsByTime = new Map<string, UsageSeriesResponse['series']>()
@@ -218,7 +198,7 @@ export function TrendsView() {
     const point: DimensionPoint = { time: chartTimeLabel(bucket.time, period, locale) }
     for (const item of trendSeries) point[item.key] = 0
     for (const row of trendRowsByTime.get(bucket.time) ?? []) {
-      const key = trendKeys.get(row[dimension] ?? '') ?? (hasOther ? 'other' : null)
+      const key = trendKeys.get(usageSeriesIdentity(row, dimension)) ?? (hasOther ? 'other' : null)
       if (!key) continue
       point[key] = (point[key] as number) + trendValue(row, trendMetric)
     }
@@ -388,7 +368,7 @@ export function TrendsView() {
             />
           </div>
         </div>
-        {seriesState === 'error' ? (
+        {series.failed ? (
           <div className="empty-state">
             <p>{t('usageLoadFailed')}</p>
             <button
@@ -399,7 +379,7 @@ export function TrendsView() {
               {t('retry')}
             </button>
           </div>
-        ) : seriesState === 'loading' ? (
+        ) : !series.data ? (
           <div className="empty-state">{t('loading')}</div>
         ) : !seriesRows.length ? (
           <div className="empty-state">{t('usageEmpty')}</div>

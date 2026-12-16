@@ -27,6 +27,7 @@ import {
   changeOf,
   costCaption,
   DEFAULT_OVERVIEW_LAYOUT,
+  failedRequests,
   previousWindow,
   quotaBoard,
   rankGroups,
@@ -44,6 +45,7 @@ import {
 } from '../overview-dashboard'
 import {
   cacheReadRate,
+  receiptKeyGroups,
   type KeyUsageRow,
   type KeyUsageResponse,
   type UsageGroup,
@@ -142,6 +144,7 @@ export function OverviewView({
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
   const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
+  const [activityFailed, setActivityFailed] = useState(false)
   const [reloadTick, setReloadTick] = useState(0)
   const sequence = useRef(0)
   const readWindow = useRef<string | null>(null)
@@ -163,6 +166,7 @@ export function OverviewView({
       // The previous window's failures belong to that window: a new read in
       // flight is loading, not the old error panel.
       setFailures({ stats: false, usage: false, ranking: false, dimension: null })
+      setActivityFailed(false)
     }
     const timer = window.setTimeout(() => {
       const scope = keyFilter === null ? '' : `&key_id=${keyFilter}`
@@ -196,9 +200,14 @@ export function OverviewView({
         if (modelRanking) setRankings((held) => ({ ...held, model: modelRanking.groups }))
         if (lensRanking) setRankings((held) => ({ ...held, [dimension]: lensRanking.groups }))
         if (lensTrend) setRankSeries((held) => ({ ...held, [dimension]: lensTrend.series }))
-        if (activityRead) {
-          setActivity((activityRead.series ?? []).map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
-          activityAt.current = Date.now()
+        if (readActivity) {
+          if (activityRead) {
+            setActivity((activityRead.series ?? []).map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
+            activityAt.current = Date.now()
+            setActivityFailed(false)
+          } else {
+            setActivityFailed(true)
+          }
         }
         setFailures({
           stats: !statsRead,
@@ -210,7 +219,7 @@ export function OverviewView({
     }, RELOAD_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
-  }, [period, range, keyFilter, dimension, analytics.requests, analytics.successful, analytics.cost_micros, reloadTick])
+  }, [period, range, keyFilter, dimension, analytics, reloadTick])
 
   const quotaRevision = useMemo(() => ({ clientKeys, requests, reloadTick }), [clientKeys, requests, reloadTick])
   const { data: quotas, failed: keyUsageFailed } = useLiveRead<KeyUsageResponse>(
@@ -238,8 +247,9 @@ export function OverviewView({
   }, [keyFilter, clientKeys])
 
   // ── the readings ──
-  // Every window figure is the analytics totals' own (cancelled requests
-  // included, key filter applied server-side); the usage read adds the token
+  // Every window figure is the analytics totals' own (cancelled and in-flight
+  // arrivals included in requests, with terminal failures broken out excluding
+  // them; key filter applied server-side); the usage read adds the token
   // detail and first-byte timing the analytics totals do not carry.
   const measures = useMemo<UsageMeasures | null>(() => usage?.totals ?? null, [usage])
 
@@ -248,6 +258,7 @@ export function OverviewView({
     return {
       requests: stats.requests,
       successful: stats.successful,
+      failed: failedRequests(stats),
       costMicros: stats.cost_micros,
       pricedRequests: stats.priced_requests ?? null,
       tokens: measures ? tokenDetail(measures) : null,
@@ -279,6 +290,7 @@ export function OverviewView({
       bucketSeconds: windowEcho?.bucket_seconds,
       requests: totals?.requests ?? 0,
       successful: totals?.successful ?? 0,
+      failed: totals?.failed ?? 0,
       tokens,
       costMicros: totals?.costMicros ?? 0,
       pricedRequests: totals?.pricedRequests ?? null,
@@ -337,8 +349,7 @@ export function OverviewView({
     const fold = (rest: ReceiptItem[], label: string): ReceiptItem[] => (rest.length
       ? [{ label, requests: sum(rest, (line) => line.requests), tokens: sum(rest, (line) => line.tokens), costMicros: sum(rest, (line) => line.costMicros), isMuted: true }]
       : [])
-    const keyLines: ReceiptItem[] = (usage?.groups ?? [])
-      .filter((group) => (keyFilter === null ? group.client_key_id !== null : group.client_key_id === keyFilter))
+    const keyLines: ReceiptItem[] = receiptKeyGroups(usage?.groups, keyFilter)
       .map((group) => {
         const models = (group.models ?? []).map((entry) => ({
           label: entry.model || t('dashUnnamedModel'),
@@ -349,7 +360,7 @@ export function OverviewView({
         }))
         const ranked = rankReceiptLines(models, RECEIPT_MODEL_LIMIT)
         return {
-          label: group.key || '—',
+          label: group.client_key_id === null ? t('dashReceiptDeletedKeys') : group.key || '—',
           detail: group.client_key_id === null || group.client_key_id === undefined
             ? undefined
             : keyName.get(group.client_key_id)?.token_hint ?? undefined,
@@ -377,7 +388,7 @@ export function OverviewView({
       keyLabel: selectedKey ? `${selectedKey.name}${selectedKey.token_hint ? ` (${selectedKey.token_hint})` : ''}` : undefined,
       requests: totals.requests,
       successful: totals.successful,
-      failed: Math.max(0, totals.requests - totals.successful),
+      failed: totals.failed,
       costMicros: totals.costMicros,
       costPerRequestMicros: cost.kind === 'per_request' ? cost.perRequestMicros : null,
       pricedRequests: totals.pricedRequests,
@@ -405,6 +416,7 @@ export function OverviewView({
       const base = period === 'custom' || !['24 hours', '7 days', '30 days', '90 days', 'all'].includes(period) ? '30 days' : period
       await refresh(base, ['providers', 'routes', 'requests', 'analytics'])
       activityAt.current = 0
+      setActivityFailed(false)
       reload()
       onNotify(t('metricsRefreshed'))
     } catch (cause) {
@@ -531,7 +543,17 @@ export function OverviewView({
           />
         )
       case 'token_activity':
-        return <OverviewTokenHeatmap days={heatDays} />
+        return (
+          <OverviewTokenHeatmap
+            days={heatDays}
+            failed={activityFailed}
+            onRetry={() => {
+              setActivityFailed(false)
+              activityAt.current = 0
+              reload()
+            }}
+          />
+        )
       case 'credential_quota':
         return (
           <OverviewKeyQuotas

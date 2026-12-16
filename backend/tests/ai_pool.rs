@@ -1141,3 +1141,260 @@ async fn generation_keeps_whole_families_when_packing_mixed_batches() {
         assert_eq!(b_batches[0].content.matches("family=b").count(), 2);
     }
 }
+
+#[tokio::test]
+async fn generation_skips_unusable_provider_backed_services_without_calling_them() {
+    let (good_upstream, good_hits) = ai_upstream(0, vec![]).await;
+    let (bad_upstream, bad_hits) = ai_upstream(0, vec![]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("ai_skip.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let relay = store
+        .create_provider(
+            NewProvider {
+                name: "relay".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:1".into(),
+                models: vec!["m-a".into(), "m-b".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "relay-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let mut sources = Vec::new();
+    for (name, model) in [
+        ("deleted-source", "m-deleted"),
+        ("disabled-source", "m-disabled"),
+        ("nokey-source", "m-nokey"),
+    ] {
+        sources.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("http://{bad_upstream}"),
+                        models: vec![model.into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "provider-key",
+                    &[],
+                    &keys,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    assert_ne!(relay.id, sources[0].id);
+    let state = AppState::for_testing(store).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+
+    for (provider, name) in sources
+        .iter()
+        .zip(["bound-deleted", "bound-disabled", "bound-nokey"])
+    {
+        let response = client
+            .post(format!("{base}/api/v1/ai/pool"))
+            .header("cookie", &cookie)
+            .json(&json!({
+                "name": name,
+                "provider_id": provider.id,
+                "model": "planner-x",
+                "models": ["planner-x"],
+                "timeout_seconds": 10,
+                "concurrency": 1,
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+    }
+    let healthy = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_body(
+            &format!("http://{good_upstream}"),
+            "planner-x",
+            1,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(healthy.status(), 200);
+
+    let [deleted_source, disabled_source, nokey_source] = &sources[..] else {
+        unreachable!("three sources");
+    };
+    assert!(
+        state
+            .store
+            .delete_provider(deleted_source.id)
+            .await
+            .unwrap()
+    );
+    let disabled = client
+        .put(format!("{base}/api/v1/providers/{}", disabled_source.id))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name": "disabled-source",
+            "protocol": "openai",
+            "endpoint": format!("http://{bad_upstream}"),
+            "models": ["m-disabled"],
+            "secret": "",
+            "group_id": "official",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), 200);
+    let source_keys = state.store.provider_keys(nokey_source.id).await.unwrap();
+    assert_eq!(source_keys.len(), 1);
+    assert!(
+        state
+            .store
+            .delete_provider_key(nokey_source.id, source_keys[0].id)
+            .await
+            .unwrap()
+    );
+
+    let response = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group","batch_size":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["errors"], json!([]));
+    assert_eq!(result["services"], 1);
+    assert_eq!(result["batches"], 2);
+    assert_eq!(result["routes"].as_array().unwrap().len(), 2);
+    let skipped = result["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    for (name, needle) in [
+        ("bound-deleted", "deleted"),
+        ("bound-disabled", "disabled"),
+        ("bound-nokey", "no enabled key"),
+    ] {
+        let entry = skipped
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("missing skipped report for {name}: {skipped:?}"));
+        let reason = entry["reason"].as_str().unwrap();
+        assert!(reason.contains(needle), "{name}: {reason}");
+    }
+    assert!(
+        bad_hits.lock().unwrap().is_empty(),
+        "unusable services must not be called"
+    );
+    assert_eq!(good_hits.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn generation_rejects_all_unusable_services_with_actionable_error() {
+    let (bad_upstream, bad_hits) = ai_upstream(0, vec![]).await;
+    let (address, state, _directory) = gateway(&["m-a".into()]).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    let source = state
+        .store
+        .create_provider(
+            NewProvider {
+                name: "deleted-source".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{bad_upstream}"),
+                models: vec!["m-b".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "source-key",
+            &[],
+            &state.keys,
+        )
+        .await
+        .unwrap();
+    let created = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name": "bound-broken",
+            "provider_id": source.id,
+            "model": "planner-x",
+            "models": ["planner-x"],
+            "timeout_seconds": 10,
+            "concurrency": 1,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200);
+    assert!(state.store.delete_provider(source.id).await.unwrap());
+
+    let response = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("bound-broken"), "{message}");
+    assert!(message.contains("deleted"), "{message}");
+    assert!(message.contains("Settings → AI"), "{message}");
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 1);
+    assert!(bad_hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn generation_surfaces_database_errors_instead_of_skipping_services() {
+    let (address, state, directory) = gateway(&["m-a".into()]).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("ai.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE ai_pool_services RENAME TO ai_pool_services_unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ai_pool_services"), "{message}");
+    assert!(body.get("skipped").is_none(), "{body}");
+}

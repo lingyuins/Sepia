@@ -289,6 +289,9 @@ export function ProvidersView() {
                 key_id: secret ? undefined : keyId,
                 // Honor the dialog's current pool selection (null = direct).
                 proxy_pool_id: provider.proxyPoolId ?? null,
+                // Omitted only when the caller provided no draft; an explicit
+                // empty array clears stored headers for this test.
+                ...(provider.headers !== undefined ? { headers: provider.headers } : {}),
               }),
             })
           ).models

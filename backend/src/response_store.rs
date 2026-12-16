@@ -46,6 +46,55 @@ fn response_json_with_status(
         .map_err(|error| error.to_string())
 }
 
+/// Build the persisted failure body for an orphaned background response.
+/// Existing object bodies keep their fields and gain the failed status/error;
+/// missing or malformed bodies are rebuilt so a restart never leaves a poll
+/// placeholder without an explicit persisted error.
+fn failed_orphan_response_json(
+    id: &str,
+    model: &str,
+    background: bool,
+    conversation_id: Option<&str>,
+    previous_response_id: Option<&str>,
+    output_items_json: &str,
+    response_json: Option<&str>,
+) -> Result<String, String> {
+    let error = json!({
+        "code": "server_error",
+        "message": "Response interrupted by gateway restart",
+    });
+    if let Some(raw) = response_json
+        && let Ok(mut value) = serde_json::from_str::<Value>(raw)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("status".into(), "failed".into());
+        object.insert("error".into(), error);
+        return serde_json::to_string(&value).map_err(|error| error.to_string());
+    }
+    let output: Vec<Value> = serde_json::from_str(output_items_json).unwrap_or_default();
+    let response_id = if id.starts_with("resp_") {
+        id.to_string()
+    } else {
+        format!("resp_{id}")
+    };
+    serde_json::to_string(&json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": 0,
+        "status": "failed",
+        "output": output,
+        "model": model,
+        "background": background,
+        "store": true,
+        "previous_response_id": previous_response_id,
+        "conversation": conversation_id.map(|id| json!({"id": id})),
+        "error": error,
+        "incomplete_details": null,
+        "usage": null,
+    }))
+    .map_err(|error| error.to_string())
+}
+
 fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Result<Value, String> {
     let object = item
         .as_object_mut()
@@ -191,6 +240,79 @@ impl super::Store {
     ) -> Result<(), String> {
         sqlx::query("UPDATE api_responses SET status=?,response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested").bind(status).bind(response_json.to_string()).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
+    }
+    async fn recover_orphaned_responses_tx(
+        &self,
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+    ) -> Result<u64, String> {
+        let lock = if self.pool.kind() == DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT id,client_key_id,model,background,conversation_id,previous_response_id,response_json,output_items_json FROM api_responses WHERE NOT cancel_requested AND {ACTIVE_STATUSES} ORDER BY id LIMIT 16{lock}"
+        ))
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+        let mut recovered = 0;
+        for row in rows {
+            let id: String = row.get("id");
+            let client_key_id: i64 = row.get("client_key_id");
+            let model: String = row.get("model");
+            let background: bool = row.get("background");
+            let conversation_id: Option<String> = row.get("conversation_id");
+            let previous_response_id: Option<String> = row.get("previous_response_id");
+            let response_json: Option<String> = row.get("response_json");
+            let output_items_json: &str = row.get("output_items_json");
+            let body = failed_orphan_response_json(
+                &id,
+                &model,
+                background,
+                conversation_id.as_deref(),
+                previous_response_id.as_deref(),
+                output_items_json,
+                response_json.as_deref(),
+            )?;
+            // Terminal outcomes and cancellation stay untouched: only rows
+            // still owned by a vanished worker are transitioned.
+            let result = sqlx::query(&format!(
+                "UPDATE api_responses SET status='failed',response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested AND {ACTIVE_STATUSES}"
+            ))
+            .bind(body)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(id)
+            .bind(client_key_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+            recovered += result.rows_affected();
+        }
+        Ok(recovered)
+    }
+    /// Startup recovery for responses whose worker died with the previous
+    /// process: queued/in_progress rows become explicit failed JSON bodies.
+    /// Cancelled and already-terminal rows are never overwritten, and no work
+    /// is resubmitted.
+    pub async fn recover_orphaned_responses(&self) -> Result<u64, String> {
+        let mut total = 0;
+        loop {
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| error.to_string())?;
+            let recovered = self.recover_orphaned_responses_tx(&mut transaction).await?;
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+            total += recovered;
+            if recovered == 0 {
+                return Ok(total);
+            }
+        }
     }
     pub async fn response_status(
         &self,

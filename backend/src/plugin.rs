@@ -283,57 +283,227 @@ fn read_package_entry(
 
 /// Build the sandboxed iframe document: assets become data URLs, scripts run
 /// with a one-time session token and a strict CSP that forbids direct network.
+/// Relative bundle references and ES-module imports are rewritten against the
+/// packaged ui/ tree; inline scripts are escaped so their source cannot close
+/// the enclosing script element.
 pub fn ui_document(record: &PluginRecord, session: &str) -> Result<String, String> {
     let Some(ui_manifest) = &record.manifest.ui else {
         return Err("plugin has no ui".into());
     };
     let bundle = record.ui_bundle.as_object().ok_or("invalid ui bundle")?;
-    let entry_encoded = bundle
-        .get(&ui_manifest.entry)
-        .and_then(Value::as_str)
-        .ok_or("ui entry missing")?;
-    use base64::Engine;
-    let entry_bytes = base64::engine::general_purpose::STANDARD
-        .decode(entry_encoded)
-        .map_err(|_| "ui entry is not valid base64".to_string())?;
-    let mut document =
-        String::from_utf8(entry_bytes).map_err(|_| "ui entry is not utf-8".to_string())?;
+    let mut entries: std::collections::BTreeMap<String, &Value> = std::collections::BTreeMap::new();
     for (path, encoded) in bundle {
-        if path == &ui_manifest.entry {
-            continue;
+        if let Some(normalized) = canonical_ui_path(path) {
+            entries.insert(normalized, encoded);
         }
-        let mime = mime_for(path);
-        if mime == "text/javascript" {
-            // Data-URL scripts are blocked by Chromium in opaque-origin
-            // (sandboxed) frames, so inline JS assets directly instead.
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded.as_str().unwrap_or_default())
-                .map_err(|_| format!("ui asset {path} is not valid base64"))?;
-            let text =
-                String::from_utf8(bytes).map_err(|_| format!("ui asset {path} is not utf-8"))?;
-            let inline = format!("<script>{text}</script>");
-            document = document.replace(&format!("<script src=\"{path}\"></script>"), &inline);
-            document = document.replace(&format!("<script src='{path}'></script>"), &inline);
+    }
+    let entry_path = canonical_ui_path(&ui_manifest.entry).ok_or("ui entry missing")?;
+    let entry_encoded = entries
+        .get(&entry_path)
+        .and_then(|value| value.as_str())
+        .ok_or("ui entry missing")?;
+    let entry_html = decode_base64_text(
+        entry_encoded,
+        "ui entry is not valid base64",
+        "ui entry is not utf-8",
+    )?;
+    let mut js_sources: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for (path, encoded) in &entries {
+        if path == &entry_path || mime_for(path) != "text/javascript" {
             continue;
         }
         let encoded = encoded.as_str().unwrap_or_default();
-        let data_url = format!("data:{mime};base64,{encoded}");
-        document = document.replace(&format!("\"{path}\""), &format!("\"{data_url}\""));
-        document = document.replace(&format!("'{path}'"), &format!("'{data_url}'"));
-        document = document.replace(&format!("({path})"), &format!("({data_url})"));
+        let text = decode_base64_text(
+            encoded,
+            &format!("ui asset {path} is not valid base64"),
+            &format!("ui asset {path} is not utf-8"),
+        )?;
+        js_sources.insert(path.clone(), text);
     }
-    let bridge = format!(
-        "<script>window.__SEPIA_SESSION__={session:?};window.sepia={{call:function(method,params){{return new Promise(function(resolve,reject){{var id=Math.random().toString(36).slice(2);function onMessage(event){{if(event.source!==window.parent)return;var data=event.data;if(!data||data.id!==id||data.session!==window.__SEPIA_SESSION__)return;window.removeEventListener('message',onMessage);if(data.error)reject(new Error(data.error));else resolve(data.result);}}window.addEventListener('message',onMessage);window.parent.postMessage({{id:id,session:window.__SEPIA_SESSION__,method:method,params:params||{{}}}},'*');}});}}}};</script>"
-    );
-    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src data:;\">";
-    let document = if document.contains("<head>") {
-        document.replacen("<head>", &format!("<head>{csp}{bridge}"), 1)
+    let js_paths: std::collections::BTreeSet<String> = js_sources.keys().cloned().collect();
+    let mut builder = UiDocumentBuilder {
+        entries,
+        js_sources,
+        js_paths,
+        css_cache: HashMap::new(),
+        css_visiting: std::collections::HashSet::new(),
+    };
+    let (document, head_offset, needs_import_map) =
+        builder.rewrite_document(&entry_html, &entry_path);
+    let import_map = if needs_import_map {
+        builder.build_import_map()
     } else {
-        format!("{csp}{bridge}{document}")
+        String::new()
+    };
+    let session_literal = js_string_literal(session);
+    let bridge = format!(
+        "<script>window.__SEPIA_SESSION__={session_literal};window.sepia={{call:function(method,params){{return new Promise(function(resolve,reject){{var id=Math.random().toString(36).slice(2);function onMessage(event){{if(event.source!==window.parent)return;var data=event.data;if(!data||data.id!==id||data.session!==window.__SEPIA_SESSION__)return;window.removeEventListener('message',onMessage);if(data.error)reject(new Error(data.error));else resolve(data.result);}}window.addEventListener('message',onMessage);window.parent.postMessage({{id:id,session:window.__SEPIA_SESSION__,method:method,params:params||{{}}}},'*');}});}}}};</script>"
+    );
+    let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; connect-src 'none'; font-src data:;\">";
+    let injection = format!("{csp}{import_map}{bridge}");
+    let document = if let Some(offset) = head_offset {
+        let mut result = String::with_capacity(document.len() + injection.len());
+        result.push_str(&document[..offset]);
+        result.push_str(&injection);
+        result.push_str(&document[offset..]);
+        result
+    } else {
+        format!("{injection}{document}")
     };
     Ok(document)
 }
+
+const UI_MODULE_PREFIX: &str = "@sepia-plugin-ui/";
+const SKIP_SCRIPT_SRC_ATTRS: &[&str] = &[
+    "src",
+    "integrity",
+    "crossorigin",
+    "referrerpolicy",
+    "fetchpriority",
+];
+
+fn canonical_ui_path(path: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+fn decode_base64_text(
+    encoded: &str,
+    base64_error: &str,
+    utf8_error: &str,
+) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| base64_error.to_string())?;
+    String::from_utf8(bytes).map_err(|_| utf8_error.to_string())
+}
+
+fn js_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn escape_inline_script(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if source[i..].len() >= 8
+                && source.as_bytes()[i..i + 8].eq_ignore_ascii_case(b"</script")
+            {
+                out.push_str("<\\/");
+                out.push_str(&source[i + 2..i + 8]);
+                i += 8;
+                continue;
+            }
+            if source[i..].len() >= 4 && &source.as_bytes()[i..i + 4] == b"<!--" {
+                out.push_str("\\x3C!--");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = source[i..].chars().next().expect("character boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn resolve_bundle_path(base_file: &str, reference: &str) -> Option<String> {
+    let reference = reference.trim();
+    if reference.is_empty() || reference.starts_with('#') {
+        return None;
+    }
+    let lower = reference.to_ascii_lowercase();
+    if reference.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+    {
+        return None;
+    }
+    let path_part = reference.split(['?', '#']).next().unwrap_or("");
+    if path_part.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    if !path_part.starts_with('/') {
+        let base_dir = base_file.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        for segment in base_dir.split('/') {
+            if !segment.is_empty() {
+                segments.push(segment);
+            }
+        }
+    }
+    for segment in path_part.trim_start_matches('/').split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+fn decode_html_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 fn mime_for(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "html" => "text/html",
@@ -348,6 +518,1277 @@ fn mime_for(path: &str) -> &'static str {
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
+}
+
+struct UiDocumentBuilder<'a> {
+    entries: std::collections::BTreeMap<String, &'a Value>,
+    js_sources: std::collections::BTreeMap<String, String>,
+    js_paths: std::collections::BTreeSet<String>,
+    css_cache: HashMap<String, String>,
+    css_visiting: std::collections::HashSet<String>,
+}
+
+impl UiDocumentBuilder<'_> {
+    fn raw_data_url(&self, path: &str) -> String {
+        let encoded = self
+            .entries
+            .get(path)
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        format!("data:{};base64,{encoded}", mime_for(path))
+    }
+
+    fn data_url(&mut self, path: &str) -> String {
+        if mime_for(path) != "text/css" {
+            return self.raw_data_url(path);
+        }
+        if let Some(cached) = self.css_cache.get(path) {
+            return cached.clone();
+        }
+        let raw = self.raw_data_url(path);
+        if !self.css_visiting.insert(path.to_string()) {
+            return raw;
+        }
+        let Some(encoded) = self
+            .entries
+            .get(path)
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        else {
+            self.css_visiting.remove(path);
+            return raw;
+        };
+        use base64::Engine;
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) else {
+            self.css_visiting.remove(path);
+            return raw;
+        };
+        let Ok(css) = String::from_utf8(bytes) else {
+            self.css_visiting.remove(path);
+            return raw;
+        };
+        let rewritten = self.rewrite_css(&css, path, None);
+        let out = format!(
+            "data:text/css;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(rewritten.as_bytes())
+        );
+        self.css_visiting.remove(path);
+        self.css_cache.insert(path.to_string(), out.clone());
+        out
+    }
+
+    fn rewrite_css(&mut self, css: &str, base_path: &str, preferred_quote: Option<char>) -> String {
+        let bytes = css.as_bytes();
+        let mut out = String::with_capacity(css.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if starts_ignore_ascii_case(&bytes[i..], b"/*") {
+                if let Some(end) = css[i + 2..].find("*/") {
+                    let stop = i + 2 + end + 2;
+                    out.push_str(&css[i..stop]);
+                    i = stop;
+                    continue;
+                }
+                out.push_str(&css[i..]);
+                break;
+            }
+            if bytes[i] == b'\'' || bytes[i] == b'"' {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&css[start..i]);
+                continue;
+            }
+            if starts_ignore_ascii_case(&bytes[i..], b"url(") {
+                let start = i;
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let (url, quote, after) = if j < bytes.len()
+                    && (bytes[j] == b'\'' || bytes[j] == b'"')
+                {
+                    let q = bytes[j];
+                    let content_start = j + 1;
+                    let mut k = content_start;
+                    while k < bytes.len() {
+                        if bytes[k] == b'\\' {
+                            k = (k + 2).min(bytes.len());
+                        } else if bytes[k] == q {
+                            break;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    let content = css[content_start..k].to_string();
+                    let mut end = if k < bytes.len() { k + 1 } else { k };
+                    while end < bytes.len() && bytes[end] != b')' {
+                        end += 1;
+                    }
+                    let after = if end < bytes.len() { end + 1 } else { end };
+                    (content, Some(q as char), after)
+                } else {
+                    let content_start = j;
+                    let mut k = content_start;
+                    while k < bytes.len() && bytes[k] != b')' && !bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let content = css[content_start..k].trim().to_string();
+                    let mut end = k;
+                    while end < bytes.len() && bytes[end] != b')' {
+                        end += 1;
+                    }
+                    let after = if end < bytes.len() { end + 1 } else { end };
+                    (content, None, after)
+                };
+                if let Some(target) = resolve_bundle_path(base_path, &url)
+                    && self.entries.contains_key(&target)
+                {
+                    let data_url = self.data_url(&target);
+                    let quote = preferred_quote.or(quote).unwrap_or('"');
+                    out.push_str("url(");
+                    out.push(quote);
+                    out.push_str(&data_url);
+                    out.push(quote);
+                    out.push(')');
+                    i = after;
+                    continue;
+                }
+                out.push_str(&css[start..after]);
+                i = after;
+                continue;
+            }
+            if starts_ignore_ascii_case(&bytes[i..], b"@import") {
+                let start = i;
+                let mut j = i + 7;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                    let q = bytes[j];
+                    let content_start = j + 1;
+                    let mut k = content_start;
+                    while k < bytes.len() {
+                        if bytes[k] == b'\\' {
+                            k = (k + 2).min(bytes.len());
+                        } else if bytes[k] == q {
+                            break;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    let raw = &css[content_start..k];
+                    if let Some(target) = resolve_bundle_path(base_path, raw)
+                        && self.entries.contains_key(&target)
+                    {
+                        let data_url = self.data_url(&target);
+                        let quote = preferred_quote.unwrap_or(q as char);
+                        out.push_str(&css[start..j]);
+                        out.push(quote);
+                        out.push_str(&data_url);
+                        out.push(quote);
+                        // Leave layer(), supports() and media queries in the input.
+                        i = (k + 1).min(bytes.len());
+                        continue;
+                    }
+                }
+            }
+            let ch = css[i..].chars().next().expect("css character boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn rewrite_tag_urls(&mut self, tag: &str, attrs: &[HtmlAttr], base_path: &str) -> String {
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        for attr in attrs {
+            let Some(value) = &attr.value else {
+                continue;
+            };
+            let raw = &tag[value.content_start..value.content_end];
+            match attr.name.as_str() {
+                "style" => {
+                    let preferred = match value.quote {
+                        Some(b'"') => '\'',
+                        Some(b'\'') => '"',
+                        _ => '\'',
+                    };
+                    let rewritten = self.rewrite_css(raw, base_path, Some(preferred));
+                    if rewritten != raw {
+                        let quote = value.quote.unwrap_or(b'"') as char;
+                        replacements.push((
+                            value.full_start,
+                            value.full_end,
+                            format!("{quote}{rewritten}{quote}"),
+                        ));
+                    }
+                }
+                "srcset" => {
+                    let mut changed = false;
+                    let mut parts = Vec::new();
+                    for part in raw.split(',') {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let mut pieces = trimmed.splitn(2, char::is_whitespace);
+                        let url = pieces.next().unwrap_or("");
+                        let descriptor = pieces.next().unwrap_or("").trim();
+                        let decoded = decode_html_entities(url);
+                        let new_url = if let Some(target) =
+                            resolve_bundle_path(base_path, decoded.trim())
+                            && self.entries.contains_key(&target)
+                        {
+                            changed = true;
+                            self.data_url(&target)
+                        } else {
+                            url.to_string()
+                        };
+                        if descriptor.is_empty() {
+                            parts.push(new_url);
+                        } else {
+                            parts.push(format!("{new_url} {descriptor}"));
+                        }
+                    }
+                    if changed {
+                        let quote = value.quote.unwrap_or(b'"') as char;
+                        replacements.push((
+                            value.full_start,
+                            value.full_end,
+                            format!("{quote}{}{quote}", parts.join(", ")),
+                        ));
+                    }
+                }
+                "src" | "href" | "poster" | "data" | "background" => {
+                    let decoded = decode_html_entities(raw);
+                    let Some(target) = resolve_bundle_path(base_path, decoded.trim()) else {
+                        continue;
+                    };
+                    if !self.entries.contains_key(&target) {
+                        continue;
+                    }
+                    let data_url = self.data_url(&target);
+                    let quote = value.quote.unwrap_or(b'"') as char;
+                    replacements.push((
+                        value.full_start,
+                        value.full_end,
+                        format!("{quote}{data_url}{quote}"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if replacements.is_empty() {
+            return tag.to_string();
+        }
+        replacements.sort_by(|left, right| right.0.cmp(&left.0));
+        let mut result = tag.to_string();
+        for (start, end, replacement) in replacements {
+            result.replace_range(start..end, &replacement);
+        }
+        result
+    }
+
+    fn rewrite_document(
+        &mut self,
+        document: &str,
+        entry_path: &str,
+    ) -> (String, Option<usize>, bool) {
+        let bytes = document.as_bytes();
+        let mut out = String::with_capacity(document.len() + 1024);
+        let mut needs_import_map = false;
+        let mut head_offset = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(relative) = document[i..].find('<') else {
+                out.push_str(&document[i..]);
+                break;
+            };
+            let lt = i + relative;
+            if lt > i {
+                out.push_str(&document[i..lt]);
+            }
+            if document[lt..].starts_with("<!--") {
+                if let Some(end) = document[lt + 4..].find("-->") {
+                    let stop = lt + 4 + end + 3;
+                    out.push_str(&document[lt..stop]);
+                    i = stop;
+                } else {
+                    out.push_str(&document[lt..]);
+                    break;
+                }
+                continue;
+            }
+            if document[lt..].starts_with("<![CDATA[") {
+                if let Some(end) = document[lt + 9..].find("]]>") {
+                    let stop = lt + 9 + end + 3;
+                    out.push_str(&document[lt..stop]);
+                    i = stop;
+                } else {
+                    out.push_str(&document[lt..]);
+                    break;
+                }
+                continue;
+            }
+            if document[lt..].starts_with("<!") || document[lt..].starts_with("<?") {
+                if let Some(end) = document[lt..].find('>') {
+                    let stop = lt + end + 1;
+                    out.push_str(&document[lt..stop]);
+                    i = stop;
+                } else {
+                    out.push_str(&document[lt..]);
+                    break;
+                }
+                continue;
+            }
+            if document[lt..].starts_with("</") {
+                if let Some(end) = document[lt..].find('>') {
+                    let stop = lt + end + 1;
+                    out.push_str(&document[lt..stop]);
+                    i = stop;
+                } else {
+                    out.push_str(&document[lt..]);
+                    break;
+                }
+                continue;
+            }
+            let Some(open_end) = find_tag_end(document, lt) else {
+                out.push_str(&document[lt..]);
+                break;
+            };
+            let tag = &document[lt..open_end];
+            let parsed = parse_html_tag(tag);
+            if parsed.name == "script" {
+                let (closing_start, element_end) = find_raw_close(document, open_end, "script");
+                let script_type = attr_decoded(tag, &parsed.attrs, "type").unwrap_or_default();
+                let base_type = script_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_module = base_type == "module";
+                let is_classic = base_type.is_empty()
+                    || matches!(
+                        base_type.as_str(),
+                        "text/javascript"
+                            | "application/javascript"
+                            | "application/ecmascript"
+                            | "text/ecmascript"
+                    );
+                let src =
+                    attr_decoded(tag, &parsed.attrs, "src").map(|value| value.trim().to_string());
+                let mut handled = false;
+                if let Some(src) = src.as_deref() {
+                    if let Some(target) = resolve_bundle_path(entry_path, src)
+                        && self.entries.contains_key(&target)
+                    {
+                        if is_module && self.js_sources.contains_key(&target) {
+                            needs_import_map = true;
+                            let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
+                            out.push_str(&open);
+                            out.push_str("import ");
+                            out.push_str(&js_string_literal(&module_key(&target)));
+                            out.push_str(";</script>");
+                            handled = true;
+                        } else if is_classic && self.js_sources.contains_key(&target) {
+                            let raw = self.js_sources.get(&target).cloned().unwrap_or_default();
+                            let (rewritten, changed) =
+                                rewrite_module_specifiers(&raw, &target, &self.js_paths);
+                            if changed {
+                                needs_import_map = true;
+                            }
+                            let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
+                            out.push_str(&open);
+                            let content = if has_attr(&parsed.attrs, "defer")
+                                && !has_attr(&parsed.attrs, "async")
+                            {
+                                escape_inline_script(&deferred_script_source(&rewritten))
+                            } else {
+                                escape_inline_script(&rewritten)
+                            };
+                            out.push_str(&content);
+                            out.push_str("</script>");
+                            handled = true;
+                        }
+                    }
+                }
+                if handled {
+                    i = element_end;
+                    continue;
+                }
+                if src.is_none() {
+                    let raw_content = &document[open_end..closing_start];
+                    if is_module || is_classic {
+                        let (rewritten, changed) =
+                            rewrite_module_specifiers(raw_content, entry_path, &self.js_paths);
+                        if changed {
+                            needs_import_map = true;
+                        }
+                        out.push_str(tag);
+                        out.push_str(&escape_inline_script(&rewritten));
+                    } else {
+                        out.push_str(tag);
+                        out.push_str(raw_content);
+                    }
+                    out.push_str(&document[closing_start..element_end]);
+                    i = element_end;
+                    continue;
+                }
+                let rewritten_tag = self.rewrite_tag_urls(tag, &parsed.attrs, entry_path);
+                out.push_str(&rewritten_tag);
+                out.push_str(&document[open_end..element_end]);
+                i = element_end;
+                continue;
+            }
+            if parsed.name == "style" {
+                let (closing_start, element_end) = find_raw_close(document, open_end, "style");
+                let raw_content = &document[open_end..closing_start];
+                let rewritten = self.rewrite_css(raw_content, entry_path, None);
+                out.push_str(tag);
+                out.push_str(&rewritten);
+                out.push_str(&document[closing_start..element_end]);
+                i = element_end;
+                continue;
+            }
+            if matches!(
+                parsed.name.as_str(),
+                "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes"
+            ) {
+                let (_, element_end) = find_raw_close(document, open_end, &parsed.name);
+                let rewritten_tag = self.rewrite_tag_urls(tag, &parsed.attrs, entry_path);
+                out.push_str(&rewritten_tag);
+                out.push_str(&document[open_end..element_end]);
+                i = element_end;
+                continue;
+            }
+            if parsed.name == "plaintext" {
+                out.push_str(tag);
+                out.push_str(&document[open_end..]);
+                break;
+            }
+            let rewritten_tag = self.rewrite_tag_urls(tag, &parsed.attrs, entry_path);
+            out.push_str(&rewritten_tag);
+            if parsed.name == "head" && !parsed.self_closing && head_offset.is_none() {
+                head_offset = Some(out.len());
+            }
+            i = open_end;
+        }
+        (out, head_offset, needs_import_map)
+    }
+
+    fn build_import_map(&self) -> String {
+        let mut json = String::from("{\"imports\":{");
+        for (index, (path, source)) in self.js_sources.iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            let (rewritten, _) = rewrite_module_specifiers(source, path, &self.js_paths);
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(rewritten.as_bytes());
+            let data_url = format!("data:text/javascript;base64,{encoded}");
+            json.push_str(&js_string_literal(&module_key(path)));
+            json.push(':');
+            json.push_str(&js_string_literal(&data_url));
+        }
+        json.push_str("}}");
+        format!("<script type=\"importmap\">{json}</script>")
+    }
+}
+
+fn module_key(path: &str) -> String {
+    format!("{UI_MODULE_PREFIX}{path}")
+}
+
+fn starts_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn js_template_literal(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('`');
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                out.push_str("\\\\");
+                i += 1;
+            }
+            b'`' => {
+                out.push_str("\\`");
+                i += 1;
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                out.push_str("\\${");
+                i += 2;
+            }
+            b'\r' => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            b'<' if (bytes[i..].len() >= 8
+                && bytes[i..i + 8].eq_ignore_ascii_case(b"</script"))
+                || (bytes[i..].len() >= 4 && &bytes[i..i + 4] == b"<!--") =>
+            {
+                out.push_str("\\x3C");
+                i += 1;
+            }
+            _ => {
+                let ch = value[i..].chars().next().expect("character boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out.push('`');
+    out
+}
+
+fn deferred_script_source(source: &str) -> String {
+    format!(
+        "(function(){{var code={};function run(){{var script=document.createElement('script');script.textContent=code;(document.head||document.documentElement).appendChild(script);}}if(document.readyState==='loading'){{document.addEventListener('readystatechange',function onReady(){{if(document.readyState!=='interactive')return;document.removeEventListener('readystatechange',onReady);run();}});}}else{{run();}}}})();",
+        js_template_literal(source)
+    )
+}
+
+struct HtmlAttr {
+    name: String,
+    attr_start: usize,
+    attr_end: usize,
+    value: Option<HtmlAttrValue>,
+}
+
+struct HtmlAttrValue {
+    content_start: usize,
+    content_end: usize,
+    full_start: usize,
+    full_end: usize,
+    quote: Option<u8>,
+}
+
+struct ParsedTag {
+    name: String,
+    name_end: usize,
+    attrs: Vec<HtmlAttr>,
+    self_closing: bool,
+}
+
+fn parse_html_tag(tag: &str) -> ParsedTag {
+    let bytes = tag.as_bytes();
+    let mut i = if bytes.is_empty() { 0 } else { 1 };
+    let name_start = i;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    let name_end = i;
+    let name = tag[name_start..name_end].to_ascii_lowercase();
+    let mut attrs = Vec::new();
+    let mut self_closing = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'>' {
+            break;
+        }
+        if bytes[i] == b'/' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                self_closing = true;
+            }
+            i += 1;
+            continue;
+        }
+        let attr_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == attr_start {
+            i += 1;
+            continue;
+        }
+        let attr_name_end = i;
+        let attr_name = tag[attr_start..attr_name_end].to_ascii_lowercase();
+        let mut eq = attr_name_end;
+        while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+            eq += 1;
+        }
+        let mut value = None;
+        let attr_end;
+        if eq < bytes.len() && bytes[eq] == b'=' {
+            let mut j = eq + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                let full_start = j;
+                j += 1;
+                let content_start = j;
+                while j < bytes.len() && bytes[j] != quote {
+                    j += 1;
+                }
+                let content_end = j;
+                if j < bytes.len() && bytes[j] == quote {
+                    j += 1;
+                }
+                value = Some(HtmlAttrValue {
+                    content_start,
+                    content_end,
+                    full_start,
+                    full_end: j,
+                    quote: Some(quote),
+                });
+                attr_end = j;
+            } else if j < bytes.len() && bytes[j] == b'>' {
+                value = Some(HtmlAttrValue {
+                    content_start: j,
+                    content_end: j,
+                    full_start: j,
+                    full_end: j,
+                    quote: None,
+                });
+                attr_end = j;
+            } else {
+                let full_start = j;
+                let content_start = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                value = Some(HtmlAttrValue {
+                    content_start,
+                    content_end: j,
+                    full_start,
+                    full_end: j,
+                    quote: None,
+                });
+                attr_end = j;
+            }
+        } else {
+            attr_end = attr_name_end;
+        }
+        attrs.push(HtmlAttr {
+            name: attr_name,
+            attr_start,
+            attr_end,
+            value,
+        });
+        i = attr_end;
+    }
+    ParsedTag {
+        name,
+        name_end,
+        attrs,
+        self_closing,
+    }
+}
+
+fn attr_decoded(tag: &str, attrs: &[HtmlAttr], name: &str) -> Option<String> {
+    let attr = attrs.iter().find(|attr| attr.name == name)?;
+    let value = attr.value.as_ref()?;
+    Some(decode_html_entities(
+        &tag[value.content_start..value.content_end],
+    ))
+}
+
+fn has_attr(attrs: &[HtmlAttr], name: &str) -> bool {
+    attrs.iter().any(|attr| attr.name == name)
+}
+
+fn build_open_tag(tag: &str, parsed: &ParsedTag, skip: &[&str]) -> String {
+    let mut open = String::from("<");
+    open.push_str(&tag[1..parsed.name_end]);
+    for attr in &parsed.attrs {
+        if skip.contains(&attr.name.as_str()) {
+            continue;
+        }
+        open.push(' ');
+        open.push_str(&tag[attr.attr_start..attr.attr_end]);
+    }
+    if parsed.self_closing {
+        open.push_str(" /");
+    }
+    open.push('>');
+    open
+}
+
+fn find_tag_end(document: &str, lt: usize) -> Option<usize> {
+    let bytes = document.as_bytes();
+    let mut i = lt + 1;
+    let mut quote = None;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b'>' {
+                    return Some(i + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_raw_close(document: &str, start: usize, tag_name: &str) -> (usize, usize) {
+    let bytes = document.as_bytes();
+    let tag = tag_name.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let Some(relative) = document[i..].find('<') else {
+            break;
+        };
+        let lt = i + relative;
+        if lt + 2 + tag.len() <= bytes.len()
+            && bytes[lt] == b'<'
+            && bytes[lt + 1] == b'/'
+            && bytes[lt + 2..lt + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            let after = lt + 2 + tag.len();
+            if after == bytes.len()
+                || matches!(
+                    bytes[after],
+                    b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c
+                )
+            {
+                let close_end = document[after..]
+                    .find('>')
+                    .map(|end| after + end + 1)
+                    .unwrap_or(bytes.len());
+                return (lt, close_end);
+            }
+        }
+        i = lt + 1;
+    }
+    (bytes.len(), bytes.len())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsTokenKind {
+    Ident,
+    String,
+    Punct(char),
+    Other,
+}
+
+struct JsToken {
+    kind: JsTokenKind,
+    start: usize,
+    end: usize,
+    content_start: usize,
+    content_end: usize,
+}
+
+impl JsToken {
+    fn plain(kind: JsTokenKind, start: usize, end: usize) -> Self {
+        Self {
+            kind,
+            start,
+            end,
+            content_start: start,
+            content_end: end,
+        }
+    }
+}
+
+fn skip_js_template(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'`' => return i + 1,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                i = skip_js_template_expression(bytes, i + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_js_template_expression(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => i = skip_js_template(bytes, i + 1),
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn scan_js_regex(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            b'\n' | b'\r' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn tokenize_js(source: &str) -> Vec<JsToken> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut regex_allowed = true;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if byte == b'/' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if next == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                continue;
+            }
+            if regex_allowed {
+                if let Some(end) = scan_js_regex(bytes, i) {
+                    tokens.push(JsToken::plain(JsTokenKind::Other, i, end));
+                    i = end;
+                    regex_allowed = false;
+                    continue;
+                }
+            }
+        }
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
+            let start = i;
+            i += 1;
+            let content_start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    break;
+                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let content_end = i;
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            tokens.push(JsToken {
+                kind: JsTokenKind::String,
+                start,
+                end: i,
+                content_start,
+                content_end,
+            });
+            regex_allowed = false;
+            continue;
+        }
+        if byte == b'`' {
+            let start = i;
+            i = skip_js_template(bytes, i + 1);
+            tokens.push(JsToken::plain(JsTokenKind::Other, start, i));
+            regex_allowed = false;
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &source[start..i];
+            tokens.push(JsToken::plain(JsTokenKind::Ident, start, i));
+            regex_allowed = matches!(
+                word,
+                "return"
+                    | "case"
+                    | "throw"
+                    | "else"
+                    | "do"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "yield"
+                    | "await"
+            );
+            continue;
+        }
+        if byte.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            tokens.push(JsToken::plain(JsTokenKind::Other, start, i));
+            regex_allowed = false;
+            continue;
+        }
+        let ch = source[i..].chars().next().unwrap_or('?');
+        let start = i;
+        i += ch.len_utf8();
+        if ch.is_ascii() {
+            tokens.push(JsToken::plain(JsTokenKind::Punct(ch), start, i));
+            regex_allowed = !matches!(ch, ')' | ']');
+        } else {
+            tokens.push(JsToken::plain(JsTokenKind::Other, start, i));
+            regex_allowed = false;
+        }
+    }
+    tokens
+}
+
+fn decode_js_string(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
+            Some('v') => out.push('\u{000b}'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('/') => out.push('/'),
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+fn ident_is(source: &str, token: &JsToken, word: &str) -> bool {
+    token.kind == JsTokenKind::Ident && &source[token.start..token.end] == word
+}
+
+fn is_property_access(tokens: &[JsToken], index: usize) -> bool {
+    index > 0 && tokens[index - 1].kind == JsTokenKind::Punct('.')
+}
+
+fn module_specifier_replacement(
+    source: &str,
+    token: &JsToken,
+    current_path: &str,
+    js_paths: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    if token.kind != JsTokenKind::String {
+        return None;
+    }
+    let raw = &source[token.content_start..token.content_end];
+    let specifier = decode_js_string(raw);
+    if !(specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/'))
+    {
+        return None;
+    }
+    let target = resolve_bundle_path(current_path, &specifier)?;
+    if !js_paths.contains(&target) {
+        return None;
+    }
+    Some(module_key(&target))
+}
+
+fn push_module_replacement(
+    source: &str,
+    tokens: &[JsToken],
+    index: usize,
+    current_path: &str,
+    js_paths: &std::collections::BTreeSet<String>,
+    seen: &mut std::collections::HashSet<usize>,
+    replacements: &mut Vec<(usize, usize, String)>,
+) {
+    if !seen.insert(index) {
+        return;
+    }
+    let token = &tokens[index];
+    if let Some(key) = module_specifier_replacement(source, token, current_path, js_paths) {
+        replacements.push((token.start, token.end, js_string_literal(&key)));
+    }
+}
+
+fn rewrite_module_specifiers(
+    source: &str,
+    current_path: &str,
+    js_paths: &std::collections::BTreeSet<String>,
+) -> (String, bool) {
+    let tokens = tokenize_js(source);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if ident_is(source, &tokens[i], "import")
+            && !is_property_access(&tokens, i)
+            && let Some(next) = tokens.get(i + 1)
+        {
+            if next.kind == JsTokenKind::String {
+                push_module_replacement(
+                    source,
+                    &tokens,
+                    i + 1,
+                    current_path,
+                    js_paths,
+                    &mut seen,
+                    &mut replacements,
+                );
+                i += 2;
+                continue;
+            }
+            if next.kind == JsTokenKind::Punct('(') {
+                if let Some(argument) = tokens.get(i + 2)
+                    && argument.kind == JsTokenKind::String
+                {
+                    push_module_replacement(
+                        source,
+                        &tokens,
+                        i + 2,
+                        current_path,
+                        js_paths,
+                        &mut seen,
+                        &mut replacements,
+                    );
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if next.kind != JsTokenKind::Punct('.') {
+                let mut depth = 0usize;
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    let token = &tokens[j];
+                    match token.kind {
+                        JsTokenKind::Punct('{') => depth += 1,
+                        JsTokenKind::Punct('}') => depth = depth.saturating_sub(1),
+                        JsTokenKind::Punct(';') if depth == 0 => break,
+                        JsTokenKind::Ident
+                            if depth == 0
+                                && ident_is(source, token, "from")
+                                && !is_property_access(&tokens, j) =>
+                        {
+                            if let Some(specifier) = tokens.get(j + 1)
+                                && specifier.kind == JsTokenKind::String
+                            {
+                                push_module_replacement(
+                                    source,
+                                    &tokens,
+                                    j + 1,
+                                    current_path,
+                                    js_paths,
+                                    &mut seen,
+                                    &mut replacements,
+                                );
+                            }
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j.max(i + 1);
+                continue;
+            }
+        }
+        if ident_is(source, &tokens[i], "export")
+            && !is_property_access(&tokens, i)
+            && let Some(next) = tokens.get(i + 1)
+        {
+            if next.kind == JsTokenKind::Punct('{') {
+                let mut depth = 0usize;
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    match tokens[j].kind {
+                        JsTokenKind::Punct('{') => depth += 1,
+                        JsTokenKind::Punct('}') => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(from) = tokens.get(j)
+                    && ident_is(source, from, "from")
+                    && !is_property_access(&tokens, j)
+                    && let Some(specifier) = tokens.get(j + 1)
+                    && specifier.kind == JsTokenKind::String
+                {
+                    push_module_replacement(
+                        source,
+                        &tokens,
+                        j + 1,
+                        current_path,
+                        js_paths,
+                        &mut seen,
+                        &mut replacements,
+                    );
+                }
+            } else if next.kind == JsTokenKind::Punct('*') {
+                let mut j = i + 2;
+                while j < tokens.len() {
+                    let token = &tokens[j];
+                    if ident_is(source, token, "from") && !is_property_access(&tokens, j) {
+                        if let Some(specifier) = tokens.get(j + 1)
+                            && specifier.kind == JsTokenKind::String
+                        {
+                            push_module_replacement(
+                                source,
+                                &tokens,
+                                j + 1,
+                                current_path,
+                                js_paths,
+                                &mut seen,
+                                &mut replacements,
+                            );
+                        }
+                        break;
+                    }
+                    if token.kind == JsTokenKind::Punct(';') {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return (source.to_string(), false);
+    }
+    replacements.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut output = source.to_string();
+    for (start, end, replacement) in replacements {
+        output.replace_range(start..end, &replacement);
+    }
+    (output, true)
 }
 
 pub struct PluginRuntime {
@@ -2138,5 +3579,215 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn ui_record(entry: &str, files: &[(&str, &str)]) -> PluginRecord {
+        let mut bundle = serde_json::Map::new();
+        for (path, content) in files {
+            use base64::Engine;
+            bundle.insert(
+                (*path).to_string(),
+                json!(base64::engine::general_purpose::STANDARD.encode(content.as_bytes())),
+            );
+        }
+        PluginRecord {
+            id: "ui-demo".into(),
+            name: "UI Demo".into(),
+            version: "1.0.0".into(),
+            enabled: true,
+            status: "enabled".into(),
+            manifest: Manifest {
+                id: "ui-demo".into(),
+                name: "UI Demo".into(),
+                version: "1.0.0".into(),
+                host_api: HOST_API,
+                entry: "handle".into(),
+                description: String::new(),
+                events: Vec::new(),
+                permissions: Vec::new(),
+                http_origins: Vec::new(),
+                priority: 0,
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                memory_mib: DEFAULT_MEMORY_MIB,
+                config_schema: json!({}),
+                ui: Some(UiManifest {
+                    entry: entry.into(),
+                    title: "UI Demo".into(),
+                }),
+            },
+            config: json!({}),
+            wasm: Vec::new(),
+            ui_bundle: Value::Object(bundle),
+            sha256: String::new(),
+            installed_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn ui_document_rewrites_script_tags_modules_and_relative_assets() {
+        let record = ui_record(
+            "index.html",
+            &[
+                (
+                    "index.html",
+                    r#"<!doctype html><html><head>
+<script src="./js/classic.js" defer id="classic"></script>
+<script async src='js/bundle.js' type="text/javascript" data-kind="async"></script>
+<script id="main" type="module" src="js/main.js"></script>
+</head><body><img src="./img/pin.png"><div style="background:url('img/pin.png')"></div></body></html>"#,
+                ),
+                ("js/classic.js", "window.__classic = true;"),
+                ("js/bundle.js", "window.__bundle = true;"),
+                (
+                    "js/main.js",
+                    "import { answer } from './dep.js';\nimport './side.js';\nconst lazy = () => import('./lazy.js');\nconst text = \"from './dep.js'\";\nwindow.__answer = answer;\n",
+                ),
+                ("js/dep.js", "export const answer = 42;\n"),
+                ("js/side.js", "window.__side = true;\n"),
+                ("js/lazy.js", "export const lazy = 1;\n"),
+                ("img/pin.png", "png"),
+            ],
+        );
+        let document = ui_document(&record, "sepia_plugin_test").unwrap();
+        assert!(document.contains("default-src 'none'"));
+        assert!(document.contains("connect-src 'none'"));
+        assert!(document.contains("script-src 'unsafe-inline' data:"));
+        assert!(!document.contains("https:"));
+        assert!(document.contains("<script defer id=\"classic\">"));
+        assert!(!document.contains("src=\"./js/classic.js\""));
+        assert!(document.contains("window.__classic = true;"));
+        assert!(document.contains("<script async type=\"text/javascript\" data-kind=\"async\">"));
+        assert!(document.contains("window.__bundle = true;"));
+        assert!(document.contains(
+            "<script id=\"main\" type=\"module\">import \"@sepia-plugin-ui/js/main.js\";</script>"
+        ));
+        assert!(!document.contains("src=\"js/main.js\""));
+        assert!(document.contains("data:image/png;base64,"));
+        assert!(!document.contains("src=\"./img/pin.png\""));
+        assert!(!document.contains("url('img/pin.png')"));
+
+        let map_start = document
+            .find("<script type=\"importmap\">")
+            .expect("import map")
+            + "<script type=\"importmap\">".len();
+        let map_end = map_start + document[map_start..].find("</script>").unwrap();
+        let import_map: Value = serde_json::from_str(&document[map_start..map_end]).unwrap();
+        assert!(
+            document.find("<script type=\"importmap\">").unwrap()
+                < document.find("type=\"module\"").unwrap()
+        );
+        use base64::Engine;
+        let main_data = import_map["imports"]["@sepia-plugin-ui/js/main.js"]
+            .as_str()
+            .expect("main module mapped");
+        let encoded = main_data
+            .strip_prefix("data:text/javascript;base64,")
+            .expect("module data URL");
+        let main_source = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(main_source.contains("from \"@sepia-plugin-ui/js/dep.js\""));
+        assert!(main_source.contains("import \"@sepia-plugin-ui/js/side.js\";"));
+        assert!(main_source.contains("import(\"@sepia-plugin-ui/js/lazy.js\")"));
+        assert!(main_source.contains("\"from './dep.js'\""));
+        assert!(import_map["imports"]["@sepia-plugin-ui/js/dep.js"].is_string());
+    }
+
+    #[test]
+    fn ui_document_preserves_css_import_conditions() {
+        let record = ui_record(
+            "index.html",
+            &[
+                (
+                    "index.html",
+                    r#"<html><head><style>@import "print.css" print;
+@import 'print.css' layer(print) supports(display: grid) screen and (min-width: 600px);</style></head><body></body></html>"#,
+                ),
+                ("print.css", "body { display: none; }"),
+            ],
+        );
+        let document = ui_document(&record, "test-session").unwrap();
+        assert!(document.contains("@import \"data:text/css;base64,"));
+        assert!(document.contains("\" print;"), "{document}");
+        assert!(
+            document
+                .contains("' layer(print) supports(display: grid) screen and (min-width: 600px);"),
+            "{document}"
+        );
+    }
+
+    #[test]
+    fn ui_document_escapes_inline_script_content_and_session() {
+        let record = ui_record(
+            "index.html",
+            &[
+                (
+                    "index.html",
+                    "<html><head><script src=\"evil.js\"></script></head><body></body></html>",
+                ),
+                (
+                    "evil.js",
+                    "const close = \"</script><script>window.pwned=1</script>\";\nconst comment = \"<!-- <script>\";\nwindow.ok = true;",
+                ),
+            ],
+        );
+        let document = ui_document(&record, "sepia_plugin_test").unwrap();
+        assert!(!document.contains("</script><script>window.pwned"));
+        assert!(!document.contains("<!-- <script>"));
+        assert!(document.contains("<\\/script>"));
+        assert!(document.contains("\\x3C!--"));
+        assert!(document.contains("window.ok = true;"));
+        assert_eq!(document.matches("</script>").count(), 2);
+
+        let attacked = ui_document(&record, "x\"</script><script>alert(1)</script>").unwrap();
+        assert!(!attacked.contains("</script><script>alert(1)"));
+        assert!(attacked.contains("\\u003c/script\\u003e"));
+        assert_eq!(attacked.matches("</script>").count(), 2);
+    }
+
+    #[test]
+    fn ui_document_supports_nested_entry_and_inline_module_imports() {
+        let record = ui_record(
+            "pages/index.html",
+            &[
+                (
+                    "pages/index.html",
+                    "<html><head><script src=\"./app.js\"></script><script type=\"module\">import { value } from \"../lib/value.js\"; window.__value = value;</script></head></html>",
+                ),
+                ("pages/app.js", "window.__nested = true;"),
+                ("lib/value.js", "export const value = 7;"),
+            ],
+        );
+        let document = ui_document(&record, "sepia_plugin_test").unwrap();
+        assert!(document.contains("window.__nested = true;"));
+        assert!(document.contains("from \"@sepia-plugin-ui/lib/value.js\""));
+        assert!(document.contains("@sepia-plugin-ui/lib/value.js"));
+        let import_map = document.find("<script type=\"importmap\">").unwrap();
+        let inline_module = document.find("import { value }").unwrap();
+        assert!(import_map < inline_module);
+    }
+
+    #[test]
+    fn module_rewriter_ignores_comments_strings_and_regexes() {
+        let js_paths: std::collections::BTreeSet<String> =
+            ["js/a.js", "js/b.js", "js/c.js", "js/d.js"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        let source = "// import './a.js'\n/* export * from './b.js' */\nimport './a.js';\nimport x, { y as z } from './b.js';\nexport * as c from './c.js';\nconst lazy = () => import('./d.js');\nconst text = \"import './a.js'\";\nconst regex = /from '\\.\\/a\\.js'/;\n";
+        let (rewritten, changed) = rewrite_module_specifiers(source, "js/main.js", &js_paths);
+        assert!(changed);
+        assert!(rewritten.contains("// import './a.js'"));
+        assert!(rewritten.contains("/* export * from './b.js' */"));
+        assert!(rewritten.contains("import \"@sepia-plugin-ui/js/a.js\";"));
+        assert!(rewritten.contains("from \"@sepia-plugin-ui/js/b.js\""));
+        assert!(rewritten.contains("export * as c from \"@sepia-plugin-ui/js/c.js\";"));
+        assert!(rewritten.contains("import(\"@sepia-plugin-ui/js/d.js\")"));
+        assert!(rewritten.contains("const text = \"import './a.js'\";"));
+        assert!(rewritten.contains("const regex = /from '\\.\\/a\\.js'/;"));
     }
 }

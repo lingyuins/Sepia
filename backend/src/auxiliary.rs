@@ -1049,7 +1049,7 @@ async fn forward(
                     attempted_keys.push(key_id);
                     let pricing = match state
                         .store
-                        .reassign_quota_model(guard.reservation(), model)
+                        .reassign_quota_model(guard.reservation(), provider.id, model)
                         .await
                     {
                         Ok(pricing) => pricing,
@@ -1058,7 +1058,7 @@ async fn forward(
                                 quota_error = Some(message);
                                 continue 'candidates;
                             }
-                            let _ = guard.complete("failed", 0, 0, 0).await;
+                            let _ = guard.complete("failed", 0, 0, None).await;
                             return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
                         }
                     };
@@ -1233,8 +1233,13 @@ async fn forward(
                                         .await;
                                 }
                             }
-                            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                                && pinned_key.is_none()
+                            if pinned_key.is_none()
+                                && matches!(
+                                    status,
+                                    StatusCode::UNAUTHORIZED
+                                        | StatusCode::FORBIDDEN
+                                        | StatusCode::TOO_MANY_REQUESTS
+                                )
                             {
                                 continue;
                             }
@@ -1245,7 +1250,7 @@ async fn forward(
                         }
                         // Terminal upstream errors pass through verbatim so clients
                         // see the provider's own status and error body.
-                        let _ = guard.complete("failed", 0, 0, 0).await;
+                        let _ = guard.complete("failed", 0, 0, None).await;
                         return passthrough(status, content_type.as_deref(), bytes);
                     }
                     let bytes = match response.bytes().await {
@@ -1316,12 +1321,11 @@ async fn forward(
                         },
                     )
                     .await;
-                    let cost = pricing.cost(
+                    let cost = pricing.charge(
                         input_tokens,
                         output_tokens,
                         cached_tokens,
                         cache_write_tokens,
-                        true,
                     );
                     if guard
                         .complete("success", input_tokens, output_tokens, cost)
@@ -1443,10 +1447,10 @@ async fn forward(
         }
     }
     if let Some(message) = quota_error {
-        let _ = guard.complete("quota_denied", 0, 0, 0).await;
+        let _ = guard.complete("quota_denied", 0, 0, None).await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
-    let _ = guard.complete("failed", 0, 0, 0).await;
+    let _ = guard.complete("failed", 0, 0, None).await;
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "no upstream candidate available",

@@ -182,6 +182,10 @@ async fn start_gateway(
         .recover_orphaned_requests()
         .await
         .map_err(|_| "orphaned request recovery failed")?;
+    store
+        .recover_orphaned_responses()
+        .await
+        .map_err(|_| "orphaned response recovery failed")?;
     let snapshots = std::sync::Arc::new(
         sepia_gateway::snapshot::Snapshots::load(&store)
             .await

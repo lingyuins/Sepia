@@ -132,7 +132,7 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, 42, 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
         .await
         .unwrap();
     store
@@ -186,7 +186,7 @@ async fn seed_recorded_request(
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, 42, 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
         .await
         .unwrap();
     request
@@ -359,7 +359,7 @@ async fn seed_routed_request(store: &Store, key_id: i64, model: &str, route: &st
         .unwrap();
     store.set_request_route(&request, route).await.unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, 42, 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
         .await
         .unwrap();
     request
@@ -399,7 +399,7 @@ async fn analytics_by_route_aggregates_routes_outside_the_newest_request_page() 
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&direct, "success", 1, 1, 0, 10)
+        .finish_request_with_cost(&direct, "success", 1, 1, None, 10)
         .await
         .unwrap();
 
@@ -678,7 +678,7 @@ async fn by_provider_reports_attempts_and_requests_separately() {
             .unwrap();
     }
     store
-        .finish_request_with_cost(&recovered, "success", 10, 5, 42, 50)
+        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50)
         .await
         .unwrap();
     // One request that failed after a single attempt.
@@ -709,8 +709,9 @@ async fn by_provider_reports_attempts_and_requests_separately() {
     assert_eq!(row["attempts"], 3);
     assert_eq!(row["requests"], 2);
     assert_eq!(row["successful_requests"], 1);
-    // Both attempts of the recovered request belong to a successful request.
-    assert_eq!(row["successful_attempts"], 2);
+    // Only the attempt whose own status is `success` is a successful attempt;
+    // the recovered request's failed `retry` attempt is not one.
+    assert_eq!(row["successful_attempts"], 1);
     // Trend rows share the series bucket keys and count attempts.
     let series = analytics["by_provider_series"].as_array().unwrap();
     assert!(!series.is_empty());
@@ -727,14 +728,328 @@ async fn by_provider_reports_attempts_and_requests_separately() {
         assert!(bucket_keys.contains(point["time"].as_str().unwrap()));
         attempts += point["attempts"].as_i64().unwrap();
         // Per-bucket success attribution matches the window-level split: the
-        // recovered request's two attempts count, the failed one's does not.
+        // recovered request's successful attempt counts, its retry and the
+        // failed request's attempt do not.
         successful_attempts += point["successful_attempts"].as_i64().unwrap();
     }
     assert_eq!(attempts, 3);
-    assert_eq!(successful_attempts, 2);
+    assert_eq!(successful_attempts, 1);
     // Success-only latency excludes the failed request's 30 ms.
     assert_eq!(analytics["successful_latency_ms"], 50.0);
     assert!(analytics["latency_ms"].as_f64().unwrap() < 50.0);
+}
+
+#[tokio::test]
+async fn by_provider_credits_attempt_success_to_the_channel_that_succeeded() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("analytics-failover.db"))
+        .await
+        .unwrap();
+    let mut provider_ids = Vec::new();
+    for name in ["First channel", "Second channel"] {
+        provider_ids.push(
+            store
+                .create_provider(
+                    sepia_gateway::NewProvider {
+                        name: name.into(),
+                        protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                        endpoint: "http://localhost/v1".into(),
+                        models: vec!["m".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "secret",
+                    &[],
+                    &sepia_gateway::KeyStore::testing(),
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "failover".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // The request fails on the first channel and succeeds on the second.
+    let request = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    for (provider_id, status, error) in [
+        (provider_ids[0], "retry", Some("upstream HTTP 500")),
+        (provider_ids[1], "success", None),
+    ] {
+        store
+            .record_attempt(sepia_gateway::observability::NewAttempt {
+                request_id: &request,
+                provider_id: Some(provider_id),
+                provider_key_id: Some(1),
+                model: "m",
+                status,
+                error,
+                input_tokens: 10,
+                output_tokens: 5,
+                latency_ms: 25,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 50)
+        .await
+        .unwrap();
+
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
+    let rows = analytics["by_provider"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let first = rows
+        .iter()
+        .find(|row| row["provider_id"] == provider_ids[0])
+        .unwrap();
+    let second = rows
+        .iter()
+        .find(|row| row["provider_id"] == provider_ids[1])
+        .unwrap();
+    // Both channels saw the request, but only the second channel has a
+    // successful attempt; the first channel gets no success credit for it.
+    assert_eq!(first["attempts"], 1);
+    assert_eq!(first["requests"], 1);
+    assert_eq!(first["successful_attempts"], 0);
+    assert_eq!(first["successful_requests"], 0);
+    assert_eq!(second["attempts"], 1);
+    assert_eq!(second["requests"], 1);
+    assert_eq!(second["successful_attempts"], 1);
+    assert_eq!(second["successful_requests"], 1);
+    let series = analytics["by_provider_series"].as_array().unwrap();
+    assert_eq!(
+        series
+            .iter()
+            .filter(|point| point["provider_id"] == provider_ids[0])
+            .map(|point| point["successful_attempts"].as_i64().unwrap())
+            .sum::<i64>(),
+        0
+    );
+    assert_eq!(
+        series
+            .iter()
+            .filter(|point| point["provider_id"] == provider_ids[1])
+            .map(|point| point["successful_attempts"].as_i64().unwrap())
+            .sum::<i64>(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn analytics_totals_separate_in_flight_cancelled_and_failed_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("analytics-statuses.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "Statuses".into(),
+                protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &sepia_gateway::KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "statuses".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    seed_recorded_request(&store, key.id, provider.id, "m").await;
+    // Terminal failed request after one failed upstream attempt.
+    let failed = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &failed,
+            provider_id: Some(provider.id),
+            provider_key_id: Some(1),
+            model: "m",
+            status: "failed",
+            error: Some("upstream HTTP 500"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 30,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request(&failed, "failed", 0, 0, 30)
+        .await
+        .unwrap();
+    // A terminal rejection is a failure as well.
+    let rejected = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&rejected, "no_route", 0, 0, 1)
+        .await
+        .unwrap();
+    let cancelled = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&cancelled, "cancelled", 0, 0, 1)
+        .await
+        .unwrap();
+    // Both pending and routing are in flight, not failures.
+    let _pending = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    let routing = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&routing, "routing", 0, 0, 0)
+        .await
+        .unwrap();
+
+    let analytics = store
+        .analytics_for("24 hours", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(analytics["requests"], 6);
+    assert_eq!(analytics["successful"], 1);
+    assert_eq!(analytics["failed"], 2);
+    assert_eq!(analytics["cancelled"], 1);
+    assert_eq!(analytics["in_flight"], 2);
+    assert_eq!(analytics["previous_totals"]["failed"], 0);
+    assert_eq!(analytics["previous_totals"]["cancelled"], 0);
+    assert_eq!(analytics["previous_totals"]["in_flight"], 0);
+    // Provider health keeps the failed attempt but excludes cancelled and
+    // in-flight requests; only the succeeded attempt counts as successful.
+    let row = &analytics["by_provider"][0];
+    assert_eq!(row["attempts"], 2);
+    assert_eq!(row["requests"], 2);
+    assert_eq!(row["successful_attempts"], 1);
+    assert_eq!(row["successful_requests"], 1);
+    // Billing usage excludes cancelled and in-flight requests as well.
+    let usage = store
+        .usage_for("24 hours", "key", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], 3);
+    assert_eq!(usage["totals"]["successful"], 1);
+}
+
+#[tokio::test]
+async fn usage_for_retains_deleted_key_cost_breakdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("analytics-deleted-key.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            sepia_gateway::NewProvider {
+                name: "Deleted".into(),
+                protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                endpoint: "http://localhost/v1".into(),
+                models: vec!["m1".into(), "m2".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "secret",
+            &[],
+            &sepia_gateway::KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "gone".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    seed_recorded_request(&store, key.id, provider.id, "m1").await;
+    seed_recorded_request(&store, key.id, provider.id, "m2").await;
+    assert!(store.delete_client_key(key.id).await.unwrap());
+
+    let usage = store
+        .usage_for("all", "key", None, None, None)
+        .await
+        .unwrap();
+    let groups = usage["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert!(group["client_key_id"].is_null());
+    assert_eq!(group["key"], "(deleted key)");
+    assert_eq!(group["requests"], 2);
+    assert_eq!(group["cost_micros"], 84);
+    let models = group["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    for model in ["m1", "m2"] {
+        let line = models
+            .iter()
+            .find(|entry| entry["model"] == model)
+            .unwrap_or_else(|| panic!("deleted key lost its {model} cost line"));
+        assert_eq!(line["requests"], 1);
+        assert_eq!(line["input_tokens"], 10);
+        assert_eq!(line["output_tokens"], 5);
+        assert_eq!(line["cost_micros"], 42);
+    }
+    let series = store
+        .usage_series("all", "key", None, None, None)
+        .await
+        .unwrap();
+    let rows = series["series"].as_array().unwrap();
+    let deleted: Vec<_> = rows
+        .iter()
+        .filter(|row| row["key"] == "(deleted key)")
+        .collect();
+    assert!(!deleted.is_empty());
+    assert!(deleted.iter().all(|row| row["client_key_id"].is_null()));
+    assert_eq!(
+        deleted
+            .iter()
+            .map(|row| row["requests"].as_i64().unwrap())
+            .sum::<i64>(),
+        2
+    );
 }
 
 #[tokio::test]

@@ -1537,7 +1537,15 @@ impl Store {
     /// Removes a provider's configuration and candidates atomically. Only
     /// affected routes left empty are deleted; request/attempt history survives.
     pub async fn delete_provider(&self, provider_id: i64) -> Result<bool, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Acquire SQLite's write reservation before reading the rows that the
+        // transaction will reconcile. A deferred transaction can otherwise
+        // retain a stale snapshot while an in-flight stream persists its
+        // attempt, producing SQLITE_BUSY_SNAPSHOT during the first DELETE.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let affected_routes: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ?",
         )

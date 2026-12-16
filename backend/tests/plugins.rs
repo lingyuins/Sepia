@@ -55,6 +55,22 @@ fn package_bytes(manifest: &Value, ui: Option<&str>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+fn package_bytes_with_ui_assets(manifest: &Value, assets: &[(&str, &str)]) -> Vec<u8> {
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(cursor);
+    let options: zip::write::FileOptions<'_, ()> =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("manifest.json", options).unwrap();
+    zip.write_all(manifest.to_string().as_bytes()).unwrap();
+    zip.start_file("plugin.wasm", options).unwrap();
+    zip.write_all(WASM).unwrap();
+    for (path, content) in assets {
+        zip.start_file(format!("ui/{path}"), options).unwrap();
+        zip.write_all(content.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -541,6 +557,59 @@ async fn plugin_install_enable_hooks_and_lifecycle() {
         .await
         .unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn plugin_ui_bundle_rewrites_relative_scripts_and_es_modules() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("ui-bundle.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let assets = [
+        (
+            "index.html",
+            "<!doctype html><html><head><script defer src=\"./js/app.js\"></script><script type=\"module\" id=\"mod\" src=\"js/main.js\"></script></head><body></body></html>",
+        ),
+        ("js/app.js", "window.__app = true;"),
+        (
+            "js/main.js",
+            "import { value } from './dep.js'; window.__value = value;",
+        ),
+        ("js/dep.js", "export const value = 7;"),
+    ];
+    let response = install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes_with_ui_assets(&manifest_json(), &assets),
+    )
+    .await;
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let ui: Value = client
+        .get(format!("{base}/api/v1/plugins/echo/ui-bundle"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let document = ui["document"].as_str().unwrap();
+    assert!(document.contains("default-src 'none'"));
+    assert!(document.contains("connect-src 'none'"));
+    assert!(!document.contains("src=\"./js/app.js\""));
+    assert!(document.contains("window.__app = true;"));
+    assert!(!document.contains("src=\"js/main.js\""));
+    assert!(document.contains("import \"@sepia-plugin-ui/js/main.js\";"));
+    let import_map = document.find("<script type=\"importmap\">").unwrap();
+    let module_script = document
+        .find("import \"@sepia-plugin-ui/js/main.js\";")
+        .unwrap();
+    assert!(import_map < module_script);
 }
 
 #[tokio::test]

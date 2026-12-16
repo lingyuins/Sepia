@@ -33,6 +33,8 @@ export type TileData = {
   bucketSeconds?: number
   requests: number
   successful: number
+  /** Terminal failures only: pending/routing and cancelled requests are excluded. */
+  failed: number
   /** Token detail; null until the usage read lands. */
   tokens: { total: number; input: number; output: number; cacheRead: number; reasoning: number } | null
   costMicros: number
@@ -141,7 +143,7 @@ export function OverviewTile({
   const stamp = (ms: number) =>
     new Date(ms).toLocaleString(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
   const tip = data.previous ? t('dashCompareTip', { from: stamp(data.previous.from), to: stamp(data.previous.to) }) : ''
-  const failed = Math.max(0, data.requests - data.successful)
+  const failed = Math.max(0, data.failed)
   const rate = data.requests > 0 ? data.successful / data.requests : null
 
   switch (id) {

@@ -331,6 +331,90 @@ impl Store {
             None => Ok(service.endpoint.clone()),
         }
     }
+    /// Resolve a service's live endpoint and credentials before generation.
+    ///
+    /// Provider-backed services whose borrowed provider was deleted, disabled
+    /// or has no enabled key are unavailable rather than fatal: callers report
+    /// them as skipped and keep using healthy services. Database errors are
+    /// still returned as `Err` so they are never mistaken for a skipped
+    /// service.
+    async fn resolve_ai_pool_service(
+        &self,
+        service: &AiPoolService,
+        providers: &[Provider],
+        key_store: &KeyStore,
+    ) -> Result<PoolServiceResolution, String> {
+        if let Some(provider_id) = service.provider_id {
+            let Some(provider) = providers.iter().find(|provider| provider.id == provider_id)
+            else {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider #{provider_id} was deleted"
+                )));
+            };
+            if !provider.enabled {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider \"{}\" is disabled",
+                    provider.name
+                )));
+            }
+            if provider.key_count == 0 {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider \"{}\" has no enabled key",
+                    provider.name
+                )));
+            }
+            let endpoint = provider.endpoint.trim().trim_end_matches('/').to_string();
+            if endpoint.is_empty() {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider \"{}\" has no endpoint",
+                    provider.name
+                )));
+            }
+            // The planner model is owned by the AI service, not by the
+            // borrowed provider. Use the provider's first enabled key without
+            // applying provider-model scope filtering.
+            let row = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id LIMIT 1")
+                .bind(provider_id).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+            let Some(row) = row else {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider \"{}\" has no enabled key",
+                    provider.name
+                )));
+            };
+            let Ok(secret) = key_store.decrypt(row.get("nonce"), row.get("ciphertext")) else {
+                return Ok(PoolServiceResolution::Skipped(format!(
+                    "borrowed provider \"{}\" key could not be decrypted",
+                    provider.name
+                )));
+            };
+            return Ok(PoolServiceResolution::Ready {
+                endpoint,
+                secret: secret.to_string(),
+            });
+        }
+        let row = sqlx::query("SELECT nonce, ciphertext FROM ai_pool_services WHERE id = ?")
+            .bind(service.id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(row) = row else {
+            return Ok(PoolServiceResolution::Skipped(
+                "service was deleted before generation started".into(),
+            ));
+        };
+        let secret = match key_store.decrypt(row.get("nonce"), row.get("ciphertext")) {
+            Ok(secret) => secret.to_string(),
+            Err(_) => {
+                return Ok(PoolServiceResolution::Skipped(
+                    "stored API key could not be decrypted".into(),
+                ));
+            }
+        };
+        Ok(PoolServiceResolution::Ready {
+            endpoint: service.endpoint.clone(),
+            secret,
+        })
+    }
 
     pub async fn ai_pool_enabled(&self) -> Result<bool, String> {
         Ok(self
@@ -534,6 +618,20 @@ async fn discover_pool_models(state: &AppState, endpoint: &str, secret: &str) ->
         Ok(models) => Json(json!({"models":models})).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }
+}
+
+/// Resolution outcome for one configured pool service during generation.
+enum PoolServiceResolution {
+    Ready { endpoint: String, secret: String },
+    Skipped(String),
+}
+
+/// One configured service omitted from generation because it is unusable.
+#[derive(Serialize)]
+struct SkippedAiPoolService {
+    id: i64,
+    name: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -938,26 +1036,54 @@ pub async fn generate_routes(
         Ok(services) => services,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let mut active = Vec::new();
-    for service in services
-        .into_iter()
-        .filter(|s| s.enabled && !s.model.is_empty())
-    {
-        match state.store.ai_pool_secret(service.id, &state.keys).await {
-            Ok(secret) => active.push((service, secret)),
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        }
-    }
-    if active.is_empty() {
-        return error(
-            StatusCode::CONFLICT,
-            "no enabled AI service with a model; add one in Settings → AI",
-        );
-    }
     let providers = match state.store.providers().await {
         Ok(providers) => providers,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
+    let mut active = Vec::new();
+    let mut skipped = Vec::<SkippedAiPoolService>::new();
+    for service in services
+        .into_iter()
+        .filter(|service| service.enabled && !service.model.is_empty())
+    {
+        match state
+            .store
+            .resolve_ai_pool_service(&service, &providers, &state.keys)
+            .await
+        {
+            Ok(PoolServiceResolution::Ready { endpoint, secret }) => {
+                active.push((service, secret, endpoint));
+            }
+            Ok(PoolServiceResolution::Skipped(reason)) => skipped.push(SkippedAiPoolService {
+                id: service.id,
+                name: service.name,
+                reason,
+            }),
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        }
+    }
+    if active.is_empty() {
+        if skipped.is_empty() {
+            return error(
+                StatusCode::CONFLICT,
+                "no enabled AI service with a model; add one in Settings → AI",
+            );
+        }
+        let details = skipped
+            .iter()
+            .map(|service| format!("{} ({})", service.name, service.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = format!(
+            "no usable AI service; skipped {} service(s): {details}. Fix or remove these services in Settings → AI",
+            skipped.len()
+        );
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":{"message":message},"skipped":skipped})),
+        )
+            .into_response();
+    }
     // Frontend-supplied family hints win over the server-side derivation; both
     // sides are restricted to real (enabled provider, owned model) pairs so a
     // hint can never invent a family for a model that is not routable.
@@ -1097,11 +1223,7 @@ pub async fn generate_routes(
     let mut assignment_txs = Vec::new();
     let mut worker_services: Vec<usize> = Vec::new();
     let mut workers = tokio::task::JoinSet::new();
-    for (service_index, (service, secret)) in active.iter().enumerate() {
-        let endpoint = match state.store.ai_pool_endpoint(service).await {
-            Ok(endpoint) => endpoint,
-            Err(message) => return error(StatusCode::BAD_REQUEST, message),
-        };
+    for (service_index, (service, secret, endpoint)) in active.iter().enumerate() {
         for _ in 0..service.concurrency {
             // Channels are indexed by global worker id, never by service
             // index: several workers share one service, and the scheduler
@@ -1115,10 +1237,10 @@ pub async fn generate_routes(
             let service_id = service.id;
             let service_limit = service.concurrency as usize;
             let client = state.http();
-            let endpoint = endpoint.clone();
+            let endpoint = endpoint.to_string();
             let model = service.model.clone();
             let timeout = service.timeout_seconds;
-            let secret = secret.clone();
+            let secret = secret.to_string();
             workers.spawn(async move {
                 while events.send(WorkerEvent::Ready(worker_id)).is_ok() {
                     let Some(Assignment { batch }) = assign_rx.recv().await else {
@@ -1278,7 +1400,7 @@ pub async fn generate_routes(
         })
         .collect();
     let routes = sanitize_proposals(proposals, &providers, &families, &mut existing_slugs);
-    Json(json!({"routes":routes,"errors":errors,"batches":batch_count,"services":active.len()}))
+    Json(json!({"routes":routes,"errors":errors,"skipped":skipped,"batches":batch_count,"services":active.len()}))
         .into_response()
 }
 
