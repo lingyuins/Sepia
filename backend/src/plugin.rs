@@ -895,32 +895,31 @@ impl UiDocumentBuilder<'_> {
                     && self.entries.contains_key(&target)
                 {
                     if is_module && self.js_sources.contains_key(&target) {
+                        needs_import_map = true;
+                        let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
+                        out.push_str(&open);
+                        out.push_str("import ");
+                        out.push_str(&js_string_literal(&module_key(&target)));
+                        out.push_str(";</script>");
+                        handled = true;
+                    } else if is_classic && self.js_sources.contains_key(&target) {
+                        let raw = self.js_sources.get(&target).cloned().unwrap_or_default();
+                        let (rewritten, changed) =
+                            rewrite_module_specifiers(&raw, &target, &self.js_paths);
+                        if changed {
                             needs_import_map = true;
-                            let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
-                            out.push_str(&open);
-                            out.push_str("import ");
-                            out.push_str(&js_string_literal(&module_key(&target)));
-                            out.push_str(";</script>");
-                            handled = true;
-                        } else if is_classic && self.js_sources.contains_key(&target) {
-                            let raw = self.js_sources.get(&target).cloned().unwrap_or_default();
-                            let (rewritten, changed) =
-                                rewrite_module_specifiers(&raw, &target, &self.js_paths);
-                            if changed {
-                                needs_import_map = true;
-                            }
-                            let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
-                            out.push_str(&open);
-                            let content = if has_attr(&parsed.attrs, "defer")
-                                && !has_attr(&parsed.attrs, "async")
-                            {
-                                escape_inline_script(&deferred_script_source(&rewritten))
-                            } else {
-                                escape_inline_script(&rewritten)
-                            };
-                            out.push_str(&content);
-                            out.push_str("</script>");
                         }
+                        let open = build_open_tag(tag, &parsed, SKIP_SCRIPT_SRC_ATTRS);
+                        out.push_str(&open);
+                        let content = if has_attr(&parsed.attrs, "defer")
+                            && !has_attr(&parsed.attrs, "async")
+                        {
+                            escape_inline_script(&deferred_script_source(&rewritten))
+                        } else {
+                            escape_inline_script(&rewritten)
+                        };
+                        out.push_str(&content);
+                        out.push_str("</script>");
                         handled = true;
                     }
                 }
