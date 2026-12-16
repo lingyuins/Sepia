@@ -61,6 +61,7 @@ async function edit(page, destination, field, name, id) {
   await button(page, 'Edit ' + name).click()
   const dialog = page.getByRole('dialog')
   const input = dialog.getByLabel(field, { exact: true })
+  await input.waitFor()
   assert.equal(await input.inputValue(), name)
   await input.fill(name + ' edited')
   await dialog.locator('button[type=submit]').click()
