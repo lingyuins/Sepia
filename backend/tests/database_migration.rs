@@ -9,9 +9,10 @@
 use std::collections::BTreeMap;
 
 use sepia_gateway::{
-    KeyStore, NewProvider, ProviderProtocol, Store, UpsertClientKey,
+    KeyStore, NewProvider, POSTGRES_MIGRATIONS, ProviderProtocol, Store, UpsertClientKey,
     database::{DatabaseKind, install_drivers},
-    database_migration::{IMPORT_TABLE_ORDER, migrate_sqlite_to_postgres},
+    database_migration::{IMPORT_TABLE_ORDER, migrate_database_cli, migrate_sqlite_to_postgres},
+    db_settings::{self, DatabaseConfig},
     plugin::{HOST_API, Manifest},
     store::PluginRecord,
 };
@@ -284,6 +285,112 @@ async fn run_migration_case(url: String) {
         created_key > imported_key_id,
         "provider-key identity must continue after the imported id {imported_key_id}, got {created_key}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_migration_refuses_an_occupied_older_target_without_changing_it() {
+    let Some(base_url) = configured_postgres_server() else {
+        return;
+    };
+    let isolated = IsolatedPostgres::create(&base_url)
+        .await
+        .unwrap_or_else(|error| panic!("cannot isolate the CLI migration test database: {error}"));
+    let url = isolated.url();
+    let outcome = tokio::spawn(run_occupied_cli_case(url)).await;
+    isolated.teardown().await;
+    match outcome {
+        Ok(()) => {}
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("the occupied CLI migration test task failed: {error}"),
+    }
+}
+
+async fn run_occupied_cli_case(url: String) {
+    install_drivers();
+    let directory = tempdir().unwrap();
+    let keys = KeyStore::testing();
+
+    // A valid SQLite source so only the occupied target decides the result.
+    let source_path = directory.path().join("cli-source.db");
+    let source = Store::connect(&source_path).await.unwrap();
+    source.verify_keystore(&keys).await.unwrap();
+
+    // An older PostgreSQL schema (migrations 1..=5, before the
+    // provider_model_sync table and the route strategy migration) with
+    // business rows that a later migration would change.
+    let old_migrations: Vec<_> = POSTGRES_MIGRATIONS
+        .migrations
+        .iter()
+        .filter(|migration| migration.version <= 5)
+        .cloned()
+        .collect();
+    assert_eq!(old_migrations.len(), 5);
+    let old_migrator = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(old_migrations),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    };
+    let target_pool = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    old_migrator.run(&target_pool).await.unwrap();
+    sqlx::query("INSERT INTO meta (key, value) VALUES ('legacy-marker', 'unchanged')")
+        .execute(&target_pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO routes (slug, patterns, position, strategy) \
+         VALUES ('legacy-route', '[]', 0, 'priority')",
+    )
+    .execute(&target_pool)
+    .await
+    .unwrap();
+
+    let target = DatabaseConfig {
+        kind: DatabaseKind::Postgres,
+        url: url.clone(),
+    };
+    // Occupy the target like another gateway holding the instance lock.
+    let lock = db_settings::acquire_migration_lock_raw(&target)
+        .await
+        .expect("occupy target with the instance lock");
+
+    let error = migrate_database_cli(&source_path, &target, directory.path(), &keys)
+        .await
+        .expect_err("an occupied target must be refused");
+    assert!(error.contains("already using"), "{error}");
+
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&target_pool)
+        .await
+        .unwrap();
+    assert_eq!(version, 5, "the target migration version must not change");
+    let sync_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables \
+          WHERE table_schema = current_schema() AND table_name = 'provider_model_sync'",
+    )
+    .fetch_one(&target_pool)
+    .await
+    .unwrap();
+    assert_eq!(sync_tables, 0, "no later migration may create tables");
+    let strategy: String =
+        sqlx::query_scalar("SELECT strategy FROM routes WHERE slug = 'legacy-route'")
+            .fetch_one(&target_pool)
+            .await
+            .unwrap();
+    assert_eq!(strategy, "priority", "business rows must stay unchanged");
+    let marker: String = sqlx::query_scalar("SELECT value FROM meta WHERE key = 'legacy-marker'")
+        .fetch_one(&target_pool)
+        .await
+        .unwrap();
+    assert_eq!(marker, "unchanged");
+
+    drop(lock);
+    target_pool.close().await;
+    drop(source);
 }
 
 // ---------------------------------------------------------------------------

@@ -1652,3 +1652,303 @@ async fn inflight_zero_latency_never_drags_the_terminal_mean() {
     assert_eq!(analytics["successful_latency_ms"], 20.0);
     assert_eq!(analytics["series"][0]["latency_ms"], 20.0);
 }
+
+#[tokio::test]
+async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store
+        .create_client_key(key_input("deleted-provider"))
+        .await
+        .unwrap();
+    let provider = seed_provider(&store, "gone", &["m"]).await;
+    // One billed success served by the channel that will be deleted.
+    seed_success(
+        &store,
+        key.id,
+        provider,
+        "m",
+        "m",
+        SeedUsage {
+            input: 100,
+            output: 50,
+            cost: 200,
+        },
+    )
+    .await;
+    // A real failed attempt followed by the request-level budget diagnostic:
+    // after deletion both rows have a NULL provider_id, but only the real
+    // attempt may enter the deleted-channel aggregate.
+    let budgeted = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &budgeted,
+            provider_id: Some(provider),
+            provider_key_id: Some(1),
+            model: "m",
+            status: "retry",
+            error: Some("upstream HTTP 500 (chat)"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 25,
+        })
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &budgeted,
+            provider_id: None,
+            provider_key_id: None,
+            model: "m",
+            status: "failed",
+            error: Some(
+                "attempt budget exhausted: 1 of 1 attempts used; 1 candidate(s) were not tried",
+            ),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 0,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request(&budgeted, "failed", 0, 0, 25)
+        .await
+        .unwrap();
+    // Diagnostic-only, unrouted and never-attempted rows must not become a
+    // deleted-channel group or inflate its aggregates.
+    let diagnostic = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &diagnostic,
+            provider_id: None,
+            provider_key_id: None,
+            model: "m",
+            status: "failed",
+            error: Some(
+                "attempt budget exhausted: 0 of 0 attempts used; 1 candidate(s) were not tried",
+            ),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 0,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request(&diagnostic, "failed", 0, 0, 0)
+        .await
+        .unwrap();
+    let unrouted = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&unrouted, "no_route", 0, 0, 1)
+        .await
+        .unwrap();
+    let unattempted = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request_with_cost(&unattempted, "success", 1, 1, Some(0), 1)
+        .await
+        .unwrap();
+
+    let provider_before: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=provider"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let before_groups = provider_before["groups"].as_array().unwrap();
+    assert_eq!(before_groups.len(), 1, "{provider_before}");
+    assert_eq!(before_groups[0]["provider_id"], provider);
+    assert_eq!(before_groups[0]["provider"], "gone");
+    assert_eq!(before_groups[0]["requests"], 1);
+    assert_eq!(before_groups[0]["cost_micros"], 200);
+    let series_before: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=provider"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let before_rows = series_before["series"].as_array().unwrap();
+    assert!(!before_rows.is_empty(), "{series_before}");
+    assert!(
+        before_rows
+            .iter()
+            .all(|row| row["provider_id"] == provider && row["provider"] == "gone"),
+        "{series_before}"
+    );
+    let analytics_before: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let before_health = analytics_before["by_provider"].as_array().unwrap();
+    assert_eq!(before_health.len(), 1, "{analytics_before}");
+    assert_eq!(before_health[0]["provider_id"], provider);
+    assert_eq!(before_health[0]["attempts"], 2);
+    assert_eq!(before_health[0]["requests"], 2);
+    assert_eq!(before_health[0]["successful_attempts"], 1);
+    assert_eq!(before_health[0]["successful_requests"], 1);
+    let model_before: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let key_before: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+
+    assert!(store.delete_provider(provider).await.unwrap());
+
+    let provider_after: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=provider"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let after_groups = provider_after["groups"].as_array().unwrap();
+    assert_eq!(after_groups.len(), 1, "{provider_after}");
+    assert!(after_groups[0]["provider_id"].is_null(), "{provider_after}");
+    assert_eq!(after_groups[0]["provider"], "(deleted provider)");
+    for field in [
+        "requests",
+        "successful",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "cost_micros",
+    ] {
+        assert_eq!(
+            after_groups[0][field], before_groups[0][field],
+            "deleted provider lost {field}: {provider_after}"
+        );
+    }
+    assert_eq!(provider_after["totals"], provider_before["totals"]);
+    let series_after: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=provider"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let after_rows = series_after["series"].as_array().unwrap();
+    assert!(!after_rows.is_empty(), "{series_after}");
+    assert!(
+        after_rows
+            .iter()
+            .all(|row| row["provider_id"].is_null() && row["provider"] == "(deleted provider)"),
+        "{series_after}"
+    );
+    for field in ["requests", "input_tokens", "output_tokens", "cost_micros"] {
+        let sum = |rows: &[Value]| {
+            rows.iter()
+                .map(|row| row[field].as_i64().unwrap())
+                .sum::<i64>()
+        };
+        assert_eq!(
+            sum(after_rows),
+            sum(before_rows),
+            "deleted provider series lost {field}: {series_after}"
+        );
+    }
+    let analytics_after: Value = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let health = analytics_after["by_provider"].as_array().unwrap();
+    assert_eq!(
+        health.len(),
+        1,
+        "diagnostics created a provider row: {analytics_after}"
+    );
+    assert!(health[0]["provider_id"].is_null(), "{analytics_after}");
+    assert_eq!(health[0]["attempts"], 2, "only real channel attempts count");
+    assert_eq!(health[0]["requests"], 2);
+    assert_eq!(health[0]["successful_attempts"], 1);
+    assert_eq!(health[0]["successful_requests"], 1);
+    let health_series = analytics_after["by_provider_series"].as_array().unwrap();
+    assert!(!health_series.is_empty(), "{analytics_after}");
+    assert!(
+        health_series
+            .iter()
+            .all(|point| point["provider_id"].is_null()),
+        "{analytics_after}"
+    );
+    assert_eq!(
+        health_series
+            .iter()
+            .map(|point| point["attempts"].as_i64().unwrap())
+            .sum::<i64>(),
+        2
+    );
+    assert_eq!(
+        health_series
+            .iter()
+            .map(|point| point["successful_attempts"].as_i64().unwrap())
+            .sum::<i64>(),
+        1
+    );
+
+    // Model and key dimensions keep the same usage across the deletion.
+    let model_after: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=model"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(model_after, model_before);
+    let key_after: Value = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(key_after, key_before);
+}

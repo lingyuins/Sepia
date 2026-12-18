@@ -131,7 +131,76 @@ fn validate(input: &AiPoolServiceInput) -> Result<(), String> {
     Ok(())
 }
 
+/// First address of a provider and its first enabled key, read together so a
+/// borrowed service can never pair one address with another address's key.
+struct BorrowedProviderEndpointKey {
+    endpoint: String,
+    nonce: Option<String>,
+    ciphertext: Option<String>,
+}
+
+enum BorrowedProviderCredentials {
+    Ready { endpoint: String, secret: String },
+    NoEndpoint,
+    NoKeyOnFirstAddress,
+    Undecryptable,
+}
+
 impl Store {
+    /// Resolve a provider's first address and the first enabled key bound to
+    /// that address in one read. Historical keys whose endpoint binding is
+    /// NULL belong to the first address, matching route probes and discovery.
+    async fn borrowed_provider_endpoint_key(
+        &self,
+        provider_id: i64,
+    ) -> Result<Option<BorrowedProviderEndpointKey>, String> {
+        let row = sqlx::query(
+            "SELECT e.endpoint AS endpoint, k.nonce AS nonce, k.ciphertext AS ciphertext \
+             FROM provider_endpoints e \
+             LEFT JOIN provider_keys k ON k.provider_id = e.provider_id \
+               AND k.disabled = ? AND (k.endpoint_id = e.id OR k.endpoint_id IS NULL) \
+             WHERE e.provider_id = ? AND e.id = ( \
+               SELECT head.id FROM provider_endpoints head \
+               WHERE head.provider_id = ? ORDER BY head.position, head.id LIMIT 1 \
+             ) ORDER BY k.id LIMIT 1",
+        )
+        .bind(false)
+        .bind(provider_id)
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(|row| BorrowedProviderEndpointKey {
+            endpoint: row.get("endpoint"),
+            nonce: row.get("nonce"),
+            ciphertext: row.get("ciphertext"),
+        }))
+    }
+
+    async fn borrowed_provider_credentials(
+        &self,
+        provider_id: i64,
+        key_store: &KeyStore,
+    ) -> Result<BorrowedProviderCredentials, String> {
+        let Some(target) = self.borrowed_provider_endpoint_key(provider_id).await? else {
+            return Ok(BorrowedProviderCredentials::NoEndpoint);
+        };
+        let endpoint = target.endpoint.trim().trim_end_matches('/').to_string();
+        if endpoint.is_empty() {
+            return Ok(BorrowedProviderCredentials::NoEndpoint);
+        }
+        let (Some(nonce), Some(ciphertext)) = (target.nonce, target.ciphertext) else {
+            return Ok(BorrowedProviderCredentials::NoKeyOnFirstAddress);
+        };
+        let Ok(secret) = key_store.decrypt(&nonce, &ciphertext) else {
+            return Ok(BorrowedProviderCredentials::Undecryptable);
+        };
+        Ok(BorrowedProviderCredentials::Ready {
+            endpoint,
+            secret: secret.to_string(),
+        })
+    }
+
     pub async fn ai_pool_services(&self) -> Result<Vec<AiPoolService>, String> {
         let rows = sqlx::query("SELECT id, name, endpoint, model, models, timeout_seconds, concurrency, enabled, provider_id, created_at, updated_at FROM ai_pool_services ORDER BY position, id")
             .fetch_all(&self.pool)
@@ -166,17 +235,15 @@ impl Store {
         // store an empty encrypted secret and resolve credentials on demand.
         let (endpoint, nonce, ciphertext) = match input.provider_id {
             Some(provider_id) => {
-                let provider = self
-                    .providers()
+                let target = self
+                    .borrowed_provider_endpoint_key(provider_id)
                     .await?
-                    .into_iter()
-                    .find(|provider| provider.id == provider_id)
                     .ok_or("provider not found")?;
-                if provider.key_count == 0 {
-                    return Err("provider has no enabled key".into());
+                if target.nonce.is_none() || target.ciphertext.is_none() {
+                    return Err("provider has no enabled key on its first address".into());
                 }
                 let (nonce, ciphertext) = key_store.encrypt("")?;
-                (provider.endpoint, nonce, ciphertext)
+                (target.endpoint, nonce, ciphertext)
             }
             None => {
                 if input.secret.trim().is_empty() {
@@ -236,17 +303,15 @@ impl Store {
                 .ok_or("service not found".to_string())?;
         let (endpoint, nonce, ciphertext) = match input.provider_id {
             Some(provider_id) => {
-                let provider = self
-                    .providers()
+                let target = self
+                    .borrowed_provider_endpoint_key(provider_id)
                     .await?
-                    .into_iter()
-                    .find(|provider| provider.id == provider_id)
                     .ok_or("provider not found")?;
-                if provider.key_count == 0 {
-                    return Err("provider has no enabled key".into());
+                if target.nonce.is_none() || target.ciphertext.is_none() {
+                    return Err("provider has no enabled key on its first address".into());
                 }
                 let (nonce, ciphertext) = key_store.encrypt("")?;
-                (provider.endpoint, nonce, ciphertext)
+                (target.endpoint, nonce, ciphertext)
             }
             None => {
                 let (nonce, ciphertext) = if input.secret.trim().is_empty() {
@@ -310,7 +375,19 @@ impl Store {
                 .map_err(|e| e.to_string())?
                 .ok_or("service not found".to_string())?;
         if let Some(provider_id) = row.get::<Option<i64>, _>("provider_id") {
-            return self.upstream_key(provider_id, key_store).await;
+            return match self
+                .borrowed_provider_credentials(provider_id, key_store)
+                .await?
+            {
+                BorrowedProviderCredentials::Ready { secret, .. } => Ok(secret),
+                BorrowedProviderCredentials::NoEndpoint => Err("provider has no endpoint".into()),
+                BorrowedProviderCredentials::NoKeyOnFirstAddress => {
+                    Err("provider has no enabled key on its first address".into())
+                }
+                BorrowedProviderCredentials::Undecryptable => {
+                    Err("provider key on its first address could not be decrypted".into())
+                }
+            };
         }
         Ok(key_store
             .decrypt(row.get("nonce"), row.get("ciphertext"))?
@@ -321,13 +398,16 @@ impl Store {
     /// provider's current first address, custom services use the stored one.
     pub async fn ai_pool_endpoint(&self, service: &AiPoolService) -> Result<String, String> {
         match service.provider_id {
-            Some(provider_id) => Ok(self
-                .providers()
-                .await?
-                .into_iter()
-                .find(|provider| provider.id == provider_id)
-                .ok_or("provider not found")?
-                .endpoint),
+            Some(provider_id) => {
+                let Some(target) = self.borrowed_provider_endpoint_key(provider_id).await? else {
+                    return Err("provider not found".into());
+                };
+                let endpoint = target.endpoint.trim().trim_end_matches('/').to_string();
+                if endpoint.is_empty() {
+                    return Err("provider has no endpoint".into());
+                }
+                Ok(endpoint)
+            }
             None => Ok(service.endpoint.clone()),
         }
     }
@@ -357,40 +437,35 @@ impl Store {
                     provider.name
                 )));
             }
-            if provider.key_count == 0 {
-                return Ok(PoolServiceResolution::Skipped(format!(
-                    "borrowed provider \"{}\" has no enabled key",
-                    provider.name
-                )));
-            }
-            let endpoint = provider.endpoint.trim().trim_end_matches('/').to_string();
-            if endpoint.is_empty() {
-                return Ok(PoolServiceResolution::Skipped(format!(
-                    "borrowed provider \"{}\" has no endpoint",
-                    provider.name
-                )));
-            }
             // The planner model is owned by the AI service, not by the
-            // borrowed provider. Use the provider's first enabled key without
-            // applying provider-model scope filtering.
-            let row = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id LIMIT 1")
-                .bind(provider_id).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
-            let Some(row) = row else {
-                return Ok(PoolServiceResolution::Skipped(format!(
-                    "borrowed provider \"{}\" has no enabled key",
-                    provider.name
-                )));
-            };
-            let Ok(secret) = key_store.decrypt(row.get("nonce"), row.get("ciphertext")) else {
-                return Ok(PoolServiceResolution::Skipped(format!(
-                    "borrowed provider \"{}\" key could not be decrypted",
-                    provider.name
-                )));
-            };
-            return Ok(PoolServiceResolution::Ready {
-                endpoint,
-                secret: secret.to_string(),
-            });
+            // borrowed provider. Pair the provider's first address with the
+            // first enabled key bound to that address without applying
+            // provider-model scope filtering.
+            return Ok(
+                match self
+                    .borrowed_provider_credentials(provider_id, key_store)
+                    .await?
+                {
+                    BorrowedProviderCredentials::Ready { endpoint, secret } => {
+                        PoolServiceResolution::Ready { endpoint, secret }
+                    }
+                    BorrowedProviderCredentials::NoEndpoint => PoolServiceResolution::Skipped(
+                        format!("borrowed provider \"{}\" has no endpoint", provider.name),
+                    ),
+                    BorrowedProviderCredentials::NoKeyOnFirstAddress => {
+                        PoolServiceResolution::Skipped(format!(
+                            "borrowed provider \"{}\" has no enabled key on its first address",
+                            provider.name
+                        ))
+                    }
+                    BorrowedProviderCredentials::Undecryptable => {
+                        PoolServiceResolution::Skipped(format!(
+                            "borrowed provider \"{}\" key on its first address could not be decrypted",
+                            provider.name
+                        ))
+                    }
+                },
+            );
         }
         let row = sqlx::query("SELECT nonce, ciphertext FROM ai_pool_services WHERE id = ?")
             .bind(service.id)
@@ -530,8 +605,8 @@ pub struct PoolTestBody {
 }
 
 /// Catalog discovery for an unsaved service draft. A provider-backed draft
-/// borrows the gateway provider's endpoint and first key; custom drafts need
-/// both endpoint and API key (OpenAI-compatible only).
+/// borrows the gateway provider's first address and its bound key; custom
+/// drafts need both endpoint and API key (OpenAI-compatible only).
 async fn test_pool_draft(
     State(state): State<AppState>,
     Json(body): Json<PoolTestBody>,
@@ -546,11 +621,39 @@ async fn test_pool_draft(
         let Some(provider) = provider else {
             return error(StatusCode::NOT_FOUND, "provider not found");
         };
-        let secret = match state.store.upstream_key(provider_id, &state.keys).await {
-            Ok(secret) => secret,
-            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        let (endpoint, secret) = match state
+            .store
+            .borrowed_provider_credentials(provider_id, &state.keys)
+            .await
+        {
+            Ok(BorrowedProviderCredentials::Ready { endpoint, secret }) => (endpoint, secret),
+            Ok(BorrowedProviderCredentials::NoEndpoint) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("borrowed provider \"{}\" has no endpoint", provider.name),
+                );
+            }
+            Ok(BorrowedProviderCredentials::NoKeyOnFirstAddress) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "borrowed provider \"{}\" has no enabled key on its first address",
+                        provider.name
+                    ),
+                );
+            }
+            Ok(BorrowedProviderCredentials::Undecryptable) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "borrowed provider \"{}\" key on its first address could not be decrypted",
+                        provider.name
+                    ),
+                );
+            }
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        return discover_pool_models(&state, &provider.endpoint, &secret).await;
+        return discover_pool_models(&state, &endpoint, &secret).await;
     }
     if body.endpoint.trim().is_empty() || body.secret.trim().is_empty() {
         return error(
@@ -578,18 +681,57 @@ async fn test_pool_service(
         // Explicit draft source wins over saved endpoint and credentials.
         return test_pool_draft(State(state), Json(body)).await;
     }
+    let mut borrowed = None;
+    if service.provider_id.is_some()
+        && (body.endpoint.trim().is_empty() || body.secret.trim().is_empty())
+    {
+        let provider_id = service.provider_id.unwrap_or_default();
+        match state
+            .store
+            .borrowed_provider_credentials(provider_id, &state.keys)
+            .await
+        {
+            Ok(BorrowedProviderCredentials::Ready { endpoint, secret }) => {
+                borrowed = Some((endpoint, secret));
+            }
+            Ok(BorrowedProviderCredentials::NoEndpoint) => {
+                return error(StatusCode::BAD_REQUEST, "borrowed provider has no endpoint");
+            }
+            Ok(BorrowedProviderCredentials::NoKeyOnFirstAddress) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "borrowed provider has no enabled key on its first address",
+                );
+            }
+            Ok(BorrowedProviderCredentials::Undecryptable) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "borrowed provider key on its first address could not be decrypted",
+                );
+            }
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        }
+    }
     let endpoint = if body.endpoint.trim().is_empty() {
-        match state.store.ai_pool_endpoint(&service).await {
-            Ok(endpoint) => endpoint,
-            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        if let Some((endpoint, _)) = &borrowed {
+            endpoint.clone()
+        } else {
+            match state.store.ai_pool_endpoint(&service).await {
+                Ok(endpoint) => endpoint,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            }
         }
     } else {
         body.endpoint.trim().to_string()
     };
     let secret = if body.secret.trim().is_empty() {
-        match state.store.ai_pool_secret(id, &state.keys).await {
-            Ok(secret) => secret,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        if let Some((_, secret)) = &borrowed {
+            secret.clone()
+        } else {
+            match state.store.ai_pool_secret(id, &state.keys).await {
+                Ok(secret) => secret,
+                Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+            }
         }
     } else {
         body.secret.trim().to_string()

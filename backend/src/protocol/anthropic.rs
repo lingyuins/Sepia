@@ -342,6 +342,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let (_, output_tokens) = usage(root, "input_tokens", "output_tokens");
     let input_tokens = root.get("usage").map(normalized_input).unwrap_or(0);
+    let stop_reason = root.get("stop_reason").and_then(Value::as_str);
     let mut response = ChatResponse::from_content(
         root.get("id").and_then(Value::as_str).unwrap_or("").into(),
         root.get("model")
@@ -349,10 +350,16 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             .unwrap_or("")
             .into(),
         content,
-        finish(root.get("stop_reason").and_then(Value::as_str)),
+        finish(stop_reason),
         input_tokens,
         output_tokens,
     );
+    if stop_reason == Some("stop_sequence") {
+        response.native_stop_sequence = root
+            .get("stop_sequence")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
     if let Some(usage) = root.get("usage") {
         (
             response.cached_tokens,
@@ -363,7 +370,14 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     Ok(response)
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
-    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":anthropic_finish(response.finish_reason),"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
+    let (stop_reason, stop_sequence) =
+        match (&response.native_stop_sequence, response.finish_reason) {
+            (Some(sequence), FinishReason::Stop) => {
+                ("stop_sequence", Value::String(sequence.clone()))
+            }
+            _ => (anthropic_finish(response.finish_reason), Value::Null),
+        };
+    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
 }
 #[derive(Default)]
 pub struct Encoder {
@@ -482,10 +496,6 @@ impl Encoder {
                 }
                 StreamEvent::Start { .. } | StreamEvent::Usage { .. } => {}
             }
-        }
-        if !self.stopped && usage.is_some() {
-            let (input_tokens, output_tokens) = self.usage;
-            output.push((Some("message_delta"), json!({"type":"message_delta","delta":{},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
         }
         output
     }

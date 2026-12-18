@@ -903,3 +903,91 @@ async fn assert_downstream_fragmented_tool_arguments(anthropic: bool) {
         "{wire}"
     );
 }
+
+#[tokio::test]
+async fn anthropic_stop_sequence_and_refusal_streams_complete_successfully() {
+    for (stop_reason, stop_sequence, chat_finish) in [
+        ("stop_sequence", json!("END"), "stop"),
+        ("refusal", serde_json::Value::Null, "content_filter"),
+    ] {
+        let wire: String = [
+            json!({"type":"message_start","message":{"id":"msg_1","model":"upstream-model"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":stop_sequence},"usage":{"input_tokens":2,"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let upstream = serve(Router::new().fallback(post(move || {
+            let wire = wire.clone();
+            async move {
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(wire))
+                    .unwrap()
+            }
+        })))
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("stop-reason.db"))
+            .await
+            .unwrap();
+        let provider = provider(&store, "anthropic", ProviderProtocol::Anthropic, upstream).await;
+        store
+            .create_route(NewRoute {
+                slug: "chat".into(),
+                name: "chat".into(),
+                description: String::new(),
+                patterns: vec!["chat".into()],
+                provider_id: provider,
+                model: "upstream-model".into(),
+                is_default: true,
+                list_members: true,
+                candidates: vec![],
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+        let key = store
+            .create_client_key(UpsertClientKey {
+                name: "test".into(),
+                models: vec!["*".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap()
+            .plaintext;
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(
+                &json!({"model":"chat","messages":[{"role":"user","content":"Hello"}],"stream":true}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        let finish = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .find_map(|event| {
+                event["choices"][0]["finish_reason"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        assert_eq!(finish.as_deref(), Some(chat_finish), "{body}");
+        let requests = store.requests().await.unwrap();
+        assert_eq!(requests[0].status, "success", "{stop_reason}");
+    }
+}

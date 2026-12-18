@@ -844,6 +844,66 @@ async fn duplicate_explicit_conversation_ids_do_not_stall_response_history_pages
 }
 
 #[tokio::test]
+async fn duplicate_conversation_item_ids_resolve_to_one_public_position() {
+    let (_address, store, _key, _directory) =
+        gateway(Router::new().route("/v1/chat/completions", post(|| async { reply("ok") }))).await;
+    let conversation = store
+        .create_conversation(
+            1,
+            &json!({}),
+            &[
+                json!({"id":"duplicate","type":"message","role":"user","content":"first"}),
+                json!({"id":"duplicate","type":"message","role":"user","content":"second"}),
+            ],
+        )
+        .await
+        .unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    let newest = store
+        .conversation_items(1, id, 1, true, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0]["content"], "second");
+    let newest_id = newest[0]["id"].as_str().unwrap();
+    assert_ne!(newest_id, "duplicate");
+    let older = store
+        .conversation_items(1, id, 1, true, Some(newest_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0]["content"], "first");
+    assert_ne!(older[0]["id"].as_str().unwrap(), newest_id);
+    assert!(
+        store
+            .conversation_items(1, id, 10, false, Some("duplicate"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .delete_conversation_item(1, id, "duplicate")
+            .await
+            .is_err()
+    );
+    let removed = store
+        .delete_conversation_item(1, id, older[0]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .expect("a unique public id deletes exactly one row");
+    assert_eq!(removed["content"], "first");
+    let remaining = store
+        .conversation_items(1, id, 10, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["content"], "second");
+}
+
+#[tokio::test]
 async fn third_previous_response_retains_ancestors_but_lists_only_current_input() {
     let (address, _store, key, _directory) = gateway(Router::new().route(
         "/v1/chat/completions",

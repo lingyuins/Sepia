@@ -663,3 +663,93 @@ async fn route_weight_validation_is_shared_and_omitted_weights_stay() {
     assert_eq!(failed.status(), 400);
     assert_eq!(gateway.list("/api/v1/routes").await, before);
 }
+
+#[tokio::test]
+async fn route_creation_waits_for_an_inflight_attempt_writer_and_auto_grants_atomically() {
+    let gateway = Gateway::start().await;
+    let provider = gateway.create_provider().await;
+    let first: Value = gateway
+        .request(Method::POST, "/api/v1/routes")
+        .json(&json!({
+            "slug":"first", "name":"first", "description":"", "patterns":["first"],
+            "candidates":[[provider,"m"]]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first_id = first["id"].as_i64().unwrap();
+    gateway
+        .request(Method::POST, "/api/v1/keys")
+        .json(&json!({"name":"auto-grant","models":["first"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    sqlx::query("INSERT INTO requests (id, protocol, model, status, created_at) VALUES ('inflight-route-race', 'openai', 'm', 'success', '2026-12-18T00:00:00+00:00')")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    // Hold the SQLite write reservation while the route save starts. A
+    // deferred save would read MAX(position) from its old snapshot, then fail
+    // with SQLITE_BUSY_SNAPSHOT when this attempt writer commits before its
+    // INSERT upgrades. BEGIN IMMEDIATE waits, then sees the committed state.
+    let mut writer = gateway.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO attempts (request_id, provider_id, model, status, created_at) VALUES ('inflight-route-race', ?, 'm', 'success', '2026-12-18T00:00:00+00:00')")
+        .bind(provider)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let client = gateway.client.clone();
+    let base = gateway.base.clone();
+    let cookie = gateway.cookie.clone();
+    let create = tokio::spawn(async move {
+        client
+            .post(format!("{base}/api/v1/routes"))
+            .header("cookie", cookie)
+            .json(&json!({
+                "slug":"second", "name":"second", "description":"", "patterns":["second"],
+                "candidates":[[provider,"m"]]
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    writer.commit().await.unwrap();
+    let response = create.await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let routes = gateway.store.routes().await.unwrap();
+    assert_eq!(
+        routes
+            .iter()
+            .map(|route| route.slug.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(
+        routes.iter().map(|route| route.id).collect::<Vec<_>>(),
+        [first_id, routes[1].id]
+    );
+    let positions: Vec<i64> = sqlx::query_scalar("SELECT position FROM routes ORDER BY position")
+        .fetch_all(&gateway.pool)
+        .await
+        .unwrap();
+    assert_eq!(positions, [0, 1]);
+    let keys = gateway.store.client_keys().await.unwrap();
+    assert_eq!(keys[0].models, ["first", "second"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM attempts WHERE request_id = 'inflight-route-race'"
+        )
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap(),
+        1
+    );
+}

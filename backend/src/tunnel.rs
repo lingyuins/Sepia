@@ -70,12 +70,35 @@ struct SupervisorState {
     /// spawn again (self-update exec/exit does not run destructors, so a
     /// post-shutdown respawn would orphan sing-box holding the inlet ports).
     shutting_down: bool,
+    /// Recoverable latch for a self-update handoff: no reconcile may allocate,
+    /// write or spawn while the replacement process is being launched. Cleared
+    /// by `resume_after_handoff` if the launch fails.
+    handoff_paused: bool,
+    /// Last self-update handoff failure, kept visible to the console even
+    /// after reconcile reports the sidecar running again.
+    handoff_error: String,
 }
 
 /// Process-wide sidecar supervisor. Cheap to clone (Arc).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TunnelSupervisor {
     inner: Arc<Mutex<SupervisorState>>,
+    /// Serializes reconcile against handoff pause so an in-flight reconcile
+    /// finishes (or observes the pause latch) before the child is killed.
+    reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wakes the sweep's sleep when a paused handoff fails and probing should
+    /// resume immediately instead of waiting for the next reconcile interval.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Default for TunnelSupervisor {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SupervisorState::default())),
+            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 pub fn shared() -> TunnelSupervisor {
@@ -87,6 +110,13 @@ impl TunnelSupervisor {
         let state = self.inner.lock().unwrap();
         let mut status = state.status.clone();
         status.ready = state.ready.len() as i64;
+        if !state.handoff_error.is_empty() {
+            if status.error.is_empty() {
+                status.error = state.handoff_error.clone();
+            } else if !status.error.contains(&state.handoff_error) {
+                status.error = format!("{}; {}", state.handoff_error, status.error);
+            }
+        }
         status
     }
 
@@ -105,14 +135,18 @@ impl TunnelSupervisor {
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
     ) {
+        let _reconcile = self.reconcile_lock.lock().await;
         let Some(_activity) = store.maintenance().try_activity() else {
             return;
         };
-        // Terminal state: after shutdown() nothing may respawn. Checked at
-        // entry AND again inside the spawn lock (a shutdown racing an
-        // in-flight reconcile must win before the child is installed).
-        if self.inner.lock().unwrap().shutting_down {
-            return;
+        // Terminal and handoff-pause states: nothing may respawn. Checked at
+        // entry AND again inside the spawn lock (a shutdown or handoff pause
+        // racing an in-flight reconcile must win before the child is installed).
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.shutting_down || inner.handoff_paused {
+                return;
+            }
         }
         // A previous kill whose exit was not confirmed yet: retry the bounded
         // wait. Until the old process is really gone nothing may respawn —
@@ -276,25 +310,21 @@ impl TunnelSupervisor {
                 hex::encode(Sha256::digest(config.to_string().as_bytes()))
             };
             let config_path = sing_box_directory(data_directory).join("config.json");
-            let write = write_config(&config_path, &config).await;
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
             self.inner.lock().unwrap().config_path = Some(config_path.clone());
-            if let Err(message) = write {
+            if let Err(message) = write_config(&config_path, &config).await {
                 self.set_status("error", &message);
                 remove_config(&config_path).await;
                 return;
             }
-            // Re-check terminal state immediately before spawning: a
-            // shutdown() racing this reconcile (during write_config/resolve)
-            // must prevent the child install, not merely abort the sweep.
-            if self.inner.lock().unwrap().shutting_down {
-                remove_config(&config_path).await;
-                return;
-            }
+            // Re-check terminal/pause state immediately before spawning: a
+            // shutdown or handoff pause racing this reconcile (during
+            // write_config/resolve) must prevent the child install, not
+            // merely abort the sweep.
             let spawned = {
                 let mut inner = self.inner.lock().unwrap();
-                if inner.shutting_down || inner.stopping.is_some() {
+                if inner.shutting_down || inner.handoff_paused || inner.stopping.is_some() {
                     // Lost the race: never install a child after shutdown or
                     // over a still-stopping process. The guard drops at the end
                     // of this block, before any await below.
@@ -379,6 +409,47 @@ impl TunnelSupervisor {
     pub async fn pause(&self) {
         self.stop_child().await;
         self.inner.lock().unwrap().ready.clear();
+    }
+    /// Recoverable pause for a self-update handoff. Unlike `shutdown()` this
+    /// does not latch the terminal state: if `restart_process` fails, the old
+    /// gateway calls `resume_after_handoff` and its tunnel starts probing again.
+    pub async fn pause_for_handoff(&self) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.handoff_paused = true;
+            inner.handoff_error.clear();
+        }
+        // Wait for an in-flight reconcile to finish while the pause latch
+        // already stops any new one from starting; then stop the child and
+        // remove the plaintext config before exec/exit can strand it.
+        let _reconcile = self.reconcile_lock.lock().await;
+        self.stop_child().await;
+        for _ in 0..3 {
+            if self.inner.lock().unwrap().stopping.is_none() {
+                break;
+            }
+            self.stop_child().await;
+        }
+        let config_path = self.inner.lock().unwrap().config_path.take();
+        if let Some(config_path) = config_path {
+            remove_config(&config_path).await;
+        }
+        self.inner.lock().unwrap().ready.clear();
+    }
+    /// Undo `pause_for_handoff` after a failed handoff attempt. Reports the
+    /// failure through `status()` and wakes the sweep so probing resumes now;
+    /// the terminal `shutting_down` latch is never set by handoff pause.
+    pub async fn resume_after_handoff(&self, failure: Option<String>) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.handoff_paused = false;
+            if let Some(message) = failure {
+                inner.handoff_error = message.clone();
+                inner.status.state = "error".into();
+                inner.status.error = message;
+            }
+        }
+        self.wake.notify_one();
     }
     /// Stop the sidecar and clear its runtime bookkeeping. Public so the
     /// self-update restart path can kill the child BEFORE exec/exit — neither
@@ -894,11 +965,15 @@ pub fn spawn_sweep(
                 .await;
             // Sleep in short ticks so shutdown does not wait a full interval;
             // check the stop flag after every tick AND after reconcile returns.
+            // A failed handoff wakes the sweep so the tunnel resumes promptly.
             for _ in 0..(RECONCILE_SECONDS * 10) {
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    _ = supervisor.wake.notified() => break,
+                }
             }
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;

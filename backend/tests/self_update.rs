@@ -37,27 +37,34 @@ fn package_prefix(version: &str) -> String {
     format!("sepia-{version}-{}", platform_artifact().unwrap())
 }
 
-fn archive_bytes(version: &str, binary: &[u8], frontend: &[u8]) -> Vec<u8> {
-    let prefix = package_prefix(version);
+fn archive_bytes_entries(_version: &str, entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
-    for (path, contents) in [
-        (
-            format!("{prefix}/bin/{}", self_update::binary_name()),
-            binary,
-        ),
-        (format!("{prefix}/frontend/dist/index.html"), frontend),
-        (format!("{prefix}/LICENSE"), b"license".as_slice()),
-    ] {
+    for (path, contents) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(contents.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        builder.append_data(&mut header, path, contents).unwrap();
+        builder.append_data(&mut header, path, *contents).unwrap();
     }
     let raw = builder.into_inner().unwrap();
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut encoder, &raw).unwrap();
     encoder.finish().unwrap()
+}
+
+fn archive_bytes(version: &str, binary: &[u8], frontend: &[u8]) -> Vec<u8> {
+    let prefix = package_prefix(version);
+    let binary_path = format!("{prefix}/bin/{}", self_update::binary_name());
+    let frontend_path = format!("{prefix}/frontend/dist/index.html");
+    let license_path = format!("{prefix}/LICENSE");
+    archive_bytes_entries(
+        version,
+        &[
+            (&binary_path, binary),
+            (&frontend_path, frontend),
+            (&license_path, b"license".as_slice()),
+        ],
+    )
 }
 
 #[derive(Clone)]
@@ -74,6 +81,16 @@ impl MockRelease {
         let checksum = checksum_override
             .map(str::to_string)
             .unwrap_or_else(|| hex::encode(Sha256::digest(&archive)));
+        Self {
+            version: version.into(),
+            archive,
+            checksum,
+            notes: "self-update test release".into(),
+        }
+    }
+
+    fn from_archive(version: &str, archive: Vec<u8>) -> Self {
+        let checksum = hex::encode(Sha256::digest(&archive));
         Self {
             version: version.into(),
             archive,
@@ -305,12 +322,18 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
         .unwrap();
     let binary = staged_binary_path(directory.path(), &version);
     assert_eq!(std::fs::read(&binary).unwrap(), b"new binary");
-    let frontend = updates_directory(directory.path())
-        .join(&version)
-        .join("frontend/dist/index.html");
-    assert_eq!(std::fs::read(frontend).unwrap(), b"<html>new</html>");
     let marker = read_marker(directory.path()).unwrap();
     assert_eq!(marker.version, version);
+    assert!(
+        marker.directory.is_some(),
+        "new markers name their immutable staging directory"
+    );
+    let (handoff_binary, handoff_frontend) = self_update::handoff_target(directory.path()).unwrap();
+    assert_eq!(handoff_binary, binary);
+    assert_eq!(
+        std::fs::read(handoff_frontend.join("index.html")).unwrap(),
+        b"<html>new</html>"
+    );
     assert!(
         !updates_directory(directory.path())
             .join(".download-")
@@ -366,6 +389,238 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
         !updates_directory(directory.path())
             .join(".download-")
             .exists()
+    );
+}
+
+#[tokio::test]
+async fn staging_the_same_version_again_preserves_the_complete_previous_update() {
+    let version = newer_version();
+    let directory = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::new();
+
+    let original = MockRelease::new(&version, b"old binary", b"<html>old</html>", None);
+    let original_address = mock_release_server(original.clone()).await;
+    let base = format!("http://{original_address}");
+    let parsed = self_update::parse_release(&original.body(&base)).unwrap();
+    self_update::stage_release(&client, directory.path(), &parsed)
+        .await
+        .0
+        .unwrap();
+    let first_marker = read_marker(directory.path()).unwrap();
+    let first_directory =
+        updates_directory(directory.path()).join(first_marker.directory.as_ref().unwrap());
+    let (first_binary, first_frontend) = self_update::handoff_target(directory.path()).unwrap();
+    assert_eq!(std::fs::read(&first_binary).unwrap(), b"old binary");
+
+    // A same-version retry whose archive stops after writing the binary must
+    // not touch the directory the valid marker still references.
+    let prefix = package_prefix(&version);
+    let binary_path = format!("{prefix}/bin/{}", self_update::binary_name());
+    let incomplete = MockRelease::from_archive(
+        &version,
+        archive_bytes_entries(&version, &[(&binary_path, b"partial binary".as_slice())]),
+    );
+    let incomplete_address = mock_release_server(incomplete.clone()).await;
+    let base = format!("http://{incomplete_address}");
+    let parsed = self_update::parse_release(&incomplete.body(&base)).unwrap();
+    let error = self_update::stage_release(&client, directory.path(), &parsed)
+        .await
+        .0
+        .unwrap_err();
+    assert!(error.contains("no frontend bundle"), "{error}");
+    let unchanged_marker = read_marker(directory.path()).unwrap();
+    assert_eq!(unchanged_marker.directory, first_marker.directory);
+    let (unchanged_binary, unchanged_frontend) =
+        self_update::handoff_target(directory.path()).unwrap();
+    assert_eq!(unchanged_binary, first_binary);
+    assert_eq!(unchanged_frontend, first_frontend);
+    assert_eq!(std::fs::read(&unchanged_binary).unwrap(), b"old binary");
+    assert_eq!(
+        std::fs::read(unchanged_frontend.join("index.html")).unwrap(),
+        b"<html>old</html>"
+    );
+    let leftover_stage = std::fs::read_dir(updates_directory(directory.path()))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".stage-"));
+    assert!(
+        !leftover_stage,
+        "failed staging must remove its temp directory"
+    );
+
+    // A complete retry switches the marker but keeps a valid directory
+    // for installed launchers that resolve the version directly.
+    let retry = MockRelease::new(&version, b"new binary", b"<html>new</html>", None);
+    let retry_address = mock_release_server(retry.clone()).await;
+    let base = format!("http://{retry_address}");
+    let parsed = self_update::parse_release(&retry.body(&base)).unwrap();
+    self_update::stage_release(&client, directory.path(), &parsed)
+        .await
+        .0
+        .unwrap();
+    let retried_marker = read_marker(directory.path()).unwrap();
+    assert_ne!(retried_marker.directory, first_marker.directory);
+    let (new_binary, new_frontend) = self_update::handoff_target(directory.path()).unwrap();
+    assert_eq!(std::fs::read(&new_binary).unwrap(), b"new binary");
+    assert_eq!(
+        std::fs::read(new_frontend.join("index.html")).unwrap(),
+        b"<html>new</html>"
+    );
+    assert_eq!(
+        first_directory,
+        updates_directory(directory.path()).join(&version)
+    );
+    assert_eq!(std::fs::read(first_binary).unwrap(), b"old binary");
+}
+
+#[tokio::test]
+async fn handoff_accepts_legacy_markers_and_requires_a_complete_frontend() {
+    let directory = tempfile::tempdir().unwrap();
+    let version = newer_version();
+    let updates = updates_directory(directory.path());
+    let canonical = updates.join(&version);
+    let binary = canonical.join("bin").join(self_update::binary_name());
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, b"legacy binary").unwrap();
+    std::fs::create_dir_all(&updates).unwrap();
+    // Pre-fix marker shape: no `directory` field, staging in <updates>/<version>.
+    std::fs::write(
+        updates.join("current.json"),
+        serde_json::to_vec(&json!({
+            "version": version,
+            "staged_at": "2026-11-19T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        self_update::handoff_target(directory.path()).is_none(),
+        "a binary without the console entry must not be selected"
+    );
+    let frontend = canonical.join("frontend/dist");
+    std::fs::create_dir_all(&frontend).unwrap();
+    std::fs::write(frontend.join("index.html"), b"<html>legacy</html>").unwrap();
+    let (selected_binary, selected_frontend) =
+        self_update::handoff_target(directory.path()).unwrap();
+    assert_eq!(selected_binary, binary);
+    assert_eq!(selected_frontend, frontend);
+
+    // A marker naming a path outside the updates directory is rejected even
+    // when its binary and frontend exist.
+    let outside = directory.path().join("outside");
+    std::fs::create_dir_all(outside.join("bin")).unwrap();
+    std::fs::write(
+        outside.join("bin").join(self_update::binary_name()),
+        b"outside",
+    )
+    .unwrap();
+    std::fs::create_dir_all(outside.join("frontend/dist")).unwrap();
+    std::fs::write(outside.join("frontend/dist/index.html"), b"<html>").unwrap();
+    std::fs::write(
+        updates.join("current.json"),
+        serde_json::to_vec(&json!({
+            "version": version,
+            "staged_at": "2026-11-19T00:00:00Z",
+            "directory": "../outside"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(self_update::handoff_target(directory.path()).is_none());
+}
+
+#[tokio::test]
+async fn failed_handoff_resumes_probing_and_reports_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("handoff-failure.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let tunnels = sepia_gateway::tunnel::shared();
+    let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
+    proxies.set_ready([7].into_iter().collect());
+    let version = newer_version();
+    stage_fixture(directory.path(), &version);
+    let operation = store.maintenance().try_operation().unwrap();
+    self_update::schedule_restart(
+        directory.path().to_path_buf(),
+        tunnels.clone(),
+        proxies.clone(),
+        operation,
+    );
+    let mut reported = false;
+    for _ in 0..80 {
+        if tunnels
+            .status()
+            .error
+            .contains("self-update handoff failed")
+        {
+            reported = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        reported,
+        "the console tunnel status must report the failed handoff: {:?}",
+        tunnels.status()
+    );
+    assert!(
+        proxies.tunnel_ready().is_empty(),
+        "a paused handoff must clear the ready inlet set"
+    );
+    // A failed launch leaves the supervisor paused=false and never sets the
+    // terminal shutdown latch, so reconcile runs again (idle: no tunnel nodes).
+    tunnels
+        .reconcile(&store, &keys, &proxies, directory.path())
+        .await;
+    let status = tunnels.status();
+    assert_eq!(status.state, "idle", "probe must resume: {status:?}");
+    assert!(
+        status.error.contains("self-update handoff failed"),
+        "the failure stays visible after recovery: {status:?}"
+    );
+    let mut retry_available = false;
+    for _ in 0..40 {
+        if let Ok(operation) = store.maintenance().try_operation() {
+            drop(operation);
+            retry_available = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        retry_available,
+        "the failed handoff task must release the maintenance operation"
+    );
+}
+
+#[tokio::test]
+async fn handoff_pause_blocks_reconcile_until_resumed() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("handoff-pause.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let tunnels = sepia_gateway::tunnel::shared();
+    let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
+    tunnels.pause_for_handoff().await;
+    tunnels
+        .reconcile(&store, &keys, &proxies, directory.path())
+        .await;
+    assert_eq!(
+        tunnels.status().state,
+        "",
+        "no reconcile may run while the handoff pause is held"
+    );
+    tunnels.resume_after_handoff(None).await;
+    tunnels
+        .reconcile(&store, &keys, &proxies, directory.path())
+        .await;
+    assert_eq!(
+        tunnels.status().state,
+        "idle",
+        "resume must allow probing again"
     );
 }
 
@@ -482,4 +737,245 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
         "a reached checksum response must survive a neutral archive timeout"
     );
     assert!(read_marker(directory.path()).is_none());
+}
+
+/// Minimal SOCKS5 exit used by the real sing-box handoff recovery test. It
+/// completes the handshake, counts the CONNECT and answers the tunnelled HTTP
+/// request with the exit label as the body.
+async fn mock_socks_exit(
+    label: &'static str,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let mut header = [0u8; 2];
+                if socket.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; header[1] as usize];
+                if socket.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if socket.write_all(&[5, 0]).await.is_err() {
+                    return;
+                }
+                let mut request = [0u8; 4];
+                if socket.read_exact(&mut request).await.is_err() {
+                    return;
+                }
+                let address_len = match request[3] {
+                    1 => 4,
+                    3 => {
+                        let mut length = [0u8; 1];
+                        if socket.read_exact(&mut length).await.is_err() {
+                            return;
+                        }
+                        length[0] as usize
+                    }
+                    4 => 16,
+                    _ => return,
+                };
+                let mut rest = vec![0u8; address_len + 2];
+                if socket.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                if socket
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut buffer = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buffer.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    buffer.push(byte[0]);
+                    if buffer.len() > 8192 {
+                        return;
+                    }
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{label}"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+/// Real sing-box path: a failed self-update launch must not strand the live
+/// gateway in terminal tunnel shutdown; probing resumes and requests keep
+/// leaving through the tunnel's original exit.
+#[tokio::test]
+async fn failed_handoff_resumes_the_original_tunnel_exit() {
+    let Ok(configured) = std::env::var("SEPIA_TEST_SING_BOX") else {
+        eprintln!("skipping real handoff tunnel test: set SEPIA_TEST_SING_BOX");
+        return;
+    };
+    let (exit_port, hits) = mock_socks_exit("A").await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("handoff-tunnel.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    store
+        .set_setting("sing_box_path", &json!(configured))
+        .await
+        .unwrap();
+    let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+    let node = sepia_gateway::proxy_feed::FeedNode {
+        scheme: "ss".into(),
+        host: "a.example".into(),
+        port: exit_port as i64,
+        username: String::new(),
+        password: String::new(),
+        tunnel: Some(json!({
+            "type": "socks",
+            "server": "127.0.0.1",
+            "server_port": exit_port,
+            "version": "5",
+        })),
+    };
+    store
+        .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+        .await
+        .unwrap();
+    let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
+    let tunnels = sepia_gateway::tunnel::shared();
+    sepia_gateway::tunnel::spawn_sweep(
+        tunnels.clone(),
+        store.clone(),
+        keys.clone(),
+        proxies.clone(),
+        directory.path().to_path_buf(),
+    );
+    let mut up = false;
+    for _ in 0..150 {
+        if proxies.tunnel_ready().len() == 1 {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(up, "tunnel never came up: {:?}", tunnels.status());
+    let selection = proxies
+        .select(
+            &store,
+            &keys,
+            Some(pool.id),
+            true,
+            10,
+            reqwest::Client::new(),
+        )
+        .await;
+    assert!(
+        selection.entry_id.is_some(),
+        "initial selection fell back to direct"
+    );
+    let body = selection
+        .client
+        .get("http://exit-test.invalid/")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "A");
+    let initial_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(initial_hits >= 1);
+
+    let version = newer_version();
+    stage_fixture(directory.path(), &version);
+    let operation = store.maintenance().try_operation().unwrap();
+    self_update::schedule_restart(
+        directory.path().to_path_buf(),
+        tunnels.clone(),
+        proxies.clone(),
+        operation,
+    );
+    let mut failed = false;
+    for _ in 0..100 {
+        if tunnels
+            .status()
+            .error
+            .contains("self-update handoff failed")
+        {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        failed,
+        "handoff failure was not reported: {:?}",
+        tunnels.status()
+    );
+    let mut recovered = false;
+    for _ in 0..150 {
+        if proxies.tunnel_ready().len() == 1 && tunnels.status().state == "running" {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered,
+        "tunnel probing did not recover after failed handoff: {:?}",
+        tunnels.status()
+    );
+    let selection = proxies
+        .select(
+            &store,
+            &keys,
+            Some(pool.id),
+            true,
+            10,
+            reqwest::Client::new(),
+        )
+        .await;
+    assert!(
+        selection.entry_id.is_some(),
+        "selection fell back to direct after recovery"
+    );
+    let body = selection
+        .client
+        .get("http://exit-test.invalid/")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "A", "recovered tunnel left through the wrong exit");
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) > initial_hits,
+        "the recovered tunnel did not forward through the original exit"
+    );
+    let status = tunnels.status();
+    assert_eq!(status.state, "running", "status: {status:?}");
+    assert!(status.error.contains("self-update handoff failed"));
+    tunnels.shutdown().await;
 }

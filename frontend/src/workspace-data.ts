@@ -15,6 +15,7 @@ import {
   type ApiSettings,
 } from './api.ts'
 import type { ChannelGroup, Plugin, Provider, RequestRecord, RouteRule, Settings } from './workspace.tsx'
+import { defaultSettings } from './settings.ts'
 
 export const workspaceDomains = [
   'providers',
@@ -54,28 +55,31 @@ export const emptyAnalytics: ApiAnalytics = {
   cost_micros: 0,
 }
 
+// A full GET /api/v1/settings returns only explicitly stored keys. Absent keys
+// use the gateway's own defaults, never a browser value left over from another
+// database; browser-local interface preferences still come from `current`.
 export function mergeServerSettings(current: Settings, server: ApiSettings): Settings {
   return {
     ...current,
-    retries: String(server.max_attempts ?? current.retries),
-    connectTimeout: String(server.connect_timeout_seconds ?? current.connectTimeout),
-    firstByteTimeout: String(server.first_byte_timeout_seconds ?? current.firstByteTimeout),
-    streamIdleTimeout: String(server.stream_idle_timeout_seconds ?? current.streamIdleTimeout),
-    retryAfterCap: String(server.retry_after_cap_seconds ?? current.retryAfterCap),
-    logBodies: server.log_bodies ?? current.logBodies,
-    bodyRetentionDays: String(server.body_retention_days ?? current.bodyRetentionDays),
-    normalizePrefixes: server.model_normalize_router_prefixes ?? current.normalizePrefixes,
-    normalizeSuffixes: server.model_normalize_functional_suffixes ?? current.normalizeSuffixes,
-    normalizeMappings: server.model_normalize_explicit_mappings ?? current.normalizeMappings,
-    aiPoolEnabled: server.ai_pool_enabled ?? current.aiPoolEnabled,
-    mcpServerEnabled: server.mcp_server_enabled ?? current.mcpServerEnabled,
-    proxyPoolEnabled: server.proxy_pool_enabled ?? current.proxyPoolEnabled,
-    singBoxPath: server.sing_box_path ?? current.singBoxPath,
-    workspace: server.workspace_name ?? current.workspace,
-    deployment: server.gateway_deployment ?? current.deployment,
-    protocol: server.gateway_protocol ?? current.protocol,
-    host: server.gateway_host ?? current.host,
-    port: server.gateway_port ?? current.port,
+    retries: String(server.max_attempts ?? defaultSettings.retries),
+    connectTimeout: String(server.connect_timeout_seconds ?? defaultSettings.connectTimeout),
+    firstByteTimeout: String(server.first_byte_timeout_seconds ?? defaultSettings.firstByteTimeout),
+    streamIdleTimeout: String(server.stream_idle_timeout_seconds ?? defaultSettings.streamIdleTimeout),
+    retryAfterCap: String(server.retry_after_cap_seconds ?? defaultSettings.retryAfterCap),
+    logBodies: server.log_bodies ?? defaultSettings.logBodies,
+    bodyRetentionDays: String(server.body_retention_days ?? defaultSettings.bodyRetentionDays),
+    normalizePrefixes: server.model_normalize_router_prefixes ?? defaultSettings.normalizePrefixes,
+    normalizeSuffixes: server.model_normalize_functional_suffixes ?? defaultSettings.normalizeSuffixes,
+    normalizeMappings: server.model_normalize_explicit_mappings ?? defaultSettings.normalizeMappings,
+    aiPoolEnabled: server.ai_pool_enabled ?? defaultSettings.aiPoolEnabled,
+    mcpServerEnabled: server.mcp_server_enabled ?? defaultSettings.mcpServerEnabled,
+    proxyPoolEnabled: server.proxy_pool_enabled ?? defaultSettings.proxyPoolEnabled,
+    singBoxPath: server.sing_box_path ?? defaultSettings.singBoxPath,
+    workspace: server.workspace_name ?? defaultSettings.workspace,
+    deployment: server.gateway_deployment ?? defaultSettings.deployment,
+    protocol: server.gateway_protocol ?? defaultSettings.protocol,
+    host: server.gateway_host ?? defaultSettings.host,
+    port: server.gateway_port ?? defaultSettings.port,
   }
 }
 

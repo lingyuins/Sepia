@@ -63,7 +63,10 @@ fn log_bodies(settings: &std::collections::HashMap<String, serde_json::Value>) -
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }
-pub struct Snapshots(ArcSwap<ConfigSnapshot>);
+pub struct Snapshots {
+    current: ArcSwap<ConfigSnapshot>,
+    refresh: tokio::sync::Mutex<()>,
+}
 async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
     let settings = store.settings().await?;
     let prices = store
@@ -137,13 +140,48 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
 }
 impl Snapshots {
     pub async fn load(store: &Store) -> Result<Self, String> {
-        Ok(Self(ArcSwap::from_pointee(snapshot(store).await?)))
+        Ok(Self {
+            current: ArcSwap::from_pointee(snapshot(store).await?),
+            refresh: Default::default(),
+        })
     }
     pub fn get(&self) -> Arc<ConfigSnapshot> {
-        self.0.load_full()
+        self.current.load_full()
     }
     pub async fn refresh(&self, store: &Store) -> Result<(), String> {
-        self.0.store(Arc::new(snapshot(store).await?));
+        // Serialize the whole read/publish interval. Inference reads remain lock-free.
+        let _writer = self.refresh.lock().await;
+        self.current.store(Arc::new(snapshot(store).await?));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_refresh_reads_settings_after_prior_writer_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&dir.path().join("refresh.db"))
+            .await
+            .unwrap();
+        store
+            .set_setting("log_bodies", &serde_json::json!(true))
+            .await
+            .unwrap();
+        let snapshots = Snapshots::load(&store).await.unwrap();
+        let prior = snapshots.refresh.lock().await;
+        let queued = snapshots.refresh(&store);
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        store
+            .set_setting("log_bodies", &serde_json::json!(false))
+            .await
+            .unwrap();
+        assert!(snapshots.get().log_bodies);
+        drop(prior);
+        queued.await.unwrap();
+        assert!(!snapshots.get().log_bodies);
     }
 }

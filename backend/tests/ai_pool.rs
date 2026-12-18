@@ -2,6 +2,8 @@ use axum::{Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, ProviderProtocol, Store,
     server::{AppState, app},
+    store::ProviderEndpointSave,
+    updates::ProviderUpdate,
 };
 use serde_json::{Value, json};
 use std::{
@@ -187,6 +189,73 @@ async fn ai_upstream_flags(
     );
     let address = serve(Router::new().fallback(handler).with_state(mock.clone())).await;
     (address, mock.hits)
+}
+
+/// Recording OpenAI-compatible upstream for address/key pairing tests. It
+/// records each request path and Authorization header, answers catalog
+/// detection, and echoes a planner route for generation.
+type AuthHit = (String, String);
+
+async fn ai_upstream_recording() -> (SocketAddr, Arc<Mutex<Vec<AuthHit>>>) {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let handler = any(
+        |State(hits): State<Arc<Mutex<Vec<AuthHit>>>>, request: axum::extract::Request| async move {
+            let path = request.uri().path().to_string();
+            let authorization = request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            hits.lock().unwrap().push((path.clone(), authorization));
+            if path.ends_with("/models") {
+                return axum::Json(json!({"data":[{"id":"planner-x"}]})).into_response();
+            }
+            let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let content = value
+                .pointer("/messages/1/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let routes: Vec<Value> = content
+                .lines()
+                .filter(|line| line.starts_with("provider_id="))
+                .map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let provider_id: i64 = parts
+                        .next()
+                        .unwrap()
+                        .trim_start_matches("provider_id=")
+                        .parse()
+                        .unwrap();
+                    let model = parts
+                        .find_map(|token| token.strip_prefix("model="))
+                        .unwrap()
+                        .to_string();
+                    json!({
+                        "slug": model,
+                        "name": model,
+                        "patterns": [model],
+                        "candidates": [{"provider_id": provider_id, "model": model}]
+                    })
+                })
+                .collect();
+            axum::Json(json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json!({"routes": routes}).to_string()
+                    }
+                }]
+            }))
+            .into_response()
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(hits.clone())).await;
+    (address, hits)
 }
 
 // Keep the TempDir alive in the caller (Linux CI deletes SQLite files on drop).
@@ -872,6 +941,504 @@ async fn provider_backed_pool_service_borrows_provider_credentials() {
         state.store.ai_pool_secret(id, &state.keys).await.unwrap(),
         "replacement-key"
     );
+}
+
+#[tokio::test]
+async fn provider_backed_service_pairs_first_address_with_its_own_key() {
+    let (first_upstream, first_hits) = ai_upstream_recording().await;
+    let (second_upstream, second_hits) = ai_upstream_recording().await;
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("ai_pair.db");
+    let store = Store::connect(&db_path).await.unwrap();
+    let keys = KeyStore::testing();
+    let first_endpoint = format!("http://{first_upstream}");
+    let second_endpoint = format!("http://{second_upstream}");
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "unified-relay".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: first_endpoint.clone(),
+                models: vec!["m-a".into()],
+                plugin_id: None,
+                mode: "unified".into(),
+                rewrite: Default::default(),
+            },
+            "key-a-old",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let first_id = store.provider_endpoints(provider.id).await.unwrap()[0].id;
+    let second_id = store
+        .append_provider_endpoint(provider.id, &second_endpoint)
+        .await
+        .unwrap();
+    let second_key = store
+        .add_provider_key(provider.id, "key-b", None, Some(second_id), &keys)
+        .await
+        .unwrap();
+    let old_first_key = store
+        .provider_keys(provider.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.endpoint_id == Some(first_id))
+        .unwrap()
+        .id;
+    assert!(
+        store
+            .delete_provider_key(provider.id, old_first_key)
+            .await
+            .unwrap()
+    );
+    let first_key = store
+        .add_provider_key(provider.id, "key-a-new", None, Some(first_id), &keys)
+        .await
+        .unwrap();
+    assert!(
+        first_key > second_key,
+        "rotating the first address must leave the second address key id lower"
+    );
+
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    let created = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"from-provider","provider_id":provider.id,"model":"planner-x",
+            "models":["planner-x"],"timeout_seconds":10,"concurrency":1,"enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = created.status();
+    let body = created.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let service_id = created["id"].as_i64().unwrap();
+    assert_eq!(created["endpoint"], json!(first_endpoint));
+
+    let detect = client
+        .post(format!("{base}/api/v1/ai/pool/{service_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detect.status(), 200);
+    let detect: Value = detect.json().await.unwrap();
+    assert_eq!(detect["models"], json!(["planner-x"]));
+    assert_eq!(
+        *first_hits.lock().unwrap(),
+        vec![("/v1/models".to_string(), "Bearer key-a-new".to_string())],
+        "detection must send the first address its own rotated key"
+    );
+    assert!(second_hits.lock().unwrap().is_empty());
+
+    first_hits.lock().unwrap().clear();
+    let draft = client
+        .post(format!("{base}/api/v1/ai/pool/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"provider_id":provider.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(draft.status(), 200);
+    assert_eq!(
+        *first_hits.lock().unwrap(),
+        vec![("/v1/models".to_string(), "Bearer key-a-new".to_string())]
+    );
+    assert!(second_hits.lock().unwrap().is_empty());
+
+    first_hits.lock().unwrap().clear();
+    let generated = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group","batch_size":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), 200);
+    assert_eq!(
+        *first_hits.lock().unwrap(),
+        vec![(
+            "/v1/chat/completions".to_string(),
+            "Bearer key-a-new".to_string()
+        )],
+        "generation must send the first address its own rotated key"
+    );
+    assert!(second_hits.lock().unwrap().is_empty());
+
+    // Reorder B before A while keeping each address's bound key identity.
+    let indexed_endpoints = [
+        ProviderEndpointSave {
+            id: Some(Some(second_id)),
+            endpoint: second_endpoint.clone(),
+            keys: vec![],
+        },
+        ProviderEndpointSave {
+            id: Some(Some(first_id)),
+            endpoint: first_endpoint.clone(),
+            keys: vec![],
+        },
+    ];
+    store
+        .save_provider_configuration(
+            ProviderUpdate {
+                id: provider.id,
+                name: &provider.name,
+                protocol: provider.protocol,
+                endpoint: &second_endpoint,
+                models: &provider.models,
+                group: &provider.group_id,
+                enabled: true,
+                plugin_id: provider.plugin_id.as_deref(),
+                mode: "unified",
+                proxy_pool_id: provider.proxy_pool_id,
+                rewrite: &provider.rewrite,
+            },
+            Some(&indexed_endpoints),
+            &[],
+            &[],
+            &[],
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let reordered = store.provider_endpoints(provider.id).await.unwrap();
+    assert_eq!(reordered[0].id, second_id);
+    assert_eq!(reordered[1].id, first_id);
+
+    // Rotate the new first address's key after the reorder: the other
+    // address still owns the smaller key id.
+    let second_key_now = store
+        .provider_keys(provider.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.endpoint_id == Some(second_id))
+        .unwrap()
+        .id;
+    assert!(
+        store
+            .delete_provider_key(provider.id, second_key_now)
+            .await
+            .unwrap()
+    );
+    let rotated_second_key = store
+        .add_provider_key(provider.id, "key-b-new", None, Some(second_id), &keys)
+        .await
+        .unwrap();
+    assert!(rotated_second_key > first_key);
+    assert_eq!(
+        state
+            .store
+            .ai_pool_secret(service_id, &state.keys)
+            .await
+            .unwrap(),
+        "key-b-new"
+    );
+    let service = state
+        .store
+        .ai_pool_services()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|service| service.id == service_id)
+        .unwrap();
+    assert_eq!(
+        state.store.ai_pool_endpoint(&service).await.unwrap(),
+        second_endpoint
+    );
+
+    let updated = client
+        .put(format!("{base}/api/v1/ai/pool/{service_id}"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"from-provider","provider_id":provider.id,"model":"planner-x",
+            "models":["planner-x"],"timeout_seconds":10,"concurrency":1,"enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = updated.status();
+    let body = updated.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let updated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated["endpoint"], json!(second_endpoint));
+
+    first_hits.lock().unwrap().clear();
+    second_hits.lock().unwrap().clear();
+    let detect = client
+        .post(format!("{base}/api/v1/ai/pool/{service_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detect.status(), 200);
+    assert_eq!(
+        *second_hits.lock().unwrap(),
+        vec![("/v1/models".to_string(), "Bearer key-b-new".to_string())],
+        "detection must follow the reordered first address and its rotated key"
+    );
+    assert!(first_hits.lock().unwrap().is_empty());
+
+    second_hits.lock().unwrap().clear();
+    let generated = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group","batch_size":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), 200);
+    assert_eq!(
+        *second_hits.lock().unwrap(),
+        vec![(
+            "/v1/chat/completions".to_string(),
+            "Bearer key-b-new".to_string()
+        )],
+        "generation must follow the reordered first address and its rotated key"
+    );
+    assert!(first_hits.lock().unwrap().is_empty());
+
+    // Legacy keys without an endpoint binding still belong to the first
+    // address even when another address owns the smaller key id.
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE provider_keys SET endpoint_id = NULL WHERE id = ?")
+        .bind(rotated_second_key)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    first_hits.lock().unwrap().clear();
+    second_hits.lock().unwrap().clear();
+    let detect = client
+        .post(format!("{base}/api/v1/ai/pool/{service_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detect.status(), 200);
+    assert_eq!(
+        *second_hits.lock().unwrap(),
+        vec![("/v1/models".to_string(), "Bearer key-b-new".to_string())],
+        "a historical NULL binding must still select the first address's key"
+    );
+    assert!(first_hits.lock().unwrap().is_empty());
+
+    second_hits.lock().unwrap().clear();
+    let generated = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group","batch_size":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), 200);
+    assert_eq!(
+        *second_hits.lock().unwrap(),
+        vec![(
+            "/v1/chat/completions".to_string(),
+            "Bearer key-b-new".to_string()
+        )]
+    );
+    assert!(first_hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_backed_service_requires_key_on_first_address() {
+    let (first_upstream, first_hits) = ai_upstream_recording().await;
+    let (second_upstream, second_hits) = ai_upstream_recording().await;
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("ai_first_key.db");
+    let store = Store::connect(&db_path).await.unwrap();
+    let keys = KeyStore::testing();
+    let first_endpoint = format!("http://{first_upstream}");
+    let second_endpoint = format!("http://{second_upstream}");
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "unified-relay".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: first_endpoint.clone(),
+                models: vec!["m-a".into()],
+                plugin_id: None,
+                mode: "unified".into(),
+                rewrite: Default::default(),
+            },
+            "first-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let first_id = store.provider_endpoints(provider.id).await.unwrap()[0].id;
+    let second_id = store
+        .append_provider_endpoint(provider.id, &second_endpoint)
+        .await
+        .unwrap();
+    store
+        .add_provider_key(provider.id, "second-key", None, Some(second_id), &keys)
+        .await
+        .unwrap();
+    let first_key = store
+        .provider_keys(provider.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.endpoint_id == Some(first_id))
+        .unwrap()
+        .id;
+
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    let service_input = json!({
+        "name":"borrowed","provider_id":provider.id,"model":"planner-x",
+        "models":["planner-x"],"timeout_seconds":10,"concurrency":1,"enabled":true
+    });
+    let created = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_input)
+        .send()
+        .await
+        .unwrap();
+    let status = created.status();
+    let body = created.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let service_id = created["id"].as_i64().unwrap();
+
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE provider_keys SET disabled = 1 WHERE id = ?")
+        .bind(first_key)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    let mut create_rejected = service_input.clone();
+    create_rejected["name"] = json!("another-borrowed");
+    let rejected = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&create_rejected)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let body: Value = rejected.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+
+    let mut update = service_input.clone();
+    update["name"] = json!("renamed");
+    let rejected = client
+        .put(format!("{base}/api/v1/ai/pool/{service_id}"))
+        .header("cookie", &cookie)
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let body: Value = rejected.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+    let persisted = state.store.ai_pool_services().await.unwrap();
+    assert_eq!(persisted[0].name, "borrowed");
+    assert_eq!(persisted[0].provider_id, Some(provider.id));
+
+    let detect = client
+        .post(format!("{base}/api/v1/ai/pool/{service_id}/test"))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detect.status(), 400);
+    let body: Value = detect.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+
+    let draft = client
+        .post(format!("{base}/api/v1/ai/pool/test"))
+        .header("cookie", &cookie)
+        .json(&json!({"provider_id":provider.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(draft.status(), 400);
+    let body: Value = draft.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+
+    let generated = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({"instruction":"group","batch_size":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), 409);
+    let body: Value = generated.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+    assert_eq!(body["skipped"][0]["name"], json!("borrowed"));
+    assert!(
+        body["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("first address"),
+        "{body}"
+    );
+    assert!(
+        first_hits.lock().unwrap().is_empty(),
+        "first address must not receive the second address's key"
+    );
+    assert!(second_hits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

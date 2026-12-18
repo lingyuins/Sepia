@@ -118,9 +118,11 @@ export function chartTimeLabel(value: string, period: string, language: string, 
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
   const hourly = bucketSeconds !== undefined ? bucketSeconds <= 3600 : period === '24 hours'
+  // Gateway day buckets start at UTC midnight; printing them in a negative
+  // local offset would label the bucket with the previous calendar day.
   return new Intl.DateTimeFormat(language, hourly
     ? { hour: '2-digit', minute: '2-digit', hour12: false, timeZone }
-    : { month: 'numeric', day: 'numeric', timeZone },
+    : { month: 'numeric', day: 'numeric', timeZone: 'UTC' },
   ).format(date)
 }
 
@@ -181,7 +183,7 @@ export function rankRoutePerformance<T extends { requests: number }>(rows: T[], 
   return { ranked, top: ranked.slice(0, limit), hasMore: ranked.length > limit }
 }
 
-export type ProviderSeriesRow = { time: string; provider_id: number; attempts: number; successful_attempts?: number }
+export type ProviderSeriesRow = { time: string; provider_id: number | null; attempts: number; successful_attempts?: number }
 
 /** The `window` echo every period-scoped response carries. */
 export type WindowEcho = { from: string | null; to: string | null; bucket_seconds: number }

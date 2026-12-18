@@ -376,6 +376,115 @@ async fn store_with_http_candidates(
     (store, key, directory, route.id)
 }
 
+#[tokio::test]
+async fn responses_encoding_rejection_preserves_chat_budget_and_stop() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let up = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                assert_eq!(body["stop"], json!(["END"]));
+                seen.fetch_add(1, Ordering::SeqCst);
+                axum::Json(chat_reply())
+            }
+        }),
+    ))
+    .await;
+    let (store, key, dir, _) = store_with_http_candidates("encoding.db", &[("first", up)]).await;
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("encoding.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE providers SET protocol='openai-responses'")
+        .execute(&db)
+        .await
+        .unwrap();
+    for budget in [1, 2] {
+        store
+            .set_setting("max_attempts", &json!(budget))
+            .await
+            .unwrap();
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let result = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(
+                &json!({"model":"chat","stop":["END"],"messages":[{"role":"user","content":"hi"}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 200);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn unlimited_skips_unrelated_cooldowns_for_both_routers() {
+    let up = status_upstream(400).await;
+    let (store, key, _dir, _) = store_with_http_candidates("cooldowns.db", &[("a", up)]).await;
+    let id = store.providers().await.unwrap()[0].id;
+    let credential = store.provider_keys(id).await.unwrap()[0].id;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.key_health.lock().await.cooldowns.insert(
+        credential,
+        chrono::Utc::now() + chrono::Duration::seconds(60),
+    );
+    let address = serve(app(state)).await;
+    store
+        .set_provider_key_models(id, credential, Some(&["elsewhere".to_owned()]))
+        .await
+        .unwrap();
+    for endpoint in ["chat/completions", "embeddings"] {
+        let result = reqwest::Client::new()
+            .post(format!("http://{address}/v1/{endpoint}"))
+            .bearer_auth(&key)
+            .timeout(std::time::Duration::from_secs(3))
+            .json(&json!({"model":"chat","input":"hi","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 503);
+    }
+}
+
+#[tokio::test]
+async fn stream_failover_uses_distinct_attempt_and_request_clocks() {
+    let slow = serve(Router::new().fallback(post(|| async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    })))
+    .await;
+    let fast = serve(Router::new().fallback(post(||async {
+        ([("content-type","text/event-stream")], "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    }))).await;
+    let (store, key, _dir, _) =
+        store_with_http_candidates("stream-time.db", &[("slow", slow), ("fast", fast)]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let body = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("ok"), "{body}");
+    let record = store.requests().await.unwrap().remove(0);
+    let attempts = store.attempts(&record.id).await.unwrap();
+    assert_eq!(attempts.len(), 3);
+    let prior = attempts[0].latency_ms + attempts[1].latency_ms;
+    assert!(record.first_byte_ms.unwrap() >= prior);
+    assert!(record.latency_ms + 1 >= prior + attempts[2].latency_ms);
+}
+
 /// An upstream answering every request with one HTTP status.
 async fn status_upstream(status: u16) -> SocketAddr {
     serve(Router::new().fallback(post(move || async move {

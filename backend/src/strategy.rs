@@ -215,15 +215,18 @@ impl RoutingStats {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        if inner.conversations.len() >= MAX_CONVERSATIONS {
+        if inner.conversations.len() >= MAX_CONVERSATIONS
+            && !inner.conversations.contains_key(&conversation)
+        {
             inner
                 .conversations
                 .retain(|_, (_, at)| at.elapsed() < CONVERSATION_TTL);
-            if let Some(idlest) = inner
-                .conversations
-                .iter()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(key, _)| *key)
+            if inner.conversations.len() >= MAX_CONVERSATIONS
+                && let Some(idlest) = inner
+                    .conversations
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(key, _)| *key)
             {
                 inner.conversations.remove(&idlest);
             }
@@ -271,10 +274,10 @@ impl RoutingStats {
         let mut inner = self.inner.lock().unwrap();
         match inner.conversations.get(&conversation) {
             Some((last, at)) if at.elapsed() < CONVERSATION_TTL => Some(last.clone()),
-            Some(_) => inner
-                .conversations
-                .remove(&conversation)
-                .map(|(last, _)| last),
+            Some(_) => {
+                inner.conversations.remove(&conversation);
+                None
+            }
             None => None,
         }
     }
@@ -750,6 +753,27 @@ mod tests {
     }
 
     #[test]
+    fn expired_conversation_does_not_get_one_last_sticky_request() {
+        let stats = RoutingStats::default();
+        let talk = Conversation {
+            client_key_id: 1,
+            route_id: 7,
+            first_message: 1,
+        };
+        stats.record_conversation(Some(talk), 2, "b", true);
+        assert_eq!(stats.conversation_good(talk), Some((2, "b".into())));
+        stats
+            .inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get_mut(&talk)
+            .unwrap()
+            .1 -= CONVERSATION_TTL;
+        assert_eq!(stats.conversation_good(talk), None);
+    }
+
+    #[test]
     fn conversation_memory_is_bounded() {
         let stats = RoutingStats::default();
         let talk = |index: u64| Conversation {
@@ -764,7 +788,16 @@ mod tests {
             stats.inner.lock().unwrap().conversations.len(),
             MAX_CONVERSATIONS
         );
-        // One more conversation evicts the idlest instead of growing.
+        stats.record_conversation(Some(talk(2)), 2, "b", true);
+        assert_eq!(stats.conversation_good(talk(0)), Some((1, "a".into())));
+        stats
+            .inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get_mut(&talk(0))
+            .unwrap()
+            .1 -= CONVERSATION_TTL;
         stats.record_conversation(Some(talk(u64::MAX)), 1, "a", true);
         let inner = stats.inner.lock().unwrap();
         assert_eq!(inner.conversations.len(), MAX_CONVERSATIONS);

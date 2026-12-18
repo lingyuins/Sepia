@@ -26,8 +26,18 @@ test('formats hourly analytics buckets as local clock time', () => {
   assert.equal(chartTimeLabel('2026-11-13T01:00:00Z', '24 hours', 'en-US', 'UTC'), '01:00')
 })
 
-test('formats daily analytics buckets as local month and day', () => {
+test('formats daily analytics buckets as their UTC month and day', () => {
   assert.equal(chartTimeLabel('2026-11-13T00:00:00Z', '30 days', 'zh-CN', 'UTC'), '11/13')
+})
+
+test('daily buckets keep their UTC calendar day in negative-offset timezones', () => {
+  // 2026-12-04T00:00:00Z is still December 3rd in Los Angeles; the bucket label
+  // must match the overview's UTC date instead of shifting back a day.
+  assert.equal(chartTimeLabel('2026-12-04T00:00:00Z', '7 days', 'en-US', 'America/Los_Angeles'), '12/4')
+  assert.equal(chartTimeLabel('2026-12-04T00:00:00Z', 'custom', 'en-US', 'America/Los_Angeles', 86400), '12/4')
+  assert.equal(chartTimeLabel('2026-12-04T00:00:00Z', 'all', 'en-US', 'America/Los_Angeles', 86400), '12/4')
+  // Hourly buckets still show the viewer's local clock.
+  assert.equal(chartTimeLabel('2026-12-04T01:00:00Z', 'today', 'en-US', 'America/Los_Angeles', 3600), '17:00')
 })
 
 test('keeps an invalid timestamp readable instead of throwing', () => {

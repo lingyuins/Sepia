@@ -33,7 +33,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::{
     database::DatabaseKind,
-    db_settings::{DatabaseConfig, Preflight, TransitionPhase, TransitionState},
+    db_settings::{DatabaseConfig, Preflight, TransitionPhase, TransitionState, effective_config},
     server::AppState,
     store::{AdminSession, UserRole},
 };
@@ -557,12 +557,26 @@ pub async fn run_transition<R: TransitionRuntime>(
             let _ = crate::db_settings::write_transition(&directory, &transition);
         }
         Err(failure) => {
-            fail_transition(
-                &directory,
-                &mut transition,
-                &failure.message,
-                failure.rollback_attempted,
-            );
+            if failure.rollback_pending {
+                // Keep a retryable rollback state: startup retries writing the
+                // previous configuration and refuses to open the target while
+                // that rollback is still pending.
+                transition.rollback_attempted = failure.rollback_attempted;
+                let _ = crate::db_settings::update_transition(
+                    &directory,
+                    &mut transition,
+                    TransitionPhase::Draining,
+                    &failure.message,
+                );
+                let _ = std::fs::remove_file(crate::bootstrap::token_path(&directory));
+            } else {
+                fail_transition(
+                    &directory,
+                    &mut transition,
+                    &failure.message,
+                    failure.rollback_attempted,
+                );
+            }
             // `freeze` drops here, reopening admissions for the old database.
         }
     }
@@ -572,12 +586,14 @@ pub async fn run_transition<R: TransitionRuntime>(
 struct SwitchFailure {
     message: String,
     rollback_attempted: bool,
+    rollback_pending: bool,
 }
 
 fn failure(message: &str) -> SwitchFailure {
     SwitchFailure {
         message: message.to_string(),
         rollback_attempted: false,
+        rollback_pending: false,
     }
 }
 
@@ -688,14 +704,33 @@ async fn perform_switch<R: TransitionRuntime>(
     }
     .await;
     if restart.is_err() {
+        // Record rollback intent before touching the configuration so a crash
+        // or a failed restore leaves a retryable state rather than a
+        // `Failed` record whose on-disk configuration still points at the
+        // target database.
+        let _ = crate::db_settings::update_transition(
+            directory,
+            transition,
+            TransitionPhase::Draining,
+            "database restart failed; restoring the previous database",
+        );
         // Keep the previous database serving and put the old configuration
         // back; the imported target stays intact for diagnosis or cleanup.
         // `restore_config` accepts an absolute SQLite URL that came from the
         // environment, which the strict console gate would reject.
-        let _ = crate::db_settings::restore_config(directory, &previous);
+        if crate::db_settings::restore_config(directory, &previous).is_ok() {
+            return Err(SwitchFailure {
+                message: "database restart failed; the previous database remains active".into(),
+                rollback_attempted: true,
+                rollback_pending: false,
+            });
+        }
         return Err(SwitchFailure {
-            message: "database restart failed; the previous database remains active".into(),
+            message: "database restart failed; the previous database configuration could not be \
+                      restored and will be retried at startup"
+                .into(),
             rollback_attempted: true,
+            rollback_pending: true,
         });
     }
     Ok(())
@@ -791,22 +826,8 @@ fn sqlite_source_path(directory: &Path, url: &str) -> Result<std::path::PathBuf,
 }
 
 // ---------------------------------------------------------------------------
-// Configuration resolution and sanitized output
+// Sanitized output
 // ---------------------------------------------------------------------------
-
-/// The backend that would actually be used after a restart, plus where it came
-/// from. The UI configuration file wins over the environment; SQLite is the
-/// first-install default.
-fn effective_config(directory: &Path) -> Result<(DatabaseConfig, &'static str), String> {
-    if let Some(config) = crate::db_settings::load_config(directory)? {
-        return Ok((config, "configured"));
-    }
-    if let Ok(url) = std::env::var("SEPIA_DATABASE_URL") {
-        let kind = DatabaseKind::from_url(&url)?;
-        return Ok((DatabaseConfig { kind, url }, "environment"));
-    }
-    Ok((crate::db_settings::sqlite_config("sepia.db")?, "default"))
-}
 
 fn preflight_body(preflight: &Preflight, mode: SwitchMode) -> Value {
     json!({

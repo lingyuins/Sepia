@@ -24,6 +24,7 @@ import {
   parseAttemptBudget,
 } from '../route-strategy'
 import { ModelAvatar } from '../model-brand'
+import type { RouteEdit } from '../route-persist'
 
 // Octopus-style collapsible route cards: collapsed header shows the first
 // candidate's brand avatar, strategy and member count; expanding reveals the
@@ -48,7 +49,7 @@ export function RouteCards({
   onDelete: (route: RouteRule) => void
   onTest: (route: RouteRule) => void
   onCopy: (route: RouteRule) => void
-  onPersist: (route: RouteRule, patch: Partial<RouteRule>) => void
+  onPersist: (route: RouteRule, edit: RouteEdit) => void
 }) {
   const t = useTranslation()
   // Each card expands independently — opening one never collapses another
@@ -69,13 +70,17 @@ export function RouteCards({
           })
         const firstModel = candidates[0]?.model || route.slug || route.name
         const strategyName = t(strategyLabelKey(route.strategy))
-        const move = (index: number, direction: -1 | 1) => {
-          const target = index + direction
-          if (target < 0 || target >= candidates.length) return
-          const next = [...candidates]
-          const [candidate] = next.splice(index, 1)
-          next.splice(target, 0, candidate)
-          onPersist(route, { candidates: next })
+        const move = (candidateId: string, direction: -1 | 1) => {
+          onPersist(route, (latest) => {
+            const list = latest.candidates ?? []
+            const index = list.findIndex((item) => item.id === candidateId)
+            const target = index + direction
+            if (index < 0 || target < 0 || target >= list.length) return {}
+            const next = [...list]
+            const [candidate] = next.splice(index, 1)
+            next.splice(target, 0, candidate)
+            return { candidates: next }
+          })
         }
         return (
           <article key={route.id} className={`route-card ${route.active ? '' : 'route-card-paused'}`}>
@@ -168,19 +173,25 @@ export function RouteCards({
                       onDrop={(event) => {
                         event.preventDefault()
                         if (!canEdit) return
-                        const source = Number(event.dataTransfer.getData('text/plain'))
-                        if (!Number.isInteger(source) || source === index || source < 0 || source >= candidates.length) return
-                        const next = [...candidates]
-                        const [moved] = next.splice(source, 1)
-                        next.splice(index, 0, moved)
-                        onPersist(route, { candidates: next })
+                        const sourceId = event.dataTransfer.getData('text/plain')
+                        if (!sourceId || sourceId === candidate.id) return
+                        onPersist(route, (latest) => {
+                          const list = latest.candidates ?? []
+                          const source = list.findIndex((item) => item.id === sourceId)
+                          const target = list.findIndex((item) => item.id === candidate.id)
+                          if (source < 0 || target < 0 || source === target) return {}
+                          const next = [...list]
+                          const [moved] = next.splice(source, 1)
+                          next.splice(target, 0, moved)
+                          return { candidates: next }
+                        })
                       }}
                     >
                       <span className="route-card-index tabular">{index + 1}</span>
                       <span
                         className="route-card-grip"
                         draggable={canEdit}
-                        onDragStart={(event) => event.dataTransfer.setData('text/plain', String(index))}
+                        onDragStart={(event) => event.dataTransfer.setData('text/plain', candidate.id)}
                         aria-hidden="true"
                       >
                         <GripVertical size={14} />
@@ -200,13 +211,16 @@ export function RouteCards({
                           aria-label={t('candidateWeightNamed', { name: candidate.model })}
                           onBlur={(event) => {
                             const weight = clampWeight(Number(event.target.value) || 1)
-                            if (weight !== candidate.weight) {
-                              onPersist(route, {
-                                candidates: candidates.map((item) =>
-                                  item.id === candidate.id ? { ...item, weight } : item,
+                            onPersist(route, (latest) => {
+                              const list = latest.candidates ?? []
+                              const item = list.find((entry) => entry.id === candidate.id)
+                              if (!item || item.weight === weight) return {}
+                              return {
+                                candidates: list.map((entry) =>
+                                  entry.id === candidate.id ? { ...entry, weight } : entry,
                                 ),
-                              })
-                            }
+                              }
+                            })
                           }}
                         />
                       )}
@@ -217,7 +231,7 @@ export function RouteCards({
                           disabled={!canEdit || index === 0}
                           title={t('moveCandidateUp', { name: candidate.model })}
                           aria-label={t('moveCandidateUp', { name: candidate.model })}
-                          onClick={() => move(index, -1)}
+                          onClick={() => move(candidate.id, -1)}
                         >
                           <ArrowUp size={13} />
                         </button>
@@ -227,7 +241,7 @@ export function RouteCards({
                           disabled={!canEdit || index === candidates.length - 1}
                           title={t('moveCandidateDown', { name: candidate.model })}
                           aria-label={t('moveCandidateDown', { name: candidate.model })}
-                          onClick={() => move(index, 1)}
+                          onClick={() => move(candidate.id, 1)}
                         >
                           <ArrowDown size={13} />
                         </button>
@@ -238,7 +252,9 @@ export function RouteCards({
                           disabled={!canEdit}
                           aria-label={t('removeCandidate', { name: candidate.model })}
                           onClick={() =>
-                            onPersist(route, { candidates: candidates.filter((item) => item.id !== candidate.id) })
+                            onPersist(route, (latest) => ({
+                              candidates: (latest.candidates ?? []).filter((item) => item.id !== candidate.id),
+                            }))
                           }
                         >
                           <X size={13} />

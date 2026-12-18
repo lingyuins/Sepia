@@ -78,6 +78,33 @@ async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::Temp
 }
 
 #[tokio::test]
+async fn ordinary_failed_json_is_failed_in_the_log_and_storage() {
+    let (address, store, key, _directory) = gateway(Router::new().route(
+        "/v1/responses",
+        axum::routing::post(|| async {
+            axum::Json(json!({"id":"r", "status":"failed", "model":"upstream-model", "output":[]}))
+        }),
+    ))
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","input":"hi","store":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "failed");
+    let request = store.requests().await.unwrap().remove(0);
+    assert_eq!(request.status, "failed");
+    assert_eq!(
+        store.attempts(&request.id).await.unwrap()[0].status,
+        "failed"
+    );
+}
+
+#[tokio::test]
 async fn response_string_input_becomes_an_upstream_user_message() {
     let upstream = Router::new().route(
         "/v1/chat/completions",

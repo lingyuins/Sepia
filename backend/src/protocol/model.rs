@@ -203,6 +203,10 @@ pub struct ChatResponse {
     pub finish_reason: FinishReason,
     pub native_responses_output: Option<Vec<Value>>,
     pub native_incomplete_reason: Option<String>,
+    /// Anthropic's matched stop sequence for a native `stop_sequence` finish.
+    /// Normalized to `FinishReason::Stop`; only native Anthropic encoders
+    /// re-emit the stop word and `stop_sequence` reason.
+    pub native_stop_sequence: Option<String>,
     /// Prompt tokens under the normalized inclusive convention: counts
     /// cached reads AND cache writes for every protocol (the Anthropic
     /// decoder adds its exclusive parts in).
@@ -236,6 +240,7 @@ impl ChatResponse {
             finish_reason,
             native_responses_output: None,
             native_incomplete_reason: None,
+            native_stop_sequence: None,
             input_tokens,
             output_tokens,
             cached_tokens: 0,
@@ -401,10 +406,10 @@ pub fn usage_details(value: &Value) -> (u64, u64, u64) {
 }
 pub fn finish(reason: Option<&str>) -> FinishReason {
     match reason {
-        Some("stop" | "end_turn" | "STOP") | None => FinishReason::Stop,
+        Some("stop" | "end_turn" | "STOP" | "stop_sequence") | None => FinishReason::Stop,
         Some("length" | "max_tokens" | "MAX_TOKENS") => FinishReason::Length,
         Some("tool_calls" | "tool_use" | "function_call") => FinishReason::ToolUse,
-        Some("content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION") => {
+        Some("content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "refusal") => {
             FinishReason::ContentFilter
         }
         _ => FinishReason::Other,

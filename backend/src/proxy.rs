@@ -164,6 +164,7 @@ pub struct Candidate {
 struct Runtime {
     /// Per-pool round-robin cursor over the healthy candidate list.
     cursors: HashMap<i64, usize>,
+    default_cursors: HashMap<i64, usize>,
     /// Cached outbound clients keyed by (entry id, url fingerprint, connect
     /// budget). A credential/address edit changes the fingerprint and rebuilds.
     clients: HashMap<(i64, String, u64), reqwest::Client>,
@@ -1499,7 +1500,7 @@ impl ProxyRuntime {
             };
             let index = {
                 let mut inner = self.inner.lock().unwrap();
-                let cursor = inner.cursors.entry(pool.id).or_insert(0);
+                let cursor = inner.default_cursors.entry(pool.id).or_insert(0);
                 let index = *cursor % candidates.len();
                 *cursor = cursor.wrapping_add(1);
                 index

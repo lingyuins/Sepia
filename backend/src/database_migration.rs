@@ -186,6 +186,37 @@ pub async fn migrate_sqlite_to_postgres(
     migrate_sqlite_to_postgres_with_progress(source_path, target, |_, _, _| {}).await
 }
 
+/// Offline CLI migration. Mirrors the console switch order: verify the source
+/// key, run the read-only preflight, take the raw target instance lock, then
+/// re-check that the target is still empty before creating or upgrading any
+/// target schema. A target that is occupied or non-empty is refused without
+/// changing its migration version, schema or rows.
+pub async fn migrate_database_cli(
+    source_path: &Path,
+    target: &crate::db_settings::DatabaseConfig,
+    directory: &Path,
+    keys: &crate::KeyStore,
+) -> Result<ImportSummary, String> {
+    if target.kind != DatabaseKind::Postgres {
+        return Err("migration destination must be PostgreSQL".into());
+    }
+    verify_source_key(source_path, keys).await?;
+    let preflight = crate::db_settings::preflight(target, directory, keys, "migrate").await?;
+    if !preflight.empty {
+        return Err("migration target database must be empty".into());
+    }
+    let _lock = crate::db_settings::acquire_migration_lock_raw(target).await?;
+    let info = crate::db_settings::test_connection(target, directory).await?;
+    if !info["empty"].as_bool().unwrap_or(false) {
+        return Err("migration target database is not empty".into());
+    }
+    let url = crate::db_settings::resolve_url(target, directory)?;
+    let store = Store::connect_url(&url).await?;
+    let summary = migrate_sqlite_to_postgres(source_path, &store).await?;
+    store.verify_keystore(keys).await?;
+    Ok(summary)
+}
+
 /// Progress-aware migration used by the settings switch. Callback indices are
 /// one-based and emitted after each table has been copied in the same atomic
 /// import transaction.

@@ -1259,3 +1259,212 @@ async fn model_group_policy_binding_and_deletion_never_leave_dangling_grants() {
         .unwrap();
     assert!(store.model_group_members(key.id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn deleted_provider_serves_history_without_absorbing_budget_diagnostics() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("analytics-deleted-provider.db"))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for name in ["Failing channel", "Serving channel"] {
+        ids.push(
+            store
+                .create_provider(
+                    sepia_gateway::NewProvider {
+                        name: name.into(),
+                        protocol: sepia_gateway::ProviderProtocol::OpenAI,
+                        endpoint: "http://localhost/v1".into(),
+                        models: vec!["m".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "secret",
+                    &[],
+                    &sepia_gateway::KeyStore::testing(),
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let (failing, serving) = (ids[0], ids[1]);
+    let key = store
+        .create_client_key(sepia_gateway::UpsertClientKey {
+            name: "deleted-provider".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // A failover request: the surviving channel fails, the channel that will
+    // be deleted serves the reply.
+    let recovered = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    for (provider_id, status, error, input, output, latency) in [
+        (failing, "retry", Some("upstream HTTP 500 (chat)"), 0, 0, 25),
+        (serving, "success", None, 10, 5, 50),
+    ] {
+        store
+            .record_attempt(sepia_gateway::observability::NewAttempt {
+                request_id: &recovered,
+                provider_id: Some(provider_id),
+                provider_key_id: Some(1),
+                model: "m",
+                status,
+                error,
+                input_tokens: input,
+                output_tokens: output,
+                latency_ms: latency,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50)
+        .await
+        .unwrap();
+    // A failed request on the surviving channel whose walk ended in a
+    // request-level budget diagnostic (NULL provider, no key).
+    let budgeted = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &budgeted,
+            provider_id: Some(failing),
+            provider_key_id: Some(1),
+            model: "m",
+            status: "retry",
+            error: Some("upstream HTTP 500 (chat)"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 25,
+        })
+        .await
+        .unwrap();
+    store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &budgeted,
+            provider_id: None,
+            provider_key_id: None,
+            model: "m",
+            status: "failed",
+            error: Some(
+                "attempt budget exhausted: 1 of 1 attempts used; 0 candidate(s) were not tried",
+            ),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 0,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request(&budgeted, "failed", 0, 0, 25)
+        .await
+        .unwrap();
+    // Never routed: no attempt row at all.
+    let unrouted = store
+        .begin_request(key.id, sepia_gateway::ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&unrouted, "no_route", 0, 0, 1)
+        .await
+        .unwrap();
+
+    assert!(store.delete_provider(serving).await.unwrap());
+
+    let usage = store
+        .usage_for("all", "provider", None, None, None)
+        .await
+        .unwrap();
+    let groups = usage["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{usage}");
+    assert!(groups[0]["provider_id"].is_null(), "{usage}");
+    assert_eq!(groups[0]["provider"], "(deleted provider)");
+    assert_eq!(groups[0]["requests"], 1);
+    assert_eq!(groups[0]["successful"], 1);
+    assert_eq!(groups[0]["input_tokens"], 10);
+    assert_eq!(groups[0]["output_tokens"], 5);
+    assert_eq!(groups[0]["cost_micros"], 42);
+    let series = store
+        .usage_series("all", "provider", None, None, None)
+        .await
+        .unwrap();
+    let rows = series["series"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{series}");
+    assert!(
+        rows.iter()
+            .all(|row| row["provider_id"].is_null() && row["provider"] == "(deleted provider)"),
+        "{series}"
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["requests"].as_i64().unwrap())
+            .sum::<i64>(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["cost_micros"].as_i64().unwrap())
+            .sum::<i64>(),
+        42
+    );
+    // Model and key dimensions still carry the served request after deletion.
+    let models = store
+        .usage_for("all", "model", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(models["groups"][0]["model"], "m");
+    assert_eq!(models["groups"][0]["requests"], 1);
+    assert_eq!(models["groups"][0]["cost_micros"], 42);
+    let keys = store
+        .usage_for("all", "key", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(keys["groups"][0]["requests"], 3);
+    assert_eq!(keys["groups"][0]["cost_micros"], 42);
+
+    // Provider health: the surviving channel keeps its two failed attempts,
+    // while the deleted channel owns only its real serving attempt; the
+    // budget diagnostic adds neither an attempt nor a request to it.
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
+    let health = analytics["by_provider"].as_array().unwrap();
+    let surviving = health
+        .iter()
+        .find(|row| row["provider_id"] == failing)
+        .unwrap_or_else(|| panic!("missing surviving channel row: {analytics}"));
+    assert_eq!(surviving["attempts"], 2);
+    assert_eq!(surviving["requests"], 2);
+    assert_eq!(surviving["successful_attempts"], 0);
+    let deleted = health
+        .iter()
+        .find(|row| row["provider_id"].is_null())
+        .unwrap_or_else(|| panic!("missing deleted channel row: {analytics}"));
+    assert_eq!(deleted["attempts"], 1);
+    assert_eq!(deleted["requests"], 1);
+    assert_eq!(deleted["successful_attempts"], 1);
+    assert_eq!(deleted["successful_requests"], 1);
+    let health_series = analytics["by_provider_series"].as_array().unwrap();
+    let bucket_sum = |field: &str, deleted_only: bool| -> i64 {
+        health_series
+            .iter()
+            .filter(|point| point["provider_id"].is_null() == deleted_only)
+            .map(|point| point[field].as_i64().unwrap())
+            .sum()
+    };
+    assert_eq!(bucket_sum("attempts", true), 1);
+    assert_eq!(bucket_sum("successful_attempts", true), 1);
+    assert_eq!(bucket_sum("attempts", false), 2);
+    assert_eq!(bucket_sum("successful_attempts", false), 0);
+}

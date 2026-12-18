@@ -48,6 +48,7 @@ import {
 import { themeSkin } from '../theme'
 import { RouteCards } from '../components/RouteCards'
 import { enabledFirst } from '../management-list'
+import { RouteUpdateQueue, type RouteEdit } from '../route-persist'
 
 type ProbeResult = {
   ok: boolean
@@ -581,7 +582,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
 }
 
 export function RoutingView() {
-  const { routes, run, notify, requests, providers, settings, session } = useWorkspace()
+  const { routes, run, notify, refresh, requests, providers, settings, session } = useWorkspace()
   const canEdit = Boolean(session?.can_edit)
   const { t, strategyName } = useRouteMeta()
   const [editing, setEditing] = useState<RouteRule | null>(null)
@@ -594,12 +595,56 @@ export function RoutingView() {
   const [testRunning, setTestRunning] = useState(false)
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<number>()
+  const [routeOverlays, setRouteOverlays] = useState<ReadonlyMap<number, RouteRule>>(() => new Map())
+  const providersRef = useRef(providers)
+  providersRef.current = providers
+  const notifyRef = useRef(notify)
+  notifyRef.current = notify
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+  const queueRef = useRef<RouteUpdateQueue | null>(null)
+  const queue = queueRef.current ?? (queueRef.current = new RouteUpdateQueue({
+    save: async (route, changes) => {
+      if (Object.keys(changes).length === 1 && 'active' in changes) {
+        await api(`/api/v1/routes/${route.id}/enabled`, {
+          method: 'POST',
+          body: JSON.stringify({ enabled: route.active }),
+        })
+        return
+      }
+      await api(`/api/v1/routes/${route.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(routeInput(route, providersRef.current)),
+      })
+    },
+    reload: async () => {
+      try {
+        await refreshRef.current(undefined, ['routes'])
+      } catch (cause) {
+        notifyRef.current(cause instanceof Error ? cause.message : String(cause))
+      }
+    },
+    onChange: (overlays) => setRouteOverlays(overlays),
+    onError: (cause) => notifyRef.current(cause instanceof Error ? cause.message : String(cause)),
+  }))
   const octopus = themeSkin(settings.theme) === 'octopus'
+
+  const visibleRoutes = useMemo(
+    () =>
+      routeOverlays.size
+        ? routes.map((route) => routeOverlays.get(route.id) ?? route)
+        : routes,
+    [routes, routeOverlays],
+  )
+
+  useEffect(() => {
+    queue.sync(routes)
+  }, [queue, routes])
 
   const filtered = useMemo(
     () =>
       enabledFirst(
-        routes.filter((route) =>
+        visibleRoutes.filter((route) =>
           `${route.name} ${route.slug || ''} ${route.match} ${routeDisplayCandidates(
             route,
           )
@@ -610,7 +655,7 @@ export function RoutingView() {
         ),
         (route) => route.active,
       ),
-    [routes, query],
+    [visibleRoutes, query],
   )
 
   const selectedRoute = filtered.find((route) => route.id === selectedId) || filtered[0]
@@ -643,13 +688,10 @@ export function RoutingView() {
   }, [filtered, selectedId])
 
   const updateRoute = (id: number, enabled: boolean) => {
+    if (!canEdit) return
     setSelectedId(id)
-    run(() =>
-      api(`/api/v1/routes/${id}/enabled`, {
-        method: 'POST',
-        body: JSON.stringify({ enabled }),
-      }), ['routes'],
-    ).catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
+    const route = visibleRoutes.find((item) => item.id === id)
+    if (route) queue.enqueue(route, { active: enabled })
   }
 
   const close = () => {
@@ -677,24 +719,18 @@ export function RoutingView() {
     }
   }
 
-  const persistRoute = (route: RouteRule, patch: Partial<RouteRule>) => {
+  const persistRoute = (route: RouteRule, edit: RouteEdit) => {
     if (!canEdit) return
-    const next = { ...route, ...patch }
+    const latest = queue.peek(route)
+    const patch = typeof edit === 'function' ? edit(latest) : edit
+    const next = { ...latest, ...patch }
     // Candidate edits may legally empty a route (update_route accepts zero
     // candidates); only strategy/weight edits go through the same guard.
     if (!routeDisplayCandidates(next).length && !patch.candidates) {
       notify(t('routeNeedsModel'))
       return
     }
-    try {
-      const payload = routeInput(next, providers)
-      run(() =>
-        api(`/api/v1/routes/${route.id}`, { method: 'PUT', body: JSON.stringify(payload) }),
-        ['routes'],
-      ).catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    }
+    queue.enqueue(latest, patch)
   }
 
   const copyRouteName = (route: RouteRule) => {

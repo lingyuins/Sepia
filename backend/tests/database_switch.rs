@@ -38,6 +38,7 @@ use tokio::net::TcpListener;
 
 const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
 const ADMIN_PASSWORD: &str = "correct horse battery";
+static DATABASE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ---------------------------------------------------------------------------
 // Fake restart runtime
@@ -440,6 +441,126 @@ async fn transition_status_rejects_unknown_and_malformed_ids() {
     }
 }
 
+#[tokio::test]
+async fn blank_database_url_environment_uses_default_sqlite_for_status_and_startup_resolution() {
+    let _env_guard = DATABASE_ENV_LOCK.lock().await;
+    let directory = tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("sepia.db"))
+        .await
+        .unwrap();
+    store.verify_keystore(&KeyStore::testing()).await.unwrap();
+    seed_admin(&store, "admin").await;
+    let mut state = AppState::for_testing(store).await;
+    state.data_directory = directory.path().to_path_buf();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let base = format!("http://{address}");
+    let admin = login(&base, "admin").await;
+    let original = std::env::var_os("SEPIA_DATABASE_URL");
+    struct RestoreEnvironment(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            // SAFETY: restores the single variable this test changed.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SEPIA_DATABASE_URL", value),
+                    None => std::env::remove_var("SEPIA_DATABASE_URL"),
+                }
+            }
+        }
+    }
+    let _restore = RestoreEnvironment(original);
+
+    for value in [None, Some(""), Some("   ")] {
+        // SAFETY: the test only manipulates this variable to compare blank and
+        // missing values; both now resolve to the same default SQLite config.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var("SEPIA_DATABASE_URL", value),
+                None => std::env::remove_var("SEPIA_DATABASE_URL"),
+            }
+        }
+        let (config, source) = db_settings::effective_config(directory.path()).unwrap();
+        assert_eq!(config.kind, DatabaseKind::Sqlite, "value {value:?}");
+        assert_eq!(config.url, "sqlite://sepia.db", "value {value:?}");
+        assert_eq!(source, "default", "value {value:?}");
+
+        let response = client()
+            .get(format!("{base}/api/v1/database"))
+            .header("cookie", &admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "value {value:?}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["kind"], "sqlite", "value {value:?}: {body}");
+        assert_eq!(body["source"], "default", "value {value:?}: {body}");
+        assert_eq!(body["configured"], false, "value {value:?}: {body}");
+        assert_eq!(
+            body["environment_overridden"], false,
+            "value {value:?}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blank_database_url_environment_starts_gateway_on_default_sqlite() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let _env_guard = DATABASE_ENV_LOCK.lock().await;
+    for value in [None, Some(""), Some("   ")] {
+        let directory = tempdir().unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sepia-gateway"));
+        command
+            .current_dir(directory.path())
+            .env("SEPIA_DATA_DIR", "data")
+            .env("SEPIA_LISTEN", "127.0.0.1:0")
+            .env("SEPIA_DEV_INSECURE_KEYSTORE", "1")
+            .env_remove("SEPIA_MASTER_KEY")
+            .env_remove("SEPIA_HANDOFF_PARENT_PID")
+            .env_remove("SEPIA_FRONTEND_DIR")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        match value {
+            Some(value) => {
+                command.env("SEPIA_DATABASE_URL", value);
+            }
+            None => {
+                command.env_remove("SEPIA_DATABASE_URL");
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.starts_with("Sepia gateway listening") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        child.kill().await.ok();
+        child.wait().await.unwrap();
+        assert!(
+            ready.unwrap_or(false),
+            "gateway did not start with SEPIA_DATABASE_URL={value:?}"
+        );
+        assert!(
+            directory.path().join("data/sepia.db").is_file(),
+            "startup did not choose the default SQLite file for {value:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle (fake restart)
 // ---------------------------------------------------------------------------
@@ -512,6 +633,11 @@ async fn restart_failure_restores_the_previous_config_and_reopens_admissions() {
             .url,
         previous.url
     );
+    assert_eq!(
+        db_settings::effective_config(directory.path()).unwrap().0,
+        previous,
+        "the next startup must resolve the restored configuration"
+    );
     let persisted = db_settings::read_transition(directory.path())
         .unwrap()
         .unwrap();
@@ -553,6 +679,81 @@ async fn successful_restart_keeps_admissions_closed_and_switches_the_configurati
         .unwrap()
         .unwrap();
     assert_eq!(persisted.phase, TransitionPhase::Starting);
+}
+
+#[tokio::test]
+async fn restart_failure_with_unrestorable_previous_keeps_a_retryable_rollback() {
+    let directory = tempdir().unwrap();
+    let state = lifecycle_state(directory.path()).await;
+    let _target_store =
+        initialized_sqlite(&directory.path().join("target.db"), "target-admin").await;
+    // Restoring the previous SQLite configuration fails: its path is a
+    // directory rather than a regular file.
+    std::fs::create_dir(directory.path().join("previous.db")).unwrap();
+    let previous = db_settings::sqlite_config("previous.db").unwrap();
+    let target = db_settings::sqlite_config("target.db").unwrap();
+    let transition = db_settings::begin_transition(
+        directory.path(),
+        previous.clone(),
+        target.clone(),
+        "connect",
+    )
+    .unwrap();
+    let runtime = TestRuntime::new(false);
+    let reopened = runtime.reopened.clone();
+    let outcome = database_admin::run_transition(state, runtime, transition, ()).await;
+
+    assert_eq!(outcome.phase, TransitionPhase::Draining);
+    assert!(
+        outcome.message.contains("could not be restored"),
+        "{}",
+        outcome.message
+    );
+    assert!(outcome.rollback_attempted);
+    assert!(
+        reopened.load(Ordering::SeqCst),
+        "a failed rollback must reopen admissions for the old database"
+    );
+    // The old configuration write failed, so the disk configuration still
+    // names the target while the running gateway serves the source.
+    assert_eq!(
+        db_settings::load_config(directory.path())
+            .unwrap()
+            .unwrap()
+            .url,
+        target.url
+    );
+    let mut persisted = db_settings::read_transition(directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.phase, TransitionPhase::Draining);
+    assert!(persisted.rollback_attempted);
+
+    // Startup must refuse to use the target while the retryable rollback is
+    // still blocked, and leave the state pending for a later attempt.
+    let error = db_settings::apply_startup_rollback(directory.path(), &mut persisted).unwrap_err();
+    assert!(error.contains("could not be restored"), "{error}");
+    let still = db_settings::read_transition(directory.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.phase, TransitionPhase::Draining);
+    assert_eq!(
+        db_settings::load_config(directory.path())
+            .unwrap()
+            .unwrap()
+            .url,
+        target.url
+    );
+
+    // Once writing the previous configuration succeeds, startup chooses the
+    // source rather than the target.
+    std::fs::remove_dir(directory.path().join("previous.db")).unwrap();
+    db_settings::apply_startup_rollback(directory.path(), &mut persisted).unwrap();
+    assert!(persisted.rollback_attempted);
+    assert_eq!(
+        db_settings::effective_config(directory.path()).unwrap().0,
+        previous
+    );
 }
 
 #[tokio::test]

@@ -7,13 +7,14 @@ import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type 
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
+import { planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
 
 type KeyCheck = { ok: boolean; models: string[]; latency_ms: number; error: string | null }
 type KeyProbe = { ok: boolean; model: string; latency_ms: number; endpoint: string; error: string | null }
-type KeyDraft = { id: number; value: string; configured: boolean; models: string[] | null; error: string | null; check: KeyCheck | null; probe: KeyProbe | null; endpointId: number; storedId: number | null }
-type EndpointDraft = { id: number; storedId: number | null; endpoint: string }
+type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
+type EndpointDraft = ProviderEndpointDraftState & { endpoint: string }
 let keyDraftId = 0
 let endpointDraftId = 0
 const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, error: null, check: null, probe: null, endpointId, storedId })
@@ -272,7 +273,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     notify(t('modelsCleared'))
   }
   const addKey = (endpointId: number) => setKeyDrafts((current) => [...current, createKeyDraft(endpointId)])
-  const updateKey = (id: number, value: string) => setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, value, models: null, error: null, check: null, probe: null } : key))
+  const updateKey = (id: number, value: string) => setKeyDrafts((current) => updateProviderKeyValue(current, id, value))
   const removeKey = (id: number) => {
     const key = keyDrafts.find((item) => item.id === id)
     if (!key || keyDrafts.filter((item) => item.endpointId === key.endpointId).length <= 1) return
@@ -310,22 +311,16 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     try {
       // Single-address channels keep only the first address; keys of dropped
       // addresses are deleted by the endpoint cascade, so never submit them.
-      const activeDrafts = mode === 'unified' ? endpointDrafts : endpointDrafts.slice(0, 1)
-      const activeIds = new Set(activeDrafts.map((entry) => entry.id))
-      const submitKeys = keyDrafts.filter((key) => activeIds.has(key.endpointId) && (key.configured || key.value.trim()))
+      // Stored keys with a new value are replaced in place by key id; blank
+      // stored keys keep their row and model scope.
+      const { activeDrafts, submitKeys, wireKeys, removed } = planProviderKeySave(keyDrafts, endpointDrafts, mode, removedKeyIds, Boolean(provider))
       if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
         notify(t('apiKeyRequired'))
         return
       }
-      const removed = provider ? [...removedKeyIds] : []
-      if (provider && mode === 'single') {
-        for (const key of keyDrafts) {
-          if (!activeIds.has(key.endpointId) && key.storedId !== null && !removed.includes(key.storedId)) removed.push(key.storedId)
-        }
-      }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
       const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, ...rewrite }
-      await onSave(saved, submitKeys.map((key) => ({ value: key.value.trim(), models: key.models, storedId: key.storedId, endpointId: endpointDrafts.find((entry) => entry.id === key.endpointId)?.storedId ?? -key.endpointId })), removed)
+      await onSave(saved, wireKeys, removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const resetGroupForm = () => {
@@ -443,6 +438,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           <X size={14} />
         </button>
       </div>
+      {key.configured && key.value.trim() && <small className="field-hint">{t('keyReplacesStored')}</small>}
       {key.models === null
         ? <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
         : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setModelSettingsOpen(true)}>{t('keyModelsEdit')}</button></small>}

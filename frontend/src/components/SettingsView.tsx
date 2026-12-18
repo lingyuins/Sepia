@@ -21,7 +21,7 @@ import {
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
-import { mergeSettingsDraft } from '../settings'
+import { changedServerSettings, mergeSettingsDraft, serverSettingKeys } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -65,27 +65,6 @@ const tabs = [
   { name: 'Database', icon: Database, key: 'database', description: 'databaseDescription' },
 ] as const
 
-const serverSettingsKeys: (keyof Settings)[] = [
-  'workspace',
-  'deployment',
-  'protocol',
-  'host',
-  'port',
-  'retries',
-  'connectTimeout',
-  'firstByteTimeout',
-  'streamIdleTimeout',
-  'retryAfterCap',
-  'logBodies',
-  'bodyRetentionDays',
-  'normalizePrefixes',
-  'normalizeSuffixes',
-  'normalizeMappings',
-  'aiPoolEnabled',
-  'mcpServerEnabled',
-  'proxyPoolEnabled',
-  'singBoxPath',
-]
 
 function SettingRow({
   title,
@@ -273,42 +252,20 @@ export default function SettingsView() {
     }
 
     const normalized = { ...nextSettings, workspace: nextSettings.workspace.trim(), host: nextSettings.host.trim(), port: nextSettings.port.trim() }
-    const serverChanged = serverSettingsKeys.some(
-      (key) => JSON.stringify(normalized[key]) !== JSON.stringify(settings[key]),
-    )
+    const serverPatch = changedServerSettings(normalized, settings)
     const persisted: Settings = isAdmin
       ? normalized
-      : serverSettingsKeys.reduce(
+      : serverSettingKeys.reduce<Settings>(
           (merged, key) => ({ ...merged, [key]: settings[key] }),
-          normalized as Settings,
+          normalized,
         )
 
     try {
-      if (isAdmin && serverChanged) {
+      if (isAdmin && Object.keys(serverPatch).length) {
         await run(() =>
           api('/api/v1/settings', {
             method: 'POST',
-            body: JSON.stringify({
-              workspace_name: normalized.workspace,
-              gateway_deployment: normalized.deployment,
-              gateway_protocol: normalized.protocol,
-              gateway_host: normalized.host,
-              gateway_port: normalized.port,
-              max_attempts: Number(nextSettings.retries),
-              connect_timeout_seconds: Number(nextSettings.connectTimeout),
-              first_byte_timeout_seconds: Number(nextSettings.firstByteTimeout),
-              stream_idle_timeout_seconds: Number(nextSettings.streamIdleTimeout),
-              retry_after_cap_seconds: Number(nextSettings.retryAfterCap),
-              log_bodies: nextSettings.logBodies,
-              body_retention_days: Number(nextSettings.bodyRetentionDays),
-              model_normalize_router_prefixes: nextSettings.normalizePrefixes,
-              model_normalize_functional_suffixes: nextSettings.normalizeSuffixes,
-              model_normalize_explicit_mappings: nextSettings.normalizeMappings,
-              ai_pool_enabled: nextSettings.aiPoolEnabled,
-              mcp_server_enabled: nextSettings.mcpServerEnabled,
-              proxy_pool_enabled: nextSettings.proxyPoolEnabled,
-              sing_box_path: nextSettings.singBoxPath,
-            }),
+            body: JSON.stringify(serverPatch),
           }), ['settings'],
         )
       }

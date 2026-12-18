@@ -1,6 +1,7 @@
 use crate::database::DatabaseKind;
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct StoredResponse {
@@ -95,6 +96,14 @@ fn failed_orphan_response_json(
     .map_err(|error| error.to_string())
 }
 
+/// Stored identifiers that are shared by historical rows cannot address a
+/// single public item; callers must report them instead of guessing a row.
+pub(crate) const AMBIGUOUS_CONVERSATION_ITEM: &str = "conversation item id is ambiguous";
+
+fn synthetic_conversation_item_id(conversation: &str, position: i64) -> String {
+    format!("item_{conversation}_{position}")
+}
+
 fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Result<Value, String> {
     let object = item
         .as_object_mut()
@@ -106,9 +115,86 @@ fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Resu
     {
         object.insert(
             "id".into(),
-            format!("item_{conversation}_{position}").into(),
+            synthetic_conversation_item_id(conversation, position).into(),
         );
     }
+    Ok(item)
+}
+
+/// Public identity of one stored conversation row. Historical rows may repeat
+/// an explicit item id; those rows get a position-derived public id while
+/// unique explicit ids (and id-less synthetic ids) remain unchanged.
+struct ConversationItemIdentity {
+    position: i64,
+    stored_id: Option<String>,
+    public_id: String,
+}
+
+fn conversation_item_identities(
+    conversation: &str,
+    rows: Vec<(i64, Option<String>)>,
+) -> Vec<ConversationItemIdentity> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    for (_, stored_id) in &rows {
+        if let Some(id) = stored_id.as_deref().filter(|id| !id.is_empty()) {
+            *counts.entry(id.to_string()).or_default() += 1;
+            used.insert(id.to_string());
+        }
+    }
+    rows.into_iter()
+        .map(|(position, stored_id)| {
+            let stored_id = stored_id.filter(|id| !id.is_empty());
+            let public_id = match stored_id.as_deref() {
+                Some(id) if counts.get(id) == Some(&1) => id.to_string(),
+                _ => {
+                    let base = synthetic_conversation_item_id(conversation, position);
+                    let mut candidate = base.clone();
+                    let mut suffix = 1;
+                    while used.contains(&candidate) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    used.insert(candidate.clone());
+                    candidate
+                }
+            };
+            ConversationItemIdentity {
+                position,
+                stored_id,
+                public_id,
+            }
+        })
+        .collect()
+}
+
+fn resolve_conversation_item_id<'a>(
+    identities: &'a [ConversationItemIdentity],
+    requested: &str,
+) -> Result<Option<&'a ConversationItemIdentity>, String> {
+    if let Some(identity) = identities
+        .iter()
+        .find(|identity| identity.public_id == requested)
+    {
+        return Ok(Some(identity));
+    }
+    let mut historical = identities
+        .iter()
+        .filter(|identity| identity.stored_id.as_deref() == Some(requested));
+    let Some(first) = historical.next() else {
+        return Ok(None);
+    };
+    if historical.next().is_some() {
+        return Err(AMBIGUOUS_CONVERSATION_ITEM.to_string());
+    }
+    Ok(Some(first))
+}
+
+fn public_conversation_item(mut item: Value, public_id: &str) -> Result<Value, String> {
+    let object = item
+        .as_object_mut()
+        .ok_or("conversation items must be objects")?;
+    object.insert("id".into(), public_id.to_string().into());
     Ok(item)
 }
 
@@ -604,19 +690,26 @@ impl super::Store {
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
-    /// SQL expression matching a conversation item by ID, falling back to the
-    /// synthetic `item_<conversation>_<position>` ID of rows stored without
-    /// one. PostgreSQL needs an explicit text cast for the integer position;
-    /// MySQL treats `||` as logical OR unless PIPES_AS_CONCAT is enabled.
-    fn conversation_item_id_expression(&self) -> &'static str {
-        match self.pool.kind() {
-            DatabaseKind::MySql => {
-                "COALESCE(NULLIF(item_id,''),CONCAT('item_',conversation_id,'_',CAST(position AS CHAR)))"
-            }
-            _ => {
-                "COALESCE(NULLIF(item_id,''),'item_' || conversation_id || '_' || CAST(position AS TEXT))"
-            }
+    async fn conversation_item_identities(
+        &self,
+        client_key_id: i64,
+        id: &str,
+    ) -> Result<Option<Vec<ConversationItemIdentity>>, String> {
+        if self.conversation(client_key_id, id).await?.is_none() {
+            return Ok(None);
         }
+        let rows = sqlx::query(
+            "SELECT position,item_id FROM conversation_items WHERE conversation_id=? ORDER BY position ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, Option<String>)> = rows
+            .into_iter()
+            .map(|row| (row.get("position"), row.get("item_id")))
+            .collect();
+        Ok(Some(conversation_item_identities(id, rows)))
     }
     pub async fn conversation_items(
         &self,
@@ -626,36 +719,31 @@ impl super::Store {
         descending: bool,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, String> {
-        let after_position = if let Some(after) = after {
-            sqlx::query(&format!(
-                "SELECT position FROM conversation_items WHERE conversation_id=? AND {}=?",
-                self.conversation_item_id_expression()
-            ))
-            .bind(id)
-            .bind(after)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .map(|row| row.get::<i64, _>(0))
-        } else {
-            None
+        let Some(identities) = self.conversation_item_identities(client_key_id, id).await? else {
+            return Ok(None);
         };
-        Ok(self
-            .conversation_item_rows(client_key_id, id, limit, descending, after_position)
-            .await?
-            .map(|rows| rows.into_iter().map(|(_, item)| item).collect()))
+        let after_position = match after {
+            Some(after) => {
+                resolve_conversation_item_id(&identities, after)?.map(|identity| identity.position)
+            }
+            None => None,
+        };
+        Ok(Some(
+            self.conversation_item_rows(id, limit, descending, after_position, &identities)
+                .await?
+                .into_iter()
+                .map(|(_, item)| item)
+                .collect(),
+        ))
     }
     async fn conversation_item_rows(
         &self,
-        client_key_id: i64,
         id: &str,
         limit: i64,
         descending: bool,
         after_position: Option<i64>,
-    ) -> Result<Option<Vec<(i64, Value)>>, String> {
-        if self.conversation(client_key_id, id).await?.is_none() {
-            return Ok(None);
-        }
+        identities: &[ConversationItemIdentity],
+    ) -> Result<Vec<(i64, Value)>, String> {
         let order = if descending { "DESC" } else { "ASC" };
         let comparison = if descending { "<" } else { ">" };
         // Compose the cursor predicate instead of testing `? IS NULL`:
@@ -679,12 +767,16 @@ impl super::Store {
         rows.into_iter()
             .map(|row| {
                 let position: i64 = row.get("position");
+                let public_id = identities
+                    .binary_search_by_key(&position, |identity| identity.position)
+                    .ok()
+                    .map(|index| identities[index].public_id.as_str())
+                    .ok_or("conversation item identity unavailable")?;
                 let item = serde_json::from_str(row.get::<&str, _>("item_json"))
                     .map_err(|error| error.to_string())?;
-                Ok((position, conversation_item(item, id, position)?))
+                Ok((position, public_conversation_item(item, public_id)?))
             })
             .collect::<Result<Vec<_>, String>>()
-            .map(Some)
     }
 
     pub async fn delete_conversation_item(
@@ -693,35 +785,41 @@ impl super::Store {
         id: &str,
         item_id: &str,
     ) -> Result<Option<Value>, String> {
-        if self.conversation(client_key_id, id).await?.is_none() {
+        let Some(identities) = self.conversation_item_identities(client_key_id, id).await? else {
             return Ok(None);
-        }
-        let row = sqlx::query(&format!(
-            "SELECT position,item_json FROM conversation_items WHERE conversation_id=? AND {}=?",
-            self.conversation_item_id_expression()
-        ))
+        };
+        let Some(identity) = resolve_conversation_item_id(&identities, item_id)? else {
+            return Ok(None);
+        };
+        let position = identity.position;
+        let row = sqlx::query(
+            "SELECT item_json FROM conversation_items WHERE conversation_id=? AND position=?",
+        )
         .bind(id)
-        .bind(item_id)
+        .bind(position)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
         let Some(row) = row else {
             return Ok(None);
         };
-        let value = conversation_item(
+        let value = public_conversation_item(
             serde_json::from_str(row.get::<&str, _>("item_json")).map_err(|e| e.to_string())?,
-            id,
-            row.get("position"),
+            &identity.public_id,
         )?;
-        sqlx::query(&format!(
-            "DELETE FROM conversation_items WHERE conversation_id=? AND {}=?",
-            self.conversation_item_id_expression()
-        ))
-        .bind(id)
-        .bind(item_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(Some(value))
+        let result =
+            sqlx::query("DELETE FROM conversation_items WHERE conversation_id=? AND position=?")
+                .bind(id)
+                .bind(position)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        match result.rows_affected() {
+            1 => Ok(Some(value)),
+            0 => Ok(None),
+            affected => Err(format!(
+                "conversation item deletion affected {affected} rows"
+            )),
+        }
     }
 }

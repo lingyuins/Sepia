@@ -131,7 +131,6 @@ export function KeysView() {
         ? keyEditDraft(
             editingKey,
             routes.filter((route) => route.active).map((route) => route.slug || String(route.id)),
-            new Map(providers.map((provider) => [provider.id, provider.name])),
           )
         : undefined,
     [editingKey, routes, providers],

@@ -241,6 +241,32 @@ async fn unified_channel_fails_over_to_the_second_address() {
 }
 
 #[tokio::test]
+async fn terminal_http_error_tries_the_next_address_after_both_legs() {
+    let first = serve(Router::new().fallback(post(|| async {
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    })))
+    .await;
+    let (second, hits) = healthy_upstream().await;
+    let (store, key, _directory) = unified_store("terminal-address.db", first, second).await;
+    let address = gateway(&store).await;
+    let result = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 200);
+    assert_eq!(hits.0.lock().unwrap().len(), 1);
+    let attempts = store
+        .attempts(&store.requests().await.unwrap()[0].id)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[2].status, "success");
+}
+
+#[tokio::test]
 async fn unified_channel_rotates_keys_within_an_address() {
     // The first address rejects every key with 401; its two keys rotate within
     // the leg before the request fails over to the healthy second address.
@@ -865,6 +891,67 @@ async fn rejected_provider_save_rolls_back_addresses_keys_and_metadata() {
             .map(|key| key.id)
             .collect::<Vec<_>>(),
         before_keys.iter().map(|key| key.id).collect::<Vec<_>>()
+    );
+    let first_id = before_keys[0].id;
+    let scope = vec!["upstream-model".to_owned()];
+    store
+        .set_provider_key_models(provider.id, first_id, Some(&scope))
+        .await
+        .unwrap();
+    let payload = |secret: &str| {
+        json!({
+            "name":"unified", "protocol":"openai", "mode":"unified", "models":provider.models,
+            "endpoint":provider.endpoint,"secret":"",
+            "endpoints":before_endpoints.iter().map(|e|json!({"id":e.id,"endpoint":e.endpoint})).collect::<Vec<_>>(),
+            "key_replacements":[{"key_id":first_id,"secret":secret}]
+        })
+    };
+    let saved = client
+        .put(&url)
+        .header("cookie", &cookie)
+        .json(&payload("rotated"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, first_id, &keys)
+            .await
+            .unwrap(),
+        "rotated"
+    );
+    assert_eq!(
+        store.provider_keys(provider.id).await.unwrap()[0]
+            .models
+            .as_ref(),
+        Some(&scope)
+    );
+    let mut duplicate = payload("duplicate");
+    duplicate["name"] = json!("rollback");
+    duplicate["endpoints"][0]["secrets"] = json!(["duplicate"]);
+    let rejected = client
+        .put(&url)
+        .header("cookie", &cookie)
+        .json(&duplicate)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    assert_eq!(
+        store.provider_keys(provider.id).await.unwrap().len(),
+        before_keys.len()
+    );
+    assert_eq!(
+        store
+            .upstream_key_by_id(provider.id, first_id, &keys)
+            .await
+            .unwrap(),
+        "rotated"
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().name,
+        provider.name
     );
     let connection = sqlx::SqlitePool::connect(&format!(
         "sqlite://{}",

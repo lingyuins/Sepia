@@ -1,4 +1,4 @@
-import type { KeyPolicy, KeyPolicyDraft } from './key-policy'
+import { splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from './key-policy.ts'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
 import type { AttemptRecord, Plugin, ProtocolType, Provider, RequestRecord, RouteRule } from './workspace'
 import { clampWeight, normalizeRouteStrategy } from './route-strategy.ts'
@@ -22,8 +22,8 @@ export type ApiSettings = Partial<{ connect_timeout_seconds: number; first_byte_
 export type ApiAnalyticsTotals = { requests: number; successful: number; failed?: number; cancelled?: number; in_flight?: number; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms?: number; successful_latency_ms?: number; priced_requests?: number; unpriced_requests?: number }
 // `by_provider` splits upstream attempts from distinct client requests;
 // `by_provider_series` shares the `series` bucket keys and omits empty buckets.
-export type ApiProviderAggregate = { provider_id: number; attempts: number; requests: number; successful_requests: number; successful_attempts: number; latency_ms: number }
-export type ApiProviderSeriesPoint = { time: string; provider_id: number; attempts: number; successful_attempts?: number }
+export type ApiProviderAggregate = { provider_id: number | null; attempts: number; requests: number; successful_requests: number; successful_attempts: number; latency_ms: number }
+export type ApiProviderSeriesPoint = { time: string; provider_id: number | null; attempts: number; successful_attempts?: number }
 export type ApiAnalytics = ApiAnalyticsTotals & { previous_totals?: ApiAnalyticsTotals | null; window?: { from: string | null; to: string | null; bucket_seconds: number }; coverage?: { has_usage: boolean; first_request_at: string | null; latest_request_at: string | null }; series?: { time: string; requests: number; successful: number; cost_micros: number; tokens: number; latency_ms: number }[]; by_model?: { model: string; requests: number }[]; by_provider?: ApiProviderAggregate[]; by_provider_series?: ApiProviderSeriesPoint[]; by_route?: { route: string; requests: number; successful: number; tokens: number; latency_ms: number }[] }
 export type ApiProxyPool = { id: number; name: string; enabled: boolean; strategy: string; fail_threshold: number; cooldown_seconds: number; entry_count: number }
 export type ApiProxyEntry = { id: number; pool_id: number; scheme: string; host: string; port: number; username: string; has_secret: boolean; enabled: boolean; source: string; subscription_id: number | null; position: number; is_tunnel: boolean; local_port: number | null }
@@ -151,7 +151,14 @@ function rewriteWire(source: RewriteSource): WireRewrite {
   }
 }
 export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = [], removedKeyIds?: number[]) {
-  const entered = keyDrafts.filter((key) => key.value.trim())
+  // Stored-key edits with a new value replace that row in place and travel
+  // only through key_replacements: they never enter secrets/key_models or
+  // removed_key_ids. Blank stored keys keep the existing row untouched.
+  const replacements = keyDrafts.flatMap((key) =>
+    key.storedId !== undefined && key.storedId !== null && key.value.trim()
+      ? [{ key_id: key.storedId, secret: key.value.trim() }]
+      : [])
+  const entered = keyDrafts.filter((key) => key.value.trim() && (key.storedId === undefined || key.storedId === null))
   const base = {
     name: provider.name,
     protocol: provider.type,
@@ -168,34 +175,34 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
     proxy_pool_id: provider.proxyPoolId ?? null,
     ...(provider.pluginId !== undefined ? { plugin_id: provider.pluginId } : {}),
     ...rewriteWire(provider),
-    ...(removedKeyIds
+    ...(removedKeyIds !== undefined || replacements.length
       ? {
           key_updates: keyScopeChanges(provider.keyScopes || [], keyDrafts),
-          removed_key_ids: removedKeyIds,
+          ...(removedKeyIds !== undefined ? { removed_key_ids: removedKeyIds } : {}),
+          ...(replacements.length ? { key_replacements: replacements } : {}),
         }
       : {}),
   }
   if (!provider.endpoints.length) return base
   const active = provider.mode === 'unified' ? provider.endpoints : provider.endpoints.slice(0, 1)
   const endpoints = active.map((entry) => {
-    const keys = keyDrafts.filter((key) => key.endpointId === entry.id)
-    const enteredKeys = keys.filter((key) => key.value.trim())
+    const enteredKeys = entered.filter((key) => key.endpointId === entry.id)
     return { id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
   })
   return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: endpoints[0]?.key_models || [], endpoints }
 }
 // Scope edits of already-stored keys are matched by stored key id, never by
 // draft position: adding or removing keys shifts positions and would otherwise
-// rewrite the wrong key's model scope. Only blank (already stored) keys with a
-// changed scope are included in the provider save; entered keys persist their
-// scope with their address in that same request.
+// rewrite the wrong key's model scope. Stored keys keep their scope across a
+// value replacement unless the draft explicitly changed it; new keys persist
+// their scope with their address in that same request.
 export function keyScopeChanges(
   scopes: { id: number; models: string[] | null }[],
   drafts: ProviderKeyDraft[],
 ): { id: number; models: string[] | null }[] {
   return scopes.flatMap((scope) => {
     const draft = drafts.find((key) => key.storedId === scope.id)
-    if (!draft || draft.value.trim()) return []
+    if (!draft) return []
     if (JSON.stringify(scope.models) === JSON.stringify(draft.models)) return []
     return [{ id: scope.id, models: draft.models }]
   })
@@ -237,7 +244,7 @@ export function keyCreateInput(policy: KeyPolicy, providers?: Provider[]) {
 // into the two independent selections by the current route catalog; entries
 // that match neither stay in providerModels so saving never silently drops
 // stored grants (including ones a model group authorizes).
-export function keyEditDraft(key: ApiClientKey, routeSlugs: string[], providerNames: Map<number, string>): KeyPolicyDraft {
+export function keyEditDraft(key: ApiClientKey, routeSlugs: string[]): KeyPolicyDraft {
   const routeSet = new Set(routeSlugs)
   return {
     name: key.name,
@@ -253,14 +260,14 @@ export function keyEditDraft(key: ApiClientKey, routeSlugs: string[], providerNa
     providerModels: key.models.filter((model) => !routeSet.has(model)),
     allowedGroups: key.allowed_groups ?? [],
     modelGroups: key.model_groups ?? [],
-    excludedProviders: (key.excluded_providers ?? []).map((id) => providerNames.get(id) ?? String(id)),
+    excludedProviders: [...new Set(key.excluded_providers ?? [])],
     enabled: key.enabled,
     mcpEnabled: key.mcp_enabled === true,
     mcpWrite: key.mcp_enabled === true && key.mcp_write === true,
   }
 }
 export function policyInput(policy: KeyPolicy, providers: Provider[]) {
-  return { ip_whitelist: policy.ipWhitelist, model_quotas: policy.modelQuotas, allowed_groups: policy.allowedGroups, model_groups: policy.modelGroups ?? [], excluded_providers: policy.excludedProviders.map((name) => { const provider = providers.find((item) => item.name === name || String(item.id) === name); if (!provider) throw new Error(`Unknown provider: ${name}`); return provider.id }) }
+  return { ip_whitelist: policy.ipWhitelist, model_quotas: policy.modelQuotas, allowed_groups: policy.allowedGroups, model_groups: policy.modelGroups ?? [], excluded_providers: splitExcludedProviders(policy.excludedProviders, providers).valid }
 }
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)

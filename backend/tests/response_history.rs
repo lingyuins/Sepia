@@ -345,3 +345,115 @@ async fn response_input_items_paginate_without_ids_and_with_duplicate_ids() {
         }
     }
 }
+
+#[tokio::test]
+async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_row() {
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let items = vec![
+        json!({"id":"duplicate","type":"message","role":"user","content":"first"}),
+        json!({"id":"duplicate","type":"message","role":"user","content":"second"}),
+    ];
+    let created = client
+        .post(format!("http://{address}/v1/conversations"))
+        .bearer_auth(&key)
+        .json(&json!({"items": items}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
+    let conversation: Value = created.json().await.unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    let url = format!("http://{address}/v1/conversations/{id}/items");
+    let mut public_ids = std::collections::HashSet::new();
+    for (order, expected) in [
+        ("asc", vec!["first".to_string(), "second".to_string()]),
+        ("desc", vec!["second".to_string(), "first".to_string()]),
+    ] {
+        let mut after: Option<String> = None;
+        let mut contents: Vec<String> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let mut request = client
+                .get(&url)
+                .bearer_auth(&key)
+                .query(&[("order", order), ("limit", "1")]);
+            if let Some(after) = &after {
+                request = request.query(&[("after", after)]);
+            }
+            let page: Value = request.send().await.unwrap().json().await.unwrap();
+            let data = page["data"].as_array().unwrap();
+            assert_eq!(data.len(), 1, "{order}");
+            let item_id = data[0]["id"].as_str().unwrap();
+            assert_ne!(item_id, "duplicate", "{order} public id must be unique");
+            assert_eq!(page["first_id"], data[0]["id"], "{order}");
+            assert_eq!(page["last_id"], data[0]["id"], "{order}");
+            contents.push(data[0]["content"].as_str().unwrap().to_string());
+            ids.push(item_id.to_string());
+            public_ids.insert(item_id.to_string());
+            if ids.len() == 1 {
+                assert_eq!(page["has_more"], true, "{order}");
+                after = Some(item_id.to_string());
+            } else {
+                assert_eq!(page["has_more"], false, "{order}");
+            }
+        }
+        assert_eq!(contents, expected, "{order}");
+        assert_ne!(ids[0], ids[1], "{order}");
+    }
+    assert_eq!(public_ids.len(), 2);
+
+    let ambiguous_page = client
+        .get(&url)
+        .bearer_auth(&key)
+        .query(&[("after", "duplicate")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous_page.status(), 400);
+    let ambiguous_delete = client
+        .delete(format!("{url}/duplicate"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous_delete.status(), 400);
+    let all: Value = client
+        .get(&url)
+        .bearer_auth(&key)
+        .query(&[("order", "asc"), ("limit", "10")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all["data"].as_array().unwrap().len(), 2);
+
+    let target = all["data"][0].clone();
+    let target_id = target["id"].as_str().unwrap();
+    let removed: Value = client
+        .delete(format!("{url}/{target_id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["id"], target["id"]);
+    assert_eq!(removed["content"], "first");
+    let remaining: Value = client
+        .get(&url)
+        .bearer_auth(&key)
+        .query(&[("order", "asc")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remaining = remaining["data"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["content"], "second");
+}

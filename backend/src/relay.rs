@@ -518,6 +518,7 @@ pub struct StreamContext {
     pub guard: crate::lifecycle::RequestGuard,
     pub started: Instant,
     pub first_byte_ms: i64,
+    pub request_first_byte_ms: i64,
     /// Inflight slot held for the whole stream; dropped at stream end or on
     /// client disconnect (the stream is dropped mid-flight).
     pub inflight: Option<crate::strategy::InflightGuard>,
@@ -992,7 +993,7 @@ pub(crate) fn stream_response(
             }
             logged_value = Some(value);
         }
-        let _ = context.store.set_request_details(&context.request_id, context.first_byte_ms, usage.2, usage.3, usage.4).await;
+        let _ = context.store.set_request_details(&context.request_id, context.request_first_byte_ms, usage.2, usage.3, usage.4).await;
         if context.log_bodies {
             let response = response.as_ref().expect("body logging enables capture");
             let value = logged_value.unwrap_or_else(|| match context.inbound_protocol {

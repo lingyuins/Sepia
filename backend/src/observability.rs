@@ -217,19 +217,6 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    /// Marks any still-open streaming placeholders of a finished request as
-    /// cancelled. Runs on the guard's terminal paths (client disconnect drops
-    /// the stream mid-flight): a stale `streaming` row must never outlive its
-    /// request, or the card would spin forever and the live routing map would
-    /// keep treating the provider as serving.
-    pub async fn cancel_streaming_attempts(&self, request_id: &str) -> Result<(), String> {
-        sqlx::query("UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'")
-            .bind(request_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
     /// Persists the measured time-to-first-byte as soon as the upstream
     /// headers arrive, so the in-flight card shows real TTFT; the terminal
     /// `set_request_details` write repeats the same value.
@@ -266,6 +253,27 @@ impl Store {
         cost_micros: Option<i64>,
         latency_ms: i64,
     ) -> Result<(), String> {
+        Self::finish_request_on(
+            &self.pool,
+            request_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            latency_ms,
+        )
+        .await
+    }
+
+    pub(crate) async fn finish_request_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+        request_id: &str,
+        status: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_micros: Option<i64>,
+        latency_ms: i64,
+    ) -> Result<(), String> {
         // A configured channel may round to zero micros. Persist its coverage
         // with the outcome, even when the catalog changed during the request.
         sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, priced = ?, latency_ms = ? WHERE id = ?")
@@ -276,21 +284,10 @@ impl Store {
             .bind(i64::from(cost_micros.is_some()))
             .bind(latency_ms)
             .bind(request_id)
-            .execute(&self.pool)
+            .execute(db)
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
-    }
-    /// True when the request exists with a NULL client_key_id — the state a
-    /// hard key delete leaves behind. Guards settlement after the key's open
-    /// quota reservations were cleared.
-    pub async fn request_key_deleted(&self, request_id: &str) -> Result<bool, String> {
-        let row = sqlx::query("SELECT client_key_id FROM requests WHERE id = ?")
-            .bind(request_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(row.is_some_and(|row| row.get::<Option<i64>, _>("client_key_id").is_none()))
     }
     pub async fn set_request_client_ip(&self, request_id: &str, ip: &str) -> Result<(), String> {
         sqlx::query("UPDATE requests SET client_ip = ? WHERE id = ?")

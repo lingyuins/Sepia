@@ -148,6 +148,7 @@ pub struct SseDecoder {
     responses: ResponsesState,
     gemini_started: bool,
     gemini_had_tool_call: bool,
+    gemini_next_tool_index: usize,
 }
 
 impl SseDecoder {
@@ -185,6 +186,7 @@ impl SseDecoder {
                     value,
                     &mut self.gemini_started,
                     &mut self.gemini_had_tool_call,
+                    &mut self.gemini_next_tool_index,
                 )?,
                 Protocol::OpenAIResponses => {
                     openai_responses::decode_sse(root, &mut self.responses)?

@@ -40,17 +40,16 @@ async fn discover_and_apply(
     state: &crate::server::AppState,
     provider_id: i64,
 ) -> Result<ModelSyncResult, String> {
-    let mut provider = state.store.provider(provider_id).await?;
-    if let Some(endpoint) = state.store.provider_endpoints(provider_id).await?.first() {
-        provider.endpoint.clone_from(&endpoint.endpoint);
-    }
+    let snapshot = state
+        .store
+        .provider_discovery_snapshot(provider_id, &state.keys)
+        .await?;
+    let provider = snapshot.provider;
+    let credentials = snapshot.credentials;
+    let expected_config = snapshot.config;
     if provider.endpoint.trim().is_empty() && provider.plugin_id.is_none() {
         return Err("provider has no discovery endpoint".into());
     }
-    let credentials = state
-        .store
-        .provider_discovery_credentials(provider_id, &state.keys)
-        .await?;
     if credentials.is_empty() {
         return Err("provider has no enabled key on its first address".into());
     }
@@ -111,7 +110,7 @@ async fn discover_and_apply(
     }
     let (added_models, removed_models, added_candidates, removed_candidates) = state
         .store
-        .apply_discovered_provider_models(provider_id, &models)
+        .apply_discovered_provider_models_checked(provider_id, &models, &expected_config)
         .await?;
     let models = state.store.provider(provider_id).await?.models;
     Ok(ModelSyncResult {

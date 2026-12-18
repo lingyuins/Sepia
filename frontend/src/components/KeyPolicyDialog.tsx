@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
-import { parseKeyPolicy, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
+import { parseKeyPolicy, splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
 import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, InfoTip, Modal, Toggle } from './UI'
@@ -33,7 +33,8 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
     if (open) { setDraft(initial ? { ...initial } : emptyDraft()); setError(''); setAccessTab('modelGroups'); setLimitsOpen(false) }
   }, [open])
   const update = <K extends keyof KeyPolicyDraft>(key: K, value: KeyPolicyDraft[K]) => { setDraft((current) => ({ ...current, [key]: value })); setError('') }
-  const toggleListItem = (key: 'routeModels' | 'providerModels' | 'allowedGroups' | 'excludedProviders', value: string) => update(key, draft[key].includes(value) ? draft[key].filter((item) => item !== value) : [...draft[key], value])
+  const toggleListItem = (key: 'routeModels' | 'providerModels' | 'allowedGroups', value: string) => update(key, draft[key].includes(value) ? draft[key].filter((item) => item !== value) : [...draft[key], value])
+  const toggleExcludedProvider = (id: number) => update('excludedProviders', draft.excludedProviders.includes(id) ? draft.excludedProviders.filter((item) => item !== id) : [...draft.excludedProviders, id])
   const toggleModelGroup = (id: number) => update('modelGroups', draft.modelGroups.includes(id) ? draft.modelGroups.filter((item) => item !== id) : [...draft.modelGroups, id])
   // Members granted through a checked model group: shown checked but locked,
   // since the group (not the individual checkbox) authorizes them.
@@ -69,6 +70,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
     }
   }
   const groupLabel = (id: string, fallback: string) => id === 'official' ? t('officialChannels') : id === 'free' ? t('freeChannels') : id === 'team' ? t('teamChannels') : fallback
+  const missingExcluded = splitExcludedProviders(draft.excludedProviders, providers).missing
 
   return <Modal open={open} onClose={close} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
     <form className="key-policy-form" onSubmit={submit}>
@@ -196,9 +198,15 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
             <legend className="sr-only">{t('keyExcluded')}</legend>
             <div className="key-option-grid">
               {providers.map((provider) => (
-                <label className={draft.excludedProviders.includes(provider.name) ? 'selected' : ''} key={provider.id}>
-                  <input type="checkbox" checked={draft.excludedProviders.includes(provider.name)} onChange={() => toggleListItem('excludedProviders', provider.name)} />
+                <label className={draft.excludedProviders.includes(provider.id) ? 'selected' : ''} key={provider.id}>
+                  <input type="checkbox" checked={draft.excludedProviders.includes(provider.id)} onChange={() => toggleExcludedProvider(provider.id)} />
                   <span>{provider.name}</span>
+                </label>
+              ))}
+              {missingExcluded.map((id) => (
+                <label className="selected" key={`missing-${id}`}>
+                  <input type="checkbox" checked onChange={() => toggleExcludedProvider(id)} />
+                  <span>{t('excludedProviderMissing', { id })}</span>
                 </label>
               ))}
             </div>

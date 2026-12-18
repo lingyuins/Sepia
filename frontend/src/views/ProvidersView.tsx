@@ -69,7 +69,7 @@ export function ProvidersView() {
     setRemoving(true)
     try {
       await run(() =>
-        api(`/api/v1/providers/${deleting.id}`, { method: 'DELETE' }), ['providers', 'routes'],
+        api(`/api/v1/providers/${deleting.id}`, { method: 'DELETE' }), ['providers', 'routes', 'keys'],
       )
       notify(t('providerRemoved', { name: deleting.name }))
       setDeleting(null)

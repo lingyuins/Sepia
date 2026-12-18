@@ -829,6 +829,11 @@ async fn forward(
             );
         }
     };
+    let mut guard = crate::lifecycle::RequestGuard::pending(
+        state.store.clone(),
+        request_id.clone(),
+        state.events.clone(),
+    );
     // Auxiliary requests join the same live log stream as inference.
     state.announce_request();
     let _ = state
@@ -855,12 +860,12 @@ async fn forward(
             .await;
     }
     if pinned.is_none() && !model_allowed(&client, &snapshot.routes, &model) {
-        state.finish_request(&request_id, "denied").await;
+        guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
     }
     let route = route_for_model(&snapshot.routes, &model);
     if pinned.is_none() && route.is_none() {
-        state.finish_request(&request_id, "no_route").await;
+        guard.reject("no_route").await;
         return error(StatusCode::NOT_FOUND, "no route for model");
     }
     let route_label = route
@@ -903,27 +908,14 @@ async fn forward(
     {
         eprintln!("set_request_route failed for {request_id}: {cause}");
     }
-    let reservation = match state
-        .store
-        .reserve_route_quota(client.id, input_estimate, 1024)
-        .await
-    {
-        Ok(id) => id,
-        Err(message) if message.contains("quota") || message.contains("pricing") => {
-            state.finish_request(&request_id, "quota_denied").await;
+    if let Err(message) = guard.reserve(client.id, input_estimate, 1024).await {
+        if message.contains("quota") || message.contains("pricing") {
+            guard.reject("quota_denied").await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
-        Err(_) => {
-            state.finish_request(&request_id, "failed").await;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
-        }
-    };
-    let guard = crate::lifecycle::RequestGuard::new(
-        state.store.clone(),
-        request_id.clone(),
-        reservation,
-        state.events.clone(),
-    );
+        guard.reject("failed").await;
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
+    }
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
@@ -944,6 +936,7 @@ async fn forward(
     };
     loop {
         let attempts_before_round = attempts_used;
+        let mut next_ready = None;
         // Mirror of inference: a round of purely terminal outcomes (every
         // endpoint unsupported) must not loop forever in unlimited mode.
         let mut retryable_failure = false;
@@ -1038,6 +1031,7 @@ async fn forward(
                                     0,
                                     &attempted_keys,
                                     &health.cooldowns,
+                                    &mut next_ready,
                                     &state.keys,
                                 )
                                 .await
@@ -1163,6 +1157,7 @@ async fn forward(
                         }
                     };
                     let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
+                    let request_first_byte_ms = guard.elapsed_ms();
                     let status = response.status();
                     if !status.is_success()
                         && let Some(route) = route
@@ -1285,23 +1280,58 @@ async fn forward(
                             continue 'addresses;
                         }
                     };
+                    let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
+                    // The upstream may already have started a billable job. A
+                    // binding error is terminal and must never resubmit it.
+                    let binding = if let Some(kind) = prepared.task_kind {
+                        match value.as_ref().and_then(extract_task_id) {
+                            None => Err((
+                                StatusCode::BAD_GATEWAY,
+                                "upstream task response has no task identifier; upstream task may already exist",
+                            )),
+                            Some(id) if matches!(id.as_str(), "." | "..") => Err((
+                                StatusCode::BAD_GATEWAY,
+                                "upstream task identifier cannot be polled; upstream task may already exist",
+                            )),
+                            Some(id) => insert_task(
+                                &state.store,
+                                &id,
+                                client.id,
+                                &target,
+                                key_id,
+                                kind,
+                                model,
+                            )
+                            .await
+                            .map(|task_id| Some((id, task_id)))
+                            .map_err(|cause| {
+                                eprintln!("task binding failed for {request_id}: {cause}");
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "task binding unavailable; upstream task may already exist",
+                                )
+                            }),
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                    let outcome = if binding.is_ok() { "success" } else { "failed" };
                     if let Some(route) = route {
                         state.routing_stats.record(
                             route.id,
                             provider.id,
                             model,
-                            true,
+                            binding.is_ok(),
                             first_byte_ms,
                         );
                     }
-                    let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
                     let (input_tokens, output_tokens, cached_tokens, cache_write_tokens) =
                         value.as_ref().map(usage_tokens).unwrap_or((0, 0, 0, 0));
                     let _ = state
                         .store
                         .set_request_details(
                             &request_id,
-                            first_byte_ms,
+                            request_first_byte_ms,
                             cached_tokens,
                             cache_write_tokens,
                             0,
@@ -1314,8 +1344,8 @@ async fn forward(
                             provider_id: Some(provider.id),
                             provider_key_id: Some(key_id),
                             model,
-                            status: "success",
-                            error: None,
+                            status: outcome,
+                            error: binding.as_ref().err().map(|(_, message)| *message),
                             input_tokens,
                             output_tokens,
                             latency_ms: attempt_started.elapsed().as_millis() as i64,
@@ -1329,7 +1359,7 @@ async fn forward(
                         cache_write_tokens,
                     );
                     if guard
-                        .complete("success", input_tokens, output_tokens, cost)
+                        .complete(outcome, input_tokens, output_tokens, cost)
                         .await
                         .is_err()
                     {
@@ -1338,42 +1368,13 @@ async fn forward(
                             "request settlement unavailable",
                         );
                     }
-                    let bytes = if let Some(kind) = prepared.task_kind {
-                        let Some(upstream_task_id) = value.as_ref().and_then(extract_task_id)
-                        else {
-                            return error(
-                                StatusCode::BAD_GATEWAY,
-                                "upstream task response has no task identifier; upstream task may already exist",
-                            );
-                        };
-                        if matches!(upstream_task_id.as_str(), "." | "..") {
-                            return error(
-                                StatusCode::BAD_GATEWAY,
-                                "upstream task identifier cannot be polled; upstream task may already exist",
-                            );
-                        }
-                        let task_id = match insert_task(
-                            &state.store,
-                            &upstream_task_id,
-                            client.id,
-                            &target,
-                            key_id,
-                            kind,
-                            model,
-                        )
-                        .await
-                        {
-                            Ok(task_id) => task_id,
-                            Err(cause) => {
-                                eprintln!("task binding failed for {request_id}: {cause}");
-                                return error(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "task binding unavailable; upstream task may already exist",
-                                );
-                            }
-                        };
+                    let mapping = match binding {
+                        Ok(mapping) => mapping,
+                        Err((status, message)) => return error(status, message),
+                    };
+                    let bytes = if let Some(mapping) = mapping {
                         let value = value.as_mut().expect("task response JSON");
-                        map_task_response(value, &[(upstream_task_id, task_id)], false);
+                        map_task_response(value, &[mapping], false);
                         value.to_string().into_bytes()
                     } else if !task_mappings.is_empty() {
                         if let Some(value) = value.as_mut() {
@@ -1424,15 +1425,6 @@ async fn forward(
         // No attempt ran: every key is cooling down. Wait for the earliest
         // cooldown to expire; without any cooldown the candidates are
         // permanently unavailable (no key / all excluded).
-        let next_ready = state
-            .key_health
-            .lock()
-            .await
-            .cooldowns
-            .values()
-            .filter(|until| **until > chrono::Utc::now())
-            .min()
-            .copied();
         match next_ready {
             Some(until) => {
                 let wait = (until - chrono::Utc::now())

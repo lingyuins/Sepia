@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from './api'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
-import { defaultSettings } from './settings'
+import { defaultSettings, pickInterfacePreferences, readBrowserSettings } from './settings'
 import { applyTheme } from './theme'
 import type { Settings } from './workspace'
 import { useWorkspaceToast } from './components/WorkspaceToast'
@@ -22,9 +22,7 @@ export type ConsoleSession = { username: string; role: UserRole; can_edit: boole
 
 export function readSettings(): Settings {
   try {
-    const stored = JSON.parse(localStorage.getItem('sepia.workspace.v1') || '{}')
-    const merged = { ...defaultSettings, ...stored.settings }
-    return stored.settings?.port === '3425' ? { ...merged, port: defaultSettings.port } : merged
+    return readBrowserSettings(localStorage.getItem('sepia.workspace.v1'))
   } catch {
     return defaultSettings
   }
@@ -238,7 +236,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
 
   useEffect(() => {
     try {
-      localStorage.setItem('sepia.workspace.v1', JSON.stringify({ settings: data.settings }))
+      // Only interface preferences belong to this browser; gateway settings are
+      // persisted by the gateway and must never be restored across databases.
+      localStorage.setItem(
+        'sepia.workspace.v1',
+        JSON.stringify({ settings: pickInterfacePreferences(data.settings) }),
+      )
     } catch {}
   }, [data.settings])
 

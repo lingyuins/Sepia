@@ -10,6 +10,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use zeroize::Zeroizing;
 
+#[derive(Deserialize)]
+pub struct ProviderKeyReplacement {
+    pub key_id: i64,
+    pub secret: String,
+}
+
 pub struct ProviderEndpointSave {
     /// Missing: legacy positional reconciliation; null: new row; value: retain id.
     pub id: Option<Option<i64>>,
@@ -1308,12 +1314,14 @@ impl Store {
 
     /// Metadata, address reconciliation and key changes form one save. A
     /// rejected save must never change the address or remove stored secrets.
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_provider_configuration(
         &self,
         input: crate::updates::ProviderUpdate<'_>,
         endpoints: Option<&[ProviderEndpointSave]>,
         key_scopes: &[(String, Vec<String>)],
         key_updates: &[(i64, Option<Vec<String>>)],
+        replacements: &[ProviderKeyReplacement],
         removed_key_ids: &[i64],
         key_store: &KeyStore,
     ) -> Result<(), String> {
@@ -1324,6 +1332,7 @@ impl Store {
             .iter()
             .map(|(key_id, _)| key_id)
             .chain(removed_key_ids)
+            .chain(replacements.iter().map(|change| &change.key_id))
         {
             let belongs = sqlx::query_scalar::<_, i64>(
                 "SELECT id FROM provider_keys WHERE id = ? AND provider_id = ?",
@@ -1357,6 +1366,36 @@ impl Store {
         }
         if let Some(endpoints) = endpoints {
             Self::save_provider_endpoints_tx(&mut tx, id, endpoints, key_store).await?;
+        }
+        // Reconcile addresses first so a removed key cannot be replaced and a
+        // newly inserted duplicate is visible in the same transaction.
+        let mut replaced = HashSet::new();
+        for change in replacements {
+            let secret = change.secret.trim();
+            if secret.is_empty()
+                || !replaced.insert(change.key_id)
+                || removed_ids.contains(&change.key_id)
+            {
+                return Err("invalid provider key replacement".into());
+            }
+            let rows = sqlx::query("SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND COALESCE(endpoint_id, 0) = (SELECT COALESCE(endpoint_id, 0) FROM provider_keys WHERE id = ? AND provider_id = ?)")
+                .bind(id).bind(change.key_id).bind(id).fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
+            if rows.is_empty() {
+                return Err("provider key address was removed".into());
+            }
+            for row in rows {
+                if row.get::<i64, _>("id") != change.key_id
+                    && key_store
+                        .decrypt(row.get("nonce"), row.get("ciphertext"))?
+                        .as_str()
+                        == secret
+                {
+                    return Err("duplicate provider key on this address".into());
+                }
+            }
+            let (nonce, ciphertext) = key_store.encrypt(secret)?;
+            sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
+                .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut tx).await.map_err(|e| e.to_string())?;
         }
         if !key_scopes.is_empty() {
             let keys = sqlx::query(
@@ -1580,6 +1619,21 @@ impl Store {
             .map_err(|e| e.to_string())?
             .rows_affected()
             > 0;
+        if deleted {
+            let policies = sqlx::query("SELECT client_key_id, excluded_providers FROM client_key_policies WHERE excluded_providers <> '[]'")
+                .fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
+            for row in policies {
+                let mut excluded: Vec<i64> = serde_json::from_str(row.get("excluded_providers"))
+                    .map_err(|e| e.to_string())?;
+                let count = excluded.len();
+                excluded.retain(|id| *id != provider_id);
+                if excluded.len() != count {
+                    sqlx::query("UPDATE client_key_policies SET excluded_providers = ? WHERE client_key_id = ?")
+                        .bind(serde_json::to_string(&excluded).map_err(|e| e.to_string())?)
+                        .bind(row.get::<i64,_>("client_key_id")).execute(&mut tx).await.map_err(|e| e.to_string())?;
+                }
+            }
+        }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(deleted)
     }
@@ -1737,11 +1791,192 @@ impl Store {
             })
             .collect()
     }
+}
 
-    /// Replaces a provider catalog with the complete union returned by all
-    /// enabled discovery keys. Removed models and their candidates for this
-    /// provider are pruned; matching routes are then filled from the new set.
-    /// Other providers' candidates and empty pattern routes remain untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDiscoveryKey {
+    pub id: i64,
+    pub endpoint_id: Option<i64>,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub models: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderDiscoveryConfig {
+    pub protocol: String,
+    pub plugin_id: Option<String>,
+    pub endpoint: String,
+    pub enabled: bool,
+    pub mode: String,
+    pub proxy_pool_id: Option<i64>,
+    pub rewrite: crate::rewrite::RewriteConfig,
+    pub endpoints: Vec<(i64, String)>,
+    pub models: Vec<String>,
+    pub keys: Vec<ProviderDiscoveryKey>,
+}
+
+pub struct ProviderDiscoverySnapshot {
+    pub provider: Provider,
+    pub config: ProviderDiscoveryConfig,
+    pub credentials: Vec<(i64, String, Option<Vec<String>>)>,
+}
+
+impl Store {
+    async fn read_provider_discovery_keys_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        endpoint_id: Option<i64>,
+    ) -> Result<Vec<ProviderDiscoveryKey>, String> {
+        let rows = match endpoint_id {
+            Some(endpoint_id) => sqlx::query(
+                "SELECT id, endpoint_id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND (endpoint_id IS NULL OR endpoint_id = ?) AND disabled = ? ORDER BY id",
+            )
+            .bind(provider_id)
+            .bind(endpoint_id)
+            .bind(false)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?,
+            None => sqlx::query(
+                "SELECT id, endpoint_id, nonce, ciphertext, models FROM provider_keys WHERE provider_id = ? AND disabled = ? ORDER BY id",
+            )
+            .bind(provider_id)
+            .bind(false)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|row| ProviderDiscoveryKey {
+                id: row.get("id"),
+                endpoint_id: row.get("endpoint_id"),
+                nonce: row.get("nonce"),
+                ciphertext: row.get("ciphertext"),
+                models: row.get("models"),
+            })
+            .collect())
+    }
+
+    /// Reads the discovery target and every configuration fact that can change
+    /// its catalog in one transaction, so a snapshot can never mix two saved
+    /// versions of the provider.
+    async fn read_provider_discovery_state_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+    ) -> Result<(Provider, ProviderDiscoveryConfig), String> {
+        let row = sqlx::query(
+            "SELECT id, name, protocol, endpoint, group_id, enabled, plugin_id, mode, proxy_pool_id, headers, param_replace, prompt_replace, param_defaults FROM providers WHERE id = ?",
+        )
+        .bind(provider_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("provider not found")?;
+        let endpoints: Vec<(i64, String)> = sqlx::query(
+            "SELECT id, endpoint FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id",
+        )
+        .bind(provider_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| (row.get("id"), row.get("endpoint")))
+        .collect();
+        let models: Vec<String> = sqlx::query_scalar(
+            "SELECT model FROM provider_models WHERE provider_id = ? ORDER BY model",
+        )
+        .bind(provider_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        let keys = Self::read_provider_discovery_keys_tx(
+            tx,
+            provider_id,
+            endpoints.first().map(|(id, _)| *id),
+        )
+        .await?;
+        let protocol = ProviderProtocol::parse(row.get("protocol"))?;
+        let endpoint: String = row.get("endpoint");
+        let effective_endpoint = endpoints
+            .first()
+            .map(|(_, endpoint)| endpoint.clone())
+            .unwrap_or_else(|| endpoint.clone());
+        let rewrite = crate::rewrite::RewriteConfig {
+            headers: parse_rewrite_column(row.get::<String, _>("headers"))?,
+            param_replace: parse_rewrite_column(row.get::<String, _>("param_replace"))?,
+            prompt_replace: parse_rewrite_column(row.get::<String, _>("prompt_replace"))?,
+            param_defaults: parse_rewrite_column(row.get::<String, _>("param_defaults"))?,
+        };
+        // Everything a catalog response depends on besides the stored
+        // metadata and prices. Rewrite rules and proxy binding determine the
+        // outbound request too, so they count as configuration changes even
+        // when only the address string stayed the same.
+        let config = ProviderDiscoveryConfig {
+            protocol: protocol.as_str().to_string(),
+            plugin_id: row.get("plugin_id"),
+            endpoint,
+            enabled: row.get("enabled"),
+            mode: row.get("mode"),
+            proxy_pool_id: row.get("proxy_pool_id"),
+            rewrite: rewrite.clone(),
+            endpoints,
+            models: models.clone(),
+            keys,
+        };
+        let provider = Provider {
+            id: row.get("id"),
+            name: row.get("name"),
+            protocol,
+            endpoint: effective_endpoint,
+            models,
+            key_count: config.keys.len() as i64,
+            group_id: row.get("group_id"),
+            enabled: row.get("enabled"),
+            plugin_id: row.get("plugin_id"),
+            proxy_pool_id: row.get("proxy_pool_id"),
+            rewrite,
+        };
+        Ok((provider, config))
+    }
+
+    /// Snapshot the discovery target (first address, enabled keys and the
+    /// configuration that produced them) before any upstream network call.
+    pub async fn provider_discovery_snapshot(
+        &self,
+        provider_id: i64,
+        key_store: &KeyStore,
+    ) -> Result<ProviderDiscoverySnapshot, String> {
+        let mut tx = self.pool.begin().await.map_err(|error| error.to_string())?;
+        let (provider, config) =
+            Self::read_provider_discovery_state_tx(&mut tx, provider_id).await?;
+        let mut credentials: Vec<(i64, String, Option<Vec<String>>)> =
+            Vec::with_capacity(config.keys.len());
+        for key in &config.keys {
+            let models = key
+                .models
+                .as_ref()
+                .map(|models| {
+                    serde_json::from_str::<Vec<String>>(models).map_err(|error| error.to_string())
+                })
+                .transpose()?;
+            credentials.push((
+                key.id,
+                key_store.decrypt(&key.nonce, &key.ciphertext)?.to_string(),
+                models,
+            ));
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(ProviderDiscoverySnapshot {
+            provider,
+            config,
+            credentials,
+        })
+    }
+
+    /// Replaces a provider catalog without a config-version guard; callers
+    /// that ran discovery over the network should use the checked variant.
     pub async fn apply_discovered_provider_models(
         &self,
         provider_id: i64,
@@ -1752,16 +1987,50 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        sqlx::query("SELECT id FROM providers WHERE id = ?")
-            .bind(provider_id)
-            .fetch_optional(&mut tx)
+        let result =
+            Self::apply_discovered_provider_models_tx(&mut tx, provider_id, models, None).await?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    /// Applies a discovered catalog only when the provider still matches the
+    /// discovery snapshot that produced it, inside the same write transaction.
+    pub async fn apply_discovered_provider_models_checked(
+        &self,
+        provider_id: i64,
+        models: &[String],
+        expected: &ProviderDiscoveryConfig,
+    ) -> Result<(usize, usize, usize, usize), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or("provider not found")?;
+            .map_err(|error| error.to_string())?;
+        let result =
+            Self::apply_discovered_provider_models_tx(&mut tx, provider_id, models, Some(expected))
+                .await?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    /// Replaces a provider catalog with the complete union returned by all
+    /// enabled discovery keys. Removed models and their candidates for this
+    /// provider are pruned; matching routes are then filled from the new set.
+    /// Other providers' candidates and empty pattern routes remain untouched.
+    async fn apply_discovered_provider_models_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        models: &[String],
+        expected: Option<&ProviderDiscoveryConfig>,
+    ) -> Result<(usize, usize, usize, usize), String> {
+        let (_, current_config) = Self::read_provider_discovery_state_tx(tx, provider_id).await?;
+        if expected.is_some_and(|expected| &current_config != expected) {
+            return Err("provider configuration changed during model discovery".into());
+        }
         let existing: HashSet<String> =
             sqlx::query_scalar("SELECT model FROM provider_models WHERE provider_id = ?")
                 .bind(provider_id)
-                .fetch_all(&mut tx)
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(|error| error.to_string())?
                 .into_iter()
@@ -1790,14 +2059,14 @@ impl Store {
                 sqlx::query("DELETE FROM route_candidates WHERE provider_id = ? AND model = ?")
                     .bind(provider_id)
                     .bind(model)
-                    .execute(&mut tx)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|error| error.to_string())?
                     .rows_affected() as usize;
             sqlx::query("DELETE FROM provider_models WHERE provider_id = ? AND model = ?")
                 .bind(provider_id)
                 .bind(model)
-                .execute(&mut tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -1809,17 +2078,17 @@ impl Store {
             sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?)")
                 .bind(provider_id)
                 .bind(model)
-                .execute(&mut tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|error| error.to_string())?;
             newly_added.push(model.clone());
         }
-        Self::backfill_new_models(&mut tx, provider_id, &newly_added).await?;
+        Self::backfill_new_models(tx, provider_id, &newly_added).await?;
 
         // Fill matching route candidates from the complete authoritative
         // provider catalog, repairing matching routes missing older candidates.
         let routes = sqlx::query("SELECT id, patterns FROM routes ORDER BY position")
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
         let mut added_candidates = 0usize;
@@ -1832,7 +2101,7 @@ impl Store {
             )
             .bind(route_id)
             .bind(provider_id)
-            .fetch_all(&mut tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
             let mut present: HashSet<String> = candidates.into_iter().collect();
@@ -1840,7 +2109,7 @@ impl Store {
                 "SELECT COALESCE(MAX(position), -1) + 1 FROM route_candidates WHERE route_id = ?",
             )
             .bind(route_id)
-            .fetch_one(&mut tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
             for model in &catalog {
@@ -1859,7 +2128,7 @@ impl Store {
                 .bind(model)
                 .bind(position)
                 .bind(1i64)
-                .execute(&mut tx)
+                .execute(&mut *tx)
                 .await
                 .map_err(|error| error.to_string())?;
                 present.insert(model.clone());
@@ -1869,7 +2138,6 @@ impl Store {
         }
         let added_models = newly_added.len();
         let removed_models = removed.len();
-        tx.commit().await.map_err(|error| error.to_string())?;
         Ok((
             added_models,
             removed_models,
@@ -1964,6 +2232,7 @@ impl Store {
             start_index,
             &[],
             cooldowns,
+            &mut None,
             key_store,
         )
         .await
@@ -1978,6 +2247,7 @@ impl Store {
         start_index: usize,
         excluded: &[i64],
         cooldowns: &std::collections::HashMap<i64, chrono::DateTime<Utc>>,
+        next_ready: &mut Option<DateTime<Utc>>,
         key_store: &KeyStore,
     ) -> Result<Option<(i64, String)>, String> {
         let rows = match endpoint_id {
@@ -2003,8 +2273,11 @@ impl Store {
         for offset in 0..rows.len() {
             let row = &rows[(start_index + offset) % rows.len()];
             let id = row.get("id");
-            if excluded.contains(&id) || cooldowns.get(&id).is_some_and(|until| *until > Utc::now())
-            {
+            if excluded.contains(&id) {
+                continue;
+            }
+            if let Some(&until) = cooldowns.get(&id).filter(|until| **until > Utc::now()) {
+                *next_ready = Some(next_ready.map_or(until, |prior| prior.min(until)));
                 continue;
             }
             return Ok(Some((
@@ -2069,7 +2342,15 @@ impl Store {
                 return Err("weights must match candidates".into());
             }
         }
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Acquire the write reservation before reading MAX(position): a
+        // deferred transaction could hold a stale snapshot while an in-flight
+        // request persists its attempt, failing the first INSERT with
+        // SQLITE_BUSY_SNAPSHOT instead of waiting for the writer.
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let position = sqlx::query("SELECT COALESCE(MAX(position), -1) + 1 FROM routes")
             .fetch_one(&mut transaction)
             .await

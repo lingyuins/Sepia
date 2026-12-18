@@ -709,3 +709,116 @@ fn responses_unknown_items_preserve_native_order_without_corrupting_reasoning() 
         }
     }
 }
+
+#[test]
+fn gemini_cross_frame_tool_calls_keep_unique_indices_through_chat_and_responses() {
+    let first = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_a\",\"name\":\"first\",\"args\":{\"city\":\"Paris\"}}}]}}]}\n\n";
+    let second = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_b\",\"name\":\"second\",\"args\":{\"n\":2}}}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let mut decoder = SseDecoder::new(Protocol::Gemini);
+    let mut events = decoder.decode(first).unwrap();
+    events.extend(decoder.decode(second).unwrap());
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallStart { index, id, .. } => Some((*index, id.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![(0, "call_a"), (1, "call_b")]
+    );
+
+    let chat_wire = encode_sse(Protocol::OpenAI, &events);
+    let chat_frames: Vec<Value> = chat_wire
+        .split("\n\n")
+        .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let mut chat_calls: std::collections::BTreeMap<u64, (String, String, String)> =
+        std::collections::BTreeMap::new();
+    for frame in &chat_frames {
+        if let Some(calls) = frame["choices"][0]["delta"]["tool_calls"].as_array() {
+            for call in calls {
+                let entry = chat_calls
+                    .entry(call["index"].as_u64().unwrap())
+                    .or_default();
+                if let Some(id) = call["id"].as_str() {
+                    entry.0 = id.into();
+                }
+                if let Some(name) = call["function"]["name"].as_str() {
+                    entry.1 = name.into();
+                }
+                if let Some(arguments) = call["function"]["arguments"].as_str() {
+                    entry.2.push_str(arguments);
+                }
+            }
+        }
+    }
+    assert_eq!(chat_calls.len(), 2);
+    assert_eq!(
+        chat_calls[&0],
+        (
+            "call_a".to_owned(),
+            "first".to_owned(),
+            "{\"city\":\"Paris\"}".to_owned()
+        )
+    );
+    assert_eq!(
+        chat_calls[&1],
+        (
+            "call_b".to_owned(),
+            "second".to_owned(),
+            "{\"n\":2}".to_owned()
+        )
+    );
+
+    let mut encoder = sepia_gateway::responses::StreamEncoder::new("resp".into(), "model".into());
+    let wire = encoder.encode(&events);
+    let frames: Vec<Value> = wire
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let terminal = frames
+        .iter()
+        .find(|frame| frame["type"] == "response.completed")
+        .expect("response.completed");
+    let calls: Vec<_> = terminal["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        (
+            calls[0]["call_id"].as_str(),
+            calls[0]["name"].as_str(),
+            calls[0]["arguments"].as_str()
+        ),
+        (Some("call_a"), Some("first"), Some("{\"city\":\"Paris\"}"))
+    );
+    assert_eq!(
+        (
+            calls[1]["call_id"].as_str(),
+            calls[1]["name"].as_str(),
+            calls[1]["arguments"].as_str()
+        ),
+        (Some("call_b"), Some("second"), Some("{\"n\":2}"))
+    );
+
+    let saved = decode_response(Protocol::OpenAIResponses, terminal["response"].clone()).unwrap();
+    let replay = encode_response(Protocol::OpenAIResponses, &saved);
+    let replayed: Vec<_> = replay["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0]["call_id"], "call_a");
+    assert_eq!(replayed[0]["arguments"], "{\"city\":\"Paris\"}");
+    assert_eq!(replayed[1]["call_id"], "call_b");
+    assert_eq!(replayed[1]["arguments"], "{\"n\":2}");
+}

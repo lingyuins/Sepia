@@ -589,6 +589,11 @@ pub async fn relay(
             );
         }
     };
+    let mut guard = crate::lifecycle::RequestGuard::pending(
+        state.store.clone(),
+        request_id.clone(),
+        state.events.clone(),
+    );
     let _ = state
         .store
         .set_request_client_ip(&request_id, &peer.to_string())
@@ -626,7 +631,7 @@ pub async fn relay(
     let mut request = match decoded_request {
         Ok(request) => request,
         Err(message) => {
-            state.finish_request(&request_id, "invalid").await;
+            guard.reject("invalid").await;
             return error(StatusCode::BAD_REQUEST, message);
         }
     };
@@ -646,26 +651,25 @@ pub async fn relay(
     match crate::plugin::rewrite_request(&state, &request).await {
         Ok(rewritten) => request = rewritten,
         Err(message) => {
-            state.finish_request(&request_id, "failed").await;
+            guard.reject("failed").await;
             return error(StatusCode::BAD_GATEWAY, message);
         }
     }
     let snapshot = state.snapshots.get();
     if !model_allowed(&client, &snapshot.routes, &request.model) {
-        state.finish_request(&request_id, "denied").await;
+        guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
     }
     state.mark_routing(&request_id).await;
-    let started = Instant::now();
     let Some(route) = route_for_model(&snapshot.routes, &request.model) else {
-        state.finish_request(&request_id, "no_route").await;
+        guard.reject("no_route").await;
         return error(StatusCode::NOT_FOUND, "no route for model");
     };
     let candidates =
         match crate::plugin::filter_candidates(&state, &request.model, &route.candidates).await {
             Ok(candidates) => candidates,
             Err(message) => {
-                state.finish_request(&request_id, "failed").await;
+                guard.reject("failed").await;
                 return error(StatusCode::BAD_GATEWAY, message);
             }
         };
@@ -714,31 +718,21 @@ pub async fn relay(
     {
         eprintln!("set_request_route failed for {request_id}: {cause}");
     }
-    let reservation = match state
-        .store
-        .reserve_route_quota(
+    if let Err(message) = guard
+        .reserve(
             client.id,
             input_estimate,
             i64::from(request.max_tokens.unwrap_or(1024)),
         )
         .await
     {
-        Ok(id) => id,
-        Err(message) if message.contains("quota") || message.contains("pricing") => {
-            state.finish_request(&request_id, "quota_denied").await;
+        if message.contains("quota") || message.contains("pricing") {
+            guard.reject("quota_denied").await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
-        Err(_) => {
-            state.finish_request(&request_id, "failed").await;
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
-        }
-    };
-    let mut guard = crate::lifecycle::RequestGuard::new(
-        state.store.clone(),
-        request_id.clone(),
-        reservation,
-        state.events.clone(),
-    );
+        guard.reject("failed").await;
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
+    }
     guard.observe_completion(state.clone(), request.model.clone(), request.stream);
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
@@ -755,6 +749,7 @@ pub async fn relay(
         .unwrap_or(snapshot.max_attempts);
     loop {
         let attempts_before_round = attempts_used;
+        let mut next_ready = None;
         // Only failures that could plausibly recover (transport errors, retryable
         // statuses, body-decode errors) justify another round. A round of purely
         // terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
@@ -838,6 +833,7 @@ pub async fn relay(
                                     0,
                                     &attempted_keys,
                                     &health.cooldowns,
+                                    &mut next_ready,
                                     &state.keys,
                                 )
                                 .await
@@ -897,24 +893,6 @@ pub async fn relay(
                                 );
                             }
                         };
-                        attempts_used += 1;
-                        guard.observe_attempt(provider.id, model);
-                        let attempt_started = Instant::now();
-                        let inflight = state.routing_stats.inflight_slot(provider.id);
-                        // Outbound proxy selection: a bound, enabled pool with a
-                        // healthy entry routes this attempt through it; otherwise
-                        // the shared direct client. Health is recorded per outcome.
-                        let selection = state
-                            .proxies
-                            .select(
-                                &state.store,
-                                &state.keys,
-                                provider.proxy_pool_id,
-                                snapshot.proxy_pool_enabled,
-                                snapshot.connect_timeout_seconds,
-                                state.http(),
-                            )
-                            .await;
                         // Built-in provider+route rewriting runs before the plugin
                         // upstream hook: prompt rules touch only system text, param
                         // rules rewrite the encoded body, and the effective upstream
@@ -945,12 +923,8 @@ pub async fn relay(
                         ) {
                             Ok(body) => body,
                             Err(message) => {
-                                // An encode failure is deterministic for this
-                                // request/candidate pair: retrying the same
-                                // candidate cannot help, but other candidates
-                                // may encode fine. Record the real reason and
-                                // advance instead of short-circuiting the
-                                // request with a bare 502 per leg.
+                                // Local encoding does not spend an upstream attempt.
+                                // A different protocol can still carry this request.
                                 record_attempt(
                                     &state,
                                     crate::observability::NewAttempt {
@@ -968,7 +942,7 @@ pub async fn relay(
                                     },
                                 )
                                 .await;
-                                continue 'candidates;
+                                continue 'legs;
                             }
                         };
                         if let Some(context) = persistent {
@@ -990,8 +964,6 @@ pub async fn relay(
                         {
                             Ok(value) => value,
                             Err(message) => {
-                                // Same contract as the encode failure above:
-                                // record and advance to the next candidate.
                                 record_attempt(
                                     &state,
                                     crate::observability::NewAttempt {
@@ -1031,6 +1003,21 @@ pub async fn relay(
                                     })
                                     .collect::<HeaderMap>()
                             });
+                        attempts_used += 1;
+                        guard.observe_attempt(provider.id, model);
+                        let attempt_started = Instant::now();
+                        let inflight = state.routing_stats.inflight_slot(provider.id);
+                        let selection = state
+                            .proxies
+                            .select(
+                                &state.store,
+                                &state.keys,
+                                provider.proxy_pool_id,
+                                snapshot.proxy_pool_enabled,
+                                snapshot.connect_timeout_seconds,
+                                state.http(),
+                            )
+                            .await;
                         let upstream = if provider.plugin_id.is_some() {
                             crate::plugin::provider_fetch(
                                 &state,
@@ -1156,6 +1143,7 @@ pub async fn relay(
                             }
                         };
                         let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
+                        let request_first_byte_ms = guard.elapsed_ms();
                         if !response.status().is_success() {
                             state.routing_stats.record(
                                 route.id,
@@ -1256,10 +1244,7 @@ pub async fn relay(
                             if !last_leg {
                                 continue 'legs;
                             }
-                            if endpoint_unsupported {
-                                continue 'addresses;
-                            }
-                            continue 'candidates;
+                            continue 'addresses;
                         }
                         if request.stream {
                             let feed = async {
@@ -1321,6 +1306,7 @@ pub async fn relay(
                                 }
                             };
                             let first_byte_ms = attempt_started.elapsed().as_millis() as i64;
+                            let request_first_byte_ms = guard.elapsed_ms();
                             let start = StreamEvent::Start {
                                 id: request_id.clone(),
                                 model: request.model.clone(),
@@ -1351,7 +1337,7 @@ pub async fn relay(
                             // generation-window speed while the body is still arriving.
                             let _ = state
                                 .store
-                                .set_request_first_byte(&request_id, first_byte_ms)
+                                .set_request_first_byte(&request_id, request_first_byte_ms)
                                 .await;
                             // The start hint fired before route selection, so a
                             // console read it triggered saw no provider/TTFT yet.
@@ -1376,8 +1362,9 @@ pub async fn relay(
                                     model: model.clone(),
                                     pricing,
                                     guard,
-                                    started,
+                                    started: attempt_started,
                                     first_byte_ms,
+                                    request_first_byte_ms,
                                     inflight: Some(inflight),
                                     log_bodies: snapshot.log_bodies,
                                     inbound_protocol,
@@ -1503,8 +1490,10 @@ pub async fn relay(
                         }
                         // Success telemetry only after the body decoded: headers alone
                         // must not mark the candidate healthy or sticky.
-                        let upstream_succeeded = persistent.is_none()
-                            || decoded.finish_reason != crate::protocol::FinishReason::Other;
+                        let upstream_succeeded = decoded.finish_reason
+                            != crate::protocol::FinishReason::Other
+                            || (*protocol != Protocol::OpenAIResponses
+                                && inbound != InboundProtocol::OpenAIResponses);
                         state.routing_stats.record(
                             route.id,
                             provider.id,
@@ -1522,7 +1511,7 @@ pub async fn relay(
                             .store
                             .set_request_details(
                                 &request_id,
-                                first_byte_ms,
+                                request_first_byte_ms,
                                 decoded.cached_tokens,
                                 decoded.cache_write_tokens,
                                 decoded.reasoning_tokens,
@@ -1574,6 +1563,8 @@ pub async fn relay(
                                 status,
                                 error: if status == "success" {
                                     None
+                                } else if !upstream_succeeded {
+                                    Some("upstream response failed")
                                 } else {
                                     Some("response finalization did not complete")
                                 },
@@ -1632,15 +1623,6 @@ pub async fn relay(
         // No attempt ran: every key is cooling down (429/transport errors). Wait
         // for the earliest cooldown to expire and try again; without any cooldown
         // the candidates are permanently unavailable (no key / all excluded).
-        let next_ready = state
-            .key_health
-            .lock()
-            .await
-            .cooldowns
-            .values()
-            .filter(|until| **until > chrono::Utc::now())
-            .min()
-            .copied();
         match next_ready {
             Some(until) => {
                 let wait = (until - chrono::Utc::now())

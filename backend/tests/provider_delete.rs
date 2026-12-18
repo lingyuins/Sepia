@@ -113,6 +113,16 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO auxiliary_tasks (task_id, client_key_id, provider_id, kind, model, created_at) VALUES ('video-task', 99, ?, 'video', 'm', '2026-12-09T00:00:00+00:00')")
         .bind(deleted).execute(&pool).await.unwrap();
+    store
+        .set_client_policy(
+            99,
+            &sepia_gateway::policy::ClientPolicy {
+                excluded_providers: vec![deleted, kept],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let endpoint = format!("{base}/api/v1/providers/{deleted}");
     assert_eq!(client.delete(&endpoint).send().await.unwrap().status(), 401);
     let viewer = login(&client, &base, "viewer").await;
@@ -139,6 +149,10 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
         .await
         .unwrap();
     assert_eq!(failed.status(), 500);
+    assert_eq!(
+        store.client_policy(99).await.unwrap().excluded_providers,
+        [deleted, kept]
+    );
     assert_eq!(
         store
             .routes()
@@ -181,7 +195,11 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(domains, ["providers", "routes"]);
+    assert_eq!(domains, ["providers", "routes", "keys"]);
+    assert_eq!(
+        store.client_policy(99).await.unwrap().excluded_providers,
+        [kept]
+    );
     assert!(store.provider(deleted).await.is_err());
     assert!(store.provider(kept).await.is_ok());
     for table in [
@@ -237,6 +255,56 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].provider_id, None);
     assert_eq!(attempts[0].model, "m");
+    // Clearing provider_id moves the history into the NULL "(deleted provider)"
+    // group instead of dropping it from the provider dimension.
+    let usage = store
+        .usage_for("all", "provider", None, None, None)
+        .await
+        .unwrap();
+    let groups = usage["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{usage}");
+    assert!(groups[0]["provider_id"].is_null(), "{usage}");
+    assert_eq!(groups[0]["provider"], "(deleted provider)");
+    assert_eq!(groups[0]["requests"], 1);
+    assert_eq!(groups[0]["input_tokens"], 12);
+    assert_eq!(groups[0]["output_tokens"], 7);
+    assert_eq!(groups[0]["cost_micros"], 123);
+    let series = store
+        .usage_series("all", "provider", None, None, None)
+        .await
+        .unwrap();
+    let rows = series["series"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{series}");
+    assert!(
+        rows.iter()
+            .all(|row| row["provider_id"].is_null() && row["provider"] == "(deleted provider)"),
+        "{series}"
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["requests"].as_i64().unwrap())
+            .sum::<i64>(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["cost_micros"].as_i64().unwrap())
+            .sum::<i64>(),
+        123
+    );
+    let analytics = store.analytics_for("all", None, None, None).await.unwrap();
+    let health = analytics["by_provider"].as_array().unwrap();
+    assert_eq!(health.len(), 1, "{analytics}");
+    assert!(health[0]["provider_id"].is_null(), "{analytics}");
+    assert_eq!(health[0]["attempts"], 1);
+    assert_eq!(health[0]["successful_attempts"], 1);
+    assert_eq!(
+        store
+            .usage_for("all", "model", None, None, None)
+            .await
+            .unwrap()["groups"][0]["model"],
+        "m"
+    );
     assert_eq!(
         store.request_bodies("history").await.unwrap(),
         Some(("request".into(), Some("response".into())))

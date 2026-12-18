@@ -1,12 +1,14 @@
 use crate::Store;
-use std::sync::{Arc, Mutex};
+use sqlx::Row;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct RequestGuard {
     store: Store,
     request_id: String,
     reservation: String,
+    admitted: bool,
     started: std::time::Instant,
-    state: Arc<Mutex<GuardState>>,
+    completed: AtomicBool,
     events: crate::events::Events,
     observer: Option<CompletionObserver>,
 }
@@ -33,11 +35,48 @@ impl CompletionObserver {
         );
     }
 }
-#[derive(Clone)]
-struct GuardState {
-    completed: bool,
-}
 impl RequestGuard {
+    /// The request ID is known before the reservation transaction starts. Drop can
+    /// refund it even if the task is cancelled while the commit is in flight.
+    pub fn pending(store: Store, request_id: String, events: crate::events::Events) -> Self {
+        let mut guard = Self::new(store, request_id.clone(), request_id, events);
+        guard.admitted = false;
+        guard
+    }
+
+    pub(crate) async fn reserve(
+        &mut self,
+        key: i64,
+        input: i64,
+        output: i64,
+    ) -> Result<(), String> {
+        self.store
+            .reserve_route_quota(self.reservation.clone(), key, input, output)
+            .await?;
+        self.admitted = true;
+        Ok(())
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> i64 {
+        self.started.elapsed().as_millis() as i64
+    }
+
+    pub(crate) async fn reject(&self, status: &str) {
+        if let Err(cause) = self
+            .store
+            .finish_request(&self.request_id, status, 0, 0, self.elapsed_ms())
+            .await
+        {
+            eprintln!(
+                "request rejection write failed for {}: {cause}",
+                self.request_id
+            );
+            return;
+        }
+        self.completed.store(true, Ordering::Release);
+        self.events.publish(crate::events::REQUESTS_CHANGED);
+    }
+
     pub fn new(
         store: Store,
         request_id: String,
@@ -49,7 +88,8 @@ impl RequestGuard {
             request_id,
             reservation,
             started: std::time::Instant::now(),
-            state: Arc::new(Mutex::new(GuardState { completed: false })),
+            admitted: true,
+            completed: AtomicBool::new(false),
             events,
             observer: None,
         }
@@ -82,50 +122,25 @@ impl RequestGuard {
         output_tokens: u64,
         cost_micros: Option<i64>,
     ) -> Result<(), String> {
-        if self
-            .state
-            .lock()
-            .map_err(|_| "request state poisoned")?
-            .completed
-        {
+        if self.completed.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !self
-            .store
-            .settle_quota_amount(
-                &self.reservation,
-                (input_tokens + output_tokens) as i64,
-                cost_micros.unwrap_or_default(),
-            )
-            .await?
-        {
-            // A missing reservation is ambiguous: hard-deleting the client
-            // key clears its open reservations (and nulls
-            // requests.client_key_id in one transaction), but a normal
-            // settle also deletes the row. Verify the key was actually
-            // deleted before skipping quota settlement; a key that still
-            // exists means the reservation was lost — fail loudly.
-            if !self.store.request_key_deleted(&self.request_id).await? {
-                return Err("reservation not found".into());
-            }
-        }
-        self.store
-            .finish_request_with_cost(
+        let outcome = Outcome {
+            status,
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            latency_ms: self.elapsed_ms(),
+        };
+        outcome
+            .commit(
+                &self.store,
                 &self.request_id,
-                status,
-                input_tokens,
-                output_tokens,
-                cost_micros,
-                self.started.elapsed().as_millis() as i64,
+                &self.reservation,
+                self.admitted,
             )
             .await?;
-        // A streaming placeholder must never outlive its request's terminal
-        // row (the stream concludes its own attempt before calling complete).
-        let _ = self.store.cancel_streaming_attempts(&self.request_id).await;
-        self.state
-            .lock()
-            .map_err(|_| "request state poisoned")?
-            .completed = true;
+        self.completed.store(true, Ordering::Release);
         self.events.publish(crate::events::REQUESTS_CHANGED);
         if let Some(observer) = &self.observer {
             observer.observe(&self.request_id, status);
@@ -136,16 +151,86 @@ impl RequestGuard {
         &self.reservation
     }
 }
+struct Outcome<'a> {
+    status: &'a str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_micros: Option<i64>,
+    latency_ms: i64,
+}
+
+impl Outcome<'_> {
+    async fn commit(
+        &self,
+        store: &Store,
+        id: &str,
+        reservation: &str,
+        admitted: bool,
+    ) -> Result<bool, String> {
+        let mut tx = store
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let usage = self
+            .input_tokens
+            .checked_add(self.output_tokens)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or("invalid actual usage")?;
+        if !Store::settle_quota_tx(
+            &mut tx,
+            reservation,
+            usage,
+            Some(self.cost_micros.unwrap_or_default()),
+        )
+        .await?
+        {
+            // Cancellation may race a completed commit. Never overwrite a terminal row.
+            let Some(row) = sqlx::query("SELECT status, client_key_id FROM requests WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            if !matches!(row.get::<&str, _>("status"), "pending" | "routing") {
+                return Ok(false);
+            }
+            if admitted && row.get::<Option<i64>, _>("client_key_id").is_some() {
+                return Err("reservation not found".into());
+            }
+        }
+        Store::finish_request_on(
+            &mut tx,
+            id,
+            self.status,
+            self.input_tokens,
+            self.output_tokens,
+            self.cost_micros,
+            self.latency_ms,
+        )
+        .await?;
+        sqlx::query("UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'")
+            .bind(id).execute(&mut tx).await.map_err(|e|e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        if self
-            .state
-            .lock()
-            .map(|state| state.completed)
-            .unwrap_or(true)
-        {
+        if self.completed.load(Ordering::Acquire) {
             return;
         }
+        let admitted = self.admitted;
+        let outcome = Outcome {
+            status: "cancelled",
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micros: None,
+            latency_ms: self.elapsed_ms(),
+        };
         let store = self.store.clone();
         let request_id = self.request_id.clone();
         let reservation = self.reservation.clone();
@@ -155,19 +240,17 @@ impl Drop for RequestGuard {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _activity = activity;
-                match store.settle_quota(&reservation, 0).await {
-                    Ok(true) => {}
-                    Ok(false) if store.request_key_deleted(&request_id).await == Ok(true) => {}
-                    _ => return,
-                }
-                if store
-                    .finish_request(&request_id, "cancelled", 0, 0, 0)
+                match outcome
+                    .commit(&store, &request_id, &reservation, admitted)
                     .await
-                    .is_err()
                 {
-                    return;
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(cause) => {
+                        eprintln!("request cancellation failed for {request_id}: {cause}");
+                        return;
+                    }
                 }
-                let _ = store.cancel_streaming_attempts(&request_id).await;
                 events.publish(crate::events::REQUESTS_CHANGED);
                 if let Some(observer) = observer {
                     observer.observe(&request_id, "cancelled");

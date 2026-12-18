@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { defaultSettings } from './settings.ts'
+import { changedServerSettings, defaultSettings } from './settings.ts'
 import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue, completeWorkspaceMutation } from './workspace-data.ts'
 
 const provider = {
@@ -112,6 +112,90 @@ test('server settings merge over browser preferences without replacing local cho
   assert.equal(merged.bodyRetentionDays, '14')
   assert.equal(merged.language, '简体中文')
   assert.equal(merged.theme, 'Light')
+})
+
+test('absent server settings fall back to gateway defaults instead of stale browser state', () => {
+  const stale = {
+    ...current.settings,
+    workspace: 'Old workspace',
+    deployment: 'cloud',
+    protocol: 'https',
+    host: 'old.example',
+    port: '3425',
+    retries: '9',
+    connectTimeout: '45',
+    firstByteTimeout: '120',
+    streamIdleTimeout: '120',
+    retryAfterCap: '30',
+    logBodies: true,
+    bodyRetentionDays: '30',
+    normalizePrefixes: ['legacy-'],
+    normalizeSuffixes: ['-legacy'],
+    normalizeMappings: [{ variant: 'old', canonical: 'new' }],
+    aiPoolEnabled: true,
+    mcpServerEnabled: false,
+    proxyPoolEnabled: true,
+    singBoxPath: '/old/sing-box',
+  }
+  const merged = mergeServerSettings(stale, {})
+  assert.equal(merged.language, '简体中文')
+  assert.equal(merged.theme, 'Light')
+  for (const key of [
+    'workspace',
+    'deployment',
+    'protocol',
+    'host',
+    'port',
+    'retries',
+    'connectTimeout',
+    'firstByteTimeout',
+    'streamIdleTimeout',
+    'retryAfterCap',
+    'logBodies',
+    'bodyRetentionDays',
+    'normalizePrefixes',
+    'normalizeSuffixes',
+    'normalizeMappings',
+    'aiPoolEnabled',
+    'mcpServerEnabled',
+    'proxyPoolEnabled',
+    'singBoxPath',
+  ]) {
+    assert.deepEqual(merged[key], defaultSettings[key], key)
+  }
+})
+
+test('switching to an empty database library never migrates the previous server settings', () => {
+  // The old library had body logging, retention, proxy pool and rules enabled.
+  const oldServer = {
+    workspace_name: 'Old workspace',
+    log_bodies: true,
+    body_retention_days: 30,
+    proxy_pool_enabled: true,
+    model_normalize_router_prefixes: ['legacy-'],
+    model_normalize_functional_suffixes: ['-legacy'],
+    model_normalize_explicit_mappings: [{ variant: 'old', canonical: 'new' }],
+  }
+  const oldDisplayed = mergeServerSettings(defaultSettings, oldServer)
+  assert.equal(oldDisplayed.logBodies, true)
+  // After switching, the new library returns an empty settings map.
+  const newDisplayed = mergeServerSettings(oldDisplayed, {})
+  assert.equal(newDisplayed.logBodies, false)
+  assert.equal(newDisplayed.bodyRetentionDays, '0')
+  assert.equal(newDisplayed.proxyPoolEnabled, false)
+  assert.deepEqual(newDisplayed.normalizePrefixes, [])
+  assert.deepEqual(newDisplayed.normalizeMappings, [])
+  // The admin edits only the workspace name: no old server field is submitted.
+  const renamed = { ...newDisplayed, workspace: 'New workspace' }
+  const patch = changedServerSettings(renamed, newDisplayed)
+  assert.deepEqual(patch, { workspace_name: 'New workspace' })
+  // Storing that patch leaves the new library at gateway defaults.
+  const newServer = { ...patch }
+  const afterSave = mergeServerSettings(newDisplayed, newServer)
+  assert.equal(afterSave.logBodies, false)
+  assert.equal(afterSave.bodyRetentionDays, '0')
+  assert.equal(afterSave.proxyPoolEnabled, false)
+  assert.deepEqual(afterSave.normalizePrefixes, [])
 })
 
 test('overlapping scoped refresh merges against the latest committed snapshot', async () => {

@@ -16,7 +16,7 @@ fn payloads(wire: &str) -> Vec<Value> {
                 .filter_map(|line| line.strip_prefix("data: "))
                 .collect::<Vec<_>>()
                 .join("\n");
-            (!data.is_empty()).then(|| serde_json::from_str(&data).unwrap())
+            (!data.is_empty() && data != "[DONE]").then(|| serde_json::from_str(&data).unwrap())
         })
         .collect()
 }
@@ -698,5 +698,133 @@ fn gemini_thought_text_is_rejected_in_requests_json_and_streams() {
     assert_eq!(
         decode_sse(Protocol::Gemini, &format!("data: {response}\n\n")).unwrap_err(),
         "unsupported_feature: thinking"
+    );
+}
+
+#[test]
+fn anthropic_stop_sequence_and_refusal_normalize_and_preserve_native_stop_word() {
+    for (stop_reason, stop_sequence, expected, chat_finish) in [
+        ("stop_sequence", json!("END"), FinishReason::Stop, "stop"),
+        (
+            "refusal",
+            Value::Null,
+            FinishReason::ContentFilter,
+            "content_filter",
+        ),
+    ] {
+        let decoded = decode_response(
+            Protocol::Anthropic,
+            json!({
+                "id":"msg_1","type":"message","role":"assistant","model":"claude",
+                "content":[{"type":"text","text":"hi"}],
+                "stop_reason":stop_reason,"stop_sequence":stop_sequence.clone(),
+                "usage":{"input_tokens":3,"output_tokens":2}
+            }),
+        )
+        .unwrap();
+        assert_eq!(decoded.finish_reason, expected, "{stop_reason}");
+        let native = encode_response(Protocol::Anthropic, &decoded);
+        assert_eq!(
+            native["stop_reason"],
+            if stop_reason == "stop_sequence" {
+                "stop_sequence"
+            } else {
+                "refusal"
+            },
+            "{stop_reason}"
+        );
+        assert_eq!(native["stop_sequence"], stop_sequence, "{stop_reason}");
+        assert_eq!(native["content"][0]["text"], "hi");
+        let roundtrip = decode_response(Protocol::Anthropic, native).unwrap();
+        assert_eq!(roundtrip.finish_reason, expected, "{stop_reason}");
+        let chat = encode_response(Protocol::OpenAI, &decoded);
+        assert_eq!(chat["choices"][0]["finish_reason"], chat_finish);
+
+        let events_wire: String = [
+            json!({"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":stop_sequence.clone()},"usage":{"input_tokens":3,"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let events = decode_sse(Protocol::Anthropic, &events_wire).unwrap();
+        assert_eq!(
+            events.last().cloned(),
+            Some(StreamEvent::Stop(expected)),
+            "{stop_reason}"
+        );
+        let chat_wire = encode_sse(Protocol::OpenAI, &events);
+        let chat_stop = payloads(&chat_wire)
+            .into_iter()
+            .find(|frame| !frame["choices"][0]["finish_reason"].is_null())
+            .expect("chat finish frame");
+        assert_eq!(chat_stop["choices"][0]["finish_reason"], chat_finish);
+        let native_wire = encode_sse(Protocol::Anthropic, &events);
+        let native_frames = payloads(&native_wire);
+        let native_delta = native_frames
+            .iter()
+            .find(|frame| frame["type"] == "message_delta")
+            .expect("native message_delta");
+        assert_eq!(
+            native_delta["delta"]["stop_reason"],
+            if stop_reason == "refusal" {
+                "refusal"
+            } else {
+                "end_turn"
+            }
+        );
+        let redecoded = decode_sse(Protocol::Anthropic, &native_wire).unwrap();
+        assert_eq!(redecoded.last().cloned(), Some(StreamEvent::Stop(expected)));
+    }
+}
+
+#[test]
+fn anthropic_usage_frame_waits_for_block_close_and_terminal() {
+    let mut encoder = sepia_gateway::protocol::SseEncoder::new(Protocol::Anthropic);
+    let wire = [
+        StreamEvent::Start {
+            id: "msg".into(),
+            model: "claude".into(),
+        },
+        StreamEvent::Delta("hello".into()),
+        StreamEvent::Usage {
+            input_tokens: 30,
+            output_tokens: 12,
+            cached_tokens: 5,
+            cache_write_tokens: 3,
+            reasoning_tokens: 0,
+        },
+        StreamEvent::Stop(FinishReason::Stop),
+    ]
+    .iter()
+    .map(|event| encoder.encode(std::slice::from_ref(event)))
+    .collect::<String>();
+    let frames = payloads(&wire);
+    let types = frames
+        .iter()
+        .map(|frame| frame["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        vec![
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    assert_eq!(wire.matches("event: message_delta\n").count(), 1);
+    assert_eq!(wire.matches("event: message_stop\n").count(), 1);
+    let delta = &frames[4];
+    assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+    assert_eq!(
+        delta["usage"],
+        json!({"input_tokens":22,"output_tokens":12})
     );
 }

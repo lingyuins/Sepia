@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { parseKeyPolicy, parseTokenLimit } from './key-policy.ts'
+import { parseKeyPolicy, parseTokenLimit, splitExcludedProviders } from './key-policy.ts'
 
 const defaults = { name: 'bot', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: ['smart-route'], providerModels: ['gpt-4o'], allowedGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false }
 
@@ -70,6 +70,13 @@ test('merges the two scope selections into one deduplicated wire model list', ()
   assert.deepEqual(policy.models, ['qwen4-max', 'smart-route', 'gpt-4o'])
   assert.equal('routeModels' in policy, false)
   assert.equal('providerModels' in policy, false)
+})
+
+test('keeps numeric provider exclusions and marks deleted provider ids separately', () => {
+  const providers = [{ id: 1, name: 'A' }, { id: 2, name: '1' }, { id: 3, name: 'Upstream B' }]
+  assert.deepEqual(splitExcludedProviders([2, 999, 2], providers), { valid: [2], missing: [999] })
+  const policy = parseKeyPolicy({ ...defaults, excludedProviders: [2, 999] })
+  assert.deepEqual(policy.excludedProviders, [2, 999])
 })
 
 test('clearing one scope selection never removes the other', () => {

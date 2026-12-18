@@ -12,7 +12,7 @@ export type KeyPolicy = {
   models: string[]
   allowedGroups: string[]
   modelGroups: number[]
-  excludedProviders: string[]
+  excludedProviders: number[]
   enabled: boolean
   // MCP is a separate management surface: read access is required for write
   // access, and neither is implied by the inference model scope.
@@ -33,6 +33,25 @@ export type KeyPolicyDraft = Omit<KeyPolicy, 'models' | 'maxAmount' | 'tokenLimi
   expiresAt: string
 }
 
+// Provider names are display-only: exclusion policy uses stable numeric IDs,
+// and IDs whose provider was deleted remain visible as stale entries until
+// the operator saves the key again.
+export function splitExcludedProviders(
+  excluded: readonly number[],
+  providers: readonly { id: number }[],
+): { valid: number[]; missing: number[] } {
+  const known = new Set(providers.map((provider) => provider.id))
+  const valid: number[] = []
+  const missing: number[] = []
+  const seen = new Set<number>()
+  for (const id of excluded) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    if (known.has(id)) valid.push(id)
+    else missing.push(id)
+  }
+  return { valid, missing }
+}
 export function parseTokenLimit(value: string) {
   const normalized = value.trim().toLowerCase().replace(/,/g, '')
   if (!normalized) return null

@@ -46,13 +46,7 @@ async fn main() -> Result<(), String> {
         return sepia_gateway::self_update::restart_process(&binary, &assets, &directory);
     }
     if let Some(record) = transition.as_mut() {
-        if matches!(
-            record.phase,
-            TransitionPhase::Draining | TransitionPhase::Migrating
-        ) {
-            db_settings::restore_config(&directory, &record.previous)?;
-            record.rollback_attempted = true;
-        }
+        db_settings::apply_startup_rollback(&directory, record)?;
         if switching {
             db_settings::update_transition(
                 &directory,
@@ -168,7 +162,7 @@ async fn start_gateway(
                 directory,
             )?
         };
-    let config = db_settings::effective_config(directory)?;
+    let (config, _) = db_settings::effective_config(directory)?;
     if switching {
         db_settings::preflight(&config, directory, &keys, "connect").await?;
     }
@@ -282,7 +276,26 @@ fn recover_database_transition(
         )?;
         return Err("database rollback stopped; use --reset-database-config".into());
     }
-    db_settings::restore_config(directory, &record.previous)?;
+    // Persist the rollback intent in a retryable phase before attempting the
+    // previous configuration write so a crash or failed write is resumed by
+    // startup instead of silently connecting to the target.
+    db_settings::update_transition(
+        directory,
+        &mut record,
+        TransitionPhase::Draining,
+        "target startup failed; restoring the previous database",
+    )?;
+    if db_settings::restore_config(directory, &record.previous).is_err() {
+        let _ = db_settings::update_transition(
+            directory,
+            &mut record,
+            TransitionPhase::Draining,
+            "target startup failed; the previous database configuration could not be restored",
+        );
+        return Err(
+            "the previous database configuration could not be restored; restart to retry".into(),
+        );
+    }
     record.rollback_attempted = true;
     record.attempt = record.attempt.saturating_add(1);
     db_settings::update_transition(
@@ -387,9 +400,8 @@ async fn migrate_database(arguments: &[String]) -> Result<(), String> {
     }
     let source = std::path::absolute(&arguments[2]).map_err(|error| error.to_string())?;
     let url = std::env::var("SEPIA_DATABASE_URL").map_err(|_| "SEPIA_DATABASE_URL is required")?;
-    if sepia_gateway::database::DatabaseKind::from_url(&url)?
-        != sepia_gateway::database::DatabaseKind::Postgres
-    {
+    let kind = sepia_gateway::database::DatabaseKind::from_url(&url)?;
+    if kind != sepia_gateway::database::DatabaseKind::Postgres {
         return Err("migration destination must be PostgreSQL".into());
     }
     let directory = std::env::var_os("SEPIA_DATA_DIR")
@@ -399,12 +411,11 @@ async fn migrate_database(arguments: &[String]) -> Result<(), String> {
         std::env::var("SEPIA_MASTER_KEY").ok().as_deref(),
         &directory,
     )?;
-    sepia_gateway::database_migration::verify_source_key(&source, &keys).await?;
-    let target = sepia_gateway::Store::connect_url(&url).await?;
-    let _guard = target.acquire_instance_lock().await?;
-    let summary =
-        sepia_gateway::database_migration::migrate_sqlite_to_postgres(&source, &target).await?;
-    target.verify_keystore(&keys).await?;
+    let target = db_settings::DatabaseConfig { kind, url };
+    let summary = sepia_gateway::database_migration::migrate_database_cli(
+        &source, &target, &directory, &keys,
+    )
+    .await?;
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|error| error.to_string())?

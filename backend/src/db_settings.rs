@@ -222,12 +222,14 @@ pub fn load_config(directory: &Path) -> Result<Option<DatabaseConfig>, String> {
     Ok(Some(config))
 }
 
-/// The authoritative connection: an explicit console selection first, then
-/// the deployment environment for installations that never used the console,
-/// then the default SQLite file.
-pub fn effective_config(directory: &Path) -> Result<DatabaseConfig, String> {
+/// The authoritative connection shared by startup and the console: an
+/// explicit console selection first, then the deployment environment for
+/// installations that never used the console, then the default SQLite file.
+/// The second value names the source (`configured`, `environment`, `default`).
+/// A blank `SEPIA_DATABASE_URL` counts as unset, so both paths agree.
+pub fn effective_config(directory: &Path) -> Result<(DatabaseConfig, &'static str), String> {
     if let Some(config) = load_config(directory)? {
-        return Ok(config);
+        return Ok((config, "configured"));
     }
     if let Some(value) = std::env::var_os(DATABASE_URL_ENV) {
         let url = value
@@ -236,10 +238,10 @@ pub fn effective_config(directory: &Path) -> Result<DatabaseConfig, String> {
         if !url.trim().is_empty() {
             validate_effective_config(&url)?;
             let kind = DatabaseKind::from_url(&url)?;
-            return Ok(DatabaseConfig { kind, url });
+            return Ok((DatabaseConfig { kind, url }, "environment"));
         }
     }
-    sqlite_config(DEFAULT_SQLITE_FILE)
+    Ok((sqlite_config(DEFAULT_SQLITE_FILE)?, "default"))
 }
 
 /// Strict UI validation: a SQLite target is exactly one plain filename inside
@@ -1354,6 +1356,26 @@ pub fn save_config(directory: &Path, config: &DatabaseConfig) -> Result<(), Stri
     let bytes = serde_json::to_vec(config)
         .map_err(|_| "database configuration could not be encoded".to_string())?;
     atomic_write(&config_path(directory), &bytes)
+}
+
+/// Applies a pending rollback recorded in a persisted transition before
+/// startup connects to any database. Draining, migrating, and switches whose
+/// previous configuration could not yet be restored (kept in `Draining` with
+/// the same previous/target pair) retry writing the previous configuration.
+/// On failure the record stays retryable and startup must not proceed onto the
+/// target configuration.
+pub fn apply_startup_rollback(directory: &Path, state: &mut TransitionState) -> Result<(), String> {
+    if !matches!(
+        state.phase,
+        TransitionPhase::Draining | TransitionPhase::Migrating
+    ) {
+        return Ok(());
+    }
+    restore_config(directory, &state.previous).map_err(|_| {
+        "the previous database configuration could not be restored; restart to retry".to_string()
+    })?;
+    state.rollback_attempted = true;
+    Ok(())
 }
 
 /// Rollback write used by startup and the transition owner. Unlike

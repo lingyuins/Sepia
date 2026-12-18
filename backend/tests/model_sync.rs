@@ -306,3 +306,423 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(store.due_provider_model_syncs().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn gemini_model_sync_reads_every_page_and_aborts_without_pruning_on_page_failure() {
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let failing = Arc::new(AtomicBool::new(false));
+    let upstream_failing = failing.clone();
+    let upstream = serve(
+        Router::new().fallback(get(move |request: axum::extract::Request| {
+            let failing = upstream_failing.clone();
+            async move {
+                let query: HashMap<String, String> =
+                    url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                        .collect();
+                if query.get("pageToken").map(String::as_str) == Some("page-2") {
+                    if failing.load(Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error":"page two failed"})),
+                        )
+                            .into_response();
+                    }
+                    return Json(json!({"models":[{"name":"models/page-two"}]})).into_response();
+                }
+                Json(json!({
+                    "models":[{"name":"models/page-one"}],
+                    "nextPageToken":"page-2"
+                }))
+                .into_response()
+            }
+        })),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("gemini-pages.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "gemini pages".into(),
+                protocol: ProviderProtocol::Gemini,
+                endpoint: format!("http://{upstream}/v1beta"),
+                models: vec!["page-one".into(), "page-two".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "gemini-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "page-two", 1000, 2000, 0, 0)
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "gemini-pages".into(),
+            name: "gemini pages".into(),
+            description: String::new(),
+            patterns: vec!["page-two".into()],
+            provider_id: provider.id,
+            model: "page-two".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "page-two".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let result = sepia_gateway::model_sync::sync_provider(&state, provider.id)
+        .await
+        .unwrap();
+    assert_eq!(result.added_models, 0);
+    assert_eq!(result.removed_models, 0);
+    assert_eq!(result.removed_candidates, 0);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["page-one", "page-two"]
+    );
+    assert_eq!(
+        store
+            .channel_price_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, model, ..)| *id == provider.id && model.as_str() == "page-two"),
+        Some((provider.id, "page-two".to_string(), 1000, 2000, 0, 0))
+    );
+    assert_eq!(
+        store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == route.id)
+            .unwrap()
+            .candidates,
+        [(provider.id, "page-two".into())]
+    );
+
+    failing.store(true, Ordering::SeqCst);
+    assert!(
+        sepia_gateway::model_sync::sync_provider(&state, provider.id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["page-one", "page-two"]
+    );
+    assert_eq!(
+        store
+            .channel_price_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, model, ..)| *id == provider.id && model.as_str() == "page-two"),
+        Some((provider.id, "page-two".to_string(), 1000, 2000, 0, 0))
+    );
+    assert_eq!(
+        store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == route.id)
+            .unwrap()
+            .candidates,
+        [(provider.id, "page-two".into())]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_model_sync_reads_every_page_and_aborts_without_pruning_on_page_failure() {
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let failing = Arc::new(AtomicBool::new(false));
+    let upstream_failing = failing.clone();
+    let upstream = serve(
+        Router::new().fallback(get(move |request: axum::extract::Request| {
+            let failing = upstream_failing.clone();
+            async move {
+                let query: HashMap<String, String> =
+                    url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                        .collect();
+                if query.get("after_id").map(String::as_str) == Some("cursor-2") {
+                    if failing.load(Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error":"page two failed"})),
+                        )
+                            .into_response();
+                    }
+                    return Json(json!({
+                        "data":[{"id":"claude-two"}],
+                        "has_more":false,
+                        "last_id":"cursor-2"
+                    }))
+                    .into_response();
+                }
+                Json(json!({
+                    "data":[{"id":"claude-one"}],
+                    "has_more":true,
+                    "last_id":"cursor-2"
+                }))
+                .into_response()
+            }
+        })),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("anthropic-pages.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "anthropic pages".into(),
+                protocol: ProviderProtocol::Anthropic,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["claude-one".into(), "claude-two".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "anthropic-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "claude-two", 3000, 4000, 0, 0)
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "anthropic-pages".into(),
+            name: "anthropic pages".into(),
+            description: String::new(),
+            patterns: vec!["claude-two".into()],
+            provider_id: provider.id,
+            model: "claude-two".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "claude-two".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let result = sepia_gateway::model_sync::sync_provider(&state, provider.id)
+        .await
+        .unwrap();
+    assert_eq!(result.removed_models, 0);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["claude-one", "claude-two"]
+    );
+    assert_eq!(
+        store
+            .channel_price_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, model, ..)| *id == provider.id && model.as_str() == "claude-two"),
+        Some((provider.id, "claude-two".to_string(), 3000, 4000, 0, 0))
+    );
+    assert_eq!(
+        store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == route.id)
+            .unwrap()
+            .candidates,
+        [(provider.id, "claude-two".into())]
+    );
+
+    failing.store(true, Ordering::SeqCst);
+    assert!(
+        sepia_gateway::model_sync::sync_provider(&state, provider.id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["claude-one", "claude-two"]
+    );
+    assert_eq!(
+        store
+            .channel_price_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, model, ..)| *id == provider.id && model.as_str() == "claude-two"),
+        Some((provider.id, "claude-two".to_string(), 3000, 4000, 0, 0))
+    );
+    assert_eq!(
+        store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == route.id)
+            .unwrap()
+            .candidates,
+        [(provider.id, "claude-two".into())]
+    );
+}
+
+#[tokio::test]
+async fn provider_model_sync_discards_result_when_configuration_changes_during_discovery() {
+    use axum::routing::get;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let upstream_started = started.clone();
+    let upstream_release = release.clone();
+    let hanging_upstream = serve(Router::new().fallback(get(
+        move |request: axum::extract::Request| {
+            let started = upstream_started.clone();
+            let release = upstream_release.clone();
+            async move {
+                if request.uri().path() == "/v1/models" {
+                    started.notify_one();
+                    release.notified().await;
+                    return Json(json!({"data":[{"id":"from-old-address"}]})).into_response();
+                }
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    Json(json!({"error":"not found"})),
+                )
+                    .into_response()
+            }
+        },
+    )))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("moving-provider.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "moving provider".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{hanging_upstream}/v1"),
+                models: vec!["old-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "old-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    let cookie = admin(&client, address).await;
+    let sync_url = format!(
+        "http://{address}/api/v1/providers/{}/models/sync",
+        provider.id
+    );
+    let sync_client = client.clone();
+    let sync_cookie = cookie.clone();
+    let sync_task = tokio::spawn(async move {
+        sync_client
+            .post(sync_url)
+            .header("cookie", sync_cookie)
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let saved = client
+        .put(format!("http://{address}/api/v1/providers/{}", provider.id))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "name":"moving provider",
+            "protocol":"openai",
+            "endpoint":"http://127.0.0.1:9/v1",
+            "models":["new-model"],
+            "secret":"",
+            "secrets":[]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    store
+        .set_model_price(provider.id, "new-model", 1234, 5678, 0, 0)
+        .await
+        .unwrap();
+    let route = store
+        .create_route(NewRoute {
+            slug: "new-model-route".into(),
+            name: "new model route".into(),
+            description: String::new(),
+            patterns: vec!["new-*".into()],
+            provider_id: provider.id,
+            model: "new-model".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(provider.id, "new-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    release.notify_one();
+    let sync_response = sync_task.await.unwrap();
+    assert_eq!(sync_response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    let stored_provider = store.provider(provider.id).await.unwrap();
+    assert_eq!(stored_provider.models, ["new-model"]);
+    assert_eq!(
+        store.provider_endpoints(provider.id).await.unwrap()[0].endpoint,
+        "http://127.0.0.1:9/v1"
+    );
+    assert_eq!(
+        store
+            .channel_price_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, model, ..)| *id == provider.id && model.as_str() == "new-model"),
+        Some((provider.id, "new-model".to_string(), 1234, 5678, 0, 0))
+    );
+    assert_eq!(
+        store
+            .routes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == route.id)
+            .unwrap()
+            .candidates,
+        [(provider.id, "new-model".into())]
+    );
+}

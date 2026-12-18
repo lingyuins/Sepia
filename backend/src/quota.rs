@@ -215,19 +215,27 @@ impl Store {
         input_tokens: i64,
         output_tokens: i64,
     ) -> Result<String, String> {
-        self.reserve_quota_at(key_id, Some(model), input_tokens, output_tokens, Utc::now())
-            .await
+        self.reserve_quota_at(
+            key_id,
+            Some(model),
+            input_tokens,
+            output_tokens,
+            Utc::now(),
+            Uuid::new_v4().to_string(),
+        )
+        .await
     }
 
     /// Reserve key-wide limits once. A route has no billing model until an
     /// actual candidate is ready to send; binding below checks that model.
     pub(crate) async fn reserve_route_quota(
         &self,
+        id: String,
         key_id: i64,
         input_tokens: i64,
         output_tokens: i64,
     ) -> Result<String, String> {
-        self.reserve_quota_at(key_id, None, input_tokens, output_tokens, Utc::now())
+        self.reserve_quota_at(key_id, None, input_tokens, output_tokens, Utc::now(), id)
             .await
     }
 
@@ -238,6 +246,7 @@ impl Store {
         input_tokens: i64,
         output_tokens: i64,
         now: chrono::DateTime<Utc>,
+        id: String,
     ) -> Result<String, String> {
         if input_tokens < 0 || output_tokens < 0 {
             return Err("invalid token reservation".into());
@@ -324,7 +333,6 @@ impl Store {
                 .map_err(|e| e.to_string())?;
         }
         sqlx::query("UPDATE quota_usage SET amount_micros = amount_micros + ? WHERE client_key_id = ? AND period = ?").bind(reserved_cost).bind(key_id).bind(&day).execute(&mut tx).await.map_err(|e| e.to_string())?;
-        let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO quota_reservations (id, client_key_id, model, token_estimate, amount_micros, created_at, input_estimate, output_estimate, model_bound) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(&id).bind(key_id).bind(model.unwrap_or("")).bind(tokens).bind(reserved_cost).bind(now.to_rfc3339()).bind(input_tokens).bind(output_tokens).bind(model.is_some()).execute(&mut tx).await.map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(id)
@@ -402,14 +410,27 @@ impl Store {
         actual_tokens: i64,
         actual_cost_override: Option<i64>,
     ) -> Result<bool, String> {
-        if actual_tokens < 0 {
-            return Err("invalid actual usage".into());
-        }
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
+        let settled =
+            Self::settle_quota_tx(&mut tx, reservation, actual_tokens, actual_cost_override)
+                .await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(settled)
+    }
+
+    pub(crate) async fn settle_quota_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        reservation: &str,
+        actual_tokens: i64,
+        actual_cost_override: Option<i64>,
+    ) -> Result<bool, String> {
+        if actual_tokens < 0 {
+            return Err("invalid actual usage".into());
+        }
         // A missing reservation returns Ok(false): hard-deleting a client
         // key clears its open reservations, and the guard verifies the key
         // is actually gone before accepting an unquota'd settlement.
@@ -417,7 +438,7 @@ impl Store {
             "SELECT client_key_id, model, token_estimate, amount_micros, created_at FROM quota_reservations WHERE id = ?",
         )
         .bind(reservation)
-        .fetch_optional(&mut tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?
         else {
@@ -429,13 +450,13 @@ impl Store {
             .map_err(|e| e.to_string())?
             .format("%Y%m%d%H%M")
             .to_string();
-        sqlx::query("UPDATE quota_usage SET tokens = MAX(0, tokens + ?) WHERE client_key_id = ? AND period = ?").bind(actual_tokens - reserved).bind(key_id).bind(&period).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE quota_usage SET tokens = MAX(0, tokens + ?) WHERE client_key_id = ? AND period = ?").bind(actual_tokens - reserved).bind(key_id).bind(&period).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE quota_model_usage SET tokens = MAX(0, tokens + ?) WHERE client_key_id = ? AND model = ? AND period = ?")
             .bind(actual_tokens - reserved)
             .bind(key_id)
             .bind(row.get::<String, _>("model"))
             .bind(&period)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         let reserved_cost: i64 = row.get("amount_micros");
@@ -450,13 +471,12 @@ impl Store {
         } else {
             0
         });
-        sqlx::query("UPDATE quota_usage SET amount_micros = MAX(0, amount_micros + ?) WHERE client_key_id = ? AND period = ?").bind(actual_cost - reserved_cost).bind(key_id).bind(day).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE quota_usage SET amount_micros = MAX(0, amount_micros + ?) WHERE client_key_id = ? AND period = ?").bind(actual_cost - reserved_cost).bind(key_id).bind(day).execute(&mut *tx).await.map_err(|e| e.to_string())?;
         sqlx::query("DELETE FROM quota_reservations WHERE id = ?")
             .bind(reservation)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(true)
     }
     pub async fn settle_quota(
@@ -604,7 +624,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let reservation = store.reserve_route_quota(key.id, 1, 1).await.unwrap();
+            let reservation = store
+                .reserve_route_quota(uuid::Uuid::new_v4().to_string(), key.id, 1, 1)
+                .await
+                .unwrap();
             let low = store
                 .reassign_quota_model(&reservation, channels[0], "m")
                 .await
@@ -719,7 +742,14 @@ mod tests {
             .unwrap();
         let now = "2026-01-01T23:59:59.999999+00:00".parse().unwrap();
         let reservation = store
-            .reserve_quota_at(key.id, Some("m"), 5, 5, now)
+            .reserve_quota_at(
+                key.id,
+                Some("m"),
+                5,
+                5,
+                now,
+                uuid::Uuid::new_v4().to_string(),
+            )
             .await
             .unwrap();
         store.settle_quota_amount(&reservation, 4, 4).await.unwrap();

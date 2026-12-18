@@ -187,6 +187,8 @@ pub struct ProviderInput {
     #[serde(default)]
     key_updates: Vec<ProviderKeyUpdateInput>,
     #[serde(default)]
+    key_replacements: Vec<crate::store::ProviderKeyReplacement>,
+    #[serde(default)]
     removed_key_ids: Vec<i64>,
     #[serde(default = "default_group")]
     group_id: String,
@@ -999,6 +1001,7 @@ async fn create_provider(
         secrets,
         key_models,
         key_updates,
+        key_replacements,
         removed_key_ids,
         group_id,
         enabled,
@@ -1012,7 +1015,7 @@ async fn create_provider(
         param_defaults,
     } = input;
     let plugin_id = plugin_id.flatten();
-    if !key_updates.is_empty() || !removed_key_ids.is_empty() {
+    if !key_updates.is_empty() || !removed_key_ids.is_empty() || !key_replacements.is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
             "new providers cannot modify stored keys",
@@ -1458,6 +1461,7 @@ async fn update_provider(
             endpoint_saves.as_deref(),
             &key_scopes,
             &key_updates,
+            &input.key_replacements,
             &input.removed_key_ids,
             &state.keys,
         )
@@ -2200,9 +2204,7 @@ async fn delete_provider_key(
 async fn delete_provider(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.store.delete_provider(id).await {
         Ok(true) => {
-            if let Some(response) =
-                refresh_runtime_after_write(&state, &["providers", "routes"]).await
-            {
+            if let Some(response) = refresh_runtime_after_write(&state, PROVIDER_DELETED).await {
                 return response;
             }
             Json(json!({"deleted": true})).into_response()
@@ -2978,7 +2980,15 @@ const MUTATION_DOMAINS: &[(&str, &[&str])] = &[
     ("/proxy-pools", &["providers", "routes"]),
 ];
 
+const PROVIDER_DELETED: &[&str] = &["providers", "routes", "keys"];
 fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static [&'static str]> {
+    if method == axum::http::Method::DELETE
+        && path
+            .strip_prefix("/providers/")
+            .is_some_and(|id| !id.contains('/'))
+    {
+        return Some(PROVIDER_DELETED);
+    }
     if path == "/requests" && method == axum::http::Method::DELETE {
         return Some(crate::events::REQUESTS_CHANGED);
     }

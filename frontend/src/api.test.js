@@ -173,7 +173,7 @@ test('address identity survives removal and single conversion; new draft ids sta
 })
 
 test('sends key material only on creation, never on metadata updates', () => {
-  const policy = { name: 'CI', customValue: 'sk-client-value', maxAmount: 12.5, tokenLimit: 5000, rpm: 60, tpm: 10000, modelQuotas: { chat: { rpm: 10, tpm: 500 } }, ipWhitelist: ['127.0.0.1'], expiresAt: '2026-12-01', models: ['chat'], allowedGroups: ['official'], modelGroups: [3], excludedProviders: ['7'], enabled: true, mcpEnabled: false, mcpWrite: false }
+  const policy = { name: 'CI', customValue: 'sk-client-value', maxAmount: 12.5, tokenLimit: 5000, rpm: 60, tpm: 10000, modelQuotas: { chat: { rpm: 10, tpm: 500 } }, ipWhitelist: ['127.0.0.1'], expiresAt: '2026-12-01', models: ['chat'], allowedGroups: ['official'], modelGroups: [3], excludedProviders: [7], enabled: true, mcpEnabled: false, mcpWrite: false }
   const metadata = { name: 'CI', models: ['chat'], token_limit: 5000, max_amount_micros: 12500000, rpm: 60, tpm: 10000, expires_at: '2026-12-01T00:00:00.000Z', mcp_enabled: false, mcp_write: false }
   // PUT /keys/{id} reuses this shape for keys whose plaintext is unknown: it must never carry a secret.
   assert.deepEqual(keyInput(policy), metadata)
@@ -248,6 +248,25 @@ test('scope edits follow stored key identity, never draft position', () => {
   )
 })
 
+test('uses numeric provider ids so duplicate-looking names cannot exclude the wrong channel', () => {
+  const providers = [
+    mapProvider({ ...remoteProvider, id: 1, name: 'A' }),
+    mapProvider({ ...remoteProvider, id: 2, name: '1' }),
+  ]
+  const policy = { name: 'CI', customValue: '', maxAmount: null, tokenLimit: null, rpm: 0, tpm: 0, modelQuotas: {}, ipWhitelist: [], expiresAt: null, models: [], allowedGroups: [], modelGroups: [], excludedProviders: [2], enabled: true, mcpEnabled: false, mcpWrite: false }
+  assert.deepEqual(policyInput(policy, providers).excluded_providers, [2])
+})
+
+test('removes only stale excluded provider ids on save and preserves valid ones', () => {
+  const providers = [
+    mapProvider({ ...remoteProvider, id: 1, name: 'A' }),
+    mapProvider({ ...remoteProvider, id: 2, name: '1' }),
+    { id: 3, name: 'Upstream B' },
+  ]
+  const policy = { name: 'CI', customValue: '', maxAmount: null, tokenLimit: null, rpm: 0, tpm: 0, modelQuotas: {}, ipWhitelist: [], expiresAt: null, models: [], allowedGroups: [], modelGroups: [], excludedProviders: [2, 999, 3, 2], enabled: true, mcpEnabled: false, mcpWrite: false }
+  assert.deepEqual(policyInput(policy, providers).excluded_providers, [2, 3])
+})
+
 test('provider save includes stored key scopes and removals beside new address keys', () => {
   const provider = mapProvider({
     ...remoteProvider,
@@ -264,4 +283,52 @@ test('provider save includes stored key scopes and removals beside new address k
   assert.deepEqual(wire.endpoints[0].secrets, ['new-secret'])
   assert.deepEqual(providerInput(provider, drafts, []).removed_key_ids, [])
   assert.equal('key_updates' in providerInput(provider, drafts), false)
+})
+
+test('stored provider key edits replace by key id without touching secrets or removals', () => {
+  const provider = mapProvider({
+    ...remoteProvider,
+    mode: 'unified',
+    keys: [{ id: 11, models: ['local-model'], endpoint_id: 21 }],
+    endpoints: [{ id: 21, endpoint: 'http://a.test/v1', keys: [{ id: 11, models: ['local-model'] }] }],
+  })
+  const replaced = providerInput(provider, [
+    { storedId: 11, endpointId: 21, value: 'replacement', models: ['local-model'] },
+  ], [])
+  assert.deepEqual(replaced.key_replacements, [{ key_id: 11, secret: 'replacement' }])
+  assert.deepEqual(replaced.key_updates, [])
+  assert.deepEqual(replaced.removed_key_ids, [])
+  assert.equal(replaced.secret, '')
+  assert.deepEqual(replaced.secrets, [])
+  assert.deepEqual(replaced.key_models, [])
+  assert.deepEqual(replaced.endpoints[0].secrets, [])
+  assert.deepEqual(replaced.endpoints[0].key_models, [])
+
+  // An explicitly changed scope is still carried through key_updates.
+  const rescoped = providerInput(provider, [
+    { storedId: 11, endpointId: 21, value: 'replacement', models: ['other-model'] },
+  ], [])
+  assert.deepEqual(rescoped.key_replacements, [{ key_id: 11, secret: 'replacement' }])
+  assert.deepEqual(rescoped.key_updates, [{ id: 11, models: ['other-model'] }])
+
+  // A blank stored key keeps its row; a separately added key is the only secret sent.
+  const blankAndAdded = providerInput(provider, [
+    { storedId: 11, endpointId: 21, value: '', models: ['local-model'] },
+    { storedId: null, endpointId: 21, value: 'added', models: ['local-model'] },
+  ], [])
+  assert.equal('key_replacements' in blankAndAdded, false)
+  assert.deepEqual(blankAndAdded.removed_key_ids, [])
+  assert.deepEqual(blankAndAdded.key_updates, [])
+  assert.deepEqual(blankAndAdded.secrets, ['added'])
+  assert.deepEqual(blankAndAdded.key_models, [{ secret: 'added', models: ['local-model'] }])
+  assert.deepEqual(blankAndAdded.endpoints[0].secrets, ['added'])
+
+  // A replacement equal to another stored secret must never be deleted first:
+  // it is only a key_replacements entry so the backend can reject it atomically.
+  const duplicate = providerInput(provider, [
+    { storedId: 11, endpointId: 21, value: 'already-stored', models: ['local-model'] },
+  ], [])
+  assert.deepEqual(duplicate.key_replacements, [{ key_id: 11, secret: 'already-stored' }])
+  assert.deepEqual(duplicate.removed_key_ids, [])
+  assert.deepEqual(duplicate.secrets, [])
 })

@@ -27,13 +27,13 @@ const stored = {
 const providers = [{ id: 2, name: 'Upstream B' }]
 
 test('splits stored scope back into route and provider selections', () => {
-  const draft = keyEditDraft(stored, ['smart-route', 'other-route'], new Map([[2, 'Upstream B']]))
+  const draft = keyEditDraft(stored, ['smart-route', 'other-route'])
   assert.deepEqual(draft.routeModels, ['smart-route'])
   // Unknown entries stay in providerModels so saving never drops stored grants.
   assert.deepEqual(draft.providerModels, ['gpt-4o', 'legacy-model'])
   assert.deepEqual(draft.modelGroups, [3])
   assert.deepEqual(draft.allowedGroups, ['official'])
-  assert.deepEqual(draft.excludedProviders, ['Upstream B'])
+  assert.deepEqual(draft.excludedProviders, [2])
   assert.equal(draft.enabled, false)
   assert.equal(draft.customValue, '')
   assert.equal(draft.mcpEnabled, true)
@@ -41,7 +41,7 @@ test('splits stored scope back into route and provider selections', () => {
 })
 
 test('restores limits, quotas, whitelist and minute-precision expiry', () => {
-  const draft = keyEditDraft(stored, ['smart-route'], new Map())
+  const draft = keyEditDraft(stored, ['smart-route'])
   assert.equal(draft.maxAmount, '2.5')
   assert.equal(draft.tokenLimit, '1000000')
   assert.equal(draft.rpm, '60')
@@ -52,14 +52,14 @@ test('restores limits, quotas, whitelist and minute-precision expiry', () => {
 })
 
 test('metadata updates never carry key material for hash-only keys', () => {
-  const draft = keyEditDraft({ ...stored, copyable: false, token_hint: null }, ['smart-route'], new Map([[2, 'Upstream B']]))
+  const draft = keyEditDraft({ ...stored, copyable: false, token_hint: null }, ['smart-route'])
   const policy = parseKeyPolicy({ ...draft, customValue: 'abcdefghijklmnop' })
   assert.equal('secret' in keyInput(policy, stored), false)
   assert.equal(keyCreateInput(policy).secret, 'abcdefghijklmnop')
 })
 
 test('an edited key round-trips to the same wire metadata', () => {
-  const draft = keyEditDraft(stored, ['smart-route'], new Map([[2, 'Upstream B']]))
+  const draft = keyEditDraft(stored, ['smart-route'])
   const policy = parseKeyPolicy(draft)
   const wire = keyInput(policy, stored)
   assert.equal(wire.name, stored.name)
@@ -80,7 +80,7 @@ test('an edited key round-trips to the same wire metadata', () => {
 })
 
 test('one client-key save carries metadata, access policy and enabled state', () => {
-  const draft = keyEditDraft(stored, ['smart-route'], new Map([[2, 'Upstream B']]))
+  const draft = keyEditDraft(stored, ['smart-route'])
   const policy = parseKeyPolicy({ ...draft, customValue: 'management-test-key' })
   const wire = keyInput(policy, stored, providers)
   assert.equal(wire.enabled, false)
@@ -103,7 +103,7 @@ test('one client-key save carries metadata, access policy and enabled state', ()
 test('MCP write access never survives without read access', () => {
   // A stored key whose read grant was revoked must not keep write access,
   // and the wire must never carry write without read.
-  const draft = keyEditDraft({ ...stored, mcp_enabled: false, mcp_write: true }, [], new Map())
+  const draft = keyEditDraft({ ...stored, mcp_enabled: false, mcp_write: true }, [])
   assert.equal(draft.mcpEnabled, false)
   assert.equal(draft.mcpWrite, false)
   const wire = keyInput(parseKeyPolicy(draft))
@@ -113,13 +113,13 @@ test('MCP write access never survives without read access', () => {
   const granted = keyInput(parseKeyPolicy({ ...draft, mcpEnabled: false, mcpWrite: true }))
   assert.equal(granted.mcp_write, false)
   // Keys stored before the MCP columns existed get no MCP access.
-  const legacy = keyEditDraft({ id: 2, name: 'legacy', models: [], token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0, expires_at: null, enabled: true }, [], new Map())
+  const legacy = keyEditDraft({ id: 2, name: 'legacy', models: [], token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0, expires_at: null, enabled: true }, [])
   assert.equal(legacy.mcpEnabled, false)
   assert.equal(legacy.mcpWrite, false)
 })
 
 test('zero budgets and missing policy fields prefill as unlimited/empty', () => {
-  const draft = keyEditDraft({ id: 1, name: 'minimal', models: [], token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0, expires_at: null, enabled: true }, [], new Map())
+  const draft = keyEditDraft({ id: 1, name: 'minimal', models: [], token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0, expires_at: null, enabled: true }, [])
   assert.equal(draft.maxAmount, '')
   assert.equal(draft.tokenLimit, '')
   assert.equal(draft.expiresAt, '')
@@ -140,17 +140,34 @@ test('zero budgets and missing policy fields prefill as unlimited/empty', () => 
 
 test('unrelated edits preserve the exact expired wire timestamp', () => {
   const expired = { ...stored, expires_at: '2020-01-01T09:12:37.123Z' }
-  const draft = keyEditDraft(expired, ['smart-route'], new Map())
+  const draft = keyEditDraft(expired, ['smart-route'])
   const policy = parseKeyPolicy({ ...draft, name: 'renamed expired key' })
   assert.equal(keyInput(policy, expired).expires_at, '2020-01-01T09:12:37.123Z')
   assert.equal(keyInput({ ...policy, expiresAt: null }, expired).expires_at, null)
+})
+
+test('keeps numeric exclusions across ambient names and drops only stale ids when saving', () => {
+  const providers = [
+    { id: 1, name: 'A' },
+    { id: 2, name: '1' },
+    { id: 3, name: 'Upstream B' },
+  ]
+  const excludedKey = { ...stored, excluded_providers: [2, 999, 2] }
+  const draft = keyEditDraft(excludedKey, ['smart-route'])
+  assert.deepEqual(draft.excludedProviders, [2, 999])
+  const renamed = parseKeyPolicy({ ...draft, name: 'renamed after provider deletion' })
+  const wire = keyInput(renamed, excludedKey, providers)
+  assert.equal(wire.name, 'renamed after provider deletion')
+  assert.deepEqual(wire.policy.excluded_providers, [2])
+  const rescoped = parseKeyPolicy({ ...draft, excludedProviders: [2, 3, 999] })
+  assert.deepEqual(keyInput(rescoped, excludedKey, providers).policy.excluded_providers, [2, 3])
 })
 
 test('datetime-local expiration round-trips in the local timezone', () => {
   const previous = process.env.TZ
   process.env.TZ = 'Asia/Tokyo'
   try {
-    const draft = keyEditDraft(stored, [], new Map())
+    const draft = keyEditDraft(stored, [])
     assert.equal(draft.expiresAt, '2099-01-01T09:00')
     const changed = parseKeyPolicy({ ...draft, expiresAt: '2099-01-01T10:30' })
     assert.equal(keyInput(changed, stored).expires_at, '2099-01-01T01:30:00.000Z')

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { defaultSettings, mergeSettingsDraft } from './settings.ts'
+import {
+  changedServerSettings,
+  defaultSettings,
+  mergeSettingsDraft,
+  pickInterfacePreferences,
+  readBrowserSettings,
+  serverSettingKeys,
+} from './settings.ts'
 
 test('external settings replace untouched fields without manufacturing a dirty draft', () => {
   const baseline = { ...defaultSettings }
@@ -17,4 +24,79 @@ test('external settings merge alongside local preference and normalization edits
   assert.deepEqual(merged.normalizePrefixes, ['local-'])
   assert.equal(merged.workspace, 'Other window')
   assert.equal(merged.retries, '7')
+})
+
+test('browser storage restores interface preferences and ignores server settings', () => {
+  const raw = JSON.stringify({
+    settings: {
+      ...defaultSettings,
+      language: '简体中文',
+      theme: 'Light',
+      accent: 'Sky',
+      reducedMotion: true,
+      compact: true,
+      workspace: 'Old workspace',
+      host: 'old.example',
+      port: '3425',
+      retries: '9',
+      logBodies: true,
+      bodyRetentionDays: '30',
+      normalizePrefixes: ['legacy-'],
+      normalizeSuffixes: ['-legacy'],
+      normalizeMappings: [{ variant: 'old', canonical: 'new' }],
+      aiPoolEnabled: true,
+      mcpServerEnabled: false,
+      proxyPoolEnabled: true,
+      singBoxPath: '/old/sing-box',
+    },
+  })
+  const restored = readBrowserSettings(raw)
+  assert.equal(restored.language, '简体中文')
+  assert.equal(restored.theme, 'Light')
+  assert.equal(restored.accent, 'Sky')
+  assert.equal(restored.reducedMotion, true)
+  assert.equal(restored.compact, true)
+  assert.deepEqual(pickInterfacePreferences(restored), {
+    language: '简体中文',
+    theme: 'Light',
+    accent: 'Sky',
+    reducedMotion: true,
+    compact: true,
+  })
+  for (const key of serverSettingKeys) {
+    assert.deepEqual(restored[key], defaultSettings[key], key)
+  }
+  // Malformed or missing storage never breaks startup.
+  assert.deepEqual(readBrowserSettings('{not json'), defaultSettings)
+  assert.deepEqual(readBrowserSettings(null), defaultSettings)
+})
+
+test('settings save sends only the server fields intentionally changed', () => {
+  const baseline = readBrowserSettings(JSON.stringify({
+    settings: { language: '简体中文', theme: 'Light' },
+  }))
+  const renamed = { ...baseline, workspace: 'Renamed' }
+  const workspacePatch = changedServerSettings(renamed, baseline)
+  assert.deepEqual(workspacePatch, { workspace_name: 'Renamed' })
+  assert.equal('log_bodies' in workspacePatch, false)
+  assert.equal('body_retention_days' in workspacePatch, false)
+  assert.equal('model_normalize_router_prefixes' in workspacePatch, false)
+  assert.equal('proxy_pool_enabled' in workspacePatch, false)
+
+  const edited = {
+    ...renamed,
+    retries: '5',
+    bodyRetentionDays: '14',
+    normalizePrefixes: ['router-'],
+    proxyPoolEnabled: true,
+  }
+  const patch = changedServerSettings(edited, baseline)
+  assert.deepEqual(patch, {
+    workspace_name: 'Renamed',
+    max_attempts: 5,
+    body_retention_days: 14,
+    model_normalize_router_prefixes: ['router-'],
+    proxy_pool_enabled: true,
+  })
+  assert.equal('mcp_server_enabled' in patch, false)
 })

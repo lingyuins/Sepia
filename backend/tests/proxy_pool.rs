@@ -275,6 +275,45 @@ async fn admin(address: SocketAddr, state: &AppState) -> (reqwest::Client, Strin
 }
 
 #[tokio::test]
+async fn default_plugin_selections_do_not_consume_provider_round_robin_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::connect(&dir.path().join("independent.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("shared", 3, 60).await.unwrap();
+    for port in [8111, 8112] {
+        store
+            .add_proxy_entry(pool.id, "http", "127.0.0.1", port, "", None, &keys)
+            .await
+            .unwrap();
+    }
+    let runtime = sepia_gateway::proxy::ProxyRuntime::shared();
+    let mut sequence = Vec::new();
+    for _ in 0..4 {
+        let _ = runtime
+            .select_default(&store, &keys, true, 10, false, reqwest::Client::new())
+            .await;
+        sequence.push(
+            runtime
+                .select(
+                    &store,
+                    &keys,
+                    Some(pool.id),
+                    true,
+                    10,
+                    reqwest::Client::new(),
+                )
+                .await
+                .entry_id
+                .unwrap(),
+        );
+    }
+    assert_ne!(sequence[0], sequence[1]);
+    assert_eq!(sequence[..2], sequence[2..]);
+}
+
+#[tokio::test]
 async fn pool_and_entry_validation_and_secret_lifecycle() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("proxy.db"))

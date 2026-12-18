@@ -151,3 +151,226 @@ async fn discovery_applies_static_headers_but_never_lets_them_override_auth() {
         )]
     );
 }
+
+#[tokio::test]
+async fn gemini_discovery_follows_next_page_token_and_keeps_all_models() {
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let recorded = seen.clone();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(get(move |request: axum::extract::Request| {
+                let recorded = recorded.clone();
+                async move {
+                    let query: HashMap<String, String> =
+                        url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                            .collect();
+                    let page = query.get("pageToken").cloned();
+                    recorded.lock().unwrap().push(query);
+                    if page.as_deref() == Some("cursor 2") {
+                        Json(json!({"models":[{"name":"models/gemini-two"}]}))
+                    } else {
+                        Json(json!({
+                            "models":[{"name":"models/gemini-one"}],
+                            "nextPageToken":"cursor 2"
+                        }))
+                    }
+                }
+            })),
+        )
+        .into_future(),
+    );
+    let provider = sepia_gateway::Provider {
+        id: 1,
+        name: "gemini".into(),
+        protocol: ProviderProtocol::Gemini,
+        endpoint: format!("http://{address}/v1beta"),
+        models: vec![],
+        key_count: 1,
+        group_id: "official".into(),
+        enabled: true,
+        plugin_id: None,
+        proxy_pool_id: None,
+        rewrite: Default::default(),
+    };
+    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    assert_eq!(result.unwrap(), vec!["gemini-one", "gemini-two"]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].contains_key("pageToken"));
+    assert_eq!(
+        seen[1].get("pageToken").map(String::as_str),
+        Some("cursor 2")
+    );
+}
+
+#[tokio::test]
+async fn anthropic_discovery_follows_after_id_and_keeps_all_models() {
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(HashMap<String, String>, String)>::new()));
+    let recorded = seen.clone();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(get(move |request: axum::extract::Request| {
+                let recorded = recorded.clone();
+                async move {
+                    let query: HashMap<String, String> =
+                        url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                            .collect();
+                    let api_key = request
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let after = query.get("after_id").cloned();
+                    recorded.lock().unwrap().push((query, api_key));
+                    if after.as_deref() == Some("cursor-2") {
+                        Json(json!({
+                            "data":[{"id":"claude-two"}],
+                            "has_more":false,
+                            "last_id":"cursor-2"
+                        }))
+                    } else {
+                        Json(json!({
+                            "data":[{"id":"claude-one"}],
+                            "has_more":true,
+                            "last_id":"cursor-2"
+                        }))
+                    }
+                }
+            })),
+        )
+        .into_future(),
+    );
+    let provider = sepia_gateway::Provider {
+        id: 1,
+        name: "anthropic".into(),
+        protocol: ProviderProtocol::Anthropic,
+        endpoint: format!("http://{address}"),
+        models: vec![],
+        key_count: 1,
+        group_id: "official".into(),
+        enabled: true,
+        plugin_id: None,
+        proxy_pool_id: None,
+        rewrite: Default::default(),
+    };
+    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    assert_eq!(result.unwrap(), vec!["claude-one", "claude-two"]);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].0.contains_key("after_id"));
+    assert_eq!(
+        seen[1].0.get("after_id").map(String::as_str),
+        Some("cursor-2")
+    );
+    assert!(seen.iter().all(|(_, key)| key.as_str() == "secret"));
+}
+
+#[tokio::test]
+async fn pagination_anomalies_fail_instead_of_returning_partial_pages() {
+    use axum::routing::get;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/v1/models",
+                    get(move |request: axum::extract::Request| {
+                        let counter = counter.clone();
+                        async move {
+                            let has_after = request.uri().query().is_some();
+                            let page = counter.fetch_add(1, Ordering::SeqCst);
+                            if has_after && page > 0 {
+                                (
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({"error":"second page failed"})),
+                                )
+                            } else {
+                                (
+                                    axum::http::StatusCode::OK,
+                                    Json(json!({
+                                        "data":[{"id":"claude-one"}],
+                                        "has_more":true,
+                                        "last_id":"next"
+                                    })),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1beta/models",
+                    get(|| async {
+                        Json(json!({
+                            "models":[{"name":"models/gemini-one"}],
+                            "nextPageToken":"same-cursor"
+                        }))
+                    }),
+                ),
+        )
+        .into_future(),
+    );
+    let anthropic = sepia_gateway::Provider {
+        id: 1,
+        name: "anthropic".into(),
+        protocol: ProviderProtocol::Anthropic,
+        endpoint: format!("http://{address}"),
+        models: vec![],
+        key_count: 1,
+        group_id: "official".into(),
+        enabled: true,
+        plugin_id: None,
+        proxy_pool_id: None,
+        rewrite: Default::default(),
+    };
+    let (result, _) = discover_models(&reqwest::Client::new(), &anthropic, "secret").await;
+    let error = result.unwrap_err();
+    assert!(error.contains("HTTP 500"), "{error}");
+
+    let missing_cursor_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let missing_cursor_address = missing_cursor_listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            missing_cursor_listener,
+            Router::new().fallback(get(|| async {
+                Json(json!({"data":[{"id":"claude-one"}],"has_more":true}))
+            })),
+        )
+        .into_future(),
+    );
+    let missing_cursor = sepia_gateway::Provider {
+        endpoint: format!("http://{missing_cursor_address}"),
+        ..anthropic.clone()
+    };
+    let (result, _) = discover_models(&reqwest::Client::new(), &missing_cursor, "secret").await;
+    let error = result.unwrap_err();
+    assert!(error.contains("last_id"), "{error}");
+
+    let gemini = sepia_gateway::Provider {
+        protocol: ProviderProtocol::Gemini,
+        endpoint: format!("http://{address}/v1beta"),
+        ..anthropic.clone()
+    };
+    let (result, _) = discover_models(&reqwest::Client::new(), &gemini, "secret").await;
+    let error = result.unwrap_err();
+    assert!(error.contains("repeated"), "{error}");
+}

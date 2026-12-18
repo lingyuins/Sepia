@@ -286,6 +286,17 @@ fn window_json(window: &PeriodWindow) -> serde_json::Value {
 /// The serving attempt's provider/model, resolved once per request row.
 pub(crate) const SERVED_PROVIDER: &str = "(SELECT a.provider_id FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 pub(crate) const SERVED_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+/// Whether the request reached a serving upstream attempt. A hard-deleted
+/// provider keeps its attempt row but clears `provider_id`, so `SERVED_PROVIDER`
+/// alone cannot tell deleted-channel history from a request that never selected
+/// a channel (or one that only carries a request-level diagnostic).
+pub(crate) const SERVED_ATTEMPT: &str = "EXISTS (SELECT 1 FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming'))";
+/// The request-level row written when the configured attempt budget stops the
+/// walk has a NULL provider on purpose: it is a budget diagnostic, not a real
+/// channel attempt, even though both now share the NULL `provider_id` group.
+/// Real attempt errors start with the failing stage or upstream status, never
+/// with this message.
+pub(crate) const BUDGET_DIAGNOSTIC_PREFIX: &str = "attempt budget exhausted";
 /// In-flight requests (`pending`/`routing`) carry zero accounting and a
 /// `streaming` attempt placeholder. Usage, provider health and the live lanes
 /// exclude them entirely (`NOT_IN_FLIGHT`); analytics totals keep counting
@@ -316,9 +327,14 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
             ),
             "route",
         )),
+        // `SERVED_PROVIDER` is NULL both for a provider that was hard-deleted
+        // (the attempt row survives with its provider_id cleared) and for a
+        // request with no serving attempt. Require the real serving attempt so
+        // deleted-channel history stays in the NULL "(deleted provider)" group
+        // while never-selected / diagnostic-only requests stay out.
         "provider" => Ok((
             SERVED_PROVIDER.to_string(),
-            format!("r.status = 'success' AND {SERVED_PROVIDER} IS NOT NULL"),
+            format!("r.status = 'success' AND {SERVED_ATTEMPT}"),
             "provider",
         )),
         "model" => Ok((
@@ -605,9 +621,17 @@ impl Store {
         // requests that reached the provider, and `successful_requests` counts
         // those with at least one successful attempt on this channel (a
         // failover request that succeeded elsewhere is not a success here).
+        // Deleted providers clear `attempts.provider_id`, so their surviving
+        // attempts group under NULL (rendered as "(deleted provider)" on usage
+        // surfaces). The request-level budget diagnostic also has a NULL
+        // provider but is not a channel attempt; exclude it explicitly while
+        // keeping every real attempt whose provider row is gone.
+        let real_channel_attempt = format!(
+            "(a.provider_id IS NOT NULL OR COALESCE(a.error, '') NOT LIKE '{BUDGET_DIAGNOSTIC_PREFIX}%')"
+        );
         let provider_predicates = concat_predicates(
             &[
-                "a.provider_id IS NOT NULL",
+                real_channel_attempt.as_str(),
                 "r.status != 'cancelled'",
                 NOT_IN_FLIGHT,
             ],
@@ -691,8 +715,8 @@ impl Store {
         };
         let series = bind_strings(sqlx::query(&series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         let by_model = bind_strings(sqlx::query(&by_model_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
-        let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<i64, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
+        let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
         let by_route = bind_strings(sqlx::query(&by_route_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
         // Coverage is gateway-wide (never period- or key-scoped): it answers
         // "has this gateway ever served traffic" and gives the `all` window a

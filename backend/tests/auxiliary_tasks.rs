@@ -384,6 +384,34 @@ async fn task_binding_write_failure_is_not_a_successful_submit() {
         1,
         "must not retry a created upstream task"
     );
+    let row = gateway.store.requests().await.unwrap().remove(0);
+    assert_eq!(row.status, "failed");
+    let attempts = gateway.store.attempts(&row.id).await.unwrap();
+    assert_eq!(attempts[0].status, "failed");
+    assert!(attempts[0].error.as_deref().unwrap().contains("binding"));
+}
+
+#[tokio::test]
+async fn invalid_async_task_identifier_charges_usage_but_records_failure() {
+    let gateway = Gateway::new().await;
+    let address = serve(Router::new().fallback(any(|| async {
+        axum::Json(json!({"id":"..", "usage":{"prompt_tokens":14,"completion_tokens":7}}))
+    })))
+    .await;
+    gateway.provider(address, "video-a").await;
+    let response = gateway
+        .client
+        .post(format!("{}/v1/videos", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"video-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    let row = gateway.store.requests().await.unwrap().remove(0);
+    assert_eq!(row.status, "failed");
+    assert_eq!((row.input_tokens, row.output_tokens), (14, 7));
+    assert_eq!(gateway.store.attempts(&row.id).await.unwrap().len(), 1);
 }
 
 #[tokio::test]

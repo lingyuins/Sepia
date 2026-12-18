@@ -489,6 +489,7 @@ pub fn decode_sse(
     value: Value,
     started: &mut bool,
     had_tool_call: &mut bool,
+    next_tool_index: &mut usize,
 ) -> Result<Vec<StreamEvent>, String> {
     let response = decode_response(value.clone())?;
     let mut output = Vec::new();
@@ -504,7 +505,6 @@ pub fn decode_sse(
         .iter()
         .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
     *had_tool_call |= has_tool_call;
-    let mut index = 0;
     for block in response.content {
         match block {
             ContentBlock::Text(text) => output.push(StreamEvent::Delta(text)),
@@ -513,10 +513,11 @@ pub fn decode_sse(
                 name,
                 arguments,
             } => {
+                let index = *next_tool_index;
+                *next_tool_index += 1;
                 output.push(StreamEvent::ToolCallStart { index, id, name });
                 output.push(StreamEvent::ToolCallDelta { index, arguments });
                 output.push(StreamEvent::ToolCallEnd { index });
-                index += 1;
             }
             block => output.push(StreamEvent::Content(block)),
         }

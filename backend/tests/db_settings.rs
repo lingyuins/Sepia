@@ -19,6 +19,7 @@ use sqlx::{Connection, SqliteConnection};
 
 const SECRET_PASSWORD: &str = "hunter2-test-secret";
 const MASTER_KEY_CHECK: &str = "sepia-key-check-v1";
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn sqlite(name: &str) -> DatabaseConfig {
     sqlite_config(name).unwrap()
@@ -177,14 +178,49 @@ fn restore_config_accepts_an_effective_absolute_sqlite_url() {
 
 #[test]
 fn effective_config_prefers_the_saved_selection() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
     assert_eq!(
         effective_config(directory.path()).unwrap(),
-        sqlite("sepia.db")
+        (sqlite("sepia.db"), "default")
     );
     let saved = sqlite("selected.db");
     save_config(directory.path(), &saved).unwrap();
-    assert_eq!(effective_config(directory.path()).unwrap(), saved);
+    assert_eq!(
+        effective_config(directory.path()).unwrap(),
+        (saved, "configured")
+    );
+}
+
+#[test]
+fn blank_database_url_environment_resolves_the_default_sqlite_config() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let directory = tempfile::tempdir().unwrap();
+    let original = std::env::var_os("SEPIA_DATABASE_URL");
+    for value in [None, Some(""), Some("   ")] {
+        // SAFETY: this integration test binary only reads the variable through
+        // `effective_config`, and blank values resolve identically to missing.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var("SEPIA_DATABASE_URL", value),
+                None => std::env::remove_var("SEPIA_DATABASE_URL"),
+            }
+        }
+        let (config, source) = effective_config(directory.path()).unwrap();
+        assert_eq!(config, sqlite("sepia.db"), "value {value:?}");
+        assert_eq!(source, "default", "value {value:?}");
+    }
+    // SAFETY: restores the single environment variable mutated above.
+    unsafe {
+        match original {
+            Some(value) => std::env::set_var("SEPIA_DATABASE_URL", value),
+            None => std::env::remove_var("SEPIA_DATABASE_URL"),
+        }
+    }
 }
 
 #[test]

@@ -208,3 +208,23 @@ test('series rows expose only the measures they carry', () => {
   assert.equal(usageSeriesValue(row, 'output'), 20)
   assert.equal(usageSeriesValue(row, 'cost'), 300)
 })
+
+test('a deleted provider stays one unnumbered provider series group', () => {
+  const rows = [
+    { ...group, time: '2026-12-01T00:00:00Z', provider: '(deleted provider)', provider_id: null, requests: 2 },
+    { ...group, time: '2026-12-02T00:00:00Z', provider: '(deleted provider)', provider_id: null, requests: 1 },
+  ]
+  assert.equal(usageIdentity(rows[0], 'provider'), null)
+  assert.equal(usageSeriesIdentity(rows[0], 'provider'), 'provider:(deleted provider)')
+  const { groups, hasOther } = usageTrendGroups(rows, 'provider', (entry) => entry.requests, 6, 'UNKNOWN')
+  assert.equal(hasOther, false)
+  assert.deepEqual(groups, [
+    {
+      key: 'provider:(deleted provider)',
+      label: '(deleted provider)',
+      name: '(deleted provider)',
+      identity: null,
+      total: 3,
+    },
+  ])
+})

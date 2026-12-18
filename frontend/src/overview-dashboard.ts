@@ -19,7 +19,7 @@ export function providerGroupMetrics(ids: readonly number[], rows: readonly ApiP
   let attempts = 0
   let latencyTotal = 0
   for (const row of rows ?? []) {
-    if (!members.has(row.provider_id)) continue
+    if (row.provider_id === null || !members.has(row.provider_id)) continue
     requests += row.requests
     successfulAttempts += row.successful_attempts
     attempts += row.attempts

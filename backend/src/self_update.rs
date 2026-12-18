@@ -210,10 +210,42 @@ pub fn updates_directory(data_directory: &Path) -> PathBuf {
 fn version_directory(data_directory: &Path, version: &str) -> PathBuf {
     updates_directory(data_directory).join(version)
 }
+/// Resolve the staged directory named by a marker. New markers name an
+/// immutable per-install directory so restaging the same version never
+/// mutates the directory the previous marker referenced; markers written
+/// before that field existed keep resolving to `<updates>/<version>`.
+fn marker_stage_directory(data_directory: &Path, marker: &UpdateMarker) -> Option<PathBuf> {
+    match marker.directory.as_deref() {
+        None => Some(version_directory(data_directory, &marker.version)),
+        Some(name) => {
+            let suffix = name
+                .strip_prefix(&marker.version)
+                .and_then(|tail| tail.strip_prefix('-'));
+            if (name != marker.version
+                && !suffix.is_some_and(|id| {
+                    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+                || name.contains('/')
+                || name.contains('\\')
+            {
+                return None;
+            }
+            let mut components = Path::new(name).components();
+            match (components.next(), components.next()) {
+                (Some(Component::Normal(part)), None) => {
+                    Some(updates_directory(data_directory).join(part))
+                }
+                _ => None,
+            }
+        }
+    }
+}
 pub fn staged_binary_path(data_directory: &Path, version: &str) -> PathBuf {
-    version_directory(data_directory, version)
-        .join("bin")
-        .join(binary_name())
+    let directory = read_marker(data_directory)
+        .filter(|marker| marker.version == version)
+        .and_then(|marker| marker_stage_directory(data_directory, &marker))
+        .unwrap_or_else(|| version_directory(data_directory, version));
+    directory.join("bin").join(binary_name())
 }
 fn marker_path(data_directory: &Path) -> PathBuf {
     updates_directory(data_directory).join("current.json")
@@ -222,25 +254,42 @@ fn marker_path(data_directory: &Path) -> PathBuf {
 pub struct UpdateMarker {
     pub version: String,
     pub staged_at: String,
+    /// Directory name relative to `<data>/updates`. Absent in markers
+    /// written by older builds, which used `<updates>/<version>` directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
 }
 pub fn read_marker(data_directory: &Path) -> Option<UpdateMarker> {
     let bytes = std::fs::read(marker_path(data_directory)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
+#[cfg(test)]
 fn write_marker(data_directory: &Path, version: &str) -> Result<(), String> {
+    write_marker_record(data_directory, version, None)
+}
+fn write_marker_record(
+    data_directory: &Path,
+    version: &str,
+    directory: Option<&str>,
+) -> Result<(), String> {
     let updates = updates_directory(data_directory);
     std::fs::create_dir_all(&updates).map_err(|error| format!("updates directory: {error}"))?;
     let marker = UpdateMarker {
         version: version.into(),
         staged_at: chrono::Utc::now().to_rfc3339(),
+        directory: directory.map(str::to_string),
     };
     let temporary = updates.join(format!(".current-{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(
-        &temporary,
-        serde_json::to_vec(&marker).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("update marker: {error}"))?;
-    replace_file(&temporary, &marker_path(data_directory))
+    let bytes = serde_json::to_vec(&marker).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::write(&temporary, bytes) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("update marker: {error}"));
+    }
+    if let Err(error) = replace_file(&temporary, &marker_path(data_directory)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Publish `source` at `destination`, replacing any existing file. On Unix
@@ -315,18 +364,23 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     let current = current_version();
     if staged < current {
         let _ = std::fs::remove_file(marker_path(data_directory));
+        if let Some(directory) = marker_stage_directory(data_directory, &marker) {
+            let _ = std::fs::remove_dir_all(directory);
+        }
         let _ = std::fs::remove_dir_all(version_directory(data_directory, &staged.to_string()));
         return None;
     }
     if staged == current {
         return None;
     }
-    let version = staged.to_string();
-    let binary = staged_binary_path(data_directory, &version);
-    if !binary.is_file() {
+    let directory = marker_stage_directory(data_directory, &marker)?;
+    let binary = directory.join("bin").join(binary_name());
+    let frontend = directory.join("frontend/dist");
+    // Only hand off to a complete bundle: a binary alone can come from a
+    // legacy interrupted extraction and would boot without the console.
+    if !binary.is_file() || !frontend.join("index.html").is_file() {
         return None;
     }
-    let frontend = version_directory(data_directory, &version).join("frontend/dist");
     Some((binary, frontend))
 }
 /// Replace the current process with the staged binary. On Unix `exec` keeps
@@ -371,13 +425,15 @@ pub fn schedule_restart(
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         if let Some((binary, frontend)) = handoff_target(&data_directory) {
-            // exec/exit never run destructors: kill the sing-box child NOW or
-            // it survives the handoff holding the inlet ports the restarted
-            // gateway's supervisor needs.
-            tunnels.shutdown().await;
+            // Pause the sidecar recoverably: exec/exit runs no destructors, so
+            // the child must be gone before the handoff, but a failed launch
+            // must not leave the live gateway's tunnel permanently stopped.
+            tunnels.pause_for_handoff().await;
             proxies.set_ready(std::collections::HashSet::new());
             if let Err(message) = restart_process(&binary, &frontend, &data_directory) {
-                eprintln!("self-update restart failed: {message}");
+                let report = format!("self-update handoff failed: {message}");
+                eprintln!("{report}");
+                tunnels.resume_after_handoff(Some(report)).await;
             }
         }
     });
@@ -520,8 +576,9 @@ pub async fn download_archive_for_tunnel(
 ) -> Result<String, String> {
     download_archive(client, url, destination).await.0
 }
-/// Download, verify and extract the release for this platform into
-/// `<data>/updates/<version>/`, then atomically publish the update marker.
+/// Download, verify and extract the release for this platform into a fresh
+/// temporary directory, validate the complete bundle, then atomically publish
+/// an immutable version directory reference in the update marker.
 pub async fn stage_release(
     client: &reqwest::Client,
     data_directory: &Path,
@@ -566,35 +623,71 @@ pub async fn stage_release(
                     "update archive SHA256 mismatch: expected {expected}, got {digest}"
                 ));
             }
-            let destination = version_directory(data_directory, &version);
-            if destination.exists() {
-                tokio::fs::remove_dir_all(&destination)
-                    .await
-                    .map_err(|error| format!("staging directory: {error}"))?;
-            }
-            tokio::fs::create_dir_all(&destination)
+            // Extract into a private staging directory; the directory the
+            // previous marker references stays untouched until the complete
+            // bundle has been validated and the marker is switched.
+            let staging = updates.join(format!(".stage-{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(&staging)
                 .await
                 .map_err(|error| format!("staging directory: {error}"))?;
-            let archive_path = temporary.clone();
-            let prefix = package_prefix.clone();
-            let target = destination.clone();
-            tokio::task::spawn_blocking(move || extract_archive(&archive_path, &target, &prefix))
+            let prepared = async {
+                let archive_path = temporary.clone();
+                let prefix = package_prefix.clone();
+                let target = staging.clone();
+                tokio::task::spawn_blocking(move || {
+                    extract_archive(&archive_path, &target, &prefix)
+                })
                 .await
                 .map_err(|error| format!("update extraction: {error}"))??;
-            let binary = staged_binary_path(data_directory, &version);
-            if !binary.is_file() {
-                return Err("update archive has no gateway binary".into());
+                let binary = staging.join("bin").join(binary_name());
+                if !binary.is_file() {
+                    return Err("update archive has no gateway binary".to_string());
+                }
+                if !staging.join("frontend/dist/index.html").is_file() {
+                    return Err("update archive has no frontend bundle".to_string());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|error| format!("binary permissions: {error}"))?;
+                }
+                Ok::<(), String>(())
             }
-            if !destination.join("frontend/dist/index.html").is_file() {
-                return Err("update archive has no frontend bundle".into());
+            .await;
+            if let Err(message) = prepared {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(message);
             }
-            #[cfg(unix)]
+            let previous = read_marker(data_directory);
+            // Older installed launchers resolve the version directory directly.
+            let legacy = version_directory(data_directory, &version);
+            let final_name = if legacy.exists() {
+                format!("{version}-{}", uuid::Uuid::new_v4().simple())
+            } else {
+                version.clone()
+            };
+            let destination = updates.join(&final_name);
+            if let Err(error) = tokio::fs::rename(&staging, &destination).await {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(format!("staging directory: {error}"));
+            }
+            if let Err(message) = write_marker_record(data_directory, &version, Some(&final_name)) {
+                let _ = tokio::fs::remove_dir_all(&destination).await;
+                return Err(message);
+            }
+            // The marker now points at the complete new directory. Drop only
+            // the superseded same-version staging; other versions are cleaned
+            // by handoff_target once the installation passes them.
+            if let Some(previous) = previous
+                && previous.version == version
+                && let Some(previous_directory) = marker_stage_directory(data_directory, &previous)
+                && previous_directory != destination
+                && previous_directory != legacy
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|error| format!("binary permissions: {error}"))?;
+                let _ = tokio::fs::remove_dir_all(previous_directory).await;
             }
-            write_marker(data_directory, &version)
+            Ok(())
         }
         .await;
         let _ = tokio::fs::remove_file(&temporary).await;
