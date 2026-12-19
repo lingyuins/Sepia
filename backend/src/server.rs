@@ -190,6 +190,8 @@ pub fn app(state: AppState) -> Router {
             "/plugins/{plugin}/connect",
             get(crate::plugin_session::connect),
         )
+        .route("/v1/realtime", get(crate::realtime::realtime_upgrade))
+        .route("/v1/live", get(crate::realtime::realtime_upgrade))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(openai))
         .route("/v1/responses", post(openai_responses))

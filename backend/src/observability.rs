@@ -88,6 +88,16 @@ pub struct McpAuditPage {
     pub page_size: i64,
     pub tools: Vec<String>,
 }
+#[derive(Debug, Clone)]
+pub struct RealtimeEvent<'a> {
+    pub session_id: &'a str,
+    pub sequence: u64,
+    pub direction: &'a str,
+    pub frame_type: &'a str,
+    pub event_type: Option<&'a str>,
+    pub byte_count: u64,
+    pub payload_preview: Option<&'a str>,
+}
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestFilters<'a> {
     pub from: Option<&'a str>,
@@ -121,6 +131,89 @@ fn database_tokens(value: u64) -> Result<i64, String> {
 }
 
 impl Store {
+    pub async fn begin_realtime_session(
+        &self,
+        id: &str,
+        request_id: &str,
+        transport: &str,
+        protocol: &str,
+        model: &str,
+        provider_id: i64,
+    ) -> Result<(), String> {
+        sqlx::query("INSERT INTO realtime_sessions (id, request_id, transport, protocol, model, provider_id, status, started_at) VALUES (?, ?, ?, ?, ?, ?, 'connecting', ?)")
+            .bind(id)
+            .bind(request_id)
+            .bind(transport)
+            .bind(protocol)
+            .bind(model)
+            .bind(provider_id)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn record_realtime_event(&self, event: RealtimeEvent<'_>) -> Result<(), String> {
+        sqlx::query("INSERT INTO realtime_events (session_id, sequence, direction, frame_type, event_type, byte_count, payload_preview, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(event.session_id)
+            .bind(i64::try_from(event.sequence).map_err(|_| "realtime event sequence exceeds database limit")?)
+            .bind(event.direction)
+            .bind(event.frame_type)
+            .bind(event.event_type)
+            .bind(i64::try_from(event.byte_count).map_err(|_| "realtime event size exceeds database limit")?)
+            .bind(event.payload_preview)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn open_realtime_session(&self, id: &str) -> Result<(), String> {
+        sqlx::query("UPDATE realtime_sessions SET status = 'open' WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn finish_realtime_session(
+        &self,
+        id: &str,
+        status: &str,
+        close_reason: &str,
+        client_to_upstream_frames: u64,
+        upstream_to_client_frames: u64,
+        client_to_upstream_bytes: u64,
+        upstream_to_client_bytes: u64,
+    ) -> Result<(), String> {
+        let values = [
+            client_to_upstream_frames,
+            upstream_to_client_frames,
+            client_to_upstream_bytes,
+            upstream_to_client_bytes,
+        ]
+        .into_iter()
+        .map(|value| {
+            i64::try_from(value).map_err(|_| "realtime session counters exceed database limit")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        sqlx::query("UPDATE realtime_sessions SET status = ?, close_reason = ?, ended_at = ?, client_to_upstream_frames = ?, upstream_to_client_frames = ?, client_to_upstream_bytes = ?, upstream_to_client_bytes = ? WHERE id = ?")
+            .bind(status)
+            .bind(close_reason)
+            .bind(Utc::now().to_rfc3339())
+            .bind(values[0])
+            .bind(values[1])
+            .bind(values[2])
+            .bind(values[3])
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub async fn begin_request_with_id(
         &self,
         id: &str,
