@@ -85,10 +85,17 @@ pub(crate) fn validate_provider_endpoint(
     endpoint: &str,
     plugin_id: Option<&str>,
 ) -> Result<(), String> {
-    if plugin_id.is_some() && endpoint.trim().is_empty() {
+    let endpoint = endpoint.trim();
+    if plugin_id.is_some() && endpoint.is_empty() {
         return Ok(());
     }
-    let parsed = url::Url::parse(endpoint.trim()).map_err(|error| error.to_string())?;
+    let parsed = url::Url::parse(endpoint).map_err(|error| error.to_string())?;
+    if plugin_id.is_some() && parsed.scheme() == "plugin" {
+        if parsed.host_str().is_some_and(|host| !host.is_empty()) {
+            return Ok(());
+        }
+        return Err("plugin provider endpoint must name a plugin".into());
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("provider endpoint must be HTTP(S)".into());
     }
