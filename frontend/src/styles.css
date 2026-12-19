@@ -1628,6 +1628,7 @@ kbd { font-family: var(--font-mono); }
 .key-policy-field > span, .key-policy-field > legend { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 13px; }
 .key-policy-field > small { color: var(--text-muted); font-size: 12px; }
 .key-policy-field .field { margin: 0; }
+.key-copy-secret { font-family: var(--font-mono); font-size: 12px; user-select: all; }
 .key-tag-input { display: flex; gap: 8px; }
 .key-tag-input .button { flex-shrink: 0; }
 .key-tag-list { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
