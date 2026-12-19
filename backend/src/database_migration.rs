@@ -76,7 +76,6 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "plugin_secrets",
     "ai_pool_services",
     "mcp_audit",
-    "provider_monitor",
 ];
 
 /// Tables an older source database may predate. A destination always has them
