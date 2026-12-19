@@ -504,46 +504,6 @@ pub fn finish(reason: Option<&str>) -> FinishReason {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_rejects_values_that_cannot_fit_signed_database_columns() {
-        let value = json!({
-            "usage": {
-                "prompt_tokens": u64::MAX,
-                "completion_tokens": 1
-            }
-        });
-        assert!(
-            usage(
-                value.as_object().unwrap(),
-                "prompt_tokens",
-                "completion_tokens"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn usage_rejects_a_signed_total_overflow() {
-        let value = json!({
-            "usage": {
-                "prompt_tokens": i64::MAX as u64,
-                "completion_tokens": 1
-            }
-        });
-        assert!(
-            usage(
-                value.as_object().unwrap(),
-                "prompt_tokens",
-                "completion_tokens"
-            )
-            .is_err()
-        );
-    }
-}
 pub fn openai_finish(reason: FinishReason) -> &'static str {
     match reason {
         FinishReason::Stop => "stop",
@@ -590,5 +550,46 @@ pub fn gemini_role(role: Role) -> &'static str {
         "model"
     } else {
         "user"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_rejects_values_that_cannot_fit_signed_database_columns() {
+        let value = json!({
+            "usage": {
+                "prompt_tokens": u64::MAX,
+                "completion_tokens": 1
+            }
+        });
+        assert!(
+            usage(
+                value.as_object().unwrap(),
+                "prompt_tokens",
+                "completion_tokens"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn usage_rejects_a_signed_total_overflow() {
+        let value = json!({
+            "usage": {
+                "prompt_tokens": i64::MAX as u64,
+                "completion_tokens": 1
+            }
+        });
+        assert!(
+            usage(
+                value.as_object().unwrap(),
+                "prompt_tokens",
+                "completion_tokens"
+            )
+            .is_err()
+        );
     }
 }

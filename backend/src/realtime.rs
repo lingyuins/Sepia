@@ -446,10 +446,12 @@ async fn finish_session(
             &summary.session_id,
             status,
             summary.close_reason,
-            summary.client_to_upstream_frames,
-            summary.upstream_to_client_frames,
-            summary.client_to_upstream_bytes,
-            summary.upstream_to_client_bytes,
+            crate::observability::RealtimeCounters {
+                client_to_upstream_frames: summary.client_to_upstream_frames,
+                upstream_to_client_frames: summary.upstream_to_client_frames,
+                client_to_upstream_bytes: summary.client_to_upstream_bytes,
+                upstream_to_client_bytes: summary.upstream_to_client_bytes,
+            },
         )
         .await;
     let _ = guard.complete(status, 0, 0, Some(0)).await;

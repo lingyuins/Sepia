@@ -98,6 +98,13 @@ pub struct RealtimeEvent<'a> {
     pub byte_count: u64,
     pub payload_preview: Option<&'a str>,
 }
+#[derive(Debug, Clone, Copy)]
+pub struct RealtimeCounters {
+    pub client_to_upstream_frames: u64,
+    pub upstream_to_client_frames: u64,
+    pub client_to_upstream_bytes: u64,
+    pub upstream_to_client_bytes: u64,
+}
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestFilters<'a> {
     pub from: Option<&'a str>,
@@ -184,16 +191,13 @@ impl Store {
         id: &str,
         status: &str,
         close_reason: &str,
-        client_to_upstream_frames: u64,
-        upstream_to_client_frames: u64,
-        client_to_upstream_bytes: u64,
-        upstream_to_client_bytes: u64,
+        counters: RealtimeCounters,
     ) -> Result<(), String> {
         let values = [
-            client_to_upstream_frames,
-            upstream_to_client_frames,
-            client_to_upstream_bytes,
-            upstream_to_client_bytes,
+            counters.client_to_upstream_frames,
+            counters.upstream_to_client_frames,
+            counters.client_to_upstream_bytes,
+            counters.upstream_to_client_bytes,
         ]
         .into_iter()
         .map(|value| {
