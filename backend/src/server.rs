@@ -1314,8 +1314,7 @@ pub async fn relay(
                             // The streaming attempt row makes the serving provider and
                             // upstream model resolvable on the in-flight card; the
                             // stream overwrites it with the terminal outcome.
-                            let attempt_id = state
-                                .store
+                            let attempt_id = guard
                                 .begin_streaming_attempt(crate::observability::NewAttempt {
                                     request_id: &request_id,
                                     provider_id: Some(provider.id),

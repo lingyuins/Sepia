@@ -7,6 +7,7 @@ pub struct RequestGuard {
     request_id: String,
     reservation: String,
     admitted: bool,
+    streaming_attempt: bool,
     started: std::time::Instant,
     completed: AtomicBool,
     events: crate::events::Events,
@@ -89,6 +90,7 @@ impl RequestGuard {
             reservation,
             started: std::time::Instant::now(),
             admitted: true,
+            streaming_attempt: false,
             completed: AtomicBool::new(false),
             events,
             observer: None,
@@ -115,6 +117,17 @@ impl RequestGuard {
         }
     }
 
+    pub(crate) async fn begin_streaming_attempt(
+        &mut self,
+        attempt: crate::observability::NewAttempt<'_>,
+    ) -> Result<i64, String> {
+        // Drop can race the insert, before its id reaches the stream.
+        self.streaming_attempt = true;
+        let result = self.store.begin_streaming_attempt(attempt).await;
+        self.streaming_attempt = result.is_ok();
+        result
+    }
+
     pub async fn complete(
         &self,
         status: &str,
@@ -131,6 +144,7 @@ impl RequestGuard {
             output_tokens,
             cost_micros,
             latency_ms: self.elapsed_ms(),
+            streaming_attempt: self.streaming_attempt,
         };
         outcome
             .commit(
@@ -157,6 +171,7 @@ struct Outcome<'a> {
     output_tokens: u64,
     cost_micros: Option<i64>,
     latency_ms: i64,
+    streaming_attempt: bool,
 }
 
 impl Outcome<'_> {
@@ -211,8 +226,15 @@ impl Outcome<'_> {
             self.latency_ms,
         )
         .await?;
-        sqlx::query("UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'")
-            .bind(id).execute(&mut tx).await.map_err(|e|e.to_string())?;
+        if self.streaming_attempt {
+            sqlx::query(
+                "UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'",
+            )
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(true)
     }
@@ -230,6 +252,7 @@ impl Drop for RequestGuard {
             output_tokens: 0,
             cost_micros: None,
             latency_ms: self.elapsed_ms(),
+            streaming_attempt: self.streaming_attempt,
         };
         let store = self.store.clone();
         let request_id = self.request_id.clone();
