@@ -76,6 +76,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "plugin_secrets",
     "ai_pool_services",
     "mcp_audit",
+    "provider_monitor",
 ];
 
 /// Tables an older source database may predate. A destination always has them
@@ -94,6 +95,7 @@ const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
 const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
     ("providers", "enabled"),
+    ("provider_monitor", "enabled"),
     ("provider_model_sync", "enabled"),
     ("provider_keys", "disabled"),
     ("routes", "is_default"),
