@@ -270,12 +270,13 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
     if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
         return Err("provider endpoint must use HTTP(S) or WS(S)".into());
     }
-    let scheme = if url.scheme() == "https" {
+    let current_scheme = url.scheme().to_owned();
+    let scheme = if current_scheme == "https" {
         "wss"
-    } else if url.scheme() == "http" {
+    } else if current_scheme == "http" {
         "ws"
     } else {
-        url.scheme()
+        current_scheme.as_str()
     };
     url.set_scheme(scheme)
         .map_err(|_| "invalid realtime endpoint scheme".to_string())?;
