@@ -72,6 +72,36 @@ async function edit(page, destination, field, name, id) {
   assert.equal(saved?.name, name + ' edited')
   console.log('Persisted edit:', destination)
 }
+async function checkManualRoute(page, providerId, routeId) {
+  const dialog = page.getByRole('dialog')
+  const open = button(page, 'Edit Group edited')
+  const catalog = dialog.locator('.candidate-provider-models')
+  const save = async () => {
+    await dialog.locator('button[type=submit]').click()
+    await dialog.waitFor({ state: 'hidden' })
+  }
+  await open.click()
+  await button(dialog, 'Remove smoke-*').click()
+  await dialog.locator('.pattern-input-row input').fill('*')
+  await button(dialog, 'Add pattern').click()
+  await save()
+  await open.click()
+  await button(dialog, 'Remove *').click()
+  await button(catalog, 'smoke-model-v2').click()
+  await save()
+  await management(page, `providers/${providerId}/models/sync`, {})
+  await page.reload()
+  const saved = (await management(page, 'routes')).find((item) => item.id === routeId)
+  assert.deepEqual(saved.patterns, [])
+  assert.deepEqual(saved.candidates, [[providerId, 'smoke-model']])
+  await page.locator('.route-match').getByText('No patterns', { exact: true }).waitFor()
+  await open.click()
+  await button(catalog, 'smoke-model').waitFor()
+  assert.equal(await button(dialog, 'Remove *').count(), 0)
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  console.log('Cleared wildcard and manual candidates survived sync and reload')
+}
 async function checkViewer() {
   const viewer = await login('viewer')
   for (const [destination, name, remove] of [
@@ -164,6 +194,7 @@ try {
   await providerDialog.waitFor({ state: 'hidden' })
   console.log('Automatic model sync and matching-route candidate passed')
   await edit(page, 'Routing', 'Route name', 'Group', route.id)
+  await checkManualRoute(page, provider.id, route.id)
   await edit(page, 'Keys', 'Key name', 'Quota', key.id)
   await checkViewer()
   await navigate(page, 'Overview')

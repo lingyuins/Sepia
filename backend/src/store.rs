@@ -2095,6 +2095,9 @@ impl Store {
         for route in routes {
             let patterns: Vec<String> =
                 serde_json::from_str(route.get("patterns")).map_err(|error| error.to_string())?;
+            if patterns.is_empty() {
+                continue;
+            }
             let route_id: i64 = route.get("id");
             let candidates: Vec<String> = sqlx::query_scalar(
                 "SELECT model FROM route_candidates WHERE route_id = ? AND provider_id = ?",
@@ -2325,8 +2328,8 @@ impl Store {
         input: NewRoute,
         options: Option<RouteCreateOptions<'_>>,
     ) -> Result<(Route, u64), String> {
-        if input.slug.is_empty() || input.patterns.is_empty() {
-            return Err("route slug and patterns required".into());
+        if input.slug.is_empty() {
+            return Err("route slug required".into());
         }
         if let Some(options) = &options {
             if crate::strategy::Strategy::parse(options.strategy).is_none() {

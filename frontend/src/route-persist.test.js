@@ -7,7 +7,6 @@ const route = {
   slug: 'smart',
   name: 'Smart',
   description: '',
-  match: '*',
   strategy: 'weighted',
   active: true,
   maxAttempts: null,

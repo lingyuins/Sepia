@@ -90,7 +90,6 @@ export function mapRoute(route: ApiRoute, providers: Provider[]): RouteRule {
     name: route.name || route.slug,
     slug: route.slug,
     description: route.description || '',
-    match: route.patterns[0] || '*',
     strategy: normalizeRouteStrategy(route.strategy),
     active: route.enabled,
     requests: '0',
@@ -272,5 +271,5 @@ export function policyInput(policy: KeyPolicy, providers: Provider[]) {
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)
   const candidates = enabled.map((candidate) => { const provider = providers.find((item) => item.name === candidate.provider); if (!provider) throw new Error(`Unknown provider: ${candidate.provider}`); return [provider.id, candidate.model] as [number, string] })
-  return { slug: route.slug, name: route.name, description: route.description, patterns: route.patterns || [route.match], is_default: route.isDefault === true, list_members: route.listMembers === true, enabled: route.active, candidates, strategy: normalizeRouteStrategy(route.strategy), weights: enabled.map((candidate) => clampWeight(candidate.weight ?? 1)), max_attempts: route.maxAttempts ?? null, ...rewriteWire(route) }
+  return { slug: route.slug, name: route.name, description: route.description, patterns: route.patterns, is_default: route.isDefault === true, list_members: route.listMembers === true, enabled: route.active, candidates, strategy: normalizeRouteStrategy(route.strategy), weights: enabled.map((candidate) => clampWeight(candidate.weight ?? 1)), max_attempts: route.maxAttempts ?? null, ...rewriteWire(route) }
 }

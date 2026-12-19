@@ -206,6 +206,25 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     let cookie = admin(&client, address).await;
     let base = format!("http://{address}/api/v1/providers/{}", provider.id);
 
+    // The same sync must expand an explicit wildcard and leave a manual route alone.
+    for (slug, patterns) in [("manual", json!([])), ("all-models", json!(["*"]))] {
+        let created = client
+            .post(format!("http://{address}/api/v1/routes"))
+            .header("cookie", &cookie)
+            .json(&json!({
+                "slug": slug, "name": slug, "description": "", "patterns": patterns,
+                "candidates": [[provider.id, "existing"]]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            created.status().is_success(),
+            "{slug}: {}",
+            created.status()
+        );
+    }
+
     let before: Value = client
         .get(format!("http://{address}/api/v1/providers"))
         .header("cookie", &cookie)
@@ -240,7 +259,7 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     let sync_result: Value = synced.json().await.unwrap();
     assert_eq!(sync_result["added_models"], 2);
     assert_eq!(sync_result["removed_models"], 1);
-    assert_eq!(sync_result["added_candidates"], 2);
+    assert_eq!(sync_result["added_candidates"], 4);
     assert_eq!(sync_result["removed_candidates"], 1);
     let provider_after = store.provider(provider.id).await.unwrap();
     assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
@@ -296,12 +315,24 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     assert_eq!(repeated_result["added_candidates"], 0);
     assert_eq!(repeated_result["removed_candidates"], 0);
     let routes = store.routes().await.unwrap();
+    let manual = routes.iter().find(|route| route.slug == "manual").unwrap();
+    assert!(manual.patterns.is_empty());
+    assert_eq!(manual.candidates, [(provider.id, "existing".into())]);
+    let all = routes
+        .iter()
+        .find(|route| route.slug == "all-models")
+        .unwrap();
+    assert_eq!(all.patterns, ["*"]);
+    assert_eq!(all.candidates.len(), 3);
+    for model in &provider_after.models {
+        assert!(all.candidates.contains(&(provider.id, model.clone())));
+    }
     assert_eq!(
         routes
             .iter()
             .map(|route| route.candidates.len())
             .sum::<usize>(),
-        5
+        9
     );
     assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(store.due_provider_model_syncs().await.unwrap().is_empty());

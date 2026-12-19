@@ -111,9 +111,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
   )
   const [expandedProvider, setExpandedProvider] = useState(enabledProviders[0]?.name || '')
   const [modelQuery, setModelQuery] = useState('')
-  const [patterns, setPatterns] = useState<string[]>(
-    route?.patterns || (route ? [route.match] : []),
-  )
+  const [patterns, setPatterns] = useState<string[]>(route?.patterns ?? [])
   const [patternDraft, setPatternDraft] = useState('')
   const [modelListing, setModelListing] = useState(route ? (route.listMembers === false ? 'group' : 'members') : 'group')
   const [strategy, setStrategy] = useState<RouteStrategyId>(normalizeRouteStrategy(route?.strategy))
@@ -187,7 +185,6 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
       notify(t('routeNeedsModel'))
       return
     }
-    const finalPatterns = patterns.length ? patterns : ['*']
     const rewriteIssues = validateRewrite(rewrite)
     if (rewriteIssues.length) {
       notify(t(rewriteIssues[0].key, rewriteIssues[0].values))
@@ -198,7 +195,6 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
       name: name.trim(),
       slug: slug.trim() || slugify(name),
       description: route?.description || '',
-      match: finalPatterns[0],
       strategy,
       active,
       requests: route?.requests || '0',
@@ -206,7 +202,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
         ...candidate,
         weight: clampWeight(candidate.weight || 1),
       })),
-      patterns: finalPatterns,
+      patterns,
       listMembers: modelListing === 'members',
       isDefault: route?.isDefault || false,
       maxAttempts: parseAttemptBudget(maxAttempts),
@@ -645,7 +641,7 @@ export function RoutingView() {
     () =>
       enabledFirst(
         visibleRoutes.filter((route) =>
-          `${route.name} ${route.slug || ''} ${route.match} ${routeDisplayCandidates(
+          `${route.name} ${route.slug || ''} ${route.patterns.join(' ')} ${routeDisplayCandidates(
             route,
           )
             .map((candidate) => `${candidate.provider} ${candidate.model}`)
@@ -884,7 +880,7 @@ export function RoutingView() {
             <div className="route-match">
               <span>{t('whenModelMatches')}</span>
               <code className="mono">
-                {selectedRoute.patterns?.join(' · ') || selectedRoute.match}
+                {selectedRoute.patterns.join(' · ') || t('noMatchPatterns')}
               </code>
             </div>
 
@@ -1001,7 +997,7 @@ export function RoutingView() {
         <div className="route-test-result">
           <div>
             <span className="test-match-label">{t('whenModelMatches')}</span>
-            <code className="mono">{testing?.patterns?.join(' · ') || testing?.match}</code>
+            <code className="mono">{testing?.patterns.join(' · ') || t('noMatchPatterns')}</code>
           </div>
           {testRunning && (
             <p className="route-test-running">

@@ -65,7 +65,6 @@ test('generated routes drop empty proposals and duplicate slugs', () => {
 test('generated route rule persists through routeInput with ordered candidates', () => {
   const rule = generatedRouteRule(proposal(), 0)
   assert.equal(rule.slug, 'gpt-x')
-  assert.equal(rule.match, 'gpt-x')
   assert.equal(rule.candidates[0].provider, 'Alpha')
   assert.equal(rule.candidates[1].provider, 'Beta')
   assert.equal(rule.active, true)
@@ -82,7 +81,6 @@ test('generated route rule persists through routeInput with ordered candidates',
 test('generated route rule defaults patterns to the slug', () => {
   const rule = generatedRouteRule(proposal({ patterns: [] }), 1)
   assert.deepEqual(rule.patterns, ['gpt-x'])
-  assert.equal(rule.match, 'gpt-x')
 })
 
 test('family hints normalize variant ids and skip unavailable providers', () => {

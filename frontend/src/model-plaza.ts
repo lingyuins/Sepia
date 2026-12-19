@@ -268,7 +268,7 @@ export function routeForModel(routes: RouteRule[], model: string): RouteRule | n
   )
   if (candidate) return candidate
   for (const route of enabled) {
-    if (route.patterns?.some((pattern) => globMatch(pattern, model))) return route
+    if (route.patterns.some((pattern) => globMatch(pattern, model))) return route
   }
   return enabled.find((route) => route.isDefault) ?? null
 }

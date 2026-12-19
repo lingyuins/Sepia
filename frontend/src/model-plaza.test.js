@@ -8,7 +8,7 @@ import {
 } from './model-plaza.ts'
 
 const route = (overrides = {}) => ({
-  id: 1, name: 'smart', slug: 'smart-x', description: '', match: '*', primary: 'alpha', primaryModel: 'gpt-x',
+  id: 1, name: 'smart', slug: 'smart-x', description: '', primary: 'alpha', primaryModel: 'gpt-x',
   fallback: '', fallbackModel: '', strategy: 'Failover', active: true, requests: '0',
   patterns: ['smart-x'], listMembers: true, isDefault: false,
   candidates: [{ id: '1-0', provider: 'alpha', model: 'gpt-x', enabled: true, weight: 1 }],

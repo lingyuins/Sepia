@@ -989,7 +989,7 @@ fn definitions() -> Vec<McpTool> {
                     "name": string("Display name; defaults to the slug"),
                     "description": string("Optional description"),
                     "candidates": candidate_pairs("[provider_id, model] pairs in preference order; each pair is [integer provider id, string model]"),
-                    "patterns": strings("Glob match patterns; defaults to [slug]"),
+                    "patterns": strings("Glob patterns. Omit for [slug] or pass [] to prevent model sync from adding candidates."),
                     "strategy": {"type": "string", "enum": ["conversation-sticky", "priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"], "description": "Candidate ordering; defaults to conversation-sticky"},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100 (weighted strategy); must match candidates"},
                     "max_attempts": {"type": "integer", "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; omit to use the gateway setting"},
@@ -1026,7 +1026,6 @@ fn definitions() -> Vec<McpTool> {
                 }
                 let patterns = args
                     .optional_strings("patterns")?
-                    .filter(|patterns| !patterns.is_empty())
                     .unwrap_or_else(|| vec![slug.clone()]);
                 let enabled = args.optional_bool("enabled")?.unwrap_or(true);
                 let (provider_id, model) = candidates[0].clone();
@@ -1083,7 +1082,7 @@ fn definitions() -> Vec<McpTool> {
                     "slug": string("New route id"),
                     "name": string("New display name"),
                     "description": string("New description"),
-                    "patterns": strings("Replacement glob patterns"),
+                    "patterns": strings("Replacement glob patterns. Pass [] to clear patterns and prevent model sync from adding candidates."),
                     "candidates": candidate_pairs("Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"),
                     "strategy": {"type": "string", "enum": ["conversation-sticky", "priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"},

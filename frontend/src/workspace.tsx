@@ -62,14 +62,13 @@ export type RouteRule = {
   id: number
   name: string
   description: string
-  match: string
   strategy: string
   active: boolean
   maxAttempts?: number | null
   requests: string
   slug?: string
   candidates?: RouteCandidate[]
-  patterns?: string[]
+  patterns: string[]
   listMembers?: boolean
   rateLimit?: string
   noOutput?: string

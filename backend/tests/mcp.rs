@@ -926,7 +926,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
             "create_route",
             serde_json::json!({
                 "slug": "demo", "candidates": [[provider_id, "m"]], "strategy": "weighted",
-                "weights": [7], "max_attempts": 0
+                "weights": [7], "max_attempts": 0, "patterns": []
             }),
         )
         .await;
@@ -934,6 +934,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
     let route_id = tool_payload(&route)["id"].as_i64().unwrap();
     assert_eq!(tool_payload(&route)["strategy"], "weighted");
     assert_eq!(tool_payload(&route)["weights"], serde_json::json!([7]));
+    assert_eq!(tool_payload(&route)["patterns"], serde_json::json!([]));
     assert_eq!(tool_payload(&route)["max_attempts"], serde_json::json!(0));
 
     // A partial update must not reset fields the tool does not expose.
@@ -945,6 +946,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
         )
         .await;
     assert_eq!(tool_payload(&renamed)["name"], "Demo route");
+    assert_eq!(tool_payload(&renamed)["patterns"], serde_json::json!([]));
     assert_eq!(tool_payload(&renamed)["strategy"], "weighted");
     assert_eq!(tool_payload(&renamed)["max_attempts"], serde_json::json!(0));
 

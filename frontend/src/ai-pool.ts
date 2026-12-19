@@ -122,7 +122,6 @@ export function generatedRouteRule(route: GeneratedRoute, index: number): RouteR
     name: route.name || route.slug,
     slug: route.slug,
     description: route.description,
-    match: patterns[0],
     strategy: DEFAULT_ROUTE_STRATEGY,
     active: true,
     requests: '0',
