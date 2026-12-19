@@ -323,13 +323,15 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
 /// shared model normalizes to the OpenAI/Gemini convention (input INCLUDES
 /// cached + cache-write) so logs, totals and billing use one formula across
 /// protocols; the Anthropic wire encoders split the parts back out.
-fn normalized_input(usage: &Value) -> u64 {
-    let raw = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let (cached, cache_write, _) = usage_details(usage);
-    raw + cached + cache_write
+fn normalized_input(usage: &Value) -> Result<u64, String> {
+    let raw = usage_token(usage, "input_tokens")?;
+    let (cached, cache_write, _) = usage_details(usage)?;
+    let input = raw
+        .checked_add(cached)
+        .and_then(|value| value.checked_add(cache_write))
+        .ok_or("upstream input usage exceeds the gateway token limit")?;
+    validate_usage(input, 0, cached, cache_write, 0)?;
+    Ok(input)
 }
 pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     let root = object(&value)?;
@@ -340,8 +342,12 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         .iter()
         .map(content_block)
         .collect::<Result<Vec<_>, _>>()?;
-    let (_, output_tokens) = usage(root, "input_tokens", "output_tokens");
-    let input_tokens = root.get("usage").map(normalized_input).unwrap_or(0);
+    let (_, output_tokens) = usage(root, "input_tokens", "output_tokens")?;
+    let input_tokens = root
+        .get("usage")
+        .map(normalized_input)
+        .transpose()?
+        .unwrap_or(0);
     let stop_reason = root.get("stop_reason").and_then(Value::as_str);
     let mut response = ChatResponse::from_content(
         root.get("id").and_then(Value::as_str).unwrap_or("").into(),
@@ -365,8 +371,15 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             response.cached_tokens,
             response.cache_write_tokens,
             response.reasoning_tokens,
-        ) = usage_details(usage);
+        ) = usage_details(usage)?;
     }
+    validate_usage(
+        response.input_tokens,
+        response.output_tokens,
+        response.cached_tokens,
+        response.cache_write_tokens,
+        response.reasoning_tokens,
+    )?;
     Ok(response)
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
@@ -377,7 +390,7 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             }
             _ => (anthropic_finish(response.finish_reason), Value::Null),
         };
-    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens + response.cache_write_tokens),"output_tokens":response.output_tokens}})
+    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens.saturating_add(response.cache_write_tokens)),"output_tokens":response.output_tokens}})
 }
 #[derive(Default)]
 pub struct Encoder {
@@ -429,7 +442,7 @@ impl Encoder {
                 cache_write_tokens,
                 ..
             } => Some((
-                input_tokens.saturating_sub(cached_tokens + cache_write_tokens),
+                input_tokens.saturating_sub((*cached_tokens).saturating_add(*cache_write_tokens)),
                 *output_tokens,
             )),
             _ => None,
@@ -512,12 +525,16 @@ pub fn decode_sse(
                 .and_then(Value::as_object)
                 .ok_or("missing message")?;
             if let Some(usage) = message.get("usage") {
-                state.input_tokens = normalized_input(usage);
-                state.output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                (state.cached_tokens, state.cache_write_tokens, _) = usage_details(usage);
+                state.input_tokens = normalized_input(usage)?;
+                state.output_tokens = usage_token(usage, "output_tokens")?;
+                (state.cached_tokens, state.cache_write_tokens, _) = usage_details(usage)?;
+                validate_usage(
+                    state.input_tokens,
+                    state.output_tokens,
+                    state.cached_tokens,
+                    state.cache_write_tokens,
+                    0,
+                )?;
             }
             output.push(StreamEvent::Start {
                 id: message
@@ -619,20 +636,37 @@ pub fn decode_sse(
                 // raw input plus the CURRENT cached/cache-write parts, so a
                 // delta that only carries output_tokens keeps the earlier
                 // input total instead of dropping the cache parts.
-                let (cached, cache_write, _) = usage_details(usage);
+                let (cached, cache_write, _) = usage_details(usage)?;
                 if cached > 0 {
                     state.cached_tokens = cached;
                 }
                 if cache_write > 0 {
                     state.cache_write_tokens = cache_write;
                 }
-                if let Some(raw) = usage.get("input_tokens").and_then(Value::as_u64) {
-                    state.input_tokens = raw + state.cached_tokens + state.cache_write_tokens;
+                let raw = usage_token(usage, "input_tokens")?;
+                if usage
+                    .get("input_tokens")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    state.input_tokens = raw
+                        .checked_add(state.cached_tokens)
+                        .and_then(|value| value.checked_add(state.cache_write_tokens))
+                        .ok_or("upstream input usage exceeds the gateway token limit")?;
                 }
-                state.output_tokens = usage
+                let output_tokens = usage_token(usage, "output_tokens")?;
+                if usage
                     .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(state.output_tokens);
+                    .is_some_and(|value| !value.is_null())
+                {
+                    state.output_tokens = output_tokens;
+                }
+                validate_usage(
+                    state.input_tokens,
+                    state.output_tokens,
+                    state.cached_tokens,
+                    state.cache_write_tokens,
+                    0,
+                )?;
                 output.push(StreamEvent::Usage {
                     input_tokens: state.input_tokens,
                     output_tokens: state.output_tokens,

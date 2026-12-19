@@ -531,7 +531,7 @@ fn route_json(route: &crate::Route) -> Value {
         "strategy": route.strategy,
         "weights": route.weights,
         "max_attempts": route.max_attempts,
-        "headers": route.rewrite.headers,
+        "headers": crate::rewrite::redacted_headers(&route.rewrite.headers),
         "param_replace": route.rewrite.param_replace,
         "prompt_replace": route.rewrite.prompt_replace,
         "param_defaults": route.rewrite.param_defaults,
@@ -562,7 +562,8 @@ fn definitions() -> Vec<McpTool> {
                     let endpoints = state.store.provider_endpoints(provider.id).await?;
                     let mut row = provider_json(provider, &mode);
                     row["proxy_pool_id"] = json!(provider.proxy_pool_id);
-                    row["headers"] = json!(provider.rewrite.headers);
+                    row["headers"] =
+                        json!(crate::rewrite::redacted_headers(&provider.rewrite.headers));
                     row["param_replace"] = json!(provider.rewrite.param_replace);
                     row["prompt_replace"] = json!(provider.rewrite.prompt_replace);
                     row["param_defaults"] = json!(provider.rewrite.param_defaults);
@@ -866,7 +867,7 @@ fn definitions() -> Vec<McpTool> {
             "Installed WASM plugins: id, name, version, enabled state, runtime status, manifest events/permissions/priority, config schema and current config, sandboxed-UI presence, package SHA256 and timestamps. Never exposes wasm bytes, UI assets or plugin secrets.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
-                let plugins = crate::admin::plugin_list_value(&state).await?;
+                let plugins = crate::admin::plugin_list_value(&state, false).await?;
                 Ok(json!({"plugins": plugins}))
             }),
         ),

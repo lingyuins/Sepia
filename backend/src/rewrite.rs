@@ -18,6 +18,38 @@ pub struct HeaderRule {
     pub value: String,
 }
 
+/// Placeholder used by non-administrator projections. The gateway restores
+/// this value from the stored rule when an unchanged masked configuration is
+/// submitted back by the console.
+pub const REDACTED_HEADER_VALUE: &str = "[redacted]";
+
+pub fn redacted_headers(headers: &[HeaderRule]) -> Vec<HeaderRule> {
+    headers
+        .iter()
+        .map(|header| HeaderRule {
+            name: header.name.clone(),
+            value: REDACTED_HEADER_VALUE.into(),
+        })
+        .collect()
+}
+
+/// Restore values that came from a redacted read projection. A caller can
+/// still replace a value by sending a different string, while an unchanged
+/// masked row keeps its encrypted-at-rest configuration.
+pub fn restore_redacted_headers(headers: &mut [HeaderRule], stored: &[HeaderRule]) {
+    for header in headers {
+        if header.value != REDACTED_HEADER_VALUE {
+            continue;
+        }
+        if let Some(existing) = stored
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&header.name))
+        {
+            header.value.clone_from(&existing.value);
+        }
+    }
+}
+
 /// Regex replacement applied to one top-level outbound body field (mainly
 /// `model`). Only string-valued fields are rewritten; `$1`/`${name}` captures
 /// use the Rust `regex` crate syntax (no lookaround/backreferences).
@@ -127,6 +159,9 @@ pub fn validate(config: &RewriteConfig) -> Result<(), String> {
         }
         if header.value.contains(['\r', '\n']) {
             return Err(format!("header '{name}' value must be a single line"));
+        }
+        if header.value == REDACTED_HEADER_VALUE {
+            return Err(format!("header '{name}' contains a redacted placeholder"));
         }
     }
     for rule in &config.param_replace {
@@ -504,6 +539,20 @@ mod tests {
             replacement: "azure-$1".into(),
         }];
         assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn redacted_headers_hide_values_and_restore_unchanged_rows() {
+        let stored = vec![header("X-Token", "secret"), header("User-Agent", "agent")];
+        let masked = redacted_headers(&stored);
+        assert_eq!(masked[0].value, REDACTED_HEADER_VALUE);
+        assert_eq!(masked[1].value, REDACTED_HEADER_VALUE);
+
+        let mut submitted = masked;
+        submitted[0].value = "new-secret".into();
+        restore_redacted_headers(&mut submitted, &stored);
+        assert_eq!(submitted[0].value, "new-secret");
+        assert_eq!(submitted[1].value, "agent");
     }
 
     #[test]

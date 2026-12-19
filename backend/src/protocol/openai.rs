@@ -581,7 +581,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     {
         content.push(tool_call(call)?);
     }
-    let (input_tokens, output_tokens) = usage(root, "prompt_tokens", "completion_tokens");
+    let (input_tokens, output_tokens) = usage(root, "prompt_tokens", "completion_tokens")?;
     let mut response = ChatResponse::from_content(
         root.get("id").and_then(Value::as_str).unwrap_or("").into(),
         root.get("model")
@@ -598,8 +598,15 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             response.cached_tokens,
             response.cache_write_tokens,
             response.reasoning_tokens,
-        ) = usage_details(usage);
+        ) = usage_details(usage)?;
     }
+    validate_usage(
+        response.input_tokens,
+        response.output_tokens,
+        response.cached_tokens,
+        response.cache_write_tokens,
+        response.reasoning_tokens,
+    )?;
     Ok(response)
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
@@ -635,7 +642,7 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             message["content"] = Value::Null;
         }
     }
-    json!({"id":response.id,"object":"chat.completion","created":0,"model":response.model,"choices":[{"index":0,"message":message,"finish_reason":openai_finish(response.finish_reason)}],"usage":{"prompt_tokens":response.input_tokens,"completion_tokens":response.output_tokens,"total_tokens":response.input_tokens + response.output_tokens}})
+    json!({"id":response.id,"object":"chat.completion","created":0,"model":response.model,"choices":[{"index":0,"message":message,"finish_reason":openai_finish(response.finish_reason)}],"usage":{"prompt_tokens":response.input_tokens,"completion_tokens":response.output_tokens,"total_tokens":response.input_tokens.saturating_add(response.output_tokens)}})
 }
 pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
     events.iter().flat_map(|event| {
@@ -660,14 +667,24 @@ pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> 
 }
 pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
-    if let Some(usage) = root.get("usage").filter(|usage| usage.is_object()) {
-        let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
-        let completion = usage.get("completion_tokens").and_then(Value::as_u64);
-        if prompt.is_some() || completion.is_some() {
-            let (cached_tokens, cache_write_tokens, reasoning_tokens) = usage_details(usage);
+    if let Some(usage) = root.get("usage").filter(|usage| !usage.is_null()) {
+        if !usage.is_object() {
+            return Err("usage must be a JSON object".into());
+        }
+        let prompt = usage_token(usage, "prompt_tokens")?;
+        let completion = usage_token(usage, "completion_tokens")?;
+        let (cached_tokens, cache_write_tokens, reasoning_tokens) = usage_details(usage)?;
+        validate_usage(
+            prompt,
+            completion,
+            cached_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        )?;
+        if prompt > 0 || completion > 0 {
             output.push(StreamEvent::Usage {
-                input_tokens: prompt.unwrap_or(0),
-                output_tokens: completion.unwrap_or(0),
+                input_tokens: prompt,
+                output_tokens: completion,
                 cached_tokens,
                 cache_write_tokens,
                 reasoning_tokens,

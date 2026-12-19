@@ -93,11 +93,14 @@ impl ModelPricing {
         } else {
             input_tokens as i128
         };
-        ((uncached * input_price
+        let micros = uncached * input_price
             + cached * cache_price
             + cache_write * write_price
-            + output_tokens as i128 * self.output as i128)
-            / 1_000_000) as i64
+            + output_tokens as i128 * self.output as i128;
+        if micros <= 0 {
+            return 0;
+        }
+        i64::try_from(micros / 1_000_000).unwrap_or(i64::MAX)
     }
 
     /// All live protocols normalize cache reads and writes into input tokens.
@@ -431,6 +434,9 @@ impl Store {
         if actual_tokens < 0 {
             return Err("invalid actual usage".into());
         }
+        if actual_cost_override.is_some_and(|cost| cost < 0) {
+            return Err("invalid actual cost".into());
+        }
         // A missing reservation returns Ok(false): hard-deleting a client
         // key clears its open reservations, and the guard verifies the key
         // is actually gone before accepting an unquota'd settlement.
@@ -466,8 +472,10 @@ impl Store {
             .format("%Y%m%d")
             .to_string();
         let actual_cost = actual_cost_override.unwrap_or(if reserved_cost > 0 {
-            ((reserved_cost as i128 * actual_tokens as i128) / reserved_tokens.max(1) as i128)
-                as i64
+            i64::try_from(
+                (reserved_cost as i128 * actual_tokens as i128) / reserved_tokens.max(1) as i128,
+            )
+            .unwrap_or(i64::MAX)
         } else {
             0
         });

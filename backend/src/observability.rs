@@ -115,6 +115,11 @@ pub struct NewAttempt<'a> {
     pub output_tokens: u64,
     pub latency_ms: i64,
 }
+
+fn database_tokens(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| "token usage exceeds the database limit".into())
+}
+
 impl Store {
     pub async fn begin_request_with_id(
         &self,
@@ -169,7 +174,9 @@ impl Store {
             output_tokens,
             latency_ms,
         } = attempt;
-        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        let input_tokens = database_tokens(input_tokens)?;
+        let output_tokens = database_tokens(output_tokens)?;
+        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     /// Inserts the in-flight attempt row for an open stream and returns its
@@ -191,7 +198,9 @@ impl Store {
             output_tokens,
             latency_ms,
         } = attempt;
-        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
+        let input_tokens = database_tokens(input_tokens)?;
+        let output_tokens = database_tokens(output_tokens)?;
+        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
     }
     /// Overwrites the streaming placeholder with the terminal attempt outcome;
     /// the row keeps its id, so attempt ordering and per-request attempt counts
@@ -205,11 +214,13 @@ impl Store {
         output_tokens: u64,
         latency_ms: i64,
     ) -> Result<(), String> {
+        let input_tokens = database_tokens(input_tokens)?;
+        let output_tokens = database_tokens(output_tokens)?;
         sqlx::query("UPDATE attempts SET status = ?, error = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?")
             .bind(status)
             .bind(error)
-            .bind(input_tokens as i64)
-            .bind(output_tokens as i64)
+            .bind(input_tokens)
+            .bind(output_tokens)
             .bind(latency_ms)
             .bind(attempt_id)
             .execute(&self.pool)
@@ -241,7 +252,9 @@ impl Store {
         output_tokens: u64,
         latency_ms: i64,
     ) -> Result<(), String> {
-        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?").bind(status).bind(input_tokens as i64).bind(output_tokens as i64).bind(latency_ms).bind(request_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        let input_tokens = database_tokens(input_tokens)?;
+        let output_tokens = database_tokens(output_tokens)?;
+        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?").bind(status).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(request_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     pub async fn finish_request_with_cost(
@@ -276,10 +289,12 @@ impl Store {
     ) -> Result<(), String> {
         // A configured channel may round to zero micros. Persist its coverage
         // with the outcome, even when the catalog changed during the request.
+        let input_tokens = database_tokens(input_tokens)?;
+        let output_tokens = database_tokens(output_tokens)?;
         sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, priced = ?, latency_ms = ? WHERE id = ?")
             .bind(status)
-            .bind(input_tokens as i64)
-            .bind(output_tokens as i64)
+            .bind(input_tokens)
+            .bind(output_tokens)
             .bind(cost_micros.unwrap_or_default())
             .bind(i64::from(cost_micros.is_some()))
             .bind(latency_ms)
@@ -308,11 +323,14 @@ impl Store {
         cache_write_tokens: u64,
         reasoning_tokens: u64,
     ) -> Result<(), String> {
+        let cached_tokens = database_tokens(cached_tokens)?;
+        let cache_write_tokens = database_tokens(cache_write_tokens)?;
+        let reasoning_tokens = database_tokens(reasoning_tokens)?;
         sqlx::query("UPDATE requests SET first_byte_ms = ?, cached_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ? WHERE id = ?")
             .bind(first_byte_ms)
-            .bind(cached_tokens as i64)
-            .bind(cache_write_tokens as i64)
-            .bind(reasoning_tokens as i64)
+            .bind(cached_tokens)
+            .bind(cache_write_tokens)
+            .bind(reasoning_tokens)
             .bind(request_id)
             .execute(&self.pool)
             .await

@@ -364,45 +364,133 @@ pub fn media_url(url: Option<String>, data: Option<String>, media_type: &str) ->
 pub fn base64_source(data: String, media_type: String) -> Value {
     json!({"type":"base64","data":data,"media_type":media_type})
 }
-pub fn usage(value: &Map<String, Value>, input: &str, output: &str) -> (u64, u64) {
-    let usage = value.get("usage").or_else(|| value.get("usageMetadata"));
-    (
-        usage
-            .and_then(|v| v.get(input))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        usage
-            .and_then(|v| v.get(output))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    )
+const MAX_DATABASE_TOKEN: u64 = i64::MAX as u64;
+
+fn token_member(value: &Value, key: &str) -> Result<u64, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(token) => token
+            .as_u64()
+            .ok_or_else(|| format!("usage field '{key}' must be a non-negative integer")),
+    }
+}
+
+pub fn usage_token(value: &Value, key: &str) -> Result<u64, String> {
+    token_member(value, key)
+}
+
+fn token_pointer(value: &Value, pointer: &str, label: &str) -> Result<Option<u64>, String> {
+    match value.pointer(pointer) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(None),
+        Some(token) => token
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("usage field '{label}' must be a non-negative integer")),
+    }
+}
+
+fn first_token(value: &Value, pointers: &[(&str, &str)]) -> Result<u64, String> {
+    for (pointer, label) in pointers {
+        if let Some(token) = token_pointer(value, pointer, label)? {
+            return Ok(token);
+        }
+    }
+    Ok(0)
+}
+
+/// Validate the token values that will eventually be written to signed
+/// database columns and used by signed quota arithmetic.
+pub fn validate_usage(
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    reasoning_tokens: u64,
+) -> Result<(), String> {
+    if [
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    ]
+    .into_iter()
+    .any(|token| token > MAX_DATABASE_TOKEN)
+    {
+        return Err("upstream usage exceeds the gateway token limit".into());
+    }
+    let total = input_tokens
+        .checked_add(output_tokens)
+        .ok_or("upstream usage total exceeds the gateway token limit")?;
+    if total > MAX_DATABASE_TOKEN {
+        return Err("upstream usage total exceeds the gateway token limit".into());
+    }
+    let cache_total = cached_tokens
+        .checked_add(cache_write_tokens)
+        .ok_or("upstream cache usage exceeds the gateway token limit")?;
+    if cache_total > MAX_DATABASE_TOKEN {
+        return Err("upstream cache usage exceeds the gateway token limit".into());
+    }
+    Ok(())
+}
+
+pub fn usage(value: &Map<String, Value>, input: &str, output: &str) -> Result<(u64, u64), String> {
+    let Some(usage) = value.get("usage").or_else(|| value.get("usageMetadata")) else {
+        return Ok((0, 0));
+    };
+    if usage.is_null() {
+        return Ok((0, 0));
+    }
+    if !usage.is_object() {
+        return Err("usage must be a JSON object".into());
+    }
+    let input_tokens = token_member(usage, input)?;
+    let output_tokens = token_member(usage, output)?;
+    validate_usage(input_tokens, output_tokens, 0, 0, 0)?;
+    Ok((input_tokens, output_tokens))
 }
 /// Cached-input / cache-creation / reasoning-output token detail. Vendors
 /// nest these under different keys; missing detail means zero, never an
 /// invented value. Returns `(cached, cache_write, reasoning)`.
-pub fn usage_details(value: &Value) -> (u64, u64, u64) {
-    let cached = [
-        "/prompt_tokens_details/cached_tokens",
-        "/input_tokens_details/cached_tokens",
-        "/cache_read_input_tokens",
-        "/cachedContentTokenCount",
-    ]
-    .iter()
-    .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
+pub fn usage_details(value: &Value) -> Result<(u64, u64, u64), String> {
+    if value.is_null() {
+        return Ok((0, 0, 0));
+    }
+    if !value.is_object() {
+        return Err("usage must be a JSON object".into());
+    }
+    let cached = first_token(
+        value,
+        &[
+            ("/prompt_tokens_details/cached_tokens", "cached_tokens"),
+            ("/input_tokens_details/cached_tokens", "cached_tokens"),
+            ("/cache_read_input_tokens", "cache_read_input_tokens"),
+            ("/cachedContentTokenCount", "cachedContentTokenCount"),
+        ],
+    )?;
+    let cache_write = token_pointer(
+        value,
+        "/cache_creation_input_tokens",
+        "cache_creation_input_tokens",
+    )?
     .unwrap_or(0);
-    let cache_write = value
-        .pointer("/cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let reasoning = [
-        "/completion_tokens_details/reasoning_tokens",
-        "/output_tokens_details/reasoning_tokens",
-        "/thoughtsTokenCount",
-    ]
-    .iter()
-    .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
-    .unwrap_or(0);
-    (cached, cache_write, reasoning)
+    let reasoning = first_token(
+        value,
+        &[
+            (
+                "/completion_tokens_details/reasoning_tokens",
+                "reasoning_tokens",
+            ),
+            (
+                "/output_tokens_details/reasoning_tokens",
+                "reasoning_tokens",
+            ),
+            ("/thoughtsTokenCount", "thoughtsTokenCount"),
+        ],
+    )?;
+    validate_usage(0, 0, cached, cache_write, reasoning)?;
+    Ok((cached, cache_write, reasoning))
 }
 pub fn finish(reason: Option<&str>) -> FinishReason {
     match reason {
@@ -413,6 +501,47 @@ pub fn finish(reason: Option<&str>) -> FinishReason {
             FinishReason::ContentFilter
         }
         _ => FinishReason::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_rejects_values_that_cannot_fit_signed_database_columns() {
+        let value = json!({
+            "usage": {
+                "prompt_tokens": u64::MAX,
+                "completion_tokens": 1
+            }
+        });
+        assert!(
+            usage(
+                value.as_object().unwrap(),
+                "prompt_tokens",
+                "completion_tokens"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn usage_rejects_a_signed_total_overflow() {
+        let value = json!({
+            "usage": {
+                "prompt_tokens": i64::MAX as u64,
+                "completion_tokens": 1
+            }
+        });
+        assert!(
+            usage(
+                value.as_object().unwrap(),
+                "prompt_tokens",
+                "completion_tokens"
+            )
+            .is_err()
+        );
     }
 }
 pub fn openai_finish(reason: FinishReason) -> &'static str {

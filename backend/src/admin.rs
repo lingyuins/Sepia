@@ -1,9 +1,9 @@
-use crate::store::UserRole;
+use crate::store::{AdminSession, UserRole};
 use crate::updates::ProviderUpdate;
 use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -622,7 +622,10 @@ async fn delete_user(State(state): State<AppState>, Path(id): Path<i64>) -> Resp
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn providers(State(state): State<AppState>) -> Response {
+async fn providers(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
     let providers = match state.store.providers().await {
         Ok(providers) => providers,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -645,7 +648,12 @@ async fn providers(State(state): State<AppState>) -> Response {
             Ok(sync) => sync,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"headers":provider.rewrite.headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        let headers = if session.role == UserRole::Admin {
+            provider.rewrite.headers.clone()
+        } else {
+            crate::rewrite::redacted_headers(&provider.rewrite.headers)
+        };
+        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
     }
     Json(output).into_response()
 }
@@ -1236,8 +1244,27 @@ async fn create_provider(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn routes(State(state): State<AppState>) -> Response {
-    match state.store.routes().await { Ok(routes) => Json(json!(routes.into_iter().map(|route| json!({"id":route.id,"slug":route.slug,"name":route.name,"description":route.description,"patterns":route.patterns,"is_default":route.is_default,"list_members":route.list_members,"enabled":route.enabled,"candidates":route.candidates,"strategy":route.strategy,"weights":route.weights,"max_attempts":route.max_attempts,"headers":route.rewrite.headers,"param_replace":route.rewrite.param_replace,"prompt_replace":route.rewrite.prompt_replace,"param_defaults":route.rewrite.param_defaults})).collect::<Vec<_>>())).into_response(), Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message) }
+async fn routes(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    match state.store.routes().await {
+        Ok(routes) => {
+            let output = routes
+                .into_iter()
+                .map(|route| {
+                    let headers = if session.role == UserRole::Admin {
+                        route.rewrite.headers.clone()
+                    } else {
+                        crate::rewrite::redacted_headers(&route.rewrite.headers)
+                    };
+                    json!({"id":route.id,"slug":route.slug,"name":route.name,"description":route.description,"patterns":route.patterns,"is_default":route.is_default,"list_members":route.list_members,"enabled":route.enabled,"candidates":route.candidates,"strategy":route.strategy,"weights":route.weights,"max_attempts":route.max_attempts,"headers":headers,"param_replace":route.rewrite.param_replace,"prompt_replace":route.rewrite.prompt_replace,"param_defaults":route.rewrite.param_defaults})
+                })
+                .collect::<Vec<_>>();
+            Json(output).into_response()
+        }
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 
 async fn refresh_runtime_after_write(
@@ -1340,15 +1367,12 @@ async fn update_provider(
     Path(id): Path<i64>,
     Json(input): Json<ProviderInput>,
 ) -> Response {
-    let rewrite = crate::rewrite::RewriteConfig {
+    let mut rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers,
         param_replace: input.param_replace,
         prompt_replace: input.prompt_replace,
         param_defaults: input.param_defaults,
     };
-    if let Err(message) = crate::rewrite::validate(&rewrite) {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
     if input.mode != "single" && input.mode != "unified" {
         return error(StatusCode::BAD_REQUEST, "mode must be single or unified");
     }
@@ -1359,6 +1383,10 @@ async fn update_provider(
         },
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
+    crate::rewrite::restore_redacted_headers(&mut rewrite.headers, &existing.rewrite.headers);
+    if let Err(message) = crate::rewrite::validate(&rewrite) {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let plugin_id = input
         .plugin_id
         .clone()
@@ -1483,12 +1511,18 @@ async fn update_route(
     Path(id): Path<i64>,
     Json(input): Json<RouteInput>,
 ) -> Response {
-    let rewrite = crate::rewrite::RewriteConfig {
+    let mut rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers,
         param_replace: input.param_replace,
         prompt_replace: input.prompt_replace,
         param_defaults: input.param_defaults,
     };
+    let existing = match state.store.route_by_id(id).await {
+        Ok(Some(route)) => route,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "route not found"),
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    crate::rewrite::restore_redacted_headers(&mut rewrite.headers, &existing.rewrite.headers);
     if let Err(message) = crate::rewrite::validate(&rewrite) {
         return error(StatusCode::BAD_REQUEST, message);
     }
@@ -2624,21 +2658,38 @@ async fn clear_requests(State(state): State<AppState>) -> Response {
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
-async fn list_plugins(State(state): State<AppState>) -> Response {
-    match plugin_list_value(&state).await {
+async fn list_plugins(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    match plugin_list_value(&state, session.role == UserRole::Admin).await {
         Ok(records) => Json(records).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 /// The plugin-list projection shared with the MCP `list_plugins` tool.
-/// Never exposes wasm bytes, the UI bundle or plugin secrets.
-pub(crate) async fn plugin_list_value(state: &AppState) -> Result<Vec<Value>, String> {
+/// Non-administrator callers receive plugin metadata and configuration
+/// presence only. Administrator responses can include the stored config for
+/// the console's configuration editor.
+pub(crate) async fn plugin_list_value(
+    state: &AppState,
+    include_sensitive_config: bool,
+) -> Result<Vec<Value>, String> {
     Ok(state
         .store
         .plugin_records()
         .await?
         .into_iter()
         .map(|record| {
+            let config_present = record
+                .config
+                .as_object()
+                .is_some_and(|config| !config.is_empty());
+            let config_schema = if include_sensitive_config {
+                record.manifest.config_schema.clone()
+            } else {
+                redact_plugin_schema_defaults(&record.manifest.config_schema)
+            };
             json!({
                 "id": record.id,
                 "name": record.name,
@@ -2651,14 +2702,30 @@ pub(crate) async fn plugin_list_value(state: &AppState) -> Result<Vec<Value>, St
                 "priority": record.manifest.priority,
                 "has_ui": record.manifest.ui.is_some(),
                 "ui_title": record.manifest.ui.as_ref().map(|ui| ui.title.clone()).unwrap_or_default(),
-                "config_schema": record.manifest.config_schema,
-                "config": record.config,
+                "config_schema": config_schema,
+                "config": if include_sensitive_config { record.config } else { json!({}) },
+                "config_present": config_present,
                 "sha256": record.sha256,
                 "installed_at": record.installed_at,
                 "updated_at": record.updated_at,
             })
         })
         .collect())
+}
+
+fn redact_plugin_schema_defaults(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "default")
+                .map(|(key, value)| (key.clone(), redact_plugin_schema_defaults(value)))
+                .collect(),
+        ),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(redact_plugin_schema_defaults).collect())
+        }
+        _ => value.clone(),
+    }
 }
 async fn install_plugin(
     State(state): State<AppState>,

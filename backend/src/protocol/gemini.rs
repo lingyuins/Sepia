@@ -384,11 +384,22 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         } else {
             FinishReason::Stop
         });
-    let (input_tokens, output_tokens) = usage(root, "promptTokenCount", "candidatesTokenCount");
+    let (input_tokens, output_tokens) = usage(root, "promptTokenCount", "candidatesTokenCount")?;
     let (cached_tokens, cache_write_tokens, reasoning_tokens) = root
         .get("usageMetadata")
         .map(usage_details)
+        .transpose()?
         .unwrap_or((0, 0, 0));
+    let output_tokens = output_tokens
+        .checked_add(reasoning_tokens)
+        .ok_or("upstream output usage exceeds the gateway token limit")?;
+    validate_usage(
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    )?;
     let tool_use = content
         .iter()
         .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
@@ -402,7 +413,7 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             reason
         },
         input_tokens,
-        output_tokens + reasoning_tokens,
+        output_tokens,
     );
     response.cached_tokens = cached_tokens;
     response.cache_write_tokens = cache_write_tokens;
@@ -413,7 +424,7 @@ fn native_usage(input: u64, output: u64, cached: u64, reasoning: u64) -> Value {
     // The shared output is inclusive; Gemini's candidates exclude thoughts.
     json!({"promptTokenCount":input,"candidatesTokenCount":output.saturating_sub(reasoning),
         "thoughtsTokenCount":reasoning,"cachedContentTokenCount":cached,
-        "totalTokenCount":input + output})
+        "totalTokenCount":input.saturating_add(output)})
 }
 pub fn encode_response(response: &ChatResponse) -> Value {
     json!({"candidates":[{"content":{"role":"model","parts":response.content.iter().filter(|block| !matches!(block, ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>()},"finishReason":gemini_finish(response.finish_reason)}],

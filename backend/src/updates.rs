@@ -62,6 +62,39 @@ pub struct ProviderPatch<'a> {
     pub group: Option<&'a str>,
 }
 
+pub(crate) fn validate_provider_fields(
+    name: &str,
+    endpoint: &str,
+    models: &[String],
+    plugin_id: Option<&str>,
+    mode: &str,
+) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("provider name required".into());
+    }
+    if models.is_empty() {
+        return Err("provider models required".into());
+    }
+    if mode != "single" && mode != "unified" {
+        return Err("mode must be single or unified".into());
+    }
+    validate_provider_endpoint(endpoint, plugin_id)
+}
+
+pub(crate) fn validate_provider_endpoint(
+    endpoint: &str,
+    plugin_id: Option<&str>,
+) -> Result<(), String> {
+    if plugin_id.is_some() && endpoint.trim().is_empty() {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(endpoint.trim()).map_err(|error| error.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("provider endpoint must be HTTP(S)".into());
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn update_provider(&self, input: ProviderUpdate<'_>) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
@@ -86,6 +119,7 @@ impl Store {
             proxy_pool_id,
             rewrite,
         } = input;
+        validate_provider_fields(name, endpoint, models, plugin_id, mode)?;
         sqlx::query(
             "UPDATE providers SET name = ?, protocol = ?, endpoint = ?, group_id = ?, enabled = ?, plugin_id = ?, mode = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ?, proxy_pool_id = ? WHERE id = ?",
         )
@@ -210,6 +244,16 @@ impl Store {
         let endpoint = patch
             .endpoint
             .map(|value| value.trim_end_matches('/').to_string());
+        let name = patch.name.unwrap_or(&existing.name);
+        let models = patch.models.unwrap_or(&existing.models);
+        let endpoint_value = endpoint.as_deref().unwrap_or(&existing.endpoint);
+        validate_provider_fields(
+            name,
+            endpoint_value,
+            models,
+            existing.plugin_id.as_deref(),
+            &mode,
+        )?;
         if let Some(endpoint) = endpoint.as_deref() {
             if mode != "single" {
                 return Err("unified channel addresses must be edited in the console".into());
@@ -224,10 +268,10 @@ impl Store {
             &mut tx,
             ProviderUpdate {
                 id,
-                name: patch.name.unwrap_or(&existing.name),
+                name,
                 protocol: existing.protocol,
                 endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
-                models: patch.models.unwrap_or(&existing.models),
+                models,
                 group: patch.group.unwrap_or(&existing.group_id),
                 enabled: existing.enabled,
                 plugin_id: existing.plugin_id.as_deref(),
@@ -348,5 +392,40 @@ impl Store {
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn models() -> Vec<String> {
+        vec!["model".into()]
+    }
+
+    #[test]
+    fn provider_validation_is_shared_by_create_and_update_paths() {
+        assert!(
+            validate_provider_fields("name", "https://example.test", &models(), None, "single")
+                .is_ok()
+        );
+        assert!(
+            validate_provider_fields(" ", "https://example.test", &models(), None, "single")
+                .is_err()
+        );
+        assert!(
+            validate_provider_fields("name", "https://example.test", &[], None, "single").is_err()
+        );
+        assert!(
+            validate_provider_fields("name", "file:///tmp/provider", &models(), None, "single")
+                .is_err()
+        );
+        assert!(validate_provider_fields("name", "", &models(), Some("plugin"), "single").is_ok());
+    }
+
+    #[test]
+    fn provider_endpoint_validation_rejects_invalid_unified_addresses() {
+        assert!(validate_provider_endpoint("https://one.example", None).is_ok());
+        assert!(validate_provider_endpoint("plugin://provider", None).is_err());
     }
 }

@@ -1013,6 +1013,19 @@ impl Store {
         options: ProviderCreateOptions<'_>,
         key_store: &KeyStore,
     ) -> Result<(i64, i64), String> {
+        crate::updates::validate_provider_fields(
+            &input.name,
+            &input.endpoint,
+            &input.models,
+            input.plugin_id.as_deref(),
+            &input.mode,
+        )?;
+        for endpoint in options.endpoints {
+            crate::updates::validate_provider_endpoint(
+                &endpoint.endpoint,
+                input.plugin_id.as_deref(),
+            )?;
+        }
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let id = self
             .insert_provider_tx(
@@ -1052,15 +1065,13 @@ impl Store {
         enabled: bool,
         group: &str,
     ) -> Result<i64, String> {
-        if input.name.trim().is_empty() || input.models.is_empty() {
-            return Err("provider name and models required".into());
-        }
-        if input.plugin_id.is_none() {
-            let parsed = url::Url::parse(&input.endpoint).map_err(|e| e.to_string())?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err("provider endpoint must be HTTP(S)".into());
-            }
-        }
+        crate::updates::validate_provider_fields(
+            &input.name,
+            &input.endpoint,
+            &input.models,
+            input.plugin_id.as_deref(),
+            &input.mode,
+        )?;
         sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES ('official', 'Official', 'Built-in provider group') ON CONFLICT(id) DO NOTHING")
             .execute(&mut *transaction)
             .await
@@ -1326,6 +1337,18 @@ impl Store {
         key_store: &KeyStore,
     ) -> Result<(), String> {
         let id = input.id;
+        crate::updates::validate_provider_fields(
+            input.name,
+            input.endpoint,
+            input.models,
+            input.plugin_id,
+            input.mode,
+        )?;
+        if let Some(endpoints) = endpoints {
+            for endpoint in endpoints {
+                crate::updates::validate_provider_endpoint(&endpoint.endpoint, input.plugin_id)?;
+            }
+        }
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
@@ -2543,6 +2566,7 @@ impl Store {
         &self,
         input: UpsertClientKey,
     ) -> Result<CreatedClientKey, String> {
+        validate_client_key_limits(&input)?;
         let expires_at = validated_expiration(input.expires_at.as_deref())?;
         let plaintext = input
             .secret
@@ -2612,6 +2636,7 @@ impl Store {
         options: ClientKeySaveOptions<'_>,
         keys: &KeyStore,
     ) -> Result<i64, String> {
+        validate_client_key_limits(&input)?;
         let (read, write) =
             resolved_mcp_grants(options.mcp_enabled, options.mcp_write, false, false)?;
         let expires_at = validated_expiration(input.expires_at.as_deref())?;
@@ -2744,6 +2769,7 @@ impl Store {
         input: UpsertClientKey,
         options: ClientKeySaveOptions<'_>,
     ) -> Result<(), String> {
+        validate_client_key_limits(&input)?;
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -3182,6 +3208,13 @@ const CLIENT_SECRET_MAX_LEN: usize = 256;
 /// Validates a caller-supplied client-key secret. `None` means blank or
 /// omitted, so the caller generates one server-side. A supplied secret is not
 /// trimmed: whitespace is simply outside the accepted alphabet.
+fn validate_client_key_limits(input: &UpsertClientKey) -> Result<(), String> {
+    if input.token_limit < 0 || input.max_amount_micros < 0 || input.rpm < 0 || input.tpm < 0 {
+        return Err("client key quotas must be non-negative (0 = unlimited)".into());
+    }
+    Ok(())
+}
+
 fn validated_client_secret(secret: Option<&str>) -> Result<Option<String>, String> {
     let Some(secret) = secret else {
         return Ok(None);
@@ -3246,6 +3279,21 @@ fn normalize_expiration(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    #[test]
+    fn client_key_limits_reject_negative_values() {
+        let input = UpsertClientKey {
+            name: "key".into(),
+            models: vec!["model".into()],
+            token_limit: -1,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        };
+        assert!(validate_client_key_limits(&input).is_err());
+    }
 
     #[tokio::test]
     async fn reset_prevents_session_issuance_with_an_already_verified_old_hash() {

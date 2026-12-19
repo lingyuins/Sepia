@@ -580,27 +580,46 @@ fn map_task_response(value: &mut Value, mappings: &[(String, String)], batch: bo
         }
     }
 }
-fn usage_tokens(value: &Value) -> (u64, u64, u64, u64) {
+fn usage_tokens(value: &Value) -> Result<(u64, u64, u64, u64), String> {
     let Some(usage) = value.get("usage") else {
-        return (0, 0, 0, 0);
+        return Ok((0, 0, 0, 0));
     };
-    let token = |keys: &[&str]| -> u64 {
-        keys.iter()
-            .find_map(|key| usage.get(key).and_then(Value::as_u64))
-            .unwrap_or(0)
+    if !usage.is_object() {
+        return Err("upstream usage must be a JSON object".into());
+    }
+    let token = |keys: &[&str]| -> Result<u64, String> {
+        for key in keys {
+            if let Some(value) = usage.get(key) {
+                if value.is_null() {
+                    continue;
+                }
+                return value
+                    .as_u64()
+                    .ok_or_else(|| format!("upstream usage field '{key}' is invalid"));
+            }
+        }
+        Ok(0)
     };
-    let mut input = token(&["prompt_tokens", "input_tokens"]);
-    let output = token(&["completion_tokens", "output_tokens"]);
-    let cached = usage
+    let mut input = token(&["prompt_tokens", "input_tokens"])?;
+    let output = token(&["completion_tokens", "output_tokens"])?;
+    let cached_value = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .or_else(|| usage.get("cache_read_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .or_else(|| usage.get("cache_read_input_tokens"));
+    let cached = match cached_value {
+        Some(value) if value.is_null() => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or("upstream cached token usage is invalid")?,
+        None => 0,
+    };
+    let cache_write = match usage.get("cache_creation_input_tokens") {
+        Some(value) if value.is_null() => 0,
+        Some(value) => value
+            .as_u64()
+            .ok_or("upstream cache-write token usage is invalid")?,
+        None => 0,
+    };
     // A relay may pass Anthropic-native usage through verbatim: `input_tokens`
     // EXCLUDES cache reads/writes there. Normalize to the shared inclusive
     // convention (same as `anthropic::normalized_input`) so billing's
@@ -609,13 +628,18 @@ fn usage_tokens(value: &Value) -> (u64, u64, u64, u64) {
         && (usage.get("cache_read_input_tokens").is_some()
             || usage.get("cache_creation_input_tokens").is_some())
     {
-        input += cached + cache_write;
+        input = input
+            .checked_add(cached)
+            .and_then(|value| value.checked_add(cache_write))
+            .ok_or("upstream input usage exceeds the gateway token limit")?;
     }
-    if input == 0 && output == 0 {
-        (token(&["total_tokens"]), 0, cached, cache_write)
+    let result = if input == 0 && output == 0 {
+        (token(&["total_tokens"])?, 0, cached, cache_write)
     } else {
         (input, output, cached, cache_write)
-    }
+    };
+    crate::protocol::validate_usage(result.0, result.1, result.2, result.3, 0)?;
+    Ok(result)
 }
 fn upstream_url(provider: &crate::Provider, prepared: &Prepared) -> String {
     let base = crate::relay::api_base(&provider.endpoint, crate::protocol::Protocol::OpenAI);
@@ -1283,7 +1307,7 @@ async fn forward(
                     let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
                     // The upstream may already have started a billable job. A
                     // binding error is terminal and must never resubmit it.
-                    let binding = if let Some(kind) = prepared.task_kind {
+                    let mut binding = if let Some(kind) = prepared.task_kind {
                         match value.as_ref().and_then(extract_task_id) {
                             None => Err((
                                 StatusCode::BAD_GATEWAY,
@@ -1315,6 +1339,17 @@ async fn forward(
                     } else {
                         Ok(None)
                     };
+                    let (usage_tokens, usage_error) =
+                        match value.as_ref().map(usage_tokens).transpose() {
+                            Ok(tokens) => (tokens.unwrap_or((0, 0, 0, 0)), None),
+                            Err(message) => {
+                                eprintln!("invalid upstream usage for {request_id}: {message}");
+                                ((0, 0, 0, 0), Some("upstream usage is invalid"))
+                            }
+                        };
+                    if let Some(message) = usage_error {
+                        binding = Err((StatusCode::BAD_GATEWAY, message));
+                    }
                     let outcome = if binding.is_ok() { "success" } else { "failed" };
                     if let Some(route) = route {
                         state.routing_stats.record(
@@ -1326,7 +1361,7 @@ async fn forward(
                         );
                     }
                     let (input_tokens, output_tokens, cached_tokens, cache_write_tokens) =
-                        value.as_ref().map(usage_tokens).unwrap_or((0, 0, 0, 0));
+                        usage_tokens;
                     let _ = state
                         .store
                         .set_request_details(
@@ -1517,7 +1552,7 @@ mod usage_tokens_tests {
             "prompt_tokens": 100, "completion_tokens": 20,
             "prompt_tokens_details": {"cached_tokens": 40}
         }});
-        assert_eq!(usage_tokens(&value), (100, 20, 40, 0));
+        assert_eq!(usage_tokens(&value).unwrap(), (100, 20, 40, 0));
     }
 
     #[test]
@@ -1529,12 +1564,12 @@ mod usage_tokens_tests {
             "input_tokens": 100, "output_tokens": 20,
             "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10
         }});
-        assert_eq!(usage_tokens(&value), (140, 20, 30, 10));
+        assert_eq!(usage_tokens(&value).unwrap(), (140, 20, 30, 10));
     }
 
     #[test]
     fn total_only_usage_falls_back_without_cache_parts() {
         let value = json!({"usage": {"total_tokens": 55}});
-        assert_eq!(usage_tokens(&value), (55, 0, 0, 0));
+        assert_eq!(usage_tokens(&value).unwrap(), (55, 0, 0, 0));
     }
 }

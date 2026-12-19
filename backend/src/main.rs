@@ -400,6 +400,9 @@ async fn migrate_database(arguments: &[String]) -> Result<(), String> {
     }
     let source = std::path::absolute(&arguments[2]).map_err(|error| error.to_string())?;
     let url = std::env::var("SEPIA_DATABASE_URL").map_err(|_| "SEPIA_DATABASE_URL is required")?;
+    if url.trim().is_empty() {
+        return Err("SEPIA_DATABASE_URL is required".into());
+    }
     let kind = sepia_gateway::database::DatabaseKind::from_url(&url)?;
     if kind != sepia_gateway::database::DatabaseKind::Postgres {
         return Err("migration destination must be PostgreSQL".into());

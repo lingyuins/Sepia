@@ -231,17 +231,25 @@ pub fn effective_config(directory: &Path) -> Result<(DatabaseConfig, &'static st
     if let Some(config) = load_config(directory)? {
         return Ok((config, "configured"));
     }
-    if let Some(value) = std::env::var_os(DATABASE_URL_ENV) {
-        let url = value
-            .into_string()
-            .map_err(|_| format!("{DATABASE_URL_ENV} is not valid UTF-8"))?;
-        if !url.trim().is_empty() {
-            validate_effective_config(&url)?;
-            let kind = DatabaseKind::from_url(&url)?;
-            return Ok((DatabaseConfig { kind, url }, "environment"));
-        }
+    if let Some(url) = non_blank_environment_url()? {
+        validate_effective_config(&url)?;
+        let kind = DatabaseKind::from_url(&url)?;
+        return Ok((DatabaseConfig { kind, url }, "environment"));
     }
     Ok((sqlite_config(DEFAULT_SQLITE_FILE)?, "default"))
+}
+
+/// Returns the deployment database URL only when the environment variable has
+/// a non-blank value. All callers use this helper so an empty variable has the
+/// same meaning as an unset variable.
+pub fn non_blank_environment_url() -> Result<Option<String>, String> {
+    let Some(value) = std::env::var_os(DATABASE_URL_ENV) else {
+        return Ok(None);
+    };
+    let url = value
+        .into_string()
+        .map_err(|_| format!("{DATABASE_URL_ENV} is not valid UTF-8"))?;
+    Ok((!url.trim().is_empty()).then_some(url))
 }
 
 /// Strict UI validation: a SQLite target is exactly one plain filename inside

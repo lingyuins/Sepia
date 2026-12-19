@@ -33,7 +33,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::{
     database::DatabaseKind,
-    db_settings::{DatabaseConfig, Preflight, TransitionPhase, TransitionState, effective_config},
+    db_settings::{
+        DatabaseConfig, Preflight, TransitionPhase, TransitionState, effective_config,
+        non_blank_environment_url,
+    },
     server::AppState,
     store::{AdminSession, UserRole},
 };
@@ -162,7 +165,10 @@ pub async fn database_status(
     let transition_active = latest.as_ref().is_some_and(|transition| {
         !terminal(&transition.phase) && transition.phase != TransitionPhase::Prepared
     });
-    let environment_set = std::env::var_os("SEPIA_DATABASE_URL").is_some();
+    let environment_set = match non_blank_environment_url() {
+        Ok(value) => value.is_some(),
+        Err(_) => false,
+    };
     Json(json!({
         "kind": effective.kind,
         "configured": source == "configured",
