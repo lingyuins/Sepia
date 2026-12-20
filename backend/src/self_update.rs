@@ -383,6 +383,63 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     Some((binary, frontend))
 }
+
+/// Check that a staged gateway can be loaded and reach its argument parser
+/// before replacing the running process. This catches dynamic-loader failures,
+/// including a binary built against a newer glibc than the host provides.
+pub async fn validate_staged_binary(
+    binary: &Path,
+    frontend_directory: &Path,
+    data_directory: &Path,
+) -> Result<(), String> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--version")
+        .env("SEPIA_DATA_DIR", data_directory)
+        .env("SEPIA_FRONTEND_DIR", frontend_directory)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| "staged gateway startup check timed out".to_string())?
+        .map_err(|error| format!("staged gateway could not start: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "staged gateway startup check failed ({:?})",
+            output.status
+        ))
+    } else {
+        Err(format!(
+            "staged gateway startup check failed ({:?}): {}",
+            output.status,
+            detail.chars().take(512).collect::<String>()
+        ))
+    }
+}
+
+/// Remove a staged update that cannot be loaded, leaving the current gateway
+/// available for another update attempt.
+pub fn discard_staged_update(data_directory: &Path) {
+    let Some(marker) = read_marker(data_directory) else {
+        return;
+    };
+    let directory = marker_stage_directory(data_directory, &marker);
+    let _ = std::fs::remove_file(marker_path(data_directory));
+    if let Some(directory) = directory {
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
 /// Replace the current process with the staged binary. On Unix `exec` keeps
 /// the PID (required for container PID 1); on Windows the child is spawned and
 /// the parent exits, so the child waits for the parent to release the listen
@@ -425,6 +482,14 @@ pub fn schedule_restart(
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
         if let Some((binary, frontend)) = handoff_target(&data_directory) {
+            if let Err(message) = validate_staged_binary(&binary, &frontend, &data_directory).await
+            {
+                let report = format!("self-update handoff rejected: {message}");
+                eprintln!("{report}");
+                discard_staged_update(&data_directory);
+                tunnels.resume_after_handoff(Some(report)).await;
+                return;
+            }
             // Pause the sidecar recoverably: exec/exit runs no destructors, so
             // the child must be gone before the handoff, but a failed launch
             // must not leave the live gateway's tunnel permanently stopped.
@@ -433,6 +498,7 @@ pub fn schedule_restart(
             if let Err(message) = restart_process(&binary, &frontend, &data_directory) {
                 let report = format!("self-update handoff failed: {message}");
                 eprintln!("{report}");
+                discard_staged_update(&data_directory);
                 tunnels.resume_after_handoff(Some(report)).await;
             }
         }

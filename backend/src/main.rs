@@ -10,6 +10,10 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.as_slice() == ["--version"] {
+        println!("{}", sepia_gateway::self_update::CURRENT_VERSION);
+        return Ok(());
+    }
     let directory = std::env::var_os("SEPIA_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(default_data_directory);
@@ -43,7 +47,23 @@ async fn main() -> Result<(), String> {
     if !switching
         && let Some((binary, assets)) = sepia_gateway::self_update::handoff_target(&directory)
     {
-        return sepia_gateway::self_update::restart_process(&binary, &assets, &directory);
+        match sepia_gateway::self_update::validate_staged_binary(&binary, &assets, &directory).await
+        {
+            Ok(()) => {
+                match sepia_gateway::self_update::restart_process(&binary, &assets, &directory) {
+                    Ok(()) => return Ok(()),
+                    Err(message) => {
+                        eprintln!("staged update handoff failed: {message}");
+                        sepia_gateway::self_update::discard_staged_update(&directory);
+                        return Err(message);
+                    }
+                }
+            }
+            Err(message) => {
+                eprintln!("staged update rejected: {message}");
+                sepia_gateway::self_update::discard_staged_update(&directory);
+            }
+        }
     }
     if let Some(record) = transition.as_mut() {
         db_settings::apply_startup_rollback(&directory, record)?;

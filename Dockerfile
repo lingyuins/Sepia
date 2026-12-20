@@ -9,7 +9,9 @@ COPY frontend/ frontend/
 RUN --mount=type=cache,id=sepia-vite-${TARGETPLATFORM},target=/build/frontend/node_modules/.vite \
     npm run build --prefix frontend
 
-FROM rust:bookworm AS backend
+# Build Linux binaries against Debian Bullseye's older glibc baseline so the
+# native archive remains loadable on Debian 11/12 and Ubuntu 20.04+ hosts.
+FROM rust:bullseye AS backend
 WORKDIR /build
 COPY backend/Cargo.toml backend/Cargo.lock backend/
 COPY backend/migrations/ backend/migrations/

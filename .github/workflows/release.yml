@@ -142,7 +142,21 @@ jobs:
           targets: ${{ matrix.target }}
       - run: npm ci --prefix frontend
       - run: npm run build --prefix frontend
-      - run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path backend/Cargo.toml
+      - name: Build Linux binary from the Debian Bullseye baseline
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          image="sepia-native-builder-${{ matrix.artifact }}"
+          container="sepia-native-container-${{ matrix.artifact }}"
+          docker build --target backend --tag "$image" .
+          docker create --name "$container" "$image" >/dev/null
+          mkdir -p "backend/target/${{ matrix.target }}/release"
+          docker cp "$container:/out/${{ matrix.executable }}" \
+            "backend/target/${{ matrix.target }}/release/${{ matrix.executable }}"
+          docker rm "$container" >/dev/null
+      - name: Build non-Linux native binary
+        if: ${{ !startsWith(matrix.os, 'ubuntu') }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path backend/Cargo.toml
       - name: Resolve release version
         shell: bash
         run: |

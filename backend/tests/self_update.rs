@@ -553,7 +553,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
         if tunnels
             .status()
             .error
-            .contains("self-update handoff failed")
+            .contains("self-update handoff rejected")
         {
             reported = true;
             break;
@@ -566,8 +566,8 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
         tunnels.status()
     );
     assert!(
-        proxies.tunnel_ready().is_empty(),
-        "a paused handoff must clear the ready inlet set"
+        proxies.tunnel_ready().contains(&7),
+        "a preflight rejection must keep the current gateway's ready set"
     );
     // A failed launch leaves the supervisor paused=false and never sets the
     // terminal shutdown latch, so reconcile runs again (idle: no tunnel nodes).
@@ -577,7 +577,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
     let status = tunnels.status();
     assert_eq!(status.state, "idle", "probe must resume: {status:?}");
     assert!(
-        status.error.contains("self-update handoff failed"),
+        status.error.contains("self-update handoff rejected"),
         "the failure stays visible after recovery: {status:?}"
     );
     let mut retry_available = false;
@@ -920,7 +920,7 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
         if tunnels
             .status()
             .error
-            .contains("self-update handoff failed")
+            .contains("self-update handoff rejected")
         {
             failed = true;
             break;
@@ -976,6 +976,6 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
     );
     let status = tunnels.status();
     assert_eq!(status.state, "running", "status: {status:?}");
-    assert!(status.error.contains("self-update handoff failed"));
+    assert!(status.error.contains("self-update handoff rejected"));
     tunnels.shutdown().await;
 }
