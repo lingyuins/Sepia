@@ -689,6 +689,31 @@ fn default_monitor_threshold() -> i64 {
     1
 }
 
+#[derive(Deserialize)]
+struct ProviderMonitorHistoryQuery {
+    #[serde(default = "default_monitor_history_limit")]
+    limit: i64,
+}
+fn default_monitor_history_limit() -> i64 {
+    24
+}
+
+async fn provider_monitor_history(
+    State(state): State<AppState>,
+    Query(query): Query<ProviderMonitorHistoryQuery>,
+) -> Response {
+    if !(1..=128).contains(&query.limit) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "monitor history limit must be between 1 and 128",
+        );
+    }
+    match state.store.provider_monitor_history(query.limit).await {
+        Ok(checks) => Json(json!({ "checks": checks })).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 async fn set_provider_monitor(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -3220,6 +3245,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/providers/{id}/monitor",
             axum::routing::put(set_provider_monitor),
         )
+        .route("/providers/monitor/history", get(provider_monitor_history))
         .route("/providers/{id}/models/sync", post(sync_provider_models))
         .route("/routes/{id}/test", post(test_route))
         .route(

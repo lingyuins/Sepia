@@ -176,6 +176,14 @@ pub struct ProviderMonitor {
     pub last_error: String,
     pub last_latency_ms: Option<i64>,
 }
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProviderMonitorCheck {
+    pub provider_id: i64,
+    pub checked_at: String,
+    pub status: String,
+    pub latency_ms: Option<i64>,
+    pub error: String,
+}
 #[derive(Debug, Clone)]
 pub struct NewRoute {
     pub slug: String,
@@ -1242,6 +1250,15 @@ impl Store {
             last_latency_ms: row.get("last_latency_ms"),
         }
     }
+    fn provider_monitor_check_from_row(row: &sqlx::any::AnyRow) -> ProviderMonitorCheck {
+        ProviderMonitorCheck {
+            provider_id: row.get("provider_id"),
+            checked_at: row.get("checked_at"),
+            status: row.get("status"),
+            latency_ms: row.get("latency_ms"),
+            error: row.get("error"),
+        }
+    }
     pub async fn provider_monitor(&self, provider_id: i64) -> Result<ProviderMonitor, String> {
         let row = sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
             .bind(provider_id)
@@ -1259,6 +1276,29 @@ impl Store {
             .await
             .map(|rows| rows.iter().map(Self::provider_monitor_from_row).collect())
             .map_err(|e| e.to_string())
+    }
+    pub async fn provider_monitor_history(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ProviderMonitorCheck>, String> {
+        if !(1..=128).contains(&limit) {
+            return Err("monitor history limit must be between 1 and 128".into());
+        }
+        let monitors = self.provider_monitors().await?;
+        let mut history = Vec::new();
+        for monitor in monitors.into_iter().filter(|monitor| monitor.enabled) {
+            let mut rows = sqlx::query(
+                "SELECT provider_id, checked_at, status, latency_ms, error FROM provider_monitor_checks WHERE provider_id = ? ORDER BY id DESC LIMIT ?",
+            )
+            .bind(monitor.provider_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            rows.reverse();
+            history.extend(rows.iter().map(Self::provider_monitor_check_from_row));
+        }
+        Ok(history)
     }
     pub async fn update_provider_monitor(
         &self,
@@ -1369,6 +1409,7 @@ impl Store {
             (failures, 0, status.to_string())
         };
         let changed = current.status != status;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE provider_monitor SET status = ?, consecutive_failures = ?, consecutive_successes = ?, last_checked_at = ?, last_success_at = CASE WHEN ? THEN ? ELSE last_success_at END, last_error = ?, last_latency_ms = ? WHERE provider_id = ?")
             .bind(&status)
             .bind(failures)
@@ -1379,9 +1420,35 @@ impl Store {
             .bind(error.unwrap_or_default())
             .bind(latency_ms)
             .bind(provider_id)
-            .execute(&self.pool)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO provider_monitor_checks (provider_id, checked_at, status, latency_ms, error) VALUES (?, ?, ?, ?, ?)")
+            .bind(provider_id)
+            .bind(&now)
+            .bind(if ok { "online" } else { "offline" })
+            .bind(latency_ms)
+            .bind(error.unwrap_or_default())
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cutoff = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM provider_monitor_checks WHERE provider_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(provider_id)
+        .bind(256_i64)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(cutoff) = cutoff {
+            sqlx::query("DELETE FROM provider_monitor_checks WHERE provider_id = ? AND id < ?")
+                .bind(provider_id)
+                .bind(cutoff)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
         Ok((self.provider_monitor(provider_id).await?, changed))
     }
     pub async fn provider_mode(&self, provider_id: i64) -> Result<String, String> {

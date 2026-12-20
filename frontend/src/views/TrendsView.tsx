@@ -12,6 +12,7 @@ import { InfoTip, ProviderCell, SectionHeading } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { strategyLabelKey } from '../route-strategy'
 import { LazyCategoryBars, LazyDimensionChart, LazyProviderPie, LazyTrafficChart } from '../components/LazyChart'
+import { ProviderMonitorTrend } from '../components/ProviderMonitorTrend'
 import type { DimensionPoint, DimensionSeries } from '../components/DimensionChart'
 
 type TrendMetric = 'requests' | 'tokens' | 'cost'
@@ -576,6 +577,8 @@ export function TrendsView() {
           </button>
         )}
       </div>
+
+      <ProviderMonitorTrend providers={providers} revision={providers} />
     </>
   )
 }

@@ -51,6 +51,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "provider_models",
     "provider_model_sync",
     "provider_monitor",
+    "provider_monitor_checks",
     "routes",
     "route_candidates",
     "client_keys",
@@ -85,6 +86,7 @@ const OPTIONAL_TABLES: &[&str] = &[
     "model_source_metadata",
     "provider_model_sync",
     "provider_monitor",
+    "provider_monitor_checks",
 ];
 
 /// Destination columns added after older source databases were created. They
@@ -138,6 +140,7 @@ const IDENTITY_TABLES: &[&str] = &[
     "proxy_pools",
     "proxy_entries",
     "proxy_subscriptions",
+    "provider_monitor_checks",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
