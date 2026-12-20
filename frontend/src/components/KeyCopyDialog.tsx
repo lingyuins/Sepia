@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
-import { useTranslation } from '../workspace'
+import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Modal } from './UI'
 
 type CopyResponse = { secret: string }
@@ -22,6 +22,8 @@ export default function KeyCopyDialog({
   onCopied: () => void
 }) {
   const t = useTranslation()
+  const { settings } = useWorkspace()
+  const requiresTotp = settings.requireTotpForKeyCopy
   const [code, setCode] = useState('')
   const [secret, setSecret] = useState('')
   const [busy, setBusy] = useState(false)
@@ -79,7 +81,7 @@ export default function KeyCopyDialog({
       return
     }
     const trimmed = code.trim()
-    if (!/^\d{6}$/.test(trimmed)) {
+    if (requiresTotp && !/^\d{6}$/.test(trimmed)) {
       setError(t('totpCodeInvalid'))
       return
     }
@@ -88,7 +90,7 @@ export default function KeyCopyDialog({
     setError('')
     let requestError: unknown = null
     const endpoint = `/api/v1/keys/${keyId}/copy`
-    const body = JSON.stringify({ code: trimmed })
+    const body = JSON.stringify(requiresTotp ? { code: trimmed } : {})
     const requestSecret = () => api<CopyResponse>(endpoint, { method: 'POST', body, cache: 'no-store' })
     try {
       if (typeof ClipboardItem === 'function' && typeof clipboard?.write === 'function') {
@@ -142,7 +144,7 @@ export default function KeyCopyDialog({
       open={open}
       onClose={close}
       title={t('copyKeyTitle')}
-      description={t('copyKeyDescription', { name: keyName })}
+      description={t(requiresTotp ? 'copyKeyDescription' : 'copyKeyNoTotpDescription', { name: keyName })}
     >
       <form onSubmit={submit}>
         {secret ? (
@@ -159,7 +161,7 @@ export default function KeyCopyDialog({
             />
             <small>{t('copyKeyManualHint')}</small>
           </label>
-        ) : (
+        ) : requiresTotp ? (
           <label className="key-policy-field">
             <span>{t('totpCode')}</span>
             <input
@@ -174,6 +176,8 @@ export default function KeyCopyDialog({
             />
             <small>{t('copyKeyNote')}</small>
           </label>
+        ) : (
+          <p className="setting-note">{t('copyKeyNoTotpNote')}</p>
         )}
         {error && <p className="key-policy-error" role="alert">{error}</p>}
         <DialogActions

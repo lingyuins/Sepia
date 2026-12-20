@@ -14,7 +14,7 @@ import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import type { UserRole } from '../gateway-workspace'
 import { passkeySupported, registrationRequest, registrationResponse } from '../passkey'
 import { Dropdown } from './Dropdown'
-import { DialogActions, Field, Modal } from './UI'
+import { DialogActions, Field, Modal, Toggle } from './UI'
 
 type Passkey = { id: number; name: string; created_at: string; last_used_at: string | null }
 type ConsoleUser = { id: number; username: string; role: UserRole; created_at: string }
@@ -148,14 +148,34 @@ export function PasskeySection() {
 }
 
 export function TotpSection() {
-  const { notify } = useWorkspace()
+  const { notify, settings, setSettings, run } = useWorkspace()
   const t = useTranslation()
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [password, setPassword] = useState('')
   const [secret, setSecret] = useState('')
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
+  const [copyRequirementBusy, setCopyRequirementBusy] = useState(false)
   const [error, setError] = useState('')
+
+  const toggleCopyRequirement = async () => {
+    if (copyRequirementBusy) return
+    const next = !settings.requireTotpForKeyCopy
+    setCopyRequirementBusy(true)
+    setError('')
+    try {
+      await run(() => api('/api/v1/settings', {
+        method: 'POST',
+        body: JSON.stringify({ require_totp_for_key_copy: next }),
+      }), ['settings'])
+      setSettings((current) => ({ ...current, requireTotpForKeyCopy: next }))
+      notify(t('settingsSaved'))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setCopyRequirementBusy(false)
+    }
+  }
 
   useEffect(() => {
     let alive = true
@@ -221,6 +241,18 @@ export function TotpSection() {
           <p>{t('totpDescription')}</p>
         </div>
         <ShieldCheck size={18} />
+      </div>
+      <div className="setting-row">
+        <div>
+          <h4>{t('totpCopyRequirement')}</h4>
+          <p>{t('totpCopyRequirementDescription')}</p>
+        </div>
+        <Toggle
+          checked={settings.requireTotpForKeyCopy}
+          onChange={() => void toggleCopyRequirement()}
+          label={t('totpCopyRequirement')}
+          disabled={copyRequirementBusy}
+        />
       </div>
       {enabled === null && !error && <p className="setting-note">{t('loading')}</p>}
       {enabled === null && error && <p className="key-policy-error" role="alert">{error}</p>}

@@ -135,6 +135,7 @@ test('absent server settings fall back to gateway defaults instead of stale brow
     aiPoolEnabled: true,
     mcpServerEnabled: false,
     proxyPoolEnabled: true,
+    requireTotpForKeyCopy: false,
     singBoxPath: '/old/sing-box',
   }
   const merged = mergeServerSettings(stale, {})
@@ -159,6 +160,7 @@ test('absent server settings fall back to gateway defaults instead of stale brow
     'aiPoolEnabled',
     'mcpServerEnabled',
     'proxyPoolEnabled',
+    'requireTotpForKeyCopy',
     'singBoxPath',
   ]) {
     assert.deepEqual(merged[key], defaultSettings[key], key)
@@ -172,6 +174,7 @@ test('switching to an empty database library never migrates the previous server 
     log_bodies: true,
     body_retention_days: 30,
     proxy_pool_enabled: true,
+    require_totp_for_key_copy: false,
     model_normalize_router_prefixes: ['legacy-'],
     model_normalize_functional_suffixes: ['-legacy'],
     model_normalize_explicit_mappings: [{ variant: 'old', canonical: 'new' }],

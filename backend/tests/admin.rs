@@ -1997,6 +1997,107 @@ async fn client_key_creation_does_not_disclose_generated_secret_or_hint() {
 }
 
 #[tokio::test]
+async fn client_key_copy_can_disable_and_restore_the_totp_requirement() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("key-copy-totp.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    let password = "copy setting password";
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":password,"token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":password}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let secret = "abcdefghijklmnop.qrstuvwx";
+    let created: Value = client
+        .post(url("/api/v1/keys"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"copyable","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":secret}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+
+    let denied_without_code = client
+        .post(url(&format!("/api/v1/keys/{id}/copy")))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_without_code.status(), 400);
+
+    let disabled = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({"require_totp_for_key_copy":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), 200);
+    let copied: Value = client
+        .post(url(&format!("/api/v1/keys/{id}/copy")))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copied["secret"], secret);
+
+    let enabled = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({"require_totp_for_key_copy":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enabled.status(), 200);
+    let denied_again = client
+        .post(url(&format!("/api/v1/keys/{id}/copy")))
+        .header("cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_again.status(), 400);
+}
+
+#[tokio::test]
 async fn short_custom_secret_hint_never_reveals_the_full_plaintext() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("short-hint.db"))

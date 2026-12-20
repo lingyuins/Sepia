@@ -12,6 +12,7 @@ export const defaultSettings: Settings = {
   aiPoolEnabled: false,
   mcpServerEnabled: true,
   proxyPoolEnabled: false,
+  requireTotpForKeyCopy: true,
   singBoxPath: '',
 }
 
@@ -61,6 +62,7 @@ export const serverSettingKeys = [
   'aiPoolEnabled',
   'mcpServerEnabled',
   'proxyPoolEnabled',
+  'requireTotpForKeyCopy',
   'singBoxPath',
 ] as const
 
@@ -90,6 +92,7 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   aiPoolEnabled: 'ai_pool_enabled',
   mcpServerEnabled: 'mcp_server_enabled',
   proxyPoolEnabled: 'proxy_pool_enabled',
+  requireTotpForKeyCopy: 'require_totp_for_key_copy',
   singBoxPath: 'sing_box_path',
 }
 

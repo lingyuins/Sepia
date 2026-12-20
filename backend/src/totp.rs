@@ -397,6 +397,11 @@ pub(crate) struct CodeInput {
     code: String,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CopyInput {
+    code: Option<String>,
+}
+
 /// JSON delivered from a state-changing, secret-bearing surface: never cached
 /// by a browser, proxy or the console's service worker.
 fn no_store(status: StatusCode, body: Value) -> Response {
@@ -590,7 +595,7 @@ pub(crate) async fn copy(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
     Path(id): Path<i64>,
-    Json(input): Json<CodeInput>,
+    Json(input): Json<CopyInput>,
 ) -> Response {
     let user = match admin_user(&state, &session).await {
         Ok(user) => user,
@@ -601,15 +606,21 @@ pub(crate) async fn copy(
         Ok(false) => return error(StatusCode::NOT_FOUND, "client key not found"),
         Err(message) => return storage_error(message),
     }
-    let Some(code) = parse_code(&input.code) else {
-        return error(StatusCode::BAD_REQUEST, "code must be six digits");
-    };
-    if let Err(failure) = state
-        .store
-        .totp_verify(user.id, code, &state.keys, unix_now())
-        .await
-    {
-        return failure_response(failure);
+    match state.store.require_totp_for_key_copy().await {
+        Ok(true) => {
+            let Some(code) = input.code.as_deref().and_then(parse_code) else {
+                return error(StatusCode::BAD_REQUEST, "code must be six digits");
+            };
+            if let Err(failure) = state
+                .store
+                .totp_verify(user.id, code, &state.keys, unix_now())
+                .await
+            {
+                return failure_response(failure);
+            }
+        }
+        Ok(false) => {}
+        Err(message) => return storage_error(message),
     }
     match state.store.copyable_client_key(id, &state.keys).await {
         Ok(Some(secret)) => no_store(StatusCode::OK, json!({"secret": secret.as_str()})),

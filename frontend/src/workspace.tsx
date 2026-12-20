@@ -195,6 +195,7 @@ export type Settings = {
   aiPoolEnabled: boolean
   mcpServerEnabled: boolean
   proxyPoolEnabled: boolean
+  requireTotpForKeyCopy: boolean
   singBoxPath: string
 }
 export const openAIEndpointPolicies = {

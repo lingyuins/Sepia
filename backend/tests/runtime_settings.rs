@@ -101,6 +101,27 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
 }
 
 #[tokio::test]
+async fn client_key_copy_totp_requirement_defaults_on_and_round_trips() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("key-copy-totp.db"))
+        .await
+        .unwrap();
+
+    assert!(store.require_totp_for_key_copy().await.unwrap());
+    store
+        .set_setting("require_totp_for_key_copy", &json!(false))
+        .await
+        .unwrap();
+    assert!(!store.require_totp_for_key_copy().await.unwrap());
+    assert!(
+        store
+            .set_setting("require_totp_for_key_copy", &json!("false"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn unlimited_attempts_retry_in_rounds_until_the_upstream_recovers() {
     // The upstream fails its first four requests, then succeeds. With the
     // default budget (3) the request fails; with 0 it walks candidates in

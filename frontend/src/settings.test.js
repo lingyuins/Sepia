@@ -116,6 +116,7 @@ test('settings save sends only the server fields intentionally changed', () => {
     bodyRetentionDays: '14',
     normalizePrefixes: ['router-'],
     proxyPoolEnabled: true,
+    requireTotpForKeyCopy: false,
   }
   const patch = changedServerSettings(edited, baseline)
   assert.deepEqual(patch, {
@@ -124,6 +125,7 @@ test('settings save sends only the server fields intentionally changed', () => {
     body_retention_days: 14,
     model_normalize_router_prefixes: ['router-'],
     proxy_pool_enabled: true,
+    require_totp_for_key_copy: false,
   })
   assert.equal('mcp_server_enabled' in patch, false)
 })

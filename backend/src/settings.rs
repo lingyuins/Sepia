@@ -452,6 +452,7 @@ impl Store {
             "ai_pool_enabled",
             "mcp_server_enabled",
             "proxy_pool_enabled",
+            "require_totp_for_key_copy",
             "sing_box_path",
             "workspace_name",
             "gateway_deployment",
@@ -530,6 +531,7 @@ impl Store {
                 | "retry_empty_stream"
                 | "anthropic_fake_stream"
                 | "normalize_text_tool_calls"
+                | "require_totp_for_key_copy"
         ) && !value.is_boolean()
         {
             return Err(format!("{key} must be a boolean"));
@@ -567,6 +569,18 @@ impl Store {
             .settings()
             .await?
             .get("mcp_server_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true))
+    }
+
+    /// Whether copying a stored client-key secret requires the administrator's
+    /// current TOTP code. Absent setting means enabled to preserve the secure
+    /// behavior introduced with copyable client keys.
+    pub async fn require_totp_for_key_copy(&self) -> Result<bool, String> {
+        Ok(self
+            .settings()
+            .await?
+            .get("require_totp_for_key_copy")
             .and_then(Value::as_bool)
             .unwrap_or(true))
     }

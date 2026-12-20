@@ -79,6 +79,7 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
     aiPoolEnabled: server.ai_pool_enabled ?? defaultSettings.aiPoolEnabled,
     mcpServerEnabled: server.mcp_server_enabled ?? defaultSettings.mcpServerEnabled,
     proxyPoolEnabled: server.proxy_pool_enabled ?? defaultSettings.proxyPoolEnabled,
+    requireTotpForKeyCopy: server.require_totp_for_key_copy ?? defaultSettings.requireTotpForKeyCopy,
     singBoxPath: server.sing_box_path ?? defaultSettings.singBoxPath,
     workspace: server.workspace_name ?? defaultSettings.workspace,
     deployment: server.gateway_deployment ?? defaultSettings.deployment,
