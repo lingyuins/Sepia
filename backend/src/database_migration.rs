@@ -50,6 +50,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "provider_keys",
     "provider_models",
     "provider_model_sync",
+    "provider_monitor",
     "routes",
     "route_candidates",
     "client_keys",
@@ -79,7 +80,12 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
 
 /// Tables an older source database may predate. A destination always has them
 /// after its own migrations, so a source without the table imports zero rows.
-const OPTIONAL_TABLES: &[&str] = &["admin_totp", "model_source_metadata", "provider_model_sync"];
+const OPTIONAL_TABLES: &[&str] = &[
+    "admin_totp",
+    "model_source_metadata",
+    "provider_model_sync",
+    "provider_monitor",
+];
 
 /// Destination columns added after older source databases were created. They
 /// are nullable, so an old source imports NULL for them instead of failing the
@@ -94,6 +100,7 @@ const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
 const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
     ("providers", "enabled"),
     ("provider_model_sync", "enabled"),
+    ("provider_monitor", "enabled"),
     ("provider_keys", "disabled"),
     ("routes", "is_default"),
     ("routes", "enabled"),
