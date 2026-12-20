@@ -675,6 +675,22 @@ pub async fn relay(
                 return error(StatusCode::BAD_GATEWAY, message);
             }
         };
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|(provider_id, _)| {
+            !snapshot
+                .provider_monitors
+                .get(provider_id)
+                .is_some_and(|monitor| monitor.enabled && monitor.status == "offline")
+        })
+        .collect();
+    if candidates.is_empty() {
+        guard.reject("failed").await;
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no upstream candidate available",
+        );
+    }
     // Plugin filters run first (they may exclude candidates); the built-in
     // strategy orders the surviving list. `priority` keeps plugin output order.
     // Weights follow candidate identity, not position: plugins may reorder

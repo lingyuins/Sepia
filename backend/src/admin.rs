@@ -648,18 +648,74 @@ async fn providers(
             Ok(sync) => sync,
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         };
+        let monitor = match state.store.provider_monitor(provider.id).await {
+            Ok(monitor) => monitor,
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
         let headers = if session.role == UserRole::Admin {
             provider.rewrite.headers.clone()
         } else {
             crate::rewrite::redacted_headers(&provider.rewrite.headers)
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"monitor":monitor,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
     }
     Json(output).into_response()
 }
 #[derive(Deserialize)]
 struct ProviderModelSyncInput {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ProviderMonitorInput {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_monitor_interval")]
+    interval_seconds: i64,
+    #[serde(default = "default_monitor_timeout")]
+    timeout_seconds: i64,
+    #[serde(default = "default_monitor_threshold")]
+    failure_threshold: i64,
+    #[serde(default = "default_monitor_threshold")]
+    recovery_threshold: i64,
+}
+fn default_monitor_interval() -> i64 {
+    60
+}
+fn default_monitor_timeout() -> i64 {
+    10
+}
+fn default_monitor_threshold() -> i64 {
+    1
+}
+
+async fn set_provider_monitor(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ProviderMonitorInput>,
+) -> Response {
+    let monitor = match state
+        .store
+        .update_provider_monitor(
+            id,
+            input.enabled,
+            input.interval_seconds,
+            input.timeout_seconds,
+            input.failure_threshold,
+            input.recovery_threshold,
+        )
+        .await
+    {
+        Ok(monitor) => monitor,
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    if let Some(response) = refresh_runtime_after_write(&state, &["providers", "routes"]).await {
+        return response;
+    }
+    Json(monitor).into_response()
 }
 
 async fn set_provider_model_sync(
@@ -3159,6 +3215,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(
             "/providers/{id}/model-sync",
             axum::routing::put(set_provider_model_sync),
+        )
+        .route(
+            "/providers/{id}/monitor",
+            axum::routing::put(set_provider_monitor),
         )
         .route("/providers/{id}/models/sync", post(sync_provider_models))
         .route("/routes/{id}/test", post(test_route))

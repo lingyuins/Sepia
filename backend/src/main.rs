@@ -310,6 +310,7 @@ fn recover_database_transition(
 }
 
 fn start_background(state: &AppState) {
+    sepia_gateway::provider_monitor::spawn(state.clone());
     if let Ok(url) = std::env::var("SEPIA_REDIS_URL") {
         state
             .events

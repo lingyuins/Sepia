@@ -78,6 +78,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
   const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
   const [proxyPools, setProxyPools] = useState<ApiProxyPool[]>([])
+  const [monitorEnabled, setMonitorEnabled] = useState(provider?.monitor?.enabled ?? false)
+  const [monitorInterval, setMonitorInterval] = useState(String(provider?.monitor?.intervalSeconds ?? 60))
+  const [monitorTimeout, setMonitorTimeout] = useState(String(provider?.monitor?.timeoutSeconds ?? 10))
+  const [monitorFailureThreshold, setMonitorFailureThreshold] = useState(String(provider?.monitor?.failureThreshold ?? 1))
+  const [monitorRecoveryThreshold, setMonitorRecoveryThreshold] = useState(String(provider?.monitor?.recoveryThreshold ?? 1))
   useEffect(() => {
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
@@ -116,6 +121,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setTesting(false)
     setRewrite(rewriteOf(provider))
     setProxyPoolId(provider?.proxyPoolId ?? null)
+    setMonitorEnabled(provider?.monitor?.enabled ?? false)
+    setMonitorInterval(String(provider?.monitor?.intervalSeconds ?? 60))
+    setMonitorTimeout(String(provider?.monitor?.timeoutSeconds ?? 10))
+    setMonitorFailureThreshold(String(provider?.monitor?.failureThreshold ?? 1))
+    setMonitorRecoveryThreshold(String(provider?.monitor?.recoveryThreshold ?? 1))
   }, [open, provider?.id])
   useEffect(() => {
     if (!open) return
@@ -319,7 +329,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         return
       }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, ...rewrite }
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: Number(monitorInterval), timeoutSeconds: Number(monitorTimeout), failureThreshold: Number(monitorFailureThreshold), recoveryThreshold: Number(monitorRecoveryThreshold), status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
       await onSave(saved, wireKeys, removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -585,6 +595,23 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
         </button>
       </section>}
+      <section className="settings-card provider-monitor-settings">
+        <div className="provider-model-sync-copy">
+          <strong>{t('providerHealthMonitor')}</strong>
+          <small>{t('providerHealthMonitorHint')}</small>
+          {provider?.monitor?.enabled && provider.monitor.status === 'offline' && (
+            <small className="key-scope-error">{provider.monitor.lastError || t('providerHealthOffline')}</small>
+          )}
+        </div>
+        <Toggle label={t('providerHealthMonitor')} checked={monitorEnabled} onChange={() => setMonitorEnabled(!monitorEnabled)} disabled={busy} />
+        <div className="provider-monitor-fields">
+          <label className="form-field"><span className="field-label">{t('providerHealthInterval')}</span><input className="field" type="number" min="5" max="86400" value={monitorInterval} onChange={(event) => setMonitorInterval(event.target.value)} /></label>
+          <label className="form-field"><span className="field-label">{t('providerHealthTimeout')}</span><input className="field" type="number" min="1" max="120" value={monitorTimeout} onChange={(event) => setMonitorTimeout(event.target.value)} /></label>
+          <label className="form-field"><span className="field-label">{t('providerHealthFailureThreshold')}</span><input className="field" type="number" min="1" max="10" value={monitorFailureThreshold} onChange={(event) => setMonitorFailureThreshold(event.target.value)} /></label>
+          <label className="form-field"><span className="field-label">{t('providerHealthRecoveryThreshold')}</span><input className="field" type="number" min="1" max="10" value={monitorRecoveryThreshold} onChange={(event) => setMonitorRecoveryThreshold(event.target.value)} /></label>
+        </div>
+        {provider?.monitor?.enabled && provider.monitor.lastCheckedAt && <small className="field-hint">{t('providerHealthLastCheck', { time: new Date(provider.monitor.lastCheckedAt).toLocaleString() })}</small>}
+      </section>
       <section className="model-manager">
         <div className="channel-section-title">
           <h3>{t('modelManagement')}<span className="model-count tabular">{models.length}</span></h3>

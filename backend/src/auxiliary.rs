@@ -902,7 +902,24 @@ async fn forward(
         Some(task) => vec![(task.provider_id, task.model.clone(), task.provider_key_id)],
         None => {
             let route = route.unwrap();
-            let pairs: Vec<(i64, String)> = route.candidates.clone();
+            let pairs: Vec<(i64, String)> = route
+                .candidates
+                .iter()
+                .filter(|(provider_id, _)| {
+                    !snapshot
+                        .provider_monitors
+                        .get(provider_id)
+                        .is_some_and(|monitor| monitor.enabled && monitor.status == "offline")
+                })
+                .cloned()
+                .collect();
+            if pairs.is_empty() {
+                guard.reject("failed").await;
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no upstream candidate available",
+                );
+            }
             let ordered = crate::strategy::order(
                 &route.strategy,
                 route.id,

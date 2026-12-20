@@ -160,6 +160,22 @@ pub struct ProviderKeyInfo {
     pub models: Option<Vec<String>>,
     pub endpoint_id: Option<i64>,
 }
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProviderMonitor {
+    pub provider_id: i64,
+    pub enabled: bool,
+    pub interval_seconds: i64,
+    pub timeout_seconds: i64,
+    pub failure_threshold: i64,
+    pub recovery_threshold: i64,
+    pub status: String,
+    pub consecutive_failures: i64,
+    pub consecutive_successes: i64,
+    pub last_checked_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_error: String,
+    pub last_latency_ms: Option<i64>,
+}
 #[derive(Debug, Clone)]
 pub struct NewRoute {
     pub slug: String,
@@ -1191,6 +1207,174 @@ impl Store {
             });
         }
         Ok(providers)
+    }
+    fn default_provider_monitor(provider_id: i64) -> ProviderMonitor {
+        ProviderMonitor {
+            provider_id,
+            enabled: false,
+            interval_seconds: 60,
+            timeout_seconds: 10,
+            failure_threshold: 1,
+            recovery_threshold: 1,
+            status: "unknown".into(),
+            consecutive_failures: 0,
+            consecutive_successes: 0,
+            last_checked_at: None,
+            last_success_at: None,
+            last_error: String::new(),
+            last_latency_ms: None,
+        }
+    }
+    fn provider_monitor_from_row(row: &sqlx::any::AnyRow) -> ProviderMonitor {
+        ProviderMonitor {
+            provider_id: row.get("provider_id"),
+            enabled: row.get("enabled"),
+            interval_seconds: row.get("interval_seconds"),
+            timeout_seconds: row.get("timeout_seconds"),
+            failure_threshold: row.get("failure_threshold"),
+            recovery_threshold: row.get("recovery_threshold"),
+            status: row.get("status"),
+            consecutive_failures: row.get("consecutive_failures"),
+            consecutive_successes: row.get("consecutive_successes"),
+            last_checked_at: row.get("last_checked_at"),
+            last_success_at: row.get("last_success_at"),
+            last_error: row.get("last_error"),
+            last_latency_ms: row.get("last_latency_ms"),
+        }
+    }
+    pub async fn provider_monitor(&self, provider_id: i64) -> Result<ProviderMonitor, String> {
+        let row = sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(row
+            .as_ref()
+            .map(Self::provider_monitor_from_row)
+            .unwrap_or_else(|| Self::default_provider_monitor(provider_id)))
+    }
+    pub async fn provider_monitors(&self) -> Result<Vec<ProviderMonitor>, String> {
+        sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor ORDER BY provider_id")
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| rows.iter().map(Self::provider_monitor_from_row).collect())
+            .map_err(|e| e.to_string())
+    }
+    pub async fn update_provider_monitor(
+        &self,
+        provider_id: i64,
+        enabled: bool,
+        interval_seconds: i64,
+        timeout_seconds: i64,
+        failure_threshold: i64,
+        recovery_threshold: i64,
+    ) -> Result<ProviderMonitor, String> {
+        if !(5..=86_400).contains(&interval_seconds) {
+            return Err("monitor interval must be between 5 and 86400 seconds".into());
+        }
+        if !(1..=120).contains(&timeout_seconds) {
+            return Err("monitor timeout must be between 1 and 120 seconds".into());
+        }
+        if !(1..=10).contains(&failure_threshold) || !(1..=10).contains(&recovery_threshold) {
+            return Err("monitor thresholds must be between 1 and 10".into());
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let exists = sqlx::query_scalar::<_, i64>("SELECT id FROM providers WHERE id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if exists.is_none() {
+            return Err("provider not found".into());
+        }
+        let old = sqlx::query("SELECT enabled, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let reset = !enabled
+            || old
+                .as_ref()
+                .is_none_or(|row| row.get::<bool, _>("enabled") != enabled);
+        let (status, failures, successes, checked, success_at, error, latency) = if reset {
+            ("unknown".to_string(), 0, 0, None, None, String::new(), None)
+        } else if let Some(row) = old.as_ref() {
+            (
+                row.get("status"),
+                row.get("consecutive_failures"),
+                row.get("consecutive_successes"),
+                row.get("last_checked_at"),
+                row.get("last_success_at"),
+                row.get("last_error"),
+                row.get("last_latency_ms"),
+            )
+        } else {
+            ("unknown".to_string(), 0, 0, None, None, String::new(), None)
+        };
+        sqlx::query("INSERT INTO provider_monitor (provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET enabled = excluded.enabled, interval_seconds = excluded.interval_seconds, timeout_seconds = excluded.timeout_seconds, failure_threshold = excluded.failure_threshold, recovery_threshold = excluded.recovery_threshold, status = excluded.status, consecutive_failures = excluded.consecutive_failures, consecutive_successes = excluded.consecutive_successes, last_checked_at = excluded.last_checked_at, last_success_at = excluded.last_success_at, last_error = excluded.last_error, last_latency_ms = excluded.last_latency_ms")
+            .bind(provider_id)
+            .bind(enabled)
+            .bind(interval_seconds)
+            .bind(timeout_seconds)
+            .bind(failure_threshold)
+            .bind(recovery_threshold)
+            .bind(status)
+            .bind(failures)
+            .bind(successes)
+            .bind(checked)
+            .bind(success_at)
+            .bind(error)
+            .bind(latency)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        self.provider_monitor(provider_id).await
+    }
+    pub async fn record_provider_monitor_check(
+        &self,
+        provider_id: i64,
+        ok: bool,
+        latency_ms: Option<i64>,
+        error: Option<&str>,
+    ) -> Result<(ProviderMonitor, bool), String> {
+        let current = self.provider_monitor(provider_id).await?;
+        if !current.enabled {
+            return Ok((current, false));
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let (failures, successes, status) = if ok {
+            let successes = current.consecutive_successes.saturating_add(1);
+            let status = if successes >= current.recovery_threshold {
+                "online"
+            } else {
+                current.status.as_str()
+            };
+            (0, successes, status.to_string())
+        } else {
+            let failures = current.consecutive_failures.saturating_add(1);
+            let status = if failures >= current.failure_threshold {
+                "offline"
+            } else {
+                current.status.as_str()
+            };
+            (failures, 0, status.to_string())
+        };
+        let changed = current.status != status;
+        sqlx::query("UPDATE provider_monitor SET status = ?, consecutive_failures = ?, consecutive_successes = ?, last_checked_at = ?, last_success_at = CASE WHEN ? THEN ? ELSE last_success_at END, last_error = ?, last_latency_ms = ? WHERE provider_id = ?")
+            .bind(&status)
+            .bind(failures)
+            .bind(successes)
+            .bind(&now)
+            .bind(ok)
+            .bind(&now)
+            .bind(error.unwrap_or_default())
+            .bind(latency_ms)
+            .bind(provider_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((self.provider_monitor(provider_id).await?, changed))
     }
     pub async fn provider_mode(&self, provider_id: i64) -> Result<String, String> {
         Ok(sqlx::query("SELECT mode FROM providers WHERE id = ?")

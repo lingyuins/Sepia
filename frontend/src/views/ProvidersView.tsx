@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
-import { api, providerInput, type ProviderKeyDraft } from '../api'
+import { api, providerInput, providerMonitorInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -49,12 +49,19 @@ export function ProvidersView() {
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     const existing = providers.some((item) => item.id === provider.id)
     const input = providerInput(provider, keys, existing ? removedKeyIds : undefined)
-    await run(() =>
+    const result = await run(() =>
       api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
         method: existing ? 'PUT' : 'POST',
         body: JSON.stringify(input),
       }), ['providers', 'routes'],
     )
+    const monitorId = existing ? provider.id : (result as { id?: number }).id
+    if (monitorId) {
+      await run(() => api(`/api/v1/providers/${monitorId}/monitor`, {
+        method: 'PUT',
+        body: JSON.stringify(providerMonitorInput(provider)),
+      }), ['providers', 'routes'])
+    }
     setDialogOpen(false)
     setEditing(null)
     notify(
@@ -183,6 +190,14 @@ export function ProvidersView() {
                     </td>
                     <td className="provider-connection">
                       {protocolLabel(provider)}
+                      {provider.monitor?.enabled && (
+                        <span className="management-meta">
+                          <StatusText tone={provider.monitor.status === 'online' ? 'positive' : provider.monitor.status === 'offline' ? 'danger' : 'neutral'}>
+                            {provider.monitor.status === 'online' ? t('providerHealthOnline') : provider.monitor.status === 'offline' ? t('providerHealthOffline') : t('providerHealthUnknown')}
+                          </StatusText>
+                          {provider.monitor.lastLatencyMs !== null && ` · ${provider.monitor.lastLatencyMs} ms`}
+                        </span>
+                      )}
                       {provider.pluginId && (
                         <span className="management-meta" title={provider.pluginId}>
                           {plugins.find((plugin) => plugin.id === provider.pluginId)?.name || provider.pluginId}

@@ -18,6 +18,21 @@ export function useLocale() {
 
 export type ProviderKeyScope = { id: number; models: string[] | null; endpointId?: number }
 export type ProviderEndpoint = { id: number; endpoint: string; keys: ProviderKeyScope[] }
+export type ProviderMonitor = {
+  providerId: number
+  enabled: boolean
+  intervalSeconds: number
+  timeoutSeconds: number
+  failureThreshold: number
+  recoveryThreshold: number
+  status: 'unknown' | 'online' | 'offline' | string
+  consecutiveFailures: number
+  consecutiveSuccesses: number
+  lastCheckedAt: string | null
+  lastSuccessAt: string | null
+  lastError: string
+  lastLatencyMs: number | null
+}
 export type Provider = {
   id: number
   name: string
@@ -49,6 +64,7 @@ export type Provider = {
   paramReplace?: ParamReplaceRule[]
   promptReplace?: PromptReplaceRule[]
   paramDefaults?: ParamDefaultRule[]
+  monitor?: ProviderMonitor
 }
 export type ChannelGroup = { id: string; name: string; description: string }
 export type RouteCandidate = {

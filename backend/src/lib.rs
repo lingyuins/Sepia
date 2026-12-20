@@ -25,6 +25,7 @@ mod plugin_session;
 pub mod policy;
 pub mod probe;
 pub mod protocol;
+pub mod provider_monitor;
 pub mod proxy;
 pub mod proxy_feed;
 pub mod quota;

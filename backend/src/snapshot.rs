@@ -7,6 +7,9 @@ use std::sync::Arc;
 pub struct ConfigSnapshot {
     pub providers: Vec<Provider>,
     pub routes: Vec<Route>,
+    /// Provider-level availability monitors. An offline monitored provider is
+    /// kept in the snapshot for administration but removed from route targets.
+    pub provider_monitors: HashMap<i64, crate::store::ProviderMonitor>,
     /// Per-request attempt budget; 0 = unlimited (retry all candidates in rounds).
     pub max_attempts: usize,
     /// TCP connect timeout for the shared outbound client.
@@ -96,6 +99,12 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
             .await?
             .into_iter()
             .filter(|route| route.enabled)
+            .collect(),
+        provider_monitors: store
+            .provider_monitors()
+            .await?
+            .into_iter()
+            .map(|monitor| (monitor.provider_id, monitor))
             .collect(),
         max_attempts: bounded_attempts(&settings),
         connect_timeout_seconds: bounded_seconds(&settings, "connect_timeout_seconds", 10, 60),
