@@ -1296,7 +1296,15 @@ impl Store {
             || old
                 .as_ref()
                 .is_none_or(|row| row.get::<bool, _>("enabled") != enabled);
-        let (status, failures, successes, checked, success_at, error, latency) = if reset {
+        let (status, failures, successes, checked, success_at, error, latency): (
+            String,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<i64>,
+        ) = if reset {
             ("unknown".to_string(), 0, 0, None, None, String::new(), None)
         } else if let Some(row) = old.as_ref() {
             (
