@@ -247,6 +247,36 @@ test('groupFamilies keeps dated snapshots under one trunk and strips date from t
   assert.deepEqual(v4.variants.map((model) => model.model), ['deepseek-v4-flash-0731'])
 })
 
+test('keeps explicit normalization canonical names separate from date-family merging', () => {
+  const families = groupFamilies(mapCatalog([
+    {
+      model: 'vendor-special-1017', base_model: 'vendor-special-1017',
+      metadata: meta({ display_name: 'Vendor Special 1017', base_model: 'vendor-special-1017' }), channels: [channel()],
+    },
+    {
+      model: 'other-special-1214', base_model: 'other-special-1214',
+      metadata: meta({ display_name: 'Other Special 1214', base_model: 'other-special-1214' }), channels: [channel({ provider_id: 2 })],
+    },
+  ], { explicitMappings: [
+    { variant: 'vendor-special-1017', canonical: 'vendor-special-alpha' },
+    { variant: 'other-special-1214', canonical: 'other-special-beta' },
+  ] }))
+
+  assert.equal(families.length, 2)
+  assert.deepEqual(families.map((family) => family.base), ['other-special', 'vendor-special'])
+})
+
+test('copies an existing dated variant when no undated model exists', () => {
+  const [family] = groupFamilies(mapCatalog([{
+    model: 'deepseek-v4.1-flash-1017', base_model: 'deepseek-v4.1-flash',
+    metadata: meta({ display_name: 'DeepSeek V4.1 Flash 1017', base_model: 'deepseek-v4.1-flash' }),
+    channels: [channel()],
+  }]))
+
+  assert.equal(family.base, 'deepseek-v4.1-flash')
+  assert.equal(referenceVariant(family.base, family.variants).model, 'deepseek-v4.1-flash-1017')
+})
+
 test('globMatch mirrors the gateway wildcard semantics', () => {
   assert.equal(globMatch('*', 'anything'), true)
   assert.equal(globMatch('gpt-*', 'gpt-4o'), true)

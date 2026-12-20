@@ -147,7 +147,7 @@ function FamilyCard({ family, isDark, list, onOpen }: {
             {family.displayName}
           </button>
         </div>
-        <CopyButton value={family.base} onCopy={() => notify(t('copied'))} />
+        <CopyButton value={referenceVariant(family.base, family.variants).model} onCopy={() => notify(t('copied'))} />
       </div>
       <div className="plaza-card-meta">
         <span>{t(kindKeys[kind])}</span>

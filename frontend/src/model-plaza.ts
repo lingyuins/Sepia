@@ -41,6 +41,7 @@ export type PlazaModel = {
 
 export type PlazaFamily = {
   base: string
+  familyKey: string
   displayName: string
   metadata: ModelMeta | null
   variants: PlazaModel[]
@@ -230,11 +231,12 @@ export function referenceVariant(base: string, variants: PlazaModel[]): PlazaMod
     ?? variants[0]
 }
 
-function makeFamily(base: string, variants: PlazaModel[]): PlazaFamily {
+function makeFamily(base: string, familyKey: string, variants: PlazaModel[]): PlazaFamily {
   const metadata = referenceVariant(base, variants).metadata
-  const displayName = stripModelDateSuffix(metadata?.displayName || base) || base
+  const displayName = stripModelDateSuffix(metadata?.displayName || familyKey) || familyKey
   return {
     base,
+    familyKey,
     displayName,
     metadata,
     variants,
@@ -246,17 +248,23 @@ function makeFamily(base: string, variants: PlazaModel[]): PlazaFamily {
 // hint and may already have removed a variant targeted by an explicit rule.
 export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput | CompiledRules = {}): PlazaFamily[] {
   const compiled = 'explicitFullByKey' in rules ? rules : compileNormalizeRules(rules)
-  const byBase = new Map<string, PlazaModel[]>()
+  const allowDateFamilyMerge = compiled.explicitFullByKey.size === 0 && compiled.explicitBaseByKey.size === 0
+  const byFamilyKey = new Map<string, PlazaModel[]>()
+  const normalized = new Map<PlazaModel, string>()
   for (const model of models) {
-    const base = stripModelDateSuffix(normalizeModelName(model.model, compiled))
-    const list = byBase.get(base) ?? []
+    const base = normalizeModelName(model.model, compiled)
+    normalized.set(model, base)
+    const familyKey = allowDateFamilyMerge ? stripModelDateSuffix(base) : base
+    const list = byFamilyKey.get(familyKey) ?? []
     list.push(model)
-    byBase.set(base, list)
+    byFamilyKey.set(familyKey, list)
   }
   const families: PlazaFamily[] = []
-  for (const [base, variants] of byBase) {
+  for (const [familyKey, variants] of byFamilyKey) {
     variants.sort((a, b) => a.model.localeCompare(b.model))
-    families.push(makeFamily(base, variants))
+    const normalizedBase = normalized.get(variants.find((variant) => normalized.get(variant) === familyKey) ?? variants[0]) ?? familyKey
+    const base = allowDateFamilyMerge ? familyKey : normalizedBase
+    families.push(makeFamily(base, familyKey, variants))
   }
   families.sort((a, b) => a.base.localeCompare(b.base))
   return families
@@ -361,7 +369,7 @@ export function filterFamilies(
         variants.push({ ...variant, channels })
       }
       if (variants.length === 0) return null
-      return makeFamily(family.base, variants)
+      return makeFamily(family.base, family.familyKey, variants)
     })
     .filter((f): f is PlazaFamily => f !== null)
 }
