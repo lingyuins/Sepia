@@ -1,6 +1,6 @@
 CREATE TABLE provider_monitor (
   provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
-  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  enabled INTEGER NOT NULL DEFAULT 0,
   interval_seconds INTEGER NOT NULL DEFAULT 60,
   timeout_seconds INTEGER NOT NULL DEFAULT 10,
   failure_threshold INTEGER NOT NULL DEFAULT 1,
