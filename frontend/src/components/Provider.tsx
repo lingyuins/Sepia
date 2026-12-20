@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Activity, AlertCircle, Check, Copy, Pencil, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
+import { Activity, AlertCircle, Check, ChevronDown, Copy, Pencil, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
@@ -79,10 +79,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
   const [proxyPools, setProxyPools] = useState<ApiProxyPool[]>([])
   const [monitorEnabled, setMonitorEnabled] = useState(provider?.monitor?.enabled ?? false)
-  const [monitorInterval, setMonitorInterval] = useState(String(provider?.monitor?.intervalSeconds ?? 60))
-  const [monitorTimeout, setMonitorTimeout] = useState(String(provider?.monitor?.timeoutSeconds ?? 10))
-  const [monitorFailureThreshold, setMonitorFailureThreshold] = useState(String(provider?.monitor?.failureThreshold ?? 1))
-  const [monitorRecoveryThreshold, setMonitorRecoveryThreshold] = useState(String(provider?.monitor?.recoveryThreshold ?? 1))
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [autoSyncOpen, setAutoSyncOpen] = useState(true)
+  const [monitorOpen, setMonitorOpen] = useState(true)
   useEffect(() => {
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
@@ -122,10 +121,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setRewrite(rewriteOf(provider))
     setProxyPoolId(provider?.proxyPoolId ?? null)
     setMonitorEnabled(provider?.monitor?.enabled ?? false)
-    setMonitorInterval(String(provider?.monitor?.intervalSeconds ?? 60))
-    setMonitorTimeout(String(provider?.monitor?.timeoutSeconds ?? 10))
-    setMonitorFailureThreshold(String(provider?.monitor?.failureThreshold ?? 1))
-    setMonitorRecoveryThreshold(String(provider?.monitor?.recoveryThreshold ?? 1))
+    setAdvancedOpen(false)
+    setAutoSyncOpen(true)
+    setMonitorOpen(true)
   }, [open, provider?.id])
   useEffect(() => {
     if (!open) return
@@ -329,7 +327,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         return
       }
       const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: Number(monitorInterval), timeoutSeconds: Number(monitorTimeout), failureThreshold: Number(monitorFailureThreshold), recoveryThreshold: Number(monitorRecoveryThreshold), status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
       await onSave(saved, wireKeys, removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -584,33 +582,43 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           </div>)}
         </div>}
       </section>
-      {provider && <section className="settings-card provider-model-sync">
-        <div className="provider-model-sync-copy">
-          <strong>{t('providerModelAutoSync')}</strong>
-          <small>{t('providerModelAutoSyncHint')}</small>
-          {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
-        </div>
-        <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
-        <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
-          <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+      <section className={`provider-advanced-options ${advancedOpen ? 'expanded' : ''}`}>
+        <button type="button" className="key-section-toggle" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen(!advancedOpen)}>
+          <span>{t('advancedOptions')}</span>
+          <ChevronDown size={15} />
         </button>
-      </section>}
-      <section className="settings-card provider-monitor-settings">
-        <div className="provider-model-sync-copy">
-          <strong>{t('providerHealthMonitor')}</strong>
-          <small>{t('providerHealthMonitorHint')}</small>
-          {provider?.monitor?.enabled && provider.monitor.status === 'offline' && (
-            <small className="key-scope-error">{provider.monitor.lastError || t('providerHealthOffline')}</small>
-          )}
-        </div>
-        <Toggle label={t('providerHealthMonitor')} checked={monitorEnabled} onChange={() => setMonitorEnabled(!monitorEnabled)} disabled={busy} />
-        <div className="provider-monitor-fields">
-          <label className="form-field"><span className="field-label">{t('providerHealthInterval')}</span><input className="field" type="number" min="5" max="86400" value={monitorInterval} onChange={(event) => setMonitorInterval(event.target.value)} /></label>
-          <label className="form-field"><span className="field-label">{t('providerHealthTimeout')}</span><input className="field" type="number" min="1" max="120" value={monitorTimeout} onChange={(event) => setMonitorTimeout(event.target.value)} /></label>
-          <label className="form-field"><span className="field-label">{t('providerHealthFailureThreshold')}</span><input className="field" type="number" min="1" max="10" value={monitorFailureThreshold} onChange={(event) => setMonitorFailureThreshold(event.target.value)} /></label>
-          <label className="form-field"><span className="field-label">{t('providerHealthRecoveryThreshold')}</span><input className="field" type="number" min="1" max="10" value={monitorRecoveryThreshold} onChange={(event) => setMonitorRecoveryThreshold(event.target.value)} /></label>
-        </div>
-        {provider?.monitor?.enabled && provider.monitor.lastCheckedAt && <small className="field-hint">{t('providerHealthLastCheck', { time: new Date(provider.monitor.lastCheckedAt).toLocaleString() })}</small>}
+        {advancedOpen && <div className="provider-advanced-options-content">
+          {provider && <section className={`provider-advanced-option ${autoSyncOpen ? 'expanded' : ''}`}>
+            <button type="button" className="key-section-toggle" aria-expanded={autoSyncOpen} onClick={() => setAutoSyncOpen(!autoSyncOpen)}>
+              <span>{t('providerModelAutoSync')} <InfoTip text={t('providerModelAutoSyncHint')} /></span>
+              <ChevronDown size={15} />
+            </button>
+            {autoSyncOpen && <div className="provider-advanced-option-body">
+              <div className="provider-model-sync-copy">
+                {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
+              </div>
+              <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
+              <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
+                <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+              </button>
+            </div>}
+          </section>}
+          <section className={`provider-advanced-option ${monitorOpen ? 'expanded' : ''}`}>
+            <button type="button" className="key-section-toggle" aria-expanded={monitorOpen} onClick={() => setMonitorOpen(!monitorOpen)}>
+              <span>{t('providerHealthMonitor')} <InfoTip text={t('providerHealthMonitorHint')} /></span>
+              <ChevronDown size={15} />
+            </button>
+            {monitorOpen && <div className="provider-advanced-option-body provider-health-monitor">
+              <div className="provider-model-sync-copy">
+                {provider?.monitor?.enabled && provider.monitor.status === 'offline' && (
+                  <small className="key-scope-error">{provider.monitor.lastError || t('providerHealthOffline')}</small>
+                )}
+                {provider?.monitor?.enabled && provider.monitor.lastCheckedAt && <small className="field-hint">{t('providerHealthLastCheck', { time: new Date(provider.monitor.lastCheckedAt).toLocaleString() })}</small>}
+              </div>
+              <Toggle label={t('providerHealthMonitor')} checked={monitorEnabled} onChange={() => setMonitorEnabled(!monitorEnabled)} disabled={busy} />
+            </div>}
+          </section>
+        </div>}
       </section>
       <section className="model-manager">
         <div className="channel-section-title">

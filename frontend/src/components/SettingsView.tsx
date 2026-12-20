@@ -21,7 +21,7 @@ import {
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
-import { changedServerSettings, mergeSettingsDraft, serverSettingKeys } from '../settings'
+import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -107,7 +107,7 @@ function SettingsField({
 }) {
   return (
     <label className="settings-field">
-      <span>{label}</span>
+      <span>{label}{hint && <InfoTip text={hint} />}</span>
       <input
         className="field"
         type={type}
@@ -116,7 +116,6 @@ function SettingsField({
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
       />
-      {hint && <small>{hint}</small>}
     </label>
   )
 }
@@ -239,6 +238,20 @@ export default function SettingsView() {
     const retentionDays = Number(nextSettings.bodyRetentionDays)
     if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 3650) {
       notify(t('bodyRetentionValidation'))
+      return
+    }
+    const monitorInterval = Number(nextSettings.providerMonitorInterval)
+    const monitorTimeout = Number(nextSettings.providerMonitorTimeout)
+    const monitorFailureThreshold = Number(nextSettings.providerMonitorFailureThreshold)
+    const monitorRecoveryThreshold = Number(nextSettings.providerMonitorRecoveryThreshold)
+    if (
+      !Number.isInteger(monitorInterval) || monitorInterval < 5 || monitorInterval > 86400 ||
+      !Number.isInteger(monitorTimeout) || monitorTimeout < 1 || monitorTimeout > 120 ||
+      !Number.isInteger(monitorFailureThreshold) || monitorFailureThreshold < 1 || monitorFailureThreshold > 10 ||
+      !Number.isInteger(monitorRecoveryThreshold) || monitorRecoveryThreshold < 1 || monitorRecoveryThreshold > 10 ||
+      parseProviderMonitorStatusCodes(nextSettings.providerMonitorExemptStatusCodes) === null
+    ) {
+      notify(t('providerMonitorSettingsValidation'))
       return
     }
     const ruleError = validateNormalizeRules({
@@ -833,6 +846,45 @@ export default function SettingsView() {
                       value={draft.retryAfterCap}
                       onChange={(v) => update('retryAfterCap', v)}
                       hint={t('retryAfterCapHint')}
+                    />
+                  </div>
+                </section>
+                <section className="settings-card glass-panel">
+                  <h3>{t('providerHealthSettings')}</h3>
+                  <div className="settings-fields">
+                    <SettingsField
+                      label={t('providerHealthInterval')}
+                      type="number"
+                      value={draft.providerMonitorInterval}
+                      onChange={(value) => update('providerMonitorInterval', value)}
+                      hint={t('providerHealthIntervalHint')}
+                    />
+                    <SettingsField
+                      label={t('providerHealthTimeout')}
+                      type="number"
+                      value={draft.providerMonitorTimeout}
+                      onChange={(value) => update('providerMonitorTimeout', value)}
+                      hint={t('providerHealthTimeoutHint')}
+                    />
+                    <SettingsField
+                      label={t('providerHealthFailureThreshold')}
+                      type="number"
+                      value={draft.providerMonitorFailureThreshold}
+                      onChange={(value) => update('providerMonitorFailureThreshold', value)}
+                      hint={t('providerHealthFailureThresholdHint')}
+                    />
+                    <SettingsField
+                      label={t('providerHealthRecoveryThreshold')}
+                      type="number"
+                      value={draft.providerMonitorRecoveryThreshold}
+                      onChange={(value) => update('providerMonitorRecoveryThreshold', value)}
+                      hint={t('providerHealthRecoveryThresholdHint')}
+                    />
+                    <SettingsField
+                      label={t('providerHealthExemptStatusCodes')}
+                      value={draft.providerMonitorExemptStatusCodes}
+                      onChange={(value) => update('providerMonitorExemptStatusCodes', value)}
+                      hint={t('providerHealthExemptStatusCodesHint')}
                     />
                   </div>
                 </section>

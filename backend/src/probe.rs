@@ -12,6 +12,9 @@ pub struct ProbeOutcome {
     pub latency_ms: i64,
     pub endpoint: &'static str,
     pub error: Option<String>,
+    /// HTTP status for a reached non-success response. Monitor exemptions only
+    /// apply to this field, never to transport failures or timeouts.
+    pub status_code: Option<u16>,
     pub reply: Option<String>,
     /// Effective upstream model after built-in parameter rewriting (the model
     /// actually sent to the upstream, which may differ from the candidate).
@@ -30,6 +33,7 @@ fn failure(started: Instant, endpoint: &'static str, error: String) -> ProbeOutc
         latency_ms: started.elapsed().as_millis() as i64,
         endpoint,
         error: Some(error),
+        status_code: None,
         reply: None,
         effective_model: String::new(),
         headers: Vec::new(),
@@ -236,6 +240,7 @@ pub async fn probe_model_for(
                 latency_ms,
                 endpoint,
                 error: Some(format!("upstream HTTP {status} ({endpoint}): {detail}")),
+                status_code: Some(status.as_u16()),
                 reply: None,
                 effective_model: effective_model.clone(),
                 headers: headers.clone(),
@@ -263,6 +268,7 @@ pub async fn probe_model_for(
                     latency_ms,
                     endpoint,
                     error: None,
+                    status_code: None,
                     reply: Some(decoded.text.chars().take(200).collect()),
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
@@ -358,6 +364,7 @@ pub async fn probe_model(
                 latency_ms,
                 endpoint,
                 error: Some(message),
+                status_code: Some(status.as_u16()),
                 reply: None,
                 effective_model: effective_model.clone(),
                 headers: Vec::new(),
@@ -388,6 +395,7 @@ pub async fn probe_model(
                     latency_ms,
                     endpoint,
                     error: None,
+                    status_code: None,
                     reply: Some(decoded.text.chars().take(200).collect()),
                     effective_model,
                     headers: Vec::new(),

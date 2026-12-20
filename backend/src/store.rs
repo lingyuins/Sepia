@@ -1387,13 +1387,33 @@ impl Store {
         error: Option<&str>,
     ) -> Result<(ProviderMonitor, bool), String> {
         let current = self.provider_monitor(provider_id).await?;
+        self.record_provider_monitor_check_with_thresholds(
+            provider_id,
+            ok,
+            latency_ms,
+            error,
+            current.failure_threshold,
+            current.recovery_threshold,
+        )
+        .await
+    }
+    pub async fn record_provider_monitor_check_with_thresholds(
+        &self,
+        provider_id: i64,
+        ok: bool,
+        latency_ms: Option<i64>,
+        error: Option<&str>,
+        failure_threshold: i64,
+        recovery_threshold: i64,
+    ) -> Result<(ProviderMonitor, bool), String> {
+        let current = self.provider_monitor(provider_id).await?;
         if !current.enabled {
             return Ok((current, false));
         }
         let now = chrono::Utc::now().to_rfc3339();
         let (failures, successes, status) = if ok {
             let successes = current.consecutive_successes.saturating_add(1);
-            let status = if successes >= current.recovery_threshold {
+            let status = if successes >= recovery_threshold {
                 "online"
             } else {
                 current.status.as_str()
@@ -1401,7 +1421,7 @@ impl Store {
             (0, successes, status.to_string())
         } else {
             let failures = current.consecutive_failures.saturating_add(1);
-            let status = if failures >= current.failure_threshold {
+            let status = if failures >= failure_threshold {
                 "offline"
             } else {
                 current.status.as_str()

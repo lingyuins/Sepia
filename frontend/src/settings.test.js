@@ -7,7 +7,34 @@ import {
   pickInterfacePreferences,
   readBrowserSettings,
   serverSettingKeys,
+  parseProviderMonitorStatusCodes,
 } from './settings.ts'
+
+test('provider monitor status code exemptions parse, deduplicate and reject invalid values', () => {
+  assert.deepEqual(parseProviderMonitorStatusCodes('401, 403 404,401'), [401, 403, 404])
+  assert.deepEqual(parseProviderMonitorStatusCodes(''), [])
+  assert.equal(parseProviderMonitorStatusCodes('99, 500'), null)
+  assert.equal(parseProviderMonitorStatusCodes('401, nope'), null)
+})
+
+test('provider monitor settings serialize global thresholds and HTTP exemptions', () => {
+  const baseline = { ...defaultSettings }
+  const edited = {
+    ...baseline,
+    providerMonitorInterval: '300',
+    providerMonitorTimeout: '15',
+    providerMonitorFailureThreshold: '2',
+    providerMonitorRecoveryThreshold: '3',
+    providerMonitorExemptStatusCodes: '401, 403, 401',
+  }
+  assert.deepEqual(changedServerSettings(edited, baseline), {
+    provider_monitor_interval_seconds: 300,
+    provider_monitor_timeout_seconds: 15,
+    provider_monitor_failure_threshold: 2,
+    provider_monitor_recovery_threshold: 3,
+    provider_monitor_exempt_status_codes: [401, 403],
+  })
+})
 
 test('external settings replace untouched fields without manufacturing a dirty draft', () => {
   const baseline = { ...defaultSettings }

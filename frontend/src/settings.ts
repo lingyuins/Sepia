@@ -4,6 +4,7 @@ export const defaultSettings: Settings = {
   workspace: 'Personal workspace', language: 'English', telemetry: false, updates: true,
   deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0',
   retries: '3', connectTimeout: '10', firstByteTimeout: '60', streamIdleTimeout: '60', retryAfterCap: '5',
+  providerMonitorInterval: '60', providerMonitorTimeout: '10', providerMonitorFailureThreshold: '1', providerMonitorRecoveryThreshold: '1', providerMonitorExemptStatusCodes: '',
   strategy: 'Failover', affinity: false, affinityTtl: '30', circuitBreaker: false,
   theme: 'Sepia dark', accent: 'Sage', reducedMotion: false, compact: false,
   requireApproval: true, pluginNetwork: false, pluginSecrets: false,
@@ -47,6 +48,11 @@ export const serverSettingKeys = [
   'firstByteTimeout',
   'streamIdleTimeout',
   'retryAfterCap',
+  'providerMonitorInterval',
+  'providerMonitorTimeout',
+  'providerMonitorFailureThreshold',
+  'providerMonitorRecoveryThreshold',
+  'providerMonitorExemptStatusCodes',
   'logBodies',
   'bodyRetentionDays',
   'normalizePrefixes',
@@ -71,6 +77,11 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   firstByteTimeout: 'first_byte_timeout_seconds',
   streamIdleTimeout: 'stream_idle_timeout_seconds',
   retryAfterCap: 'retry_after_cap_seconds',
+  providerMonitorInterval: 'provider_monitor_interval_seconds',
+  providerMonitorTimeout: 'provider_monitor_timeout_seconds',
+  providerMonitorFailureThreshold: 'provider_monitor_failure_threshold',
+  providerMonitorRecoveryThreshold: 'provider_monitor_recovery_threshold',
+  providerMonitorExemptStatusCodes: 'provider_monitor_exempt_status_codes',
   logBodies: 'log_bodies',
   bodyRetentionDays: 'body_retention_days',
   normalizePrefixes: 'model_normalize_router_prefixes',
@@ -94,11 +105,30 @@ function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unkn
       return Number(settings.streamIdleTimeout)
     case 'retryAfterCap':
       return Number(settings.retryAfterCap)
+    case 'providerMonitorInterval':
+      return Number(settings.providerMonitorInterval)
+    case 'providerMonitorTimeout':
+      return Number(settings.providerMonitorTimeout)
+    case 'providerMonitorFailureThreshold':
+      return Number(settings.providerMonitorFailureThreshold)
+    case 'providerMonitorRecoveryThreshold':
+      return Number(settings.providerMonitorRecoveryThreshold)
+    case 'providerMonitorExemptStatusCodes':
+      return parseProviderMonitorStatusCodes(settings.providerMonitorExemptStatusCodes)
     case 'bodyRetentionDays':
       return Number(settings.bodyRetentionDays)
     default:
       return settings[key]
   }
+}
+
+export function parseProviderMonitorStatusCodes(value: string): number[] | null {
+  const trimmed = value.trim()
+  if (!trimmed) return []
+  const parts = trimmed.split(/[\s,，、]+/).filter(Boolean)
+  const codes = parts.map((part) => Number(part))
+  if (codes.some((code) => !Number.isInteger(code) || code < 100 || code > 599)) return null
+  return [...new Set(codes)].sort((left, right) => left - right)
 }
 
 /** Only server fields the admin intentionally changed; untouched server state stays out of the PATCH. */

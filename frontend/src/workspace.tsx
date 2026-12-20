@@ -173,6 +173,11 @@ export type Settings = {
   firstByteTimeout: string
   streamIdleTimeout: string
   retryAfterCap: string
+  providerMonitorInterval: string
+  providerMonitorTimeout: string
+  providerMonitorFailureThreshold: string
+  providerMonitorRecoveryThreshold: string
+  providerMonitorExemptStatusCodes: string
   strategy: string
   affinity: boolean
   affinityTtl: string

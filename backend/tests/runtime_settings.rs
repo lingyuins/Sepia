@@ -64,6 +64,33 @@ async fn numeric_settings_are_validated_and_reach_the_snapshot() {
         );
     }
     store.set_setting("max_attempts", &json!(64)).await.unwrap();
+    for (key, min, max) in [
+        ("provider_monitor_interval_seconds", 5u64, 86_400u64),
+        ("provider_monitor_timeout_seconds", 1u64, 120u64),
+        ("provider_monitor_failure_threshold", 1u64, 10u64),
+        ("provider_monitor_recovery_threshold", 1u64, 10u64),
+    ] {
+        for invalid in [json!(min - 1), json!(max + 1), json!("4"), json!(1.5)] {
+            assert!(
+                store.set_setting(key, &invalid).await.is_err(),
+                "{key} accepted {invalid}"
+            );
+        }
+        store.set_setting(key, &json!(max)).await.unwrap();
+    }
+    store
+        .set_setting("provider_monitor_exempt_status_codes", &json!([401, 403]))
+        .await
+        .unwrap();
+    for invalid in [json!([99]), json!([600]), json!("401")] {
+        assert!(
+            store
+                .set_setting("provider_monitor_exempt_status_codes", &invalid)
+                .await
+                .is_err(),
+            "provider_monitor_exempt_status_codes accepted {invalid}"
+        );
+    }
     snapshots.refresh(&store).await.unwrap();
     let configured = snapshots.get();
     assert_eq!(configured.max_attempts, 64);

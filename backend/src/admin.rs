@@ -670,23 +670,10 @@ struct ProviderModelSyncInput {
 struct ProviderMonitorInput {
     #[serde(default)]
     enabled: bool,
-    #[serde(default = "default_monitor_interval")]
-    interval_seconds: i64,
-    #[serde(default = "default_monitor_timeout")]
-    timeout_seconds: i64,
-    #[serde(default = "default_monitor_threshold")]
-    failure_threshold: i64,
-    #[serde(default = "default_monitor_threshold")]
-    recovery_threshold: i64,
-}
-fn default_monitor_interval() -> i64 {
-    60
-}
-fn default_monitor_timeout() -> i64 {
-    10
-}
-fn default_monitor_threshold() -> i64 {
-    1
+    interval_seconds: Option<i64>,
+    timeout_seconds: Option<i64>,
+    failure_threshold: Option<i64>,
+    recovery_threshold: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -719,6 +706,10 @@ async fn set_provider_monitor(
     Path(id): Path<i64>,
     Json(input): Json<ProviderMonitorInput>,
 ) -> Response {
+    let current = match state.store.provider_monitor(id).await {
+        Ok(monitor) => monitor,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
     let monitor = match state
         .store
         .update_provider_monitor(

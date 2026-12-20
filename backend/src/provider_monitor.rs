@@ -1,8 +1,32 @@
 use crate::{Provider, server::AppState, store::ProviderMonitor};
 use chrono::Utc;
-use std::time::Duration;
+use serde_json::Value;
+use std::{collections::HashMap, time::Duration};
 
-fn is_due(monitor: &ProviderMonitor) -> bool {
+fn setting_u64(settings: &HashMap<String, Value>, key: &str) -> Option<u64> {
+    settings.get(key).and_then(Value::as_u64)
+}
+
+fn exempt_status_codes(settings: &HashMap<String, Value>) -> Vec<u16> {
+    settings
+        .get("provider_monitor_exempt_status_codes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter_map(|code| u16::try_from(code).ok())
+        .collect()
+}
+
+fn is_exempt_status_code(status_code: Option<u16>, exempt_codes: &[u16]) -> bool {
+    status_code.is_some_and(|code| exempt_codes.contains(&code))
+}
+
+fn monitor_outcome_succeeded(ok: bool, status_code: Option<u16>, exempt_codes: &[u16]) -> bool {
+    ok || is_exempt_status_code(status_code, exempt_codes)
+}
+
+fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
     let Some(last_checked_at) = monitor.last_checked_at.as_deref() else {
         return true;
     };
@@ -12,28 +36,41 @@ fn is_due(monitor: &ProviderMonitor) -> bool {
     Utc::now()
         .signed_duration_since(last_checked_at.with_timezone(&Utc))
         .num_seconds()
-        >= monitor.interval_seconds
+        >= interval_seconds
 }
 
 async fn check_provider(
     state: &AppState,
     provider: Provider,
     monitor: ProviderMonitor,
+    timeout_seconds: i64,
+    exempt_codes: &[u16],
 ) -> Result<bool, String> {
     let keys = state.store.provider_keys(provider.id).await?;
     let addresses = state.store.provider_endpoints(provider.id).await?;
-    let model = provider
-        .models
-        .iter()
-        .find(|model| {
-            keys.iter().any(|key| {
-                key.models
-                    .as_ref()
-                    .is_none_or(|models| models.iter().any(|item| item == *model))
-            })
+    let model = match provider.models.iter().find(|model| {
+        keys.iter().any(|key| {
+            key.models
+                .as_ref()
+                .is_none_or(|models| models.iter().any(|item| item == *model))
         })
-        .ok_or_else(|| "provider has no model served by an enabled key".to_string())?
-        .clone();
+    }) {
+        Some(model) => model.clone(),
+        None => {
+            let (_, changed) = state
+                .store
+                .record_provider_monitor_check_with_thresholds(
+                    provider.id,
+                    false,
+                    None,
+                    Some("provider has no model served by an enabled key"),
+                    monitor.failure_threshold,
+                    monitor.recovery_threshold,
+                )
+                .await?;
+            return Ok(changed);
+        }
+    };
     let mut last_error = Some("no usable provider address".to_string());
     let mut last_latency = None;
     for (index, address) in addresses.iter().enumerate() {
@@ -59,7 +96,7 @@ async fn check_provider(
             &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
         );
         let probe = tokio::time::timeout(
-            Duration::from_secs(monitor.timeout_seconds as u64),
+            Duration::from_secs(timeout_seconds as u64),
             crate::probe::probe_model_for(
                 state,
                 &target,
@@ -84,7 +121,7 @@ async fn check_provider(
                 last_latency = None;
                 last_error = Some(format!(
                     "provider monitor timed out after {} seconds",
-                    monitor.timeout_seconds
+                    timeout_seconds
                 ));
             }
         }
@@ -92,14 +129,43 @@ async fn check_provider(
     let ok = last_error.is_none();
     let (_, changed) = state
         .store
-        .record_provider_monitor_check(provider.id, ok, last_latency, last_error.as_deref())
+        .record_provider_monitor_check_with_thresholds(
+            provider.id,
+            ok,
+            last_latency,
+            last_error.as_deref(),
+            monitor.failure_threshold,
+            monitor.recovery_threshold,
+        )
         .await?;
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monitor_outcome_succeeded;
+
+    #[test]
+    fn only_success_or_exempt_reached_http_statuses_keep_provider_online() {
+        let exempt = [401_u16, 403_u16];
+        assert!(monitor_outcome_succeeded(true, None, &exempt));
+        assert!(monitor_outcome_succeeded(false, Some(401), &exempt));
+        assert!(!monitor_outcome_succeeded(false, Some(500), &exempt));
+        assert!(!monitor_outcome_succeeded(false, None, &exempt));
+    }
 }
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
+            let settings = match state.store.settings().await {
+                Ok(settings) => settings,
+                Err(message) => {
+                    eprintln!("provider monitor settings read failed: {message}");
+                    HashMap::new()
+                }
+            };
+            let exempt_codes = exempt_status_codes(&settings);
             let monitors = match state.store.provider_monitors().await {
                 Ok(monitors) => monitors,
                 Err(message) => {
@@ -123,7 +189,8 @@ pub fn spawn(state: AppState) {
                     }
                 };
                 checked = true;
-                match check_provider(&state, provider, monitor).await {
+                let timeout = monitor.timeout_seconds;
+                match check_provider(&state, provider, monitor, timeout, &exempt_codes).await {
                     Ok(status_changed) => changed |= status_changed,
                     Err(message) => eprintln!("provider monitor check failed: {message}"),
                 }

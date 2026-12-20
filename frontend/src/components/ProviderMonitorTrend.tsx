@@ -62,7 +62,7 @@ export function ProviderMonitorTrend({
   if (!monitored.length) return null
 
   return (
-    <section className="provider-monitor-trend glass-panel">
+    <section className="pm-trend glass-panel">
       <div className="panel-heading">
         <div>
           <h3>
@@ -70,7 +70,7 @@ export function ProviderMonitorTrend({
           </h3>
           <p>{t('providerMonitorChecks', { count: HISTORY_COUNT })}</p>
         </div>
-        {history.failed && history.data && <span className="provider-monitor-stale">{t('providerMonitorStale')}</span>}
+        {history.failed && history.data && <span className="pm-stale">{t('providerMonitorStale')}</span>}
       </div>
       {history.failed && !history.data ? (
         <div className="empty-state">
@@ -80,7 +80,7 @@ export function ProviderMonitorTrend({
       ) : history.loading && !history.data ? (
         <div className="empty-state">{t('loading')}</div>
       ) : (
-        <div className="provider-monitor-grid" data-count={monitored.length}>
+        <div className="pm-grid" data-count={monitored.length}>
           {monitored.map((provider, index) => {
             const checks = checksByProvider.get(provider.id) ?? []
             const cells = monitorHistoryCells(checks, HISTORY_COUNT)
@@ -92,16 +92,16 @@ export function ProviderMonitorTrend({
             return (
               <article
                 key={provider.id}
-                className={`provider-monitor-card ${monitorCardLayout(index, monitored.length) === 'featured' ? 'is-featured' : ''}`}
+                className={`pm-card ${monitorCardLayout(index, monitored.length) === 'featured' ? 'is-featured' : ''}`}
               >
-                <div className="provider-monitor-card-head">
+                <div className="pm-card-head">
                   <ProviderCell name={provider.name} />
                   <StatusText tone={statusTone(currentStatus)}>{statusLabel}</StatusText>
                 </div>
-                <div className="provider-monitor-card-meta">
+                <div className="pm-card-meta">
                   <span>{provider.monitor?.lastCheckedAt ? t('providerHealthLastCheck', { time: formatCheckTime(provider.monitor.lastCheckedAt, locale) }) : t('providerMonitorNoChecks')}</span>
                 </div>
-                <div className="provider-monitor-cells" role="list" aria-label={t('providerAvailabilityTrend')}>
+                <div className="pm-cells" role="list" aria-label={t('providerAvailabilityTrend')}>
                   {cells.map((check, cellIndex) => {
                     const status = check?.status === 'online' || check?.status === 'offline' ? check.status : 'empty'
                     const label = check
@@ -113,12 +113,12 @@ export function ProviderMonitorTrend({
                         role="listitem"
                         aria-label={label}
                         title={label}
-                        className={`provider-monitorcell is-${status}`}
+                        className={`pm-cell is-${status}`}
                       />
                     )
                   })}
                 </div>
-                <div className="provider-monitor-card-foot tabular">
+                <div className="pm-card-foot tabular">
                   <span>{checks.length ? t('providerMonitorChecks', { count: checks.length }) : t('providerMonitorNoChecks')}</span>
                   <span>{lastCheckedAt ? formatCheckTime(lastCheckedAt, locale) : '—'}{lastLatency === null || lastLatency === undefined ? '' : ` · ${lastLatency} ms`}</span>
                 </div>
