@@ -6,7 +6,7 @@ import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type ChannelGroup, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint } from '../workspace'
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
-import { rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
+import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
 import { planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
@@ -82,6 +82,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [autoSyncOpen, setAutoSyncOpen] = useState(true)
   const [monitorOpen, setMonitorOpen] = useState(true)
+  const [rewriteOpen, setRewriteOpen] = useState(false)
   useEffect(() => {
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
@@ -124,6 +125,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setAdvancedOpen(false)
     setAutoSyncOpen(true)
     setMonitorOpen(true)
+    setRewriteOpen(false)
   }, [open, provider?.id])
   useEffect(() => {
     if (!open) return
@@ -582,44 +584,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           </div>)}
         </div>}
       </section>
-      {provider && <section className={`provider-advanced-option ${autoSyncOpen ? 'expanded' : ''}`}>
-        <button type="button" className="key-section-toggle" aria-expanded={autoSyncOpen} onClick={() => setAutoSyncOpen(!autoSyncOpen)}>
-          <span>{t('providerModelAutoSync')} <InfoTip text={t('providerModelAutoSyncHint')} /></span>
-          <ChevronDown size={15} />
-        </button>
-        {autoSyncOpen && <div className="provider-advanced-option-body">
-          <div className="provider-model-sync-copy">
-            {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
-          </div>
-          <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
-          <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
-            <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
-          </button>
-        </div>}
-      </section>}
-      <section className={`provider-advanced-options ${advancedOpen ? 'expanded' : ''}`}>
-        <button type="button" className="key-section-toggle" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen(!advancedOpen)}>
-          <span>{t('advancedOptions')}</span>
-          <ChevronDown size={15} />
-        </button>
-        {advancedOpen && <div className="provider-advanced-options-content">
-          <section className={`provider-advanced-option ${monitorOpen ? 'expanded' : ''}`}>
-            <button type="button" className="key-section-toggle" aria-expanded={monitorOpen} onClick={() => setMonitorOpen(!monitorOpen)}>
-              <span>{t('providerHealthMonitor')} <InfoTip text={t('providerHealthMonitorHint')} /></span>
-              <ChevronDown size={15} />
-            </button>
-            {monitorOpen && <div className="provider-advanced-option-body provider-health-monitor">
-              <div className="provider-model-sync-copy">
-                {provider?.monitor?.enabled && provider.monitor.status === 'offline' && (
-                  <small className="key-scope-error">{provider.monitor.lastError || t('providerHealthOffline')}</small>
-                )}
-                {provider?.monitor?.enabled && provider.monitor.lastCheckedAt && <small className="field-hint">{t('providerHealthLastCheck', { time: new Date(provider.monitor.lastCheckedAt).toLocaleString() })}</small>}
-              </div>
-              <Toggle label={t('providerHealthMonitor')} checked={monitorEnabled} onChange={() => setMonitorEnabled(!monitorEnabled)} disabled={busy} />
-            </div>}
-          </section>
-        </div>}
-      </section>
       <section className="model-manager">
         <div className="channel-section-title">
           <h3>{t('modelManagement')}<span className="model-count tabular">{models.length}</span></h3>
@@ -637,7 +601,48 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         </div>
         {fetchFailed && models.length > 0 && <small className="setting-note"><AlertCircle size={13} />{t('savedModelsNote')}</small>}
       </section>
-      <RewriteEditor value={rewrite} onChange={setRewrite} />
+      <section className={`provider-advanced-options ${advancedOpen ? 'expanded' : ''}`}>
+        <button type="button" className="key-section-toggle" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen(!advancedOpen)}>
+          <span>{t('advancedOptions')}</span>
+          <ChevronDown size={15} />
+        </button>
+        {advancedOpen && <div className="provider-advanced-options-content">
+          {provider && <section className={`provider-advanced-option ${autoSyncOpen ? 'expanded' : ''}`}>
+            <button type="button" className="key-section-toggle" aria-expanded={autoSyncOpen} onClick={() => setAutoSyncOpen(!autoSyncOpen)}>
+              <span>{t('providerModelAutoSync')} <InfoTip text={t('providerModelAutoSyncHint')} /></span>
+              <ChevronDown size={15} />
+            </button>
+            {autoSyncOpen && <div className="provider-advanced-option-body">
+              <div className="provider-model-sync-copy">
+                {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
+              </div>
+              <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
+              <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
+                <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+              </button>
+            </div>}
+          </section>}
+          <section className={`provider-advanced-option ${monitorOpen ? 'expanded' : ''}`}>
+            <button type="button" className="key-section-toggle" aria-expanded={monitorOpen} onClick={() => setMonitorOpen(!monitorOpen)}>
+              <span>{t('providerHealthMonitor')} <InfoTip text={t('providerHealthMonitorHint')} /></span>
+              <ChevronDown size={15} />
+            </button>
+            {monitorOpen && <div className="provider-advanced-option-body provider-health-monitor">
+              <div className="provider-model-sync-copy">
+                {provider?.monitor?.enabled && provider.monitor.status === 'offline' && (
+                  <small className="key-scope-error">{provider.monitor.lastError || t('providerHealthOffline')}</small>
+                )}
+                {provider?.monitor?.enabled && provider.monitor.lastCheckedAt && <small className="field-hint">{t('providerHealthLastCheck', { time: new Date(provider.monitor.lastCheckedAt).toLocaleString() })}</small>}
+              </div>
+              <Toggle label={t('providerHealthMonitor')} checked={monitorEnabled} onChange={() => setMonitorEnabled(!monitorEnabled)} disabled={busy} />
+            </div>}
+          </section>
+          <section className={`provider-advanced-option provider-rewrite-option ${rewriteOpen ? 'expanded' : ''}`}>
+            <RewriteEditor value={rewrite} onChange={setRewrite} open={rewriteOpen} onOpenChange={setRewriteOpen} />
+            {!rewriteOpen && rewriteCount(rewrite) > 0 && <small className="rewrite-count tabular provider-rewrite-count">{rewriteCount(rewrite)}</small>}
+          </section>
+        </div>}
+      </section>
       </div>
       <DialogActions
         onClose={onClose}

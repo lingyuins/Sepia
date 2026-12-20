@@ -20,12 +20,21 @@ import {
 export function RewriteEditor({
   value,
   onChange,
+  open,
+  onOpenChange,
 }: {
   value: RewriteConfig
   onChange: (next: RewriteConfig) => void
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }) {
   const t = useTranslation()
-  const [open, setOpen] = useState(false)
+  const [internalOpen, setInternalOpen] = useState(false)
+  const expanded = open ?? internalOpen
+  const setExpanded = (next: boolean) => {
+    if (open === undefined) setInternalOpen(next)
+    onOpenChange?.(next)
+  }
   const [paramSamples, setParamSamples] = useState<string[]>(() => value.paramReplace.map(() => ''))
   const [promptSamples, setPromptSamples] = useState<string[]>(() => value.promptReplace.map(() => ''))
   const count = rewriteCount(value)
@@ -78,13 +87,13 @@ export function RewriteEditor({
   }
 
   return (
-    <section className={`rewrite-section ${open ? 'expanded' : ''}`}>
+    <section className={`rewrite-section ${expanded ? 'expanded' : ''}`}>
       <h3>
         <button
           type="button"
           className="key-section-toggle"
-          aria-expanded={open}
-          onClick={() => setOpen(!open)}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
         >
           <span>{t('rewriteSection')}</span>
           <InfoTip text={t('rewriteSectionHint')} />
@@ -92,7 +101,7 @@ export function RewriteEditor({
           <ChevronDown size={15} />
         </button>
       </h3>
-      {open && (
+      {expanded && (
         <div className="rewrite-body">
           <div className="rewrite-block">
             <div className="rewrite-block-head">

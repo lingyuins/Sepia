@@ -1057,6 +1057,10 @@ kbd { font-family: var(--font-mono); }
 .provider-advanced-option { border: 1px solid var(--border); border-radius: 8px; background: var(--surface-recessed); overflow: hidden; }
 .provider-advanced-option .key-section-toggle { border: 0; border-radius: 0; background: transparent; }
 .provider-advanced-option .key-section-toggle > span { display: flex; align-items: center; gap: 6px; }
+.provider-rewrite-option { position: relative; }
+.provider-rewrite-option .rewrite-section { gap: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.provider-rewrite-option .rewrite-body { padding: 14px 16px 16px; border-top: 1px solid var(--border); }
+.provider-rewrite-count { position: absolute; top: 13px; right: 36px; pointer-events: none; }
 .provider-advanced-option-body { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 14px 20px; padding: 14px 16px 16px; border-top: 1px solid var(--border); }
 .provider-advanced-option-body .provider-model-sync-copy { min-width: 0; }
 .provider-advanced-option-body .provider-model-sync-copy small { display: block; }
@@ -1389,10 +1393,8 @@ kbd { font-family: var(--font-mono); }
 .key-manager-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; }
 .key-manager-actions .button, .channel-section-title > .button { min-height: 40px; padding-inline: 0; }
 .channel-scroll .field-hint { margin: 0; }
-.channel-scroll .rewrite-section { margin-top: 18px; padding: 0; background: transparent; border: 0; }
 .channel-scroll .key-section-toggle > span { flex: initial; }
 .channel-scroll .key-section-toggle > svg { margin-left: auto; }
-.channel-scroll .rewrite-section.expanded .key-section-toggle > svg { transform: rotate(180deg); }
 .key-input-list { display: flex; flex-direction: column; gap: 8px; }
 .key-input-row { display: flex; align-items: center; gap: 7px; }
 .key-input-row .field { min-width: 0; }
@@ -1497,7 +1499,7 @@ kbd { font-family: var(--font-mono); }
   .dialog-panel.channel-dialog { padding-block: 18px; }
   .channel-dialog .channel-form { margin-top: 8px; }
   .channel-section-title { margin-bottom: 4px; }
-  .channel-dialog .channel-connections, .channel-dialog .model-manager, .channel-scroll .rewrite-section { margin-top: 12px; }
+  .channel-dialog .channel-connections, .channel-dialog .model-manager, .channel-dialog .provider-advanced-options { margin-top: 12px; }
   .channel-form > .dialog-actions { margin-top: 12px; padding-top: 12px; }
 }
 .delete-warning { display: flex; align-items: center; gap: 10px; margin-top: 20px; padding: 14px; border: 1px solid #dfc49f24; border-radius: 7px; background: #dfc49f09; color: var(--warning); font-size: 13px; }

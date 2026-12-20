@@ -35,7 +35,7 @@ fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
         >= interval_seconds
 }
 
-async fn check_provider(
+pub async fn check_provider(
     state: &AppState,
     provider: Provider,
     monitor: ProviderMonitor,
@@ -54,7 +54,13 @@ async fn check_provider(
     let mut last_error = Some("no usable HTTP(S) provider address".to_string());
     let mut last_latency = None;
     for endpoint in endpoints {
-        let parsed = match reqwest::Url::parse(endpoint.trim()) {
+        // Availability is a property of the host, not of one API route: strip
+        // the trailing protocol version segment exactly like inference's
+        // `api_base` and GET the base address, so gateways that answer 404 on
+        // a bare `/v1` are not marked offline while they serve requests.
+        let base =
+            crate::relay::api_base(endpoint.trim(), crate::relay::outbound_protocol(&provider));
+        let parsed = match reqwest::Url::parse(&base) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => url,
             _ => {
                 last_error = Some("provider monitor requires an HTTP(S) endpoint".into());

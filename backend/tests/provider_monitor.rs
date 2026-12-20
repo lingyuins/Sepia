@@ -1,5 +1,7 @@
+use axum::{Router, routing::get};
 use sepia_gateway::{NewProvider, ProviderProtocol, Store};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -131,4 +133,59 @@ async fn provider_monitor_history_endpoint_requires_session_and_returns_checks()
     assert_eq!(body["checks"][0]["provider_id"], provider.id);
     assert_eq!(body["checks"][0]["status"], "online");
     assert_eq!(body["checks"][0]["latency_ms"], 42);
+}
+
+#[tokio::test]
+async fn monitor_checks_the_base_address_instead_of_the_version_path() {
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&hits);
+    let router = Router::new().route(
+        "/",
+        get(move || {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded.lock().unwrap().push("/".to_string());
+                "console"
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, router).into_future());
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("monitor-base.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider_without_keys(NewProvider {
+            name: "Versioned base".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: format!("http://{address}/v1"),
+            models: vec!["model".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let monitor = store
+        .update_provider_monitor(provider.id, true, 5, 10, 1, 1)
+        .await
+        .unwrap();
+
+    let state = sepia_gateway::server::AppState::for_testing(store).await;
+    let changed =
+        sepia_gateway::provider_monitor::check_provider(&state, provider.clone(), monitor, 10, &[])
+            .await
+            .unwrap();
+    assert!(changed);
+
+    assert_eq!(&*hits.lock().unwrap(), &["/".to_string()]);
+    let history = state.store.provider_monitor_history(1).await.unwrap();
+    assert_eq!(history[0].status, "online");
+    assert_eq!(history[0].error, "");
+    let monitor = state.store.provider_monitor(provider.id).await.unwrap();
+    assert_eq!(monitor.status, "online");
+    assert!(monitor.last_checked_at.is_some());
 }
