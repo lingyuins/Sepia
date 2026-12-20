@@ -204,6 +204,49 @@ test('reference selection follows the visible variant and prefers the exact fami
   assert.equal(referenceVariant(filtered.base, filtered.variants).model, alias.model)
 })
 
+test('groupFamilies keeps dated snapshots under one trunk and strips date from the title', () => {
+  const families = groupFamilies(mapCatalog([
+    {
+      model: 'deepseek-v4.1-flash',
+      base_model: 'deepseek-v4.1-flash',
+      metadata: meta({ source_id: 'deepseek/base', display_name: 'DeepSeek V4.1 Flash 1017', base_model: 'deepseek-v4.1-flash' }),
+      channels: [channel()],
+    },
+    {
+      model: 'deepseek-v4.1-flash-1017',
+      base_model: 'deepseek-v4.1-flash',
+      metadata: meta({ source_id: 'deepseek/1017', display_name: 'DeepSeek V4.1 Flash 1017', base_model: 'deepseek-v4.1-flash' }),
+      channels: [channel({ provider_id: 2, provider: 'beta' })],
+    },
+    {
+      model: 'deepseek-v4.1-flash-261017',
+      base_model: 'deepseek-v4.1-flash',
+      metadata: meta({ source_id: 'deepseek/261017', display_name: 'DeepSeek V4.1 Flash 261017', base_model: 'deepseek-v4.1-flash' }),
+      channels: [channel({ provider_id: 3, provider: 'gamma' })],
+    },
+    {
+      model: 'deepseek-v4-flash-0731',
+      base_model: 'deepseek-v4-flash',
+      metadata: meta({ source_id: 'deepseek/v4-flash', display_name: 'DeepSeek V4 Flash 0731', base_model: 'deepseek-v4-flash' }),
+      channels: [channel({ provider_id: 4, provider: 'delta' })],
+    },
+  ]))
+
+  assert.equal(families.length, 2)
+  const v41 = families.find((family) => family.base === 'deepseek-v4.1-flash')
+  assert.equal(v41.displayName, 'DeepSeek V4.1 Flash')
+  assert.deepEqual(v41.variants.map((model) => model.model), [
+    'deepseek-v4.1-flash',
+    'deepseek-v4.1-flash-1017',
+    'deepseek-v4.1-flash-261017',
+  ])
+  assert.equal(v41.channels.length, 3)
+
+  const v4 = families.find((family) => family.base === 'deepseek-v4-flash')
+  assert.equal(v4.displayName, 'DeepSeek V4 Flash')
+  assert.deepEqual(v4.variants.map((model) => model.model), ['deepseek-v4-flash-0731'])
+})
+
 test('globMatch mirrors the gateway wildcard semantics', () => {
   assert.equal(globMatch('*', 'anything'), true)
   assert.equal(globMatch('gpt-*', 'gpt-4o'), true)

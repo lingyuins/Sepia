@@ -146,7 +146,6 @@ function FamilyCard({ family, isDark, list, onOpen }: {
           >
             {family.displayName}
           </button>
-          {family.base !== family.displayName && <span className="mono" title={family.base}>{family.base}</span>}
         </div>
         <CopyButton value={family.base} onCopy={() => notify(t('copied'))} />
       </div>

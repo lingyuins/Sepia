@@ -198,6 +198,32 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
   }))
 }
 
+function validMonthDay(monthText: string, dayText: string): boolean {
+  const month = Number(monthText)
+  const day = Number(dayText)
+  return Number.isInteger(month) && Number.isInteger(day)
+    && month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+function validCompactDate(value: string): boolean {
+  const monthStart = value.length === 4 ? 0 : value.length === 6 ? 2 : 4
+  return validMonthDay(value.slice(monthStart, monthStart + 2), value.slice(monthStart + 2, monthStart + 4))
+}
+
+// Compact dates in provider IDs commonly use MMDD, YYMMDD or YYYYMMDD.
+// Model Plaza treats them as variants while preserving the original ID.
+function stripModelDateSuffix(value: string): string {
+  const trimmed = value.trim().replace(/\s+/g, ' ')
+  const dashed = trimmed.match(/(?:[-\s])(\d{4}-\d{2}-\d{2})$/)
+  if (dashed) {
+    const parts = dashed[1].split('-')
+    if (validMonthDay(parts[1], parts[2])) return trimmed.slice(0, dashed.index).trim()
+  }
+  const compact = trimmed.match(/(?:[-\s])(\d{8}|\d{6}|\d{4})$/)
+  if (compact && validCompactDate(compact[1])) return trimmed.slice(0, compact.index).trim()
+  return trimmed
+}
+
 export function referenceVariant(base: string, variants: PlazaModel[]): PlazaModel {
   return variants.find((variant) => variant.model.toLowerCase() === base && variant.metadata)
     ?? variants.find((variant) => variant.metadata)
@@ -206,9 +232,10 @@ export function referenceVariant(base: string, variants: PlazaModel[]): PlazaMod
 
 function makeFamily(base: string, variants: PlazaModel[]): PlazaFamily {
   const metadata = referenceVariant(base, variants).metadata
+  const displayName = stripModelDateSuffix(metadata?.displayName || base) || base
   return {
     base,
-    displayName: metadata?.displayName || base,
+    displayName,
     metadata,
     variants,
     channels: variants.flatMap((variant) => variant.channels),
@@ -221,7 +248,7 @@ export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput |
   const compiled = 'explicitFullByKey' in rules ? rules : compileNormalizeRules(rules)
   const byBase = new Map<string, PlazaModel[]>()
   for (const model of models) {
-    const base = normalizeModelName(model.model, compiled)
+    const base = stripModelDateSuffix(normalizeModelName(model.model, compiled))
     const list = byBase.get(base) ?? []
     list.push(model)
     byBase.set(base, list)
