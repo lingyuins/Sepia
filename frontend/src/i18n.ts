@@ -1183,6 +1183,7 @@ export const translations = {
   plazaFingerprintUnscorable: ['Not enough evidence', '证据不足', '証拠不足'],
   plazaFingerprintNotModel: ['Likely not a known model', '可能不是已知模型', '既知モデルではない可能性'],
   plazaFingerprintNoResult: ['The SDK returned no usable analysis.', 'SDK 没有返回可用的分析结果。', 'SDKから有効な分析結果が返りませんでした。'],
+  plazaFingerprintTruncated: ['truncated by the upstream output limit', '上游输出达到长度限制，样本被截断', '上流の出力上限でサンプルが切り詰められました'],
   plazaPriceHint: ['USD per million tokens. Input and output must be greater than zero.', '每百万 Token 的美元价格，输入与输出必须大于 0。', '100万トークンあたりのUSD価格。入力と出力は0より大きい必要があります。'],
   plazaCacheReadPrice: ['Cache read', '缓存读取', 'キャッシュ読取'],
   plazaCacheReadPriceHint: ['Price for cached input tokens. Leave empty to bill them at the input price.', '命中缓存的输入 Token 价格；留空则按输入价计费。', 'キャッシュ命中した入力トークンの価格。空欄なら入力価格で課金されます。'],

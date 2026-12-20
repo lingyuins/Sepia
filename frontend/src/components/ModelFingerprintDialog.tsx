@@ -125,9 +125,10 @@ export function ModelFingerprintDialog({
               <div className="plaza-fingerprint-samples">
                 <strong>{t('plazaFingerprintSamples', { count: result.samples.length })}</strong>
                 {result.samples.map((sample, index) => (
-                  <span key={index} className={sample.state === 'failed' ? 'failed' : ''}>
+                  <span key={index} className={sample.state === 'failed' ? 'failed' : sample.state === 'truncated' ? 'truncated' : ''}>
                     {index + 1} · {sample.count}/{sample.expected_count}
                     {sample.first_byte_ms != null && ` · ${sample.first_byte_ms} ms`}
+                    {sample.state === 'truncated' && ` · ${t('plazaFingerprintTruncated')}`}
                     {sample.error && ` · ${sample.error}`}
                   </span>
                 ))}

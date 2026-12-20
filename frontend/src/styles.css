@@ -2294,6 +2294,7 @@ kbd { font-family: var(--font-mono); }
 .plaza-fingerprint-rank { color: var(--accent); font-weight: 700; }
 .plaza-fingerprint-samples { display: grid; gap: 6px; padding-top: 2px; color: var(--text-secondary); font-size: 12px; }
 .plaza-fingerprint-samples span.failed { color: var(--danger); }
+.plaza-fingerprint-samples span.truncated { color: var(--warning); }
 .plaza-fingerprint-note { display: grid; gap: 5px; margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
 @media (max-width: 640px) {
   .plaza-fingerprint-summary { grid-template-columns: 1fr; align-items: start; }
