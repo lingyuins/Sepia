@@ -85,6 +85,13 @@ fn upstream_detail(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
+struct ProbeSpec<'a> {
+    model: &'a str,
+    legs: &'a [Protocol],
+    prompt: &'a str,
+    keep_full_reply: bool,
+}
+
 /// Route probes select an address and an enabled, model-scoped key together.
 /// Both management transports use this entry so a key is never sent to another
 /// address merely because it belongs to the same unified provider.
@@ -151,15 +158,18 @@ pub async fn probe_prompt_for(
         &target,
         &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
     );
+    let spec = ProbeSpec {
+        model,
+        legs: &legs,
+        prompt,
+        keep_full_reply: true,
+    };
     Ok(probe_model_for_prompt(
         state,
         &target,
         &secret,
-        model,
-        &legs,
+        &spec,
         &crate::rewrite::RewriteConfig::default(),
-        prompt,
-        true,
     )
     .await)
 }
@@ -174,28 +184,21 @@ pub async fn probe_model_for(
     legs: &[Protocol],
     route_rewrite: &crate::rewrite::RewriteConfig,
 ) -> ProbeOutcome {
-    probe_model_for_prompt(
-        state,
-        provider,
-        secret,
+    let spec = ProbeSpec {
         model,
         legs,
-        route_rewrite,
-        "ping",
-        false,
-    )
-    .await
+        prompt: "ping",
+        keep_full_reply: false,
+    };
+    probe_model_for_prompt(state, provider, secret, &spec, route_rewrite).await
 }
 
 async fn probe_model_for_prompt(
     state: &crate::server::AppState,
     provider: &Provider,
     secret: &str,
-    model: &str,
-    legs: &[Protocol],
+    spec: &ProbeSpec<'_>,
     route_rewrite: &crate::rewrite::RewriteConfig,
-    prompt: &str,
-    keep_full_reply: bool,
 ) -> ProbeOutcome {
     let rewrite = crate::rewrite::merge(&provider.rewrite, route_rewrite);
     let headers = masked_headers(&rewrite);
@@ -217,15 +220,12 @@ async fn probe_model_for_prompt(
             &selection.client,
             provider,
             secret,
-            model,
-            legs,
+            spec,
             crate::relay::Timeouts {
                 first_byte_seconds: snapshot.first_byte_timeout_seconds,
                 stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
             },
             &rewrite,
-            prompt,
-            keep_full_reply,
         )
         .await;
         if let Some(proxy_ok) = outcome.proxy_health {
@@ -258,21 +258,21 @@ async fn probe_model_for_prompt(
         )
         .await;
     let mut request = ChatRequest {
-        model: model.to_string(),
-        messages: vec![Message::new(Role::User, prompt)],
-        max_tokens: Some(if keep_full_reply { 2048 } else { 512 }),
+        model: spec.model.to_string(),
+        messages: vec![Message::new(Role::User, spec.prompt)],
+        max_tokens: Some(if spec.keep_full_reply { 2048 } else { 512 }),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
     let mut outcome: Option<ProbeOutcome> = None;
-    'legs: for protocol in legs {
+    'legs: for protocol in spec.legs {
         let endpoint = crate::relay::endpoint_label(*protocol);
         let started = Instant::now();
         // Gemini carries the model in the URL path, so `model` rules rewrite the
         // string itself; every other protocol rewrites the encoded body field.
         let gemini_model = (*protocol == Protocol::Gemini)
-            .then(|| crate::rewrite::effective_model_for(model, &rewrite));
-        let encode_model = gemini_model.as_deref().unwrap_or(model);
+            .then(|| crate::rewrite::effective_model_for(spec.model, &rewrite));
+        let encode_model = gemini_model.as_deref().unwrap_or(spec.model);
         let mut encoded = match crate::protocol::encode_request(*protocol, &request, encode_model) {
             Ok(body) => body,
             Err(message) => {
@@ -283,7 +283,7 @@ async fn probe_model_for_prompt(
         crate::rewrite::apply_params(&mut encoded, &rewrite, *protocol);
         let effective_model = match gemini_model {
             Some(rewritten) => rewritten,
-            None => crate::rewrite::effective_model(&encoded, model),
+            None => crate::rewrite::effective_model(&encoded, spec.model),
         };
         let response = match crate::plugin::provider_fetch(
             state,
@@ -341,8 +341,9 @@ async fn probe_model_for_prompt(
         match crate::protocol::decode_response(*protocol, value) {
             Ok(decoded) => {
                 let reply = decoded.text.chars().take(200).collect();
-                let full_reply =
-                    keep_full_reply.then(|| decoded.text.chars().take(64 * 1024).collect());
+                let full_reply = spec
+                    .keep_full_reply
+                    .then(|| decoded.text.chars().take(64 * 1024).collect());
                 outcome = Some(ProbeOutcome {
                     ok: true,
                     latency_ms,
@@ -376,43 +377,43 @@ pub async fn probe_model(
     timeouts: crate::relay::Timeouts,
     rewrite: &crate::rewrite::RewriteConfig,
 ) -> ProbeOutcome {
-    probe_model_with_prompt(
-        client, provider, secret, model, legs, timeouts, rewrite, "ping", false,
-    )
-    .await
+    let spec = ProbeSpec {
+        model,
+        legs,
+        prompt: "ping",
+        keep_full_reply: false,
+    };
+    probe_model_with_prompt(client, provider, secret, &spec, timeouts, rewrite).await
 }
 
 async fn probe_model_with_prompt(
     client: &reqwest::Client,
     provider: &Provider,
     secret: &str,
-    model: &str,
-    legs: &[Protocol],
+    spec: &ProbeSpec<'_>,
     timeouts: crate::relay::Timeouts,
     rewrite: &crate::rewrite::RewriteConfig,
-    prompt: &str,
-    keep_full_reply: bool,
 ) -> ProbeOutcome {
     // Reasoning models spend output tokens on hidden reasoning before any
     // visible content; a tiny budget makes them answer with empty content,
     // which strict upstream gateways reject as a failed channel. Give the
     // probe enough room to finish reasoning and emit a short reply.
     let mut request = ChatRequest {
-        model: model.to_string(),
-        messages: vec![Message::new(Role::User, prompt)],
-        max_tokens: Some(if keep_full_reply { 2048 } else { 512 }),
+        model: spec.model.to_string(),
+        messages: vec![Message::new(Role::User, spec.prompt)],
+        max_tokens: Some(if spec.keep_full_reply { 2048 } else { 512 }),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
     let mut last: Option<ProbeOutcome> = None;
-    for protocol in legs {
+    for protocol in spec.legs {
         let endpoint = crate::relay::endpoint_label(*protocol);
         let started = Instant::now();
         // Same split as inference: Gemini rewrites its URL-path model, the rest
         // rewrite the encoded body field.
         let gemini_model = (*protocol == Protocol::Gemini)
-            .then(|| crate::rewrite::effective_model_for(model, rewrite));
-        let encode_model = gemini_model.as_deref().unwrap_or(model);
+            .then(|| crate::rewrite::effective_model_for(spec.model, rewrite));
+        let encode_model = gemini_model.as_deref().unwrap_or(spec.model);
         let mut encoded = match crate::protocol::encode_request(*protocol, &request, encode_model) {
             Ok(body) => body,
             Err(message) => {
@@ -423,7 +424,7 @@ async fn probe_model_with_prompt(
         crate::rewrite::apply_params(&mut encoded, rewrite, *protocol);
         let effective_model = match gemini_model {
             Some(rewritten) => rewritten,
-            None => crate::rewrite::effective_model(&encoded, model),
+            None => crate::rewrite::effective_model(&encoded, spec.model),
         };
         let overrides = crate::relay::Overrides {
             body: Some(encoded),
@@ -500,7 +501,8 @@ async fn probe_model_with_prompt(
                     error: None,
                     status_code: None,
                     reply: Some(decoded.text.chars().take(200).collect()),
-                    full_reply: keep_full_reply
+                    full_reply: spec
+                        .keep_full_reply
                         .then(|| decoded.text.chars().take(64 * 1024).collect()),
                     response_ms: Some(started.elapsed().as_millis() as i64),
                     truncated: decoded.finish_reason == FinishReason::Length,
