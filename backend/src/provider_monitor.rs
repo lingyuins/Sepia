@@ -143,20 +143,6 @@ async fn check_provider(
     Ok(changed)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::monitor_outcome_succeeded;
-
-    #[test]
-    fn only_success_or_exempt_reached_http_statuses_keep_provider_online() {
-        let exempt = [401_u16, 403_u16];
-        assert!(monitor_outcome_succeeded(true, None, &exempt));
-        assert!(monitor_outcome_succeeded(false, Some(401), &exempt));
-        assert!(!monitor_outcome_succeeded(false, Some(500), &exempt));
-        assert!(!monitor_outcome_succeeded(false, None, &exempt));
-    }
-}
-
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
@@ -223,4 +209,18 @@ pub fn spawn(state: AppState) {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monitor_outcome_succeeded;
+
+    #[test]
+    fn only_success_or_exempt_reached_http_statuses_keep_provider_online() {
+        let exempt = [401_u16, 403_u16];
+        assert!(monitor_outcome_succeeded(true, None, &exempt));
+        assert!(monitor_outcome_succeeded(false, Some(401), &exempt));
+        assert!(!monitor_outcome_succeeded(false, Some(500), &exempt));
+        assert!(!monitor_outcome_succeeded(false, None, &exempt));
+    }
 }
