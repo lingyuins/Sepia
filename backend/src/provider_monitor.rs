@@ -108,7 +108,9 @@ async fn check_provider(
         )
         .await;
         match probe {
-            Ok(outcome) if outcome.ok => {
+            Ok(outcome)
+                if monitor_outcome_succeeded(outcome.ok, outcome.status_code, exempt_codes) =>
+            {
                 last_latency = Some(outcome.latency_ms);
                 last_error = None;
                 break;
@@ -176,10 +178,23 @@ pub fn spawn(state: AppState) {
             };
             let mut checked = false;
             let mut changed = false;
-            for monitor in monitors
-                .into_iter()
-                .filter(|monitor| monitor.enabled && is_due(monitor))
-            {
+            for mut monitor in monitors.into_iter().filter(|monitor| {
+                let interval = setting_u64(&settings, "provider_monitor_interval_seconds")
+                    .map_or(monitor.interval_seconds, |value| value as i64);
+                monitor.enabled && is_due(monitor, interval)
+            }) {
+                monitor.interval_seconds =
+                    setting_u64(&settings, "provider_monitor_interval_seconds")
+                        .map_or(monitor.interval_seconds, |value| value as i64);
+                monitor.timeout_seconds =
+                    setting_u64(&settings, "provider_monitor_timeout_seconds")
+                        .map_or(monitor.timeout_seconds, |value| value as i64);
+                monitor.failure_threshold =
+                    setting_u64(&settings, "provider_monitor_failure_threshold")
+                        .map_or(monitor.failure_threshold, |value| value as i64);
+                monitor.recovery_threshold =
+                    setting_u64(&settings, "provider_monitor_recovery_threshold")
+                        .map_or(monitor.recovery_threshold, |value| value as i64);
                 let provider = match state.store.provider(monitor.provider_id).await {
                     Ok(provider) if provider.enabled => provider,
                     Ok(_) => continue,

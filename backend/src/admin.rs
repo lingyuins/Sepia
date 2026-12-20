@@ -715,10 +715,12 @@ async fn set_provider_monitor(
         .update_provider_monitor(
             id,
             input.enabled,
-            input.interval_seconds,
-            input.timeout_seconds,
-            input.failure_threshold,
-            input.recovery_threshold,
+            input.interval_seconds.unwrap_or(current.interval_seconds),
+            input.timeout_seconds.unwrap_or(current.timeout_seconds),
+            input.failure_threshold.unwrap_or(current.failure_threshold),
+            input
+                .recovery_threshold
+                .unwrap_or(current.recovery_threshold),
         )
         .await
     {

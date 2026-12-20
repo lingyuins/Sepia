@@ -490,6 +490,38 @@ impl Store {
                 _ => return Err("body_retention_days must be an integer between 0 and 3650".into()),
             }
         }
+        let monitor_range = match key {
+            "provider_monitor_interval_seconds" => Some((5, 86_400)),
+            "provider_monitor_timeout_seconds" => Some((1, 120)),
+            "provider_monitor_failure_threshold" | "provider_monitor_recovery_threshold" => {
+                Some((1, 10))
+            }
+            _ => None,
+        };
+        if let Some((minimum, maximum)) = monitor_range {
+            match value.as_u64() {
+                Some(number) if (minimum..=maximum).contains(&number) => {}
+                _ => {
+                    return Err(format!(
+                        "{key} must be an integer between {minimum} and {maximum}"
+                    ));
+                }
+            }
+        }
+        if key == "provider_monitor_exempt_status_codes" {
+            let Some(codes) = value.as_array() else {
+                return Err("provider_monitor_exempt_status_codes must be an array".into());
+            };
+            if codes.iter().any(|code| {
+                !code
+                    .as_u64()
+                    .is_some_and(|number| (100..=599).contains(&number))
+            }) {
+                return Err(
+                    "provider_monitor_exempt_status_codes must contain HTTP codes between 100 and 599".into(),
+                );
+            }
+        }
         // The MCP switch is a plain boolean: a string like "false" must never be
         // read back as truthy by the server-side check.
         if matches!(
