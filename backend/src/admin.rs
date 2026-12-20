@@ -296,6 +296,10 @@ pub struct ProviderProbeInput {
     test: ProviderTestInput,
 }
 #[derive(Deserialize)]
+struct FingerprintInput {
+    model: String,
+}
+#[derive(Deserialize)]
 pub struct RouteInput {
     slug: String,
     name: String,
@@ -2199,6 +2203,38 @@ async fn resolve_test_target(
         .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))?;
     Ok((provider, secret))
 }
+/// Test a configured model against lmfpd's three-challenge reference detector.
+/// This is a diagnostic probe, so it never enters inference quotas or request logs.
+async fn fingerprint_provider(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<FingerprintInput>,
+) -> Response {
+    let model = input.model.trim();
+    if model.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    let provider = match state.store.providers().await {
+        Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
+            Some(provider) => provider,
+            None => return error(StatusCode::NOT_FOUND, "provider not found"),
+        },
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    if !provider.models.iter().any(|candidate| candidate == model) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "provider does not serve this model",
+        );
+    }
+    match crate::fingerprint::detect(&state, &provider, model).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) if message == "no key serves this model" => {
+            error(StatusCode::BAD_REQUEST, message)
+        }
+        Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
 async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let route = match state.store.routes().await {
         Ok(routes) => match routes.into_iter().find(|route| route.id == id) {
@@ -3138,7 +3174,11 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
     // `/routes/{id}/test` and subscription refreshes only probe upstreams.
-    if path.ends_with("/test") || path.ends_with("/probe") || path.ends_with("/refresh") {
+    if path.ends_with("/test")
+        || path.ends_with("/probe")
+        || path.ends_with("/refresh")
+        || path.ends_with("/fingerprint")
+    {
         return None;
     }
     MUTATION_DOMAINS.iter().find_map(|(prefix, domains)| {
@@ -3230,6 +3270,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/routes/{id}", axum::routing::put(update_route))
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/probe", post(probe_provider))
+        .route("/providers/{id}/fingerprint", post(fingerprint_provider))
         .route(
             "/providers/{id}/model-sync",
             axum::routing::put(set_provider_model_sync),

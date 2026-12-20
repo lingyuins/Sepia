@@ -16,6 +16,9 @@ pub struct ProbeOutcome {
     /// apply to this field, never to transport failures or timeouts.
     pub status_code: Option<u16>,
     pub reply: Option<String>,
+    /// Complete decoded text for internal diagnostic consumers. The public JSON
+    /// projection keeps `reply` capped for the existing probe UI.
+    pub full_reply: Option<String>,
     /// Effective upstream model after built-in parameter rewriting (the model
     /// actually sent to the upstream, which may differ from the candidate).
     pub effective_model: String,
@@ -35,6 +38,7 @@ fn failure(started: Instant, endpoint: &'static str, error: String) -> ProbeOutc
         error: Some(error),
         status_code: None,
         reply: None,
+        full_reply: None,
         effective_model: String::new(),
         headers: Vec::new(),
         proxy_health: None,
@@ -77,12 +81,11 @@ fn upstream_detail(body: &str) -> String {
 /// Route probes select an address and an enabled, model-scoped key together.
 /// Both management transports use this entry so a key is never sent to another
 /// address merely because it belongs to the same unified provider.
-pub async fn probe_route_candidate(
+async fn select_probe_target(
     state: &crate::server::AppState,
     provider: &Provider,
     model: &str,
-    route_rewrite: &crate::rewrite::RewriteConfig,
-) -> Result<ProbeOutcome, String> {
+) -> Result<(Provider, String), String> {
     let addresses = state.store.provider_endpoints(provider.id).await?;
     let keys = state.store.provider_keys(provider.id).await?;
     let (address, key) = addresses
@@ -104,15 +107,54 @@ pub async fn probe_route_candidate(
         .store
         .upstream_key_by_id(provider.id, key.id, &state.keys)
         .await?;
-    let target = Provider {
-        endpoint: address.endpoint.clone(),
-        ..provider.clone()
-    };
+    Ok((
+        Provider {
+            endpoint: address.endpoint.clone(),
+            ..provider.clone()
+        },
+        secret,
+    ))
+}
+
+pub async fn probe_route_candidate(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    model: &str,
+    route_rewrite: &crate::rewrite::RewriteConfig,
+) -> Result<ProbeOutcome, String> {
+    let (target, secret) = select_probe_target(state, provider, model).await?;
     let legs = crate::server::candidate_protocols(
         &target,
         &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
     );
     Ok(probe_model_for(state, &target, &secret, model, &legs, route_rewrite).await)
+}
+
+/// Run one arbitrary prompt through the same provider selection and outbound
+/// protocol path as a real inference probe. It deliberately avoids logging and
+/// quota admission because fingerprint challenges are diagnostic probes.
+pub async fn probe_prompt_for(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    model: &str,
+    prompt: &str,
+) -> Result<ProbeOutcome, String> {
+    let (target, secret) = select_probe_target(state, provider, model).await?;
+    let legs = crate::server::candidate_protocols(
+        &target,
+        &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
+    );
+    Ok(probe_model_for_prompt(
+        state,
+        &target,
+        &secret,
+        model,
+        &legs,
+        &crate::rewrite::RewriteConfig::default(),
+        prompt,
+        true,
+    )
+    .await)
 }
 
 /// Probe entry that routes plugin-backed providers through the plugin fetch
@@ -124,6 +166,29 @@ pub async fn probe_model_for(
     model: &str,
     legs: &[Protocol],
     route_rewrite: &crate::rewrite::RewriteConfig,
+) -> ProbeOutcome {
+    probe_model_for_prompt(
+        state,
+        provider,
+        secret,
+        model,
+        legs,
+        route_rewrite,
+        "ping",
+        false,
+    )
+    .await
+}
+
+async fn probe_model_for_prompt(
+    state: &crate::server::AppState,
+    provider: &Provider,
+    secret: &str,
+    model: &str,
+    legs: &[Protocol],
+    route_rewrite: &crate::rewrite::RewriteConfig,
+    prompt: &str,
+    keep_full_reply: bool,
 ) -> ProbeOutcome {
     let rewrite = crate::rewrite::merge(&provider.rewrite, route_rewrite);
     let headers = masked_headers(&rewrite);
@@ -141,7 +206,7 @@ pub async fn probe_model_for(
                 state.http(),
             )
             .await;
-        let mut outcome = probe_model(
+        let mut outcome = probe_model_with_prompt(
             &selection.client,
             provider,
             secret,
@@ -152,6 +217,8 @@ pub async fn probe_model_for(
                 stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
             },
             &rewrite,
+            prompt,
+            keep_full_reply,
         )
         .await;
         if let Some(proxy_ok) = outcome.proxy_health {
@@ -185,7 +252,7 @@ pub async fn probe_model_for(
         .await;
     let mut request = ChatRequest {
         model: model.to_string(),
-        messages: vec![Message::new(Role::User, "ping")],
+        messages: vec![Message::new(Role::User, prompt)],
         max_tokens: Some(512),
         ..Default::default()
     };
@@ -242,6 +309,7 @@ pub async fn probe_model_for(
                 error: Some(format!("upstream HTTP {status} ({endpoint}): {detail}")),
                 status_code: Some(status.as_u16()),
                 reply: None,
+                full_reply: None,
                 effective_model: effective_model.clone(),
                 headers: headers.clone(),
                 proxy_health: None,
@@ -263,13 +331,17 @@ pub async fn probe_model_for(
         };
         match crate::protocol::decode_response(*protocol, value) {
             Ok(decoded) => {
+                let reply = decoded.text.chars().take(200).collect();
+                let full_reply =
+                    keep_full_reply.then(|| decoded.text.chars().take(64 * 1024).collect());
                 outcome = Some(ProbeOutcome {
                     ok: true,
                     latency_ms,
                     endpoint,
                     error: None,
                     status_code: None,
-                    reply: Some(decoded.text.chars().take(200).collect()),
+                    reply: Some(reply),
+                    full_reply,
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
                     proxy_health: None,
@@ -293,13 +365,30 @@ pub async fn probe_model(
     timeouts: crate::relay::Timeouts,
     rewrite: &crate::rewrite::RewriteConfig,
 ) -> ProbeOutcome {
+    probe_model_with_prompt(
+        client, provider, secret, model, legs, timeouts, rewrite, "ping", false,
+    )
+    .await
+}
+
+async fn probe_model_with_prompt(
+    client: &reqwest::Client,
+    provider: &Provider,
+    secret: &str,
+    model: &str,
+    legs: &[Protocol],
+    timeouts: crate::relay::Timeouts,
+    rewrite: &crate::rewrite::RewriteConfig,
+    prompt: &str,
+    keep_full_reply: bool,
+) -> ProbeOutcome {
     // Reasoning models spend output tokens on hidden reasoning before any
     // visible content; a tiny budget makes them answer with empty content,
     // which strict upstream gateways reject as a failed channel. Give the
     // probe enough room to finish reasoning and emit a short reply.
     let mut request = ChatRequest {
         model: model.to_string(),
-        messages: vec![Message::new(Role::User, "ping")],
+        messages: vec![Message::new(Role::User, prompt)],
         max_tokens: Some(512),
         ..Default::default()
     };
@@ -366,6 +455,7 @@ pub async fn probe_model(
                 error: Some(message),
                 status_code: Some(status.as_u16()),
                 reply: None,
+                full_reply: None,
                 effective_model: effective_model.clone(),
                 headers: Vec::new(),
                 proxy_health: Some(status.as_u16() != 407),
@@ -397,6 +487,8 @@ pub async fn probe_model(
                     error: None,
                     status_code: None,
                     reply: Some(decoded.text.chars().take(200).collect()),
+                    full_reply: keep_full_reply
+                        .then(|| decoded.text.chars().take(64 * 1024).collect()),
                     effective_model,
                     headers: Vec::new(),
                     proxy_health: Some(true),

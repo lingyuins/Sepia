@@ -25,6 +25,7 @@ import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../
 import { Dropdown } from '../components/Dropdown'
 import { PlazaReference } from '../components/PlazaReference'
 import { PlazaPriceEditor, type PriceTarget } from '../components/PlazaPriceEditor'
+import { ModelFingerprintDialog, type ModelFingerprintTarget } from '../components/ModelFingerprintDialog'
 import {
   catalogTimestamp,
   channelPriceRange,
@@ -216,6 +217,7 @@ export function PlazaView() {
   const [reloadKey, setReloadKey] = useState(0)
   const [loading, setLoading] = useState(true)
   const [priceTarget, setPriceTarget] = useState<PriceTarget | null>(null)
+  const [fingerprintTarget, setFingerprintTarget] = useState<ModelFingerprintTarget | null>(null)
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [selectedBase, setSelectedBase] = useState<string | null>(null)
 
@@ -720,6 +722,7 @@ export function PlazaView() {
         open={Boolean(selectedBase && selectedFamily && variant)}
         onClose={() => {
           setPriceTarget(null)
+          setFingerprintTarget(null)
           setSelectedModel(null)
           setSelectedBase(null)
         }}
@@ -775,6 +778,17 @@ export function PlazaView() {
                     {session?.can_edit && (
                       <button
                         type="button"
+                        className="button secondary plaza-fingerprint-button"
+                        onClick={() => setFingerprintTarget({ providerId: channel.providerId, provider: channel.provider, model: variant.model })}
+                        title={t('plazaFingerprintHint')}
+                      >
+                        <Sparkles size={15} aria-hidden="true" />
+                        {t('plazaFingerprint')}
+                      </button>
+                    )}
+                    {session?.can_edit && (
+                      <button
+                        type="button"
                         className="button secondary plaza-edit-channel-price"
                         onClick={() => setPriceTarget({ channel })}
                       >
@@ -810,6 +824,10 @@ export function PlazaView() {
           />
         )}
       </Modal>
+      <ModelFingerprintDialog
+        target={fingerprintTarget}
+        onClose={() => setFingerprintTarget(null)}
+      />
     </>
   )
 }
