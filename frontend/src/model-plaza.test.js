@@ -242,6 +242,22 @@ test('groupFamilies keeps dated snapshots under one trunk and strips date from t
   ])
   assert.equal(v41.channels.length, 3)
 
+  const attachedDateFamilies = groupFamilies(mapCatalog([
+    {
+      model: 'deepseekv4.1flash0721', base_model: 'deepseekv4.1flash0721',
+      metadata: meta({ display_name: 'DeepSeek V4.1 Flash 0721' }), channels: [channel()],
+    },
+    {
+      model: 'deepseekv4.1flash1214', base_model: 'deepseekv4.1flash1214',
+      metadata: meta({ display_name: 'DeepSeek V4.1 Flash 1214' }), channels: [channel({ provider_id: 2 })],
+    },
+  ]))
+  assert.equal(attachedDateFamilies.length, 1)
+  assert.equal(attachedDateFamilies[0].displayName, 'DeepSeek V4.1 Flash')
+  assert.deepEqual(attachedDateFamilies[0].variants.map((model) => model.model), [
+    'deepseekv4.1flash0721', 'deepseekv4.1flash1214',
+  ])
+
   const v4 = families.find((family) => family.base === 'deepseek-v4-flash')
   assert.equal(v4.displayName, 'DeepSeek V4 Flash')
   assert.deepEqual(v4.variants.map((model) => model.model), ['deepseek-v4-flash-0731'])

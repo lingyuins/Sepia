@@ -733,7 +733,29 @@ export function PlazaView() {
       >
         {selectedFamily && variant && (
           <div className="plaza-detail">
-            <PlazaReference
+            <div className="plaza-detail-layout">
+              <nav className="plaza-variant-nav" aria-label={t('plazaReferenceVariant')}>
+                <strong>{t('plazaReferenceVariant')}</strong>
+                <div className="plaza-variant-nav-list">
+                  {selectedFamily.variants.map((item) => (
+                    <button
+                      type="button"
+                      key={item.model}
+                      className={item.model === variant.model ? 'active' : ''}
+                      onClick={() => {
+                        setSelectedModel(item.model)
+                        setPriceTarget(null)
+                      }}
+                      title={item.model}
+                    >
+                      <span className="mono">{item.model}</span>
+                      {item.model === variant.model && <span aria-hidden="true">›</span>}
+                    </button>
+                  ))}
+                </div>
+              </nav>
+              <div className="plaza-detail-main">
+                <PlazaReference
               key={selectedFamily.base}
               family={selectedFamily}
               variant={variant}
@@ -814,6 +836,8 @@ export function PlazaView() {
                 </section>
               )
             })}
+              </div>
+            </div>
           </div>
         )}
         {priceTarget && session?.can_edit && (

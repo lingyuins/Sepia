@@ -2220,6 +2220,20 @@ kbd { font-family: var(--font-mono); }
 .dialog-panel.plaza-dialog > h2, .dialog-panel.plaza-price-dialog > h2 { padding-right: 42px; overflow-wrap: anywhere; }
 .plaza-detail, .plaza-meta, .plaza-channel { display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
 .plaza-detail { margin-top: 18px; }
+.plaza-detail-layout { display: grid; grid-template-columns: minmax(190px, 230px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.plaza-detail-main { min-width: 0; display: grid; gap: 12px; }
+.plaza-variant-nav { position: sticky; top: 0; display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-recessed); }
+.plaza-variant-nav > strong { color: var(--text-secondary); font-size: 12px; }
+.plaza-variant-nav-list { display: grid; gap: 5px; max-height: min(56vh, 520px); overflow: auto; }
+.plaza-variant-nav-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 9px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-secondary); text-align: left; cursor: pointer; }
+.plaza-variant-nav-list button:hover, .plaza-variant-nav-list button.active { border-color: var(--accent-border); background: var(--surface); color: var(--text); }
+.plaza-variant-nav-list button span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) {
+  .plaza-detail-layout { grid-template-columns: 1fr; }
+  .plaza-variant-nav { position: static; }
+  .plaza-variant-nav-list { display: flex; max-height: none; overflow-x: auto; overflow-y: hidden; }
+  .plaza-variant-nav-list button { flex: 0 0 auto; max-width: 240px; }
+}
 .plaza-channel-compare-note { color: var(--text-muted); font-size: 12px; }
 .plaza-meta, .plaza-channel { padding: 16px; }
 .plaza-meta-controls, .plaza-meta-heading, .plaza-channel-head, .plaza-variant-head, .plaza-reference-actions, .plaza-source-state { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }

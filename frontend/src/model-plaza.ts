@@ -222,6 +222,8 @@ function stripModelDateSuffix(value: string): string {
   }
   const compact = trimmed.match(/(?:[-\s])(\d{8}|\d{6}|\d{4})$/)
   if (compact && validCompactDate(compact[1])) return trimmed.slice(0, compact.index).trim()
+  const attached = trimmed.match(/([a-zA-Z][a-zA-Z0-9.:-]*?)(\d{8}|\d{6}|\d{4})$/)
+  if (attached && validCompactDate(attached[2])) return attached[1].trim()
   return trimmed
 }
 
