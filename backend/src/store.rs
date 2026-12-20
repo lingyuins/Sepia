@@ -1406,8 +1406,21 @@ impl Store {
         failure_threshold: i64,
         recovery_threshold: i64,
     ) -> Result<(ProviderMonitor, bool), String> {
-        let current = self.provider_monitor(provider_id).await?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .map(Self::provider_monitor_from_row)
+            .unwrap_or_else(|| Self::default_provider_monitor(provider_id));
         if !current.enabled {
+            tx.rollback().await.map_err(|e| e.to_string())?;
             return Ok((current, false));
         }
         let now = chrono::Utc::now().to_rfc3339();
@@ -1429,7 +1442,6 @@ impl Store {
             (failures, 0, status.to_string())
         };
         let changed = current.status != status;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE provider_monitor SET status = ?, consecutive_failures = ?, consecutive_successes = ?, last_checked_at = ?, last_success_at = CASE WHEN ? THEN ? ELSE last_success_at END, last_error = ?, last_latency_ms = ? WHERE provider_id = ?")
             .bind(&status)
             .bind(failures)

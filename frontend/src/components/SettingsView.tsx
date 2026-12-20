@@ -885,6 +885,7 @@ export default function SettingsView() {
                       value={draft.providerMonitorExemptStatusCodes}
                       onChange={(value) => update('providerMonitorExemptStatusCodes', value)}
                       hint={t('providerHealthExemptStatusCodesHint')}
+                      required={false}
                     />
                   </div>
                 </section>
