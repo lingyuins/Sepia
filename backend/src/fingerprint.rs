@@ -44,14 +44,8 @@ pub async fn detect(state: &AppState, provider: &Provider, model: &str) -> Resul
             .or(outcome.reply.clone())
             .unwrap_or_default();
         let count = lmfpd::parse_numbers(&text).len() as u64;
-        let state = if !outcome.ok {
-            "failed"
-        } else if outcome.truncated {
-            has_truncated_sample = true;
-            "truncated"
-        } else {
-            "complete"
-        };
+        let (state, truncated) = sample_state(outcome.ok, outcome.truncated);
+        has_truncated_sample |= truncated;
         outputs.push(lmfpd::Output {
             text,
             expected_count,
@@ -67,20 +61,8 @@ pub async fn detect(state: &AppState, provider: &Provider, model: &str) -> Resul
         }));
     }
 
-    let (analysis, error) = if has_truncated_sample {
-        (
-            None,
-            Some(
-                "one or more fingerprint challenges were truncated; reference scoring skipped"
-                    .to_string(),
-            ),
-        )
-    } else {
-        match detector.analyze(&outputs, false) {
-            Ok(analysis) => (Some(analysis), None),
-            Err(error) => (None, Some(error.to_string())),
-        }
-    };
+    let (analysis, error) =
+        score_outputs(has_truncated_sample, || detector.analyze(&outputs, false));
     Ok(json!({
         "model": model,
         "built_at": detector.built_at(),
@@ -88,4 +70,66 @@ pub async fn detect(state: &AppState, provider: &Provider, model: &str) -> Resul
         "analysis": analysis,
         "error": error,
     }))
+}
+
+const TRUNCATED_SCORE_ERROR: &str =
+    "one or more fingerprint challenges were truncated; reference scoring skipped";
+
+fn sample_state(ok: bool, truncated: bool) -> (&'static str, bool) {
+    if !ok {
+        ("failed", false)
+    } else if truncated {
+        ("truncated", true)
+    } else {
+        ("complete", false)
+    }
+}
+
+fn score_outputs<T, E>(
+    has_truncated_sample: bool,
+    score: impl FnOnce() -> Result<T, E>,
+) -> (Option<T>, Option<String>)
+where
+    E: std::fmt::Display,
+{
+    if has_truncated_sample {
+        (None, Some(TRUNCATED_SCORE_ERROR.to_string()))
+    } else {
+        match score() {
+            Ok(analysis) => (Some(analysis), None),
+            Err(error) => (None, Some(error.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TRUNCATED_SCORE_ERROR, sample_state, score_outputs};
+
+    #[test]
+    fn sample_state_marks_only_successful_length_limited_outputs_as_truncated() {
+        assert_eq!(sample_state(false, true), ("failed", false));
+        assert_eq!(sample_state(true, true), ("truncated", true));
+        assert_eq!(sample_state(true, false), ("complete", false));
+    }
+
+    #[test]
+    fn truncated_output_skips_reference_scoring() {
+        let mut called = false;
+        let (analysis, error) = score_outputs(true, || {
+            called = true;
+            Ok::<_, &str>(())
+        });
+
+        assert!(!called);
+        assert!(analysis.is_none());
+        assert_eq!(error.as_deref(), Some(TRUNCATED_SCORE_ERROR));
+    }
+
+    #[test]
+    fn complete_output_propagates_scoring_result() {
+        let (analysis, error) = score_outputs(false, || Ok::<_, &str>("scored"));
+        assert_eq!(analysis, Some("scored"));
+        assert_eq!(error, None);
+    }
 }
