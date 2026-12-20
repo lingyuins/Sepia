@@ -18,12 +18,8 @@ fn exempt_status_codes(settings: &HashMap<String, Value>) -> Vec<u16> {
         .collect()
 }
 
-fn is_exempt_status_code(status_code: Option<u16>, exempt_codes: &[u16]) -> bool {
-    status_code.is_some_and(|code| exempt_codes.contains(&code))
-}
-
-fn monitor_outcome_succeeded(ok: bool, status_code: Option<u16>, exempt_codes: &[u16]) -> bool {
-    ok || is_exempt_status_code(status_code, exempt_codes)
+fn http_status_succeeded(status_code: u16, exempt_codes: &[u16]) -> bool {
+    (100..400).contains(&status_code) || exempt_codes.contains(&status_code)
 }
 
 fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
@@ -46,87 +42,79 @@ async fn check_provider(
     timeout_seconds: i64,
     exempt_codes: &[u16],
 ) -> Result<bool, String> {
-    let keys = state.store.provider_keys(provider.id).await?;
     let addresses = state.store.provider_endpoints(provider.id).await?;
-    let model = match provider.models.iter().find(|model| {
-        keys.iter().any(|key| {
-            key.models
-                .as_ref()
-                .is_none_or(|models| models.iter().any(|item| item == *model))
-        })
-    }) {
-        Some(model) => model.clone(),
-        None => {
-            let (_, changed) = state
-                .store
-                .record_provider_monitor_check_with_thresholds(
-                    provider.id,
-                    false,
-                    None,
-                    Some("provider has no model served by an enabled key"),
-                    monitor.failure_threshold,
-                    monitor.recovery_threshold,
-                )
-                .await?;
-            return Ok(changed);
-        }
+    let endpoints: Vec<String> = if addresses.is_empty() {
+        vec![provider.endpoint.clone()]
+    } else {
+        addresses
+            .into_iter()
+            .map(|address| address.endpoint)
+            .collect()
     };
-    let mut last_error = Some("no usable provider address".to_string());
+    let mut last_error = Some("no usable HTTP(S) provider address".to_string());
     let mut last_latency = None;
-    for (index, address) in addresses.iter().enumerate() {
-        let Some(key) = keys.iter().find(|key| {
-            key.endpoint_id.map_or(index == 0, |id| id == address.id)
-                && key
-                    .models
-                    .as_ref()
-                    .is_none_or(|models| models.iter().any(|item| item == &model))
-        }) else {
-            continue;
+    for endpoint in endpoints {
+        let parsed = match reqwest::Url::parse(endpoint.trim()) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+            _ => {
+                last_error = Some("provider monitor requires an HTTP(S) endpoint".into());
+                continue;
+            }
         };
-        let secret = state
-            .store
-            .upstream_key_by_id(provider.id, key.id, &state.keys)
-            .await?;
-        let target = Provider {
-            endpoint: address.endpoint.clone(),
-            ..provider.clone()
-        };
-        let legs = crate::server::candidate_protocols(
-            &target,
-            &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
-        );
-        let probe = tokio::time::timeout(
-            Duration::from_secs(timeout_seconds as u64),
-            crate::probe::probe_model_for(
-                state,
-                &target,
-                &secret,
-                &model,
-                &legs,
-                &crate::rewrite::RewriteConfig::default(),
-            ),
-        )
-        .await;
-        match probe {
-            Ok(outcome)
-                if monitor_outcome_succeeded(outcome.ok, outcome.status_code, exempt_codes) =>
-            {
-                last_latency = Some(outcome.latency_ms);
-                last_error = None;
-                break;
-            }
-            Ok(outcome) => {
-                last_latency = Some(outcome.latency_ms);
-                last_error = outcome.error;
-            }
-            Err(_) => {
-                last_latency = None;
-                last_error = Some(format!(
-                    "provider monitor timed out after {} seconds",
-                    timeout_seconds
-                ));
-            }
+        let snapshot = state.snapshots.get();
+        let selection = state
+            .proxies
+            .select(
+                &state.store,
+                &state.keys,
+                provider.proxy_pool_id,
+                snapshot.proxy_pool_enabled,
+                snapshot.connect_timeout_seconds,
+                state.http(),
+            )
+            .await;
+        let started = std::time::Instant::now();
+        let mut request = selection
+            .client
+            .get(parsed)
+            .timeout(Duration::from_secs(timeout_seconds as u64));
+        for (name, value) in crate::rewrite::header_pairs(&provider.rewrite) {
+            request = request.header(name, value);
         }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let latency = started.elapsed().as_millis() as i64;
+                let message = error.to_string();
+                state
+                    .proxies
+                    .record(&state.store, &selection, false, latency, &message)
+                    .await;
+                last_latency = Some(latency);
+                last_error = Some(message);
+                continue;
+            }
+        };
+        let latency = started.elapsed().as_millis() as i64;
+        let status_code = response.status().as_u16();
+        let ok = http_status_succeeded(status_code, exempt_codes);
+        let error = (!ok).then(|| format!("provider endpoint returned HTTP {status_code}"));
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                true,
+                latency,
+                error.as_deref().unwrap_or_default(),
+            )
+            .await;
+        last_latency = Some(latency);
+        if ok {
+            last_error = None;
+            break;
+        }
+        last_error = error;
     }
     let ok = last_error.is_none();
     let (_, changed) = state
@@ -213,14 +201,15 @@ pub fn spawn(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::monitor_outcome_succeeded;
+    use super::http_status_succeeded;
 
     #[test]
-    fn only_success_or_exempt_reached_http_statuses_keep_provider_online() {
+    fn only_non_error_or_exempt_http_statuses_keep_provider_online() {
         let exempt = [401_u16, 403_u16];
-        assert!(monitor_outcome_succeeded(true, None, &exempt));
-        assert!(monitor_outcome_succeeded(false, Some(401), &exempt));
-        assert!(!monitor_outcome_succeeded(false, Some(500), &exempt));
-        assert!(!monitor_outcome_succeeded(false, None, &exempt));
+        assert!(http_status_succeeded(200, &exempt));
+        assert!(http_status_succeeded(302, &exempt));
+        assert!(http_status_succeeded(401, &exempt));
+        assert!(!http_status_succeeded(401, &[]));
+        assert!(!http_status_succeeded(500, &exempt));
     }
 }
