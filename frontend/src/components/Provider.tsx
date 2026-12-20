@@ -582,27 +582,27 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           </div>)}
         </div>}
       </section>
+      {provider && <section className={`provider-advanced-option ${autoSyncOpen ? 'expanded' : ''}`}>
+        <button type="button" className="key-section-toggle" aria-expanded={autoSyncOpen} onClick={() => setAutoSyncOpen(!autoSyncOpen)}>
+          <span>{t('providerModelAutoSync')} <InfoTip text={t('providerModelAutoSyncHint')} /></span>
+          <ChevronDown size={15} />
+        </button>
+        {autoSyncOpen && <div className="provider-advanced-option-body">
+          <div className="provider-model-sync-copy">
+            {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
+          </div>
+          <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
+          <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
+            <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+          </button>
+        </div>}
+      </section>}
       <section className={`provider-advanced-options ${advancedOpen ? 'expanded' : ''}`}>
         <button type="button" className="key-section-toggle" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen(!advancedOpen)}>
           <span>{t('advancedOptions')}</span>
           <ChevronDown size={15} />
         </button>
         {advancedOpen && <div className="provider-advanced-options-content">
-          {provider && <section className={`provider-advanced-option ${autoSyncOpen ? 'expanded' : ''}`}>
-            <button type="button" className="key-section-toggle" aria-expanded={autoSyncOpen} onClick={() => setAutoSyncOpen(!autoSyncOpen)}>
-              <span>{t('providerModelAutoSync')} <InfoTip text={t('providerModelAutoSyncHint')} /></span>
-              <ChevronDown size={15} />
-            </button>
-            {autoSyncOpen && <div className="provider-advanced-option-body">
-              <div className="provider-model-sync-copy">
-                {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
-              </div>
-              <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
-              <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
-                <RefreshCw className={modelSyncBusy ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
-              </button>
-            </div>}
-          </section>}
           <section className={`provider-advanced-option ${monitorOpen ? 'expanded' : ''}`}>
             <button type="button" className="key-section-toggle" aria-expanded={monitorOpen} onClick={() => setMonitorOpen(!monitorOpen)}>
               <span>{t('providerHealthMonitor')} <InfoTip text={t('providerHealthMonitorHint')} /></span>
