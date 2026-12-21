@@ -758,6 +758,7 @@ export function PlazaView() {
                 <PlazaReference
               key={selectedFamily.base}
               variant={variant}
+              metadataSyncedAt={catalog?.fetched_at ?? null}
               canEdit={Boolean(session?.can_edit)}
               onAdopt={(channel, quote) => setPriceTarget({ channel, quote })}
               onEdit={(channel) => setPriceTarget({ channel })}

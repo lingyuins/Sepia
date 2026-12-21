@@ -51,18 +51,25 @@ function ReferenceDetails({ meta }: { meta: ModelMeta }) {
 }
 
 type SourceResult = {
-  variant: PlazaModel
+  /** The raw model id the stored sources were read for. */
+  model: string
   data?: SourceMetadata
   error?: string
 }
 
 export function PlazaReference({
   variant,
+  metadataSyncedAt,
   canEdit,
   onAdopt,
   onEdit,
 }: {
   variant: PlazaModel
+  /**
+   * The catalog's `fetched_at`. It changes only when the gateway stores a new
+   * metadata sync — the one event that can change the stored sources.
+   */
+  metadataSyncedAt: string | null
   onAdopt: (channel: PlazaChannel, quote: PlazaQuoteChoice) => void
   canEdit: boolean
   onEdit: (channel: PlazaChannel) => void
@@ -75,24 +82,32 @@ export function PlazaReference({
   const channels = variant.channels
   const selectedChannel =
     channels.find((channel) => channel.providerId === targetProviderId) ?? channels[0] ?? null
+  const model = variant.model
 
+  // The stored sources depend on the raw model id alone. Every providers/routes
+  // SSE push re-reads the catalog, which re-creates this `variant` object even
+  // when nothing about the model changed (the provider monitor publishes
+  // `providers` on every check cycle). Such a reload must not clear the open
+  // detail's reference data or flash the loading state: only another model, a
+  // newer metadata sync or an explicit retry re-reads.
   useEffect(() => {
     const controller = new AbortController()
     setResult(undefined)
-    const query = new URLSearchParams({ model: variant.model })
+    const query = new URLSearchParams({ model })
     api<SourceMetadata>(`/api/v1/models/metadata/sources?${query}`, { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setResult({ variant, data })
+        if (!controller.signal.aborted) setResult({ model, data })
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setResult({ variant, error: String(cause) })
+        if (!controller.signal.aborted) setResult({ model, error: String(cause) })
       })
     return () => controller.abort()
-  }, [variant, retry])
+  }, [model, metadataSyncedAt, retry])
 
-  // Old requests and previous catalog revisions must never label another
-  // variant's price as the one currently selected.
-  const current = result?.variant === variant ? result : undefined
+  // A result belongs to the raw model id it was read for: a read that is still
+  // in flight or finished for another variant must never label its price as
+  // the one currently selected.
+  const current = result?.model === model ? result : undefined
   const data = current?.data
   const customPrimary = data?.primary !== undefined
   const tabs = {
