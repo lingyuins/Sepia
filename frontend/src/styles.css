@@ -2296,9 +2296,25 @@ kbd { font-family: var(--font-mono); }
 .plaza-fingerprint-samples span.failed { color: var(--danger); }
 .plaza-fingerprint-samples span.truncated { color: var(--warning); }
 .plaza-fingerprint-note { display: grid; gap: 5px; margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
+.plaza-fingerprint-past { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 10px 14px; border-radius: 8px; background: var(--surface-recessed); color: var(--text-secondary); font-size: 13px; }
+.plaza-fingerprint-past .button { min-height: 36px; }
+.plaza-fingerprint-history { display: grid; gap: 8px; padding-top: 14px; border-top: 1px solid var(--border); }
+.plaza-fingerprint-history > strong { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 14px; }
+.plaza-fingerprint-history-list { display: grid; gap: 6px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.plaza-fingerprint-history-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 10px; align-items: center; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-recessed); text-align: left; }
+.plaza-fingerprint-history-row[aria-pressed='true'] { border-color: var(--accent); }
+.plaza-fingerprint-history-time { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.plaza-fingerprint-history-model { display: grid; gap: 2px; min-width: 0; }
+.plaza-fingerprint-history-model strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plaza-fingerprint-history-model small { overflow: hidden; color: var(--text-secondary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.plaza-fingerprint-history-error { overflow: hidden; color: var(--danger); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.plaza-fingerprint-history-note { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 13px; }
+.plaza-fingerprint-history-note[role='alert'] { color: var(--danger); }
 @media (max-width: 640px) {
   .plaza-fingerprint-summary { grid-template-columns: 1fr; align-items: start; }
   .plaza-fingerprint-button { margin-left: 0; }
+  .plaza-fingerprint-history-row { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 4px; }
+  .plaza-fingerprint-history-time { grid-column: 1 / -1; }
 }
 .plaza-source-state { color: var(--text-secondary); font-size: 14px; }
 .plaza-source-state[role='alert'], .plaza-editor-note[role='alert'] { color: var(--danger); }

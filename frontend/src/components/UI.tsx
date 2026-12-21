@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
 import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
@@ -67,6 +67,45 @@ export function ProviderCell({ name }: { name: string }) {
   )
 }
 
+// A touch that moves farther than this is a swipe, not a tap.
+const OUTSIDE_SWIPE_SLOP = 10
+
+// Headless UI 1.7 closes a dialog on every `touchend` outside its panel
+// without looking at how far the finger moved, so a scroll swipe that began on
+// the backdrop dismissed the dialog on phones. `touchend` carries the final
+// position: a touch that moved past the slop is a swipe and that one close is
+// swallowed. A real tap still closes, in every dialog of the console.
+function useOutsideSwipeGuard(open: boolean) {
+  const swipe = useRef(false)
+  useEffect(() => {
+    if (!open) return
+    let x = 0
+    let y = 0
+    const onTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0]
+      x = touch?.clientX ?? 0
+      y = touch?.clientY ?? 0
+    }
+    const onTouchEnd = (event: TouchEvent) => {
+      const touch = event.changedTouches[0]
+      if (!touch || Math.hypot(touch.clientX - x, touch.clientY - y) <= OUTSIDE_SWIPE_SLOP) return
+      // Captured on `window`: it runs before Headless UI's own capture
+      // listener on `document`, which calls `onClose` during this dispatch.
+      swipe.current = true
+      setTimeout(() => {
+        swipe.current = false
+      }, 0)
+    }
+    window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true })
+    window.addEventListener('touchend', onTouchEnd, { capture: true, passive: true })
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart, true)
+      window.removeEventListener('touchend', onTouchEnd, true)
+    }
+  }, [open])
+  return swipe
+}
+
 export function Modal({
   open,
   onClose,
@@ -85,8 +124,16 @@ export function Modal({
   size?: string
 }) {
   const t = useTranslation()
+  const swipe = useOutsideSwipeGuard(open)
   return (
-    <Dialog open={open} onClose={onClose} className="dialog-root">
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (swipe.current) return
+        onClose()
+      }}
+      className="dialog-root"
+    >
       <div className="dialog-backdrop" aria-hidden="true" />
       <div className="dialog-position">
         <Dialog.Panel className={`dialog-panel glass-panel ${size}`}>

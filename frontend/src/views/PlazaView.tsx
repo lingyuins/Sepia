@@ -843,11 +843,19 @@ export function PlazaView() {
             onClose={() => setPriceTarget((current) => current === priceTarget ? null : current)}
           />
         )}
+        {/* Nested inside the detail dialog on purpose, and mounted only while
+            open. Headless UI treats a dialog as stacked only when it is rendered
+            within the parent Dialog: rendered beside it, the detail dialog
+            treated every touch inside this one as an outside tap on phones and
+            closed them both. Mounted while closed, it would instead keep the
+            detail dialog from closing on an outside tap or Escape. */}
+        {fingerprintTarget && (
+          <ModelFingerprintDialog
+            target={fingerprintTarget}
+            onClose={() => setFingerprintTarget(null)}
+          />
+        )}
       </Modal>
-      <ModelFingerprintDialog
-        target={fingerprintTarget}
-        onClose={() => setFingerprintTarget(null)}
-      />
     </>
   )
 }

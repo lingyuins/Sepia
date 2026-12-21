@@ -1,9 +1,10 @@
-export type FingerprintTone = 'positive' | 'warning' | 'neutral'
+export type FingerprintTone = 'positive' | 'warning' | 'danger' | 'neutral'
 export type FingerprintDecisionKey =
   | 'plazaFingerprintScored'
   | 'plazaFingerprintPartial'
   | 'plazaFingerprintUnscorable'
   | 'plazaFingerprintNotModel'
+  | 'plazaFingerprintFailed'
 
 export type FingerprintDecision = {
   key: FingerprintDecisionKey
@@ -18,6 +19,8 @@ export function fingerprintDecisionInfo(decision: string): FingerprintDecision {
       return { key: 'plazaFingerprintPartial', tone: 'warning' }
     case 'not_model':
       return { key: 'plazaFingerprintNotModel', tone: 'warning' }
+    case 'failed':
+      return { key: 'plazaFingerprintFailed', tone: 'danger' }
     case 'unscorable':
     default:
       return { key: 'plazaFingerprintUnscorable', tone: 'neutral' }
@@ -68,5 +71,19 @@ export type FingerprintResponse = {
   samples: FingerprintSample[]
   analysis: FingerprintAnalysis | null
   error: string | null
+}
+
+/** One stored test of a provider model, newest first in the history list. */
+export type FingerprintRun = {
+  id: number
+  provider_id: number
+  model: string
+  decision: string
+  prediction: string
+  prediction_name: string
+  probability: number | null
+  error: string | null
+  response: FingerprintResponse
+  created_at: string
 }
 

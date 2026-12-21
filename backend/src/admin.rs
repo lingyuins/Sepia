@@ -2227,12 +2227,56 @@ async fn fingerprint_provider(
             "provider does not serve this model",
         );
     }
-    match crate::fingerprint::detect(&state, &provider, model).await {
+    let outcome = crate::fingerprint::detect(&state, &provider, model).await;
+    // Every attempted test becomes history — a failed one included — so an
+    // earlier result stays reviewable. A history write failure is logged and
+    // never changes the diagnosis.
+    let stored = match &outcome {
+        Ok(value) => crate::fingerprint::stored_response(value),
+        Err(message) => crate::fingerprint::failure_response(model, message),
+    };
+    if let Err(write) = state
+        .store
+        .record_fingerprint_run(provider.id, model, &stored)
+        .await
+    {
+        eprintln!("fingerprint history write failed: {write}");
+    }
+    match outcome {
         Ok(value) => Json(value).into_response(),
         Err(message) if message == crate::probe::NO_KEY_SERVES_MODEL => {
             error(StatusCode::BAD_REQUEST, message)
         }
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+
+#[derive(Deserialize)]
+struct FingerprintHistoryQuery {
+    model: String,
+}
+
+/// The stored tests of one provider model, newest first. Input errors are not
+/// tests, so they are never part of the history.
+async fn fingerprint_history(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<FingerprintHistoryQuery>,
+) -> Response {
+    let model = query.model.trim();
+    if model.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    match state.store.provider(id).await {
+        Ok(_) => {}
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+    match state.store.fingerprint_runs(id, model).await {
+        Ok(runs) => Json(json!({ "runs": runs })).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
@@ -3271,6 +3315,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/providers/{id}/test", post(test_provider))
         .route("/providers/{id}/probe", post(probe_provider))
         .route("/providers/{id}/fingerprint", post(fingerprint_provider))
+        .route(
+            "/providers/{id}/fingerprint/history",
+            get(fingerprint_history),
+        )
         .route(
             "/providers/{id}/model-sync",
             axum::routing::put(set_provider_model_sync),

@@ -996,6 +996,63 @@ async fn fingerprint_endpoint_auth_input_and_no_key_regressions() {
         hits.0.lock().unwrap().is_empty(),
         "no upstream probe may run"
     );
+
+    // The failed test is history for the model it ran for. The input errors
+    // above and an unknown provider are not tests and leave no rows.
+    let scoped_out = client
+        .get(format!(
+            "http://{address}/api/v1/providers/{}/fingerprint/history?model=scoped-out",
+            provider.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scoped_out.status(), 200);
+    let value: Value = scoped_out.json().await.unwrap();
+    let runs = value["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["decision"], "failed");
+    assert_eq!(runs[0]["error"], sepia_gateway::probe::NO_KEY_SERVES_MODEL);
+    assert_eq!(runs[0]["response"]["error"], runs[0]["error"]);
+    assert!(runs[0]["response"]["analysis"].is_null());
+    assert!(!runs[0]["created_at"].as_str().unwrap().is_empty());
+    // Every authenticated role may read the history.
+    let served = client
+        .get(format!(
+            "http://{address}/api/v1/providers/{}/fingerprint/history?model=gpt-a",
+            provider.id
+        ))
+        .header("cookie", &viewer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert!(
+        served.json::<Value>().await.unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let blank = client
+        .get(format!(
+            "http://{address}/api/v1/providers/{}/fingerprint/history?model=%20",
+            provider.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank.status(), 400);
+    let missing_provider = client
+        .get(format!(
+            "http://{address}/api/v1/providers/99999/fingerprint/history?model=gpt-a"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_provider.status(), 404);
 }
 
 #[tokio::test]
@@ -1079,4 +1136,63 @@ async fn fingerprint_scores_three_probes_from_the_data_dir_cache_without_network
     }
     assert!(store.requests().await.unwrap().is_empty());
     assert!(cache.exists(), "the data-dir cache survives the load");
+
+    // The finished test is stored together with the diagnosis it produced.
+    let stored = client
+        .get(format!(
+            "http://{address}/api/v1/providers/{}/fingerprint/history?model=gpt-a",
+            provider.id
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status(), 200);
+    let value: Value = stored.json().await.unwrap();
+    let runs = value["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["decision"], "unscorable");
+    assert_eq!(runs[0]["prediction"], "");
+    assert!(runs[0]["probability"].is_null());
+    assert!(runs[0]["error"].is_null());
+    assert_eq!(runs[0]["model"], "gpt-a");
+    assert_eq!(runs[0]["response"]["samples"].as_array().unwrap().len(), 3);
+
+    // Only the newest twenty tests of a provider model are kept.
+    for index in 0..24 {
+        store
+            .record_fingerprint_run(
+                provider.id,
+                "gpt-a",
+                &json!({
+                    "model": "gpt-a",
+                    "analysis": {
+                        "decision": "scored",
+                        "prediction": format!("run-{index}"),
+                        "probability": 0.4321,
+                    },
+                    "samples": [],
+                    "error": null,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let runs = store.fingerprint_runs(provider.id, "gpt-a").await.unwrap();
+    let predictions: Vec<&str> = runs.iter().map(|run| run.prediction.as_str()).collect();
+    assert_eq!(predictions.len(), 20);
+    assert_eq!(predictions[0], "run-23");
+    assert_eq!(predictions[19], "run-4");
+    assert!(runs.windows(2).all(|pair| pair[0].id > pair[1].id));
+    assert_eq!(runs[0].probability, Some(0.4321));
+
+    // Removing the provider removes its test history with it.
+    store.delete_provider(provider.id).await.unwrap();
+    assert!(
+        store
+            .fingerprint_runs(provider.id, "gpt-a")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

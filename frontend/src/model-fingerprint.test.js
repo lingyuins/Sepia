@@ -6,6 +6,7 @@ test('maps SDK decisions to visible tones and labels', () => {
   assert.deepEqual(fingerprintDecisionInfo('scored'), { key: 'plazaFingerprintScored', tone: 'positive' })
   assert.deepEqual(fingerprintDecisionInfo('partial'), { key: 'plazaFingerprintPartial', tone: 'warning' })
   assert.deepEqual(fingerprintDecisionInfo('not_model'), { key: 'plazaFingerprintNotModel', tone: 'warning' })
+  assert.deepEqual(fingerprintDecisionInfo('failed'), { key: 'plazaFingerprintFailed', tone: 'danger' })
   assert.deepEqual(fingerprintDecisionInfo('future_decision'), { key: 'plazaFingerprintUnscorable', tone: 'neutral' })
 })
 
