@@ -21,16 +21,21 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
   const routeModels = modelOptions.filter((model) => model.route).map((model) => model.value)
   const providerModels = modelOptions.filter((model) => !model.route).map((model) => model.value)
   const emptyDraft = (): KeyPolicyDraft => ({ name: '', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: [...routeModels], providerModels: [...providerModels], allowedGroups: [], modelGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false })
-  const [draft, setDraft] = useState<KeyPolicyDraft>(emptyDraft)
+  // Editing opens with the stored values; creating always starts from the
+  // default all-selected draft. Seed synchronously on mount (the parent keys
+  // the editing instance by key id) so the very first render already carries
+  // the stored values — an open-effect re-seed left one empty render that
+  // raced the console smoke test. The success reset keeps a reused instance
+  // clean for the next open.
+  const [draft, setDraft] = useState<KeyPolicyDraft>(() => (initial ? { ...initial } : emptyDraft()))
   const [limitsOpen, setLimitsOpen] = useState(false)
   const [accessTab, setAccessTab] = useState<'modelGroups' | 'routeGroups' | 'keyModels' | 'keyGroups' | 'keyExcluded'>('modelGroups')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  // Editing opens with the stored values; creating always starts from the
-  // default all-selected draft. Re-seed on every open so a cancelled edit
-  // never leaks into the next dialog.
+  // A reused instance (the create dialog) resets while hidden so a cancelled
+  // draft never leaks into the next open; the reset never races an open read.
   useEffect(() => {
-    if (open) { setDraft(initial ? { ...initial } : emptyDraft()); setError(''); setAccessTab('modelGroups'); setLimitsOpen(false) }
+    if (!open) { setDraft(initial ? { ...initial } : emptyDraft()); setError(''); setAccessTab('modelGroups'); setLimitsOpen(false) }
   }, [open])
   const update = <K extends keyof KeyPolicyDraft>(key: K, value: KeyPolicyDraft[K]) => { setDraft((current) => ({ ...current, [key]: value })); setError('') }
   const toggleListItem = (key: 'routeModels' | 'providerModels' | 'allowedGroups', value: string) => update(key, draft[key].includes(value) ? draft[key].filter((item) => item !== value) : [...draft[key], value])
