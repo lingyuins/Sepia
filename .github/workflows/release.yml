@@ -178,22 +178,18 @@ jobs:
       # Prove the Bullseye glibc baseline on the oldest supported hosts instead
       # of only on the ubuntu-24.04 runner: Debian 11 (glibc 2.31, amd64) and
       # Ubuntu 20.04 (glibc 2.31, arm64) run the same packaged smoke script.
+      # The official buildpack-deps *-curl variants ship curl + ca-certificates
+      # on those exact bases — installing via apt inside the bare images 404s
+      # once the frozen index's package versions rotate out of the mirror pool.
       - name: Smoke unpacked release on the oldest supported glibc
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         shell: bash
         run: |
-          image=${{ matrix.artifact == 'linux-arm64' && 'ubuntu:20.04' || 'debian:bullseye-slim' }}
+          image=${{ matrix.artifact == 'linux-arm64' && 'buildpack-deps:focal-curl' || 'buildpack-deps:bullseye-curl' }}
           docker run --rm --network host \
             -v "$PWD/smoke/sepia-$PACKAGE_VERSION-${{ matrix.artifact }}:/package:ro" \
             -v "$PWD/scripts/smoke-release.sh:/smoke-release.sh:ro" \
-            "$image" bash -c '
-              set -e
-              if command -v apt-get >/dev/null; then
-                apt-get update >/dev/null
-                apt-get install -y --no-install-recommends curl ca-certificates >/dev/null
-              fi
-              bash /smoke-release.sh /package 15200
-            '
+            "$image" bash /smoke-release.sh /package 15200
       - name: Create SHA-256 checksum
         shell: bash
         working-directory: dist
