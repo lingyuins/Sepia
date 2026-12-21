@@ -757,12 +757,7 @@ export function PlazaView() {
               <div className="plaza-detail-main">
                 <PlazaReference
               key={selectedFamily.base}
-              family={selectedFamily}
               variant={variant}
-              onChangeVariant={(model) => {
-                setSelectedModel(model)
-                setPriceTarget(null)
-              }}
               canEdit={Boolean(session?.can_edit)}
               onAdopt={(channel, quote) => setPriceTarget({ channel, quote })}
               onEdit={(channel) => setPriceTarget({ channel })}

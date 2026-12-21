@@ -1,5 +1,5 @@
 import type { RouteRule } from './workspace'
-import { compileNormalizeRules, normalizeModelName, type CompiledRules, type NormalizeRulesInput } from './model-normalize.ts'
+import { compileNormalizeRules, explicitCanonical, normalizeModelName, type CompiledRules, type NormalizeRulesInput } from './model-normalize.ts'
 import { normalizeRouteStrategy } from './route-strategy.ts'
 
 export type PlazaChannel = {
@@ -250,13 +250,13 @@ function makeFamily(base: string, familyKey: string, variants: PlazaModel[]): Pl
 // hint and may already have removed a variant targeted by an explicit rule.
 export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput | CompiledRules = {}): PlazaFamily[] {
   const compiled = 'explicitFullByKey' in rules ? rules : compileNormalizeRules(rules)
-  const allowDateFamilyMerge = compiled.explicitFullByKey.size === 0 && compiled.explicitBaseByKey.size === 0
   const byFamilyKey = new Map<string, PlazaModel[]>()
-  const normalized = new Map<PlazaModel, string>()
   for (const model of models) {
+    // Date merging is per-model: an operator-mapped canonical owns its family
+    // verbatim, while every unmapped name still folds dated snapshots into
+    // one trunk. One explicit mapping must never disable merging catalog-wide.
     const base = normalizeModelName(model.model, compiled)
-    normalized.set(model, base)
-    const familyKey = allowDateFamilyMerge ? stripModelDateSuffix(base) : base
+    const familyKey = explicitCanonical(model.model, compiled) !== null ? base : stripModelDateSuffix(base)
     const list = byFamilyKey.get(familyKey) ?? []
     list.push(model)
     byFamilyKey.set(familyKey, list)
@@ -264,9 +264,7 @@ export function groupFamilies(models: PlazaModel[], rules: NormalizeRulesInput |
   const families: PlazaFamily[] = []
   for (const [familyKey, variants] of byFamilyKey) {
     variants.sort((a, b) => a.model.localeCompare(b.model))
-    const normalizedBase = normalized.get(variants.find((variant) => normalized.get(variant) === familyKey) ?? variants[0]) ?? familyKey
-    const base = allowDateFamilyMerge ? familyKey : normalizedBase
-    families.push(makeFamily(base, familyKey, variants))
+    families.push(makeFamily(familyKey, familyKey, variants))
   }
   families.sort((a, b) => a.base.localeCompare(b.base))
   return families

@@ -91,17 +91,24 @@ export function compileNormalizeRules(rules: NormalizeRulesInput = {}): Compiled
 
 const DEFAULT_RULES = compileNormalizeRules()
 
+// explicitCanonical returns the operator-mapped canonical for this name, or
+// null when no explicit mapping covers it. Lookup mirrors normalizeModelName:
+// full router-base key first, then the functional-suffix-stripped base key.
+export function explicitCanonical(name: string, rules: CompiledRules = DEFAULT_RULES): string | null {
+  if (!name || (rules.explicitFullByKey.size === 0 && rules.explicitBaseByKey.size === 0)) return null
+  const routerBase = stripPathAndRouterPrefix(name.trim(), rules.routerPrefixes).toLowerCase()
+  const fullCanonical = rules.explicitFullByKey.get(dotDashKey(routerBase))
+  if (fullCanonical) return fullCanonical
+  const base = stripFunctionalSuffixes(routerBase, rules.functionalSuffixes).toLowerCase()
+  return rules.explicitBaseByKey.get(dotDashKey(base)) ?? null
+}
+
 export function normalizeModelName(name: string, rules: CompiledRules = DEFAULT_RULES): string {
   if (!name) return ''
   const trimmed = name.trim()
+  const canonical = explicitCanonical(trimmed, rules)
+  if (canonical) return canonical
   const routerBase = stripPathAndRouterPrefix(trimmed, rules.routerPrefixes).toLowerCase()
-  if (rules.explicitFullByKey.size > 0 || rules.explicitBaseByKey.size > 0) {
-    const fullCanonical = rules.explicitFullByKey.get(dotDashKey(routerBase))
-    if (fullCanonical) return fullCanonical
-    const base = stripFunctionalSuffixes(routerBase, rules.functionalSuffixes).toLowerCase()
-    const baseCanonical = rules.explicitBaseByKey.get(dotDashKey(base))
-    if (baseCanonical) return baseCanonical
-  }
   const result = stripFunctionalSuffixes(routerBase, rules.functionalSuffixes).trim().toLowerCase()
   // Malformed path-like inputs must not disappear from the plaza.
   return result || trimmed.toLowerCase()

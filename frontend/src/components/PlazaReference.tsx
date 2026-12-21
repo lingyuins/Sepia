@@ -9,7 +9,6 @@ import {
   priceFields,
   type ModelMeta,
   type PlazaChannel,
-  type PlazaFamily,
   type PlazaModel,
   type SourceMetadata,
 } from '../model-plaza'
@@ -58,16 +57,12 @@ type SourceResult = {
 }
 
 export function PlazaReference({
-  family,
   variant,
-  onChangeVariant,
   canEdit,
   onAdopt,
   onEdit,
 }: {
-  family: PlazaFamily
   variant: PlazaModel
-  onChangeVariant: (model: string) => void
   onAdopt: (channel: PlazaChannel, quote: PlazaQuoteChoice) => void
   canEdit: boolean
   onEdit: (channel: PlazaChannel) => void
@@ -152,14 +147,6 @@ export function PlazaReference({
   return (
     <section className="plaza-meta glass-panel">
       <div className="plaza-meta-controls">
-        {family.variants.length > 1 && (
-          <Dropdown
-            label={t('plazaReferenceVariant')}
-            value={variant.model}
-            options={family.variants.map((item) => ({ value: item.model, label: item.model }))}
-            onChange={onChangeVariant}
-          />
-        )}
         {canEdit && channels.length > 1 && (
           <Dropdown
             label={t('plazaPriceTarget')}
