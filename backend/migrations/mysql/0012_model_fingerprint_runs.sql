@@ -4,7 +4,7 @@
 CREATE TABLE `model_fingerprint_runs` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `provider_id` BIGINT NOT NULL,
-  `model` TEXT NOT NULL,
+  `model` VARCHAR(255) NOT NULL,
   `decision` VARCHAR(32) NOT NULL,
   `prediction` TEXT NOT NULL,
   `prediction_name` TEXT NOT NULL,
