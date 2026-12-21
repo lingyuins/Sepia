@@ -2,8 +2,10 @@ use axum::{Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store,
     server::{AppState, app},
+    store::UserRole,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -81,6 +83,26 @@ async fn responses_only_upstream() -> SocketAddr {
     serve(Router::new().fallback(handler)).await
 }
 
+async fn session_cookie(client: &reqwest::Client, address: SocketAddr, username: &str) -> String {
+    let login = client
+        .post(format!("http://{address}/api/v1/auth/login"))
+        .json(&json!({"username":username,"password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200, "login failed for {username}");
+    login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
 async fn admin(address: SocketAddr, store: &Store) -> (reqwest::Client, String) {
     let client = reqwest::Client::new();
     let url = format!("http://{address}");
@@ -91,23 +113,7 @@ async fn admin(address: SocketAddr, store: &Store) -> (reqwest::Client, String) 
         .send()
         .await
         .unwrap();
-    let login = client
-        .post(format!("{url}/api/v1/auth/login"))
-        .json(&json!({"username":"admin","password":"correct horse"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), 200);
-    let cookie = login
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let cookie = session_cookie(&client, address, "admin").await;
     (client, cookie)
 }
 
@@ -760,4 +766,317 @@ async fn saved_provider_key_uses_its_address_unless_the_draft_overrides_it() {
     assert_eq!(second_hits.0.lock().unwrap().len(), 2);
     assert_eq!(draft_hits.0.lock().unwrap().len(), 2);
     db.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint reference-bank fixtures. The bank/detector layout mirrors the
+// lmfpd codec (u32 LE header length, JSON header, pad to 4, then float32
+// values grouped by byte position); dimensions follow the SDK's ranker:
+// hellinger 355, ordered 74, positional 102+220, width 429.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn f32_field(values: &[f32], floats: &mut Vec<f32>) -> Value {
+    if values.is_empty() {
+        return json!([]);
+    }
+    let offset = floats.len();
+    floats.extend_from_slice(values);
+    json!({"$f32": offset, "n": values.len()})
+}
+
+fn f32_rows(rows: &[Vec<f32>], floats: &mut Vec<f32>) -> Value {
+    Value::Array(rows.iter().map(|row| f32_field(row, floats)).collect())
+}
+
+fn preprocessing(sizes: &[usize], floats: &mut Vec<f32>) -> Value {
+    Value::Array(
+        sizes
+            .iter()
+            .map(|&size| {
+                json!({
+                    "mean": f32_field(&vec![0.0; size], floats),
+                    "scale": f32_field(&vec![1.0; size], floats),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn feature_bank(models: usize, size: usize, floats: &mut Vec<f32>) -> Value {
+    json!({
+        "feature_mean": f32_field(&vec![0.0; size], floats),
+        "feature_scale": f32_field(&vec![1.0; size], floats),
+        "nuisance_basis": f32_rows(&[vec![0.0; size]], floats),
+        "centroids": f32_rows(&vec![vec![0.0; size]; models], floats),
+    })
+}
+
+/// A minimal valid one-identity detector binary (no rerank/calibration).
+fn fingerprint_detector() -> Vec<u8> {
+    const HELLINGER: usize = 355;
+    const ORDERED: usize = 74;
+    const POSITIONAL: [usize; 4] = [HELLINGER, ORDERED, 102, 220];
+    const WIDTH: usize = HELLINGER + ORDERED;
+    let models = 1usize;
+    let mut floats: Vec<f32> = Vec::new();
+    let header = json!({
+        "schema": "shared-detector-v2",
+        "bank_built_at": "2026-12-21T00:00:00Z",
+        "base_sha256": "test-base",
+        "model_ids": ["fixture-model"],
+        "response_counts": [300.0],
+        "ranker": {
+            "head_params": preprocessing(&[HELLINGER, ORDERED], &mut floats),
+            "full_params": preprocessing(&[HELLINGER, ORDERED], &mut floats),
+            "lda_weights": f32_rows(&vec![vec![0.0; WIDTH]; models], &mut floats),
+            "lda_bias": f32_field(&vec![0.0; models], &mut floats),
+            "references": [f32_rows(&[vec![0.0; WIDTH]], &mut floats)],
+            "positional": {
+                "params": preprocessing(&POSITIONAL, &mut floats),
+                "weights": f32_rows(&vec![vec![0.0; POSITIONAL.iter().sum()]; models], &mut floats),
+                "bias": f32_field(&vec![0.0; models], &mut floats),
+            },
+            "bank": {
+                "hellinger": feature_bank(models, HELLINGER, &mut floats),
+                "ordered_blocks": {
+                    "feature_mean": f32_field(&vec![0.0; ORDERED], &mut floats),
+                    "feature_scale": f32_field(&vec![1.0; ORDERED], &mut floats),
+                    "nuisance_basis": f32_rows(&[vec![0.0; ORDERED]], &mut floats),
+                    "centroids": f32_rows(&vec![vec![0.0; ORDERED]; models], &mut floats),
+                    "environment_centroids": [f32_rows(&vec![vec![0.0; ORDERED]; models], &mut floats)],
+                },
+            },
+            "blend": {"frequency": 0.5, "positional": 0.5},
+        },
+    });
+    let header_bytes = serde_json::to_vec(&header).unwrap();
+    let mut binary = Vec::new();
+    binary.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    binary.extend_from_slice(&header_bytes);
+    while binary.len() % 4 != 0 {
+        binary.push(0);
+    }
+    // Byte planes: all first bytes, then all second bytes, and so on.
+    for shift in 0..4 {
+        for value in &floats {
+            binary.push(value.to_le_bytes()[shift]);
+        }
+    }
+    binary
+}
+
+fn fingerprint_bank() -> Value {
+    json!({
+        "built_at": "2026-12-21T00:00:00Z",
+        "models": [{
+            "id": "fixture-model",
+            "display_name": "Fixture Model",
+            "family": "fixture",
+            "family_name": "Fixture",
+            "response_count": 300.0,
+        }],
+    })
+}
+
+/// The packed cache file: u32 LE bundle length, bundle.json, detector binary.
+fn fingerprint_cache(bundle: &[u8], detector: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(4 + bundle.len() + detector.len());
+    packed.extend_from_slice(&(bundle.len() as u32).to_le_bytes());
+    packed.extend_from_slice(bundle);
+    packed.extend_from_slice(detector);
+    packed
+}
+
+#[tokio::test]
+async fn fingerprint_endpoint_auth_input_and_no_key_regressions() {
+    let (upstream, hits) = chat_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("fingerprint.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "fp".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["gpt-a".into(), "scoped-out".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "gpt-key",
+            &[("gpt-key".into(), vec!["gpt-a".into()])],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.data_directory = directory.path().to_path_buf();
+    let address = serve(app(state)).await;
+    let (client, cookie) = admin(address, &store).await;
+    store
+        .create_user("viewer", "correct horse", UserRole::Viewer)
+        .await
+        .unwrap();
+    let viewer = session_cookie(&client, address, "viewer").await;
+    let url = format!(
+        "http://{address}/api/v1/providers/{}/fingerprint",
+        provider.id
+    );
+
+    // No session: the management auth middleware rejects before the handler.
+    let anonymous = client
+        .post(&url)
+        .json(&json!({"model":"gpt-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    // Viewer role cannot run diagnostic probes (editor+ mutation).
+    let read_only = client
+        .post(&url)
+        .header("cookie", &viewer)
+        .json(&json!({"model":"gpt-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_only.status(), 403);
+    // Input validation happens before any upstream or reference-bank access.
+    for (body, message) in [
+        (json!({"model":"   "}), "model is required"),
+        (
+            json!({"model":"absent"}),
+            "provider does not serve this model",
+        ),
+    ] {
+        let response = client
+            .post(&url)
+            .header("cookie", &cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["error"]["message"], message);
+    }
+    let missing = client
+        .post(format!(
+            "http://{address}/api/v1/providers/99999/fingerprint"
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"model":"gpt-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    // The served model has no key in scope: selection fails BEFORE the
+    // reference bank loads, classified 400 through probe::NO_KEY_SERVES_MODEL.
+    let no_key = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .json(&json!({"model":"scoped-out"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_key.status(), 400);
+    let value: Value = no_key.json().await.unwrap();
+    assert_eq!(
+        value["error"]["message"],
+        sepia_gateway::probe::NO_KEY_SERVES_MODEL
+    );
+    assert!(
+        hits.0.lock().unwrap().is_empty(),
+        "no upstream probe may run"
+    );
+}
+
+#[tokio::test]
+async fn fingerprint_scores_three_probes_from_the_data_dir_cache_without_network() {
+    let (upstream, hits) = chat_upstream().await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("fingerprint-cache.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "fp-cache".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["gpt-a".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "gpt-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    // Seed the cache under the DATA DIRECTORY (not the OS cache dir): a fresh
+    // cache is served immediately without touching the network, proving both
+    // the container-persistent location and the offline path.
+    let detector = fingerprint_detector();
+    let bundle = serde_json::to_vec(&json!({
+        "schema": "lmfpd-data-v1",
+        "detector_schema": "shared-detector-v2",
+        "built_at": "2026-12-21T00:00:00Z",
+        "models": fingerprint_bank()["models"],
+        "files": {"shared_detector.bin": {"sha256": sha256_hex(&detector), "parts": []}},
+    }))
+    .unwrap();
+    let cache = directory.path().join("fingerprint").join("data.bin");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, fingerprint_cache(&bundle, &detector)).unwrap();
+
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.data_directory = directory.path().to_path_buf();
+    let address = serve(app(state)).await;
+    let (client, cookie) = admin(address, &store).await;
+    let response = client
+        .post(format!(
+            "http://{address}/api/v1/providers/{}/fingerprint",
+            provider.id
+        ))
+        .header("cookie", &cookie)
+        .json(&json!({"model":"gpt-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["model"], "gpt-a");
+    assert_eq!(value["built_at"], "2026-12-21T00:00:00Z");
+    assert!(value["error"].is_null());
+    let samples = value["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    for sample in samples {
+        // "probe pong" carries no numbers: the sample completed upstream but
+        // is not a valid fingerprint answer.
+        assert_eq!(sample["state"], "complete");
+        assert_eq!(sample["count"], 0);
+        assert!(sample["expected_count"].as_u64().unwrap() >= 292);
+        assert!(sample["first_byte_ms"].as_i64().unwrap() >= 0);
+    }
+    let analysis = &value["analysis"];
+    assert_eq!(analysis["decision"], "unscorable");
+    assert_eq!(analysis["used_outputs"], 0);
+    // Exactly three real probe calls; no catalog discovery, no request rows.
+    {
+        let recorded = hits.0.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded.iter().all(|path| path == "/v1/chat/completions"));
+    }
+    assert!(store.requests().await.unwrap().is_empty());
+    assert!(cache.exists(), "the data-dir cache survives the load");
 }

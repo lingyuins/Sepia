@@ -65,7 +65,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
-| 模型广场 | 按家族聚合模型，展示各渠道可用性、输入输出和缓存读写价格。详情可按变体切换综合参考价、models.dev、OpenRouter 和 LiteLLM。同步或新增模型时按原名及归一化名称匹配参考价，逐渠道回填空价 |
+| 模型广场 | 按家族聚合模型，展示各渠道可用性、输入输出和缓存读写价格。详情可按变体切换综合参考价、models.dev、OpenRouter 和 LiteLLM。同步或新增模型时按原名及归一化名称匹配参考价，逐渠道回填空价。可发送三道指纹挑战题对渠道做离线参考库比对（诊断探针，不计请求日志与配额） |
 | 客户端密钥 | 可自定义或自动生成；新密钥经验证器动态码验证后可复制；模型/路由范围、金额与 Token 额度、RPM/TPM、IP/CIDR、分组与供应商限制、有效期；支持编辑、启停与删除；可单独授予 MCP 读/写访问 |
 | 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
 | 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
@@ -202,6 +202,7 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 | `SEPIA_DEV_INSECURE_KEYSTORE=1` | 仅 debug 构建使用文件测试密钥；禁止用于生产 |
 | `SEPIA_GATEWAY_URL` | Vite 开发代理目标，不是浏览器管理 API 的跨域地址 |
 | `SEPIA_METADATA_SOURCE` | 模型广场元数据主源，默认 `https://models.dev/api.json`（models.dev 目录）；也接受 OpenAI 风格 `{data: […]}` 模型列表地址 |
+| `SEPIA_FINGERPRINT_SOURCE` | 模型指纹参考库源：单个以 `/` 结尾的镜像基础 URL，或包含 `unified_bank.json` 与 `shared_detector.bin` 的本地目录（离线/内网网关）；缺省依次尝试 `https://lm.ikale.io/data/` 与 JSDMirror。下载缓存保存在 `SEPIA_DATA_DIR/fingerprint/data.bin`，容器重启后保留；下载遵循标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 环境变量（不走网关代理池），首次成功加载后源固定到进程重启 |
 | `SEPIA_OPENROUTER_SOURCE` | OpenRouter 实时元数据覆盖层（OpenAI 风格模型列表），默认 `https://openrouter.ai/api/v1/models`；设为空字符串可禁用 |
 | `SEPIA_LITELLM_SOURCE` | LiteLLM 价格校准表，默认 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`；只填充其他源缺失的价格/上下文，不覆盖已有值（无前缀键的厂商官方价优先于 azure/ 等前缀条目）；设为空字符串可禁用 |
 | `SEPIA_UPDATE_SOURCE` | 应用内更新的 Release 检查源（GitHub `releases/latest` API 地址），默认 `https://api.github.com/repos/lingyuins/Sepia/releases/latest` |
@@ -807,6 +808,7 @@ Pools cover bound-provider inference, discovery and probes, plus default-pool pl
 | `SEPIA_DEV_INSECURE_KEYSTORE=1` | Debug builds only; uses a file test key and must never protect production secrets |
 | `SEPIA_GATEWAY_URL` | Vite development proxy target, not a cross-origin browser management API setting |
 | `SEPIA_METADATA_SOURCE` | Model Plaza primary metadata source; defaults to `https://models.dev/api.json` (the models.dev catalog); an OpenAI-style `{data: […]}` model-list URL is also accepted |
+| `SEPIA_FINGERPRINT_SOURCE` | Model-fingerprint reference-bank source: one mirror base URL ending in `/`, or a local directory holding `unified_bank.json` and `shared_detector.bin` (offline/intranet gateways); defaults to `https://lm.ikale.io/data/` then JSDMirror. The download cache lives at `SEPIA_DATA_DIR/fingerprint/data.bin` and survives container restarts; downloads honor the standard `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` environment variables (not the gateway proxy pool), and the first successful load fixes the source until restart |
 | `SEPIA_OPENROUTER_SOURCE` | OpenRouter live metadata overlay (OpenAI-style model list); defaults to `https://openrouter.ai/api/v1/models`; set to an empty string to disable |
 | `SEPIA_LITELLM_SOURCE` | LiteLLM price-calibration table; defaults to `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`; fills only prices/contexts missing from other sources and never overwrites them (unprefixed vendor-official keys win over azure/-style prefixed duplicates); set to an empty string to disable |
 | `SEPIA_UPDATE_SOURCE` | In-app update release-check source (GitHub `releases/latest` API URL); defaults to `https://api.github.com/repos/lingyuins/Sepia/releases/latest` |

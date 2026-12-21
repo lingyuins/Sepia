@@ -258,6 +258,23 @@ test('groupFamilies keeps dated snapshots under one trunk and strips date from t
     'deepseekv4.1flash0721', 'deepseekv4.1flash1214',
   ])
 
+  // Letter-only stems (`xxx1231`) and digit-ending stems (`gpt40431`) are
+  // product/version numbers: their trailing digits must never be stripped
+  // as an attached date.
+  const digitStems = groupFamilies(mapCatalog([
+    {
+      model: 'xxx1231', base_model: 'xxx1231',
+      metadata: meta({ display_name: 'XXX1231' }), channels: [channel()],
+    },
+    {
+      model: 'gpt40431', base_model: 'gpt40431',
+      metadata: meta({ display_name: 'GPT40431' }), channels: [channel({ provider_id: 2 })],
+    },
+  ]))
+  assert.equal(digitStems.length, 2)
+  assert.deepEqual(digitStems.map((family) => family.base).sort(), ['gpt40431', 'xxx1231'])
+  assert.deepEqual(digitStems.map((family) => family.displayName).sort(), ['GPT40431', 'XXX1231'])
+
   const v4 = families.find((family) => family.base === 'deepseek-v4-flash')
   assert.equal(v4.displayName, 'DeepSeek V4 Flash')
   assert.deepEqual(v4.variants.map((model) => model.model), ['deepseek-v4-flash-0731'])

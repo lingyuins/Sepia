@@ -92,6 +92,11 @@ struct ProbeSpec<'a> {
     keep_full_reply: bool,
 }
 
+/// Selection failure when no enabled key of any address serves the model.
+/// Management handlers match this constant to answer 400 (a configuration
+/// problem) instead of 502 — never duplicate the string literal.
+pub const NO_KEY_SERVES_MODEL: &str = "no key serves this model";
+
 /// Route probes select an address and an enabled, model-scoped key together.
 /// Both management transports use this entry so a key is never sent to another
 /// address merely because it belongs to the same unified provider.
@@ -116,7 +121,7 @@ async fn select_probe_target(
                 })
                 .map(|key| (address, key))
         })
-        .ok_or("no key serves this model")?;
+        .ok_or(NO_KEY_SERVES_MODEL)?;
     let secret = state
         .store
         .upstream_key_by_id(provider.id, key.id, &state.keys)

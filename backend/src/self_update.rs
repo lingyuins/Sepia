@@ -401,7 +401,7 @@ pub async fn validate_staged_binary(
         .kill_on_drop(true);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: never flash a console window on Windows.
         command.creation_flags(0x0800_0000);
     }
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())

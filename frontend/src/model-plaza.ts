@@ -223,7 +223,16 @@ function stripModelDateSuffix(value: string): string {
   const compact = trimmed.match(/(?:[-\s])(\d{8}|\d{6}|\d{4})$/)
   if (compact && validCompactDate(compact[1])) return trimmed.slice(0, compact.index).trim()
   const attached = trimmed.match(/([a-zA-Z][a-zA-Z0-9.:-]*?)(\d{8}|\d{6}|\d{4})$/)
-  if (attached && validCompactDate(attached[2])) return attached[1].trim()
+  // An attached date only folds into a versioned trunk: the stem must end in
+  // a letter AND carry a digit (version marker). `deepseekv4.1flash1214` →
+  // `deepseekv4.1flash`, but `xxx1231` (letter-only stem) and `gpt40431`
+  // (digit-ending stem) are product/version numbers and keep their digits.
+  if (
+    attached && validCompactDate(attached[2])
+    && /[a-zA-Z]$/.test(attached[1]) && /\d/.test(attached[1])
+  ) {
+    return attached[1].trim()
+  }
   return trimmed
 }
 

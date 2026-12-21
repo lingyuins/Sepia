@@ -2229,7 +2229,7 @@ async fn fingerprint_provider(
     }
     match crate::fingerprint::detect(&state, &provider, model).await {
         Ok(value) => Json(value).into_response(),
-        Err(message) if message == "no key serves this model" => {
+        Err(message) if message == crate::probe::NO_KEY_SERVES_MODEL => {
             error(StatusCode::BAD_REQUEST, message)
         }
         Err(message) => error(StatusCode::BAD_GATEWAY, message),

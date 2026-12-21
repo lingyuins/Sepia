@@ -6,6 +6,29 @@ const REFERENCE_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 static DETECTOR: tokio::sync::OnceCell<std::sync::Arc<lmfpd::Detector>> =
     tokio::sync::OnceCell::const_new();
 
+/// Where the reference bank comes from. `SEPIA_FINGERPRINT_SOURCE` replaces the
+/// published URLs with one mirror base URL (ending in `/`) or a local directory
+/// holding `unified_bank.json` + `shared_detector.bin` for offline/intranet
+/// gateways. The download cache lives under the data directory so container
+/// restarts keep it (the SDK default is an OS cache dir that a home-less
+/// container user cannot write). SDK downloads honor the standard
+/// `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` environment variables; they do not go
+/// through the gateway proxy pool. One detector is loaded per process: the
+/// first successful load fixes the source until restart.
+fn load_options(data_directory: &std::path::Path) -> lmfpd::LoadOptions {
+    let mut options = lmfpd::LoadOptions {
+        cache: data_directory.join("fingerprint").join("data.bin"),
+        ..lmfpd::LoadOptions::default()
+    };
+    if let Ok(source) = std::env::var("SEPIA_FINGERPRINT_SOURCE") {
+        let source = source.trim();
+        if !source.is_empty() {
+            options.sources = vec![source.to_string()];
+        }
+    }
+    options
+}
+
 /// Run the SDK's challenge generator and offline scorer against one configured
 /// provider channel. Requests use the same probe path as route testing, so
 /// proxy pools, provider keys, endpoint selection and protocol fallbacks stay
@@ -15,10 +38,13 @@ pub async fn detect(state: &AppState, provider: &Provider, model: &str) -> Resul
         .get_or_try_init(|| async {
             let loaded = tokio::time::timeout(
                 REFERENCE_LOAD_TIMEOUT,
-                tokio::task::spawn_blocking(|| {
-                    lmfpd::Detector::load(&lmfpd::LoadOptions::default())
-                        .map(std::sync::Arc::new)
-                        .map_err(|error| error.to_string())
+                tokio::task::spawn_blocking({
+                    let options = load_options(&state.data_directory);
+                    move || {
+                        lmfpd::Detector::load(&options)
+                            .map(std::sync::Arc::new)
+                            .map_err(|error| error.to_string())
+                    }
                 }),
             )
             .await
@@ -104,7 +130,26 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{TRUNCATED_SCORE_ERROR, sample_state, score_outputs};
+    use super::{TRUNCATED_SCORE_ERROR, load_options, sample_state, score_outputs};
+
+    #[test]
+    fn load_options_cache_under_data_dir_and_source_override() {
+        let dir = std::path::Path::new("data-root");
+        let default = load_options(dir);
+        assert_eq!(default.cache, dir.join("fingerprint").join("data.bin"));
+        assert_eq!(default.sources.len(), 2);
+        // Sequential env mutations inside one test: no other lib test reads
+        // SEPIA_FINGERPRINT_SOURCE, so there is no cross-test race.
+        unsafe { std::env::set_var("SEPIA_FINGERPRINT_SOURCE", "https://mirror.example/data/") };
+        let mirror = load_options(dir);
+        assert_eq!(mirror.sources, vec!["https://mirror.example/data/"]);
+        assert_eq!(mirror.cache, dir.join("fingerprint").join("data.bin"));
+        unsafe { std::env::set_var("SEPIA_FINGERPRINT_SOURCE", "/offline/bank") };
+        assert_eq!(load_options(dir).sources, vec!["/offline/bank"]);
+        unsafe { std::env::set_var("SEPIA_FINGERPRINT_SOURCE", "  ") };
+        assert_eq!(load_options(dir).sources.len(), 2);
+        unsafe { std::env::remove_var("SEPIA_FINGERPRINT_SOURCE") };
+    }
 
     #[test]
     fn sample_state_marks_only_successful_length_limited_outputs_as_truncated() {
