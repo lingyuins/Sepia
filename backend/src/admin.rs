@@ -696,6 +696,7 @@ async fn backup_config(
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
+
 async fn backup_create(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -724,6 +725,288 @@ async fn backup_verify(
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
+#[derive(Deserialize)]
+struct BackupRestoreInput {
+    recovery_password: String,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+struct BackupImportBeginInput {
+    total_bytes: u64,
+    token: Option<String>,
+}
+#[derive(Deserialize)]
+struct BackupImportFinishInput {
+    upload_id: String,
+    recovery_password: String,
+    token: Option<String>,
+}
+#[derive(Deserialize)]
+struct BackupImportChunkQuery {
+    upload_id: String,
+    offset: u64,
+}
+
+/// Largest archive the console accepts, independent of the inference body cap.
+const BACKUP_IMPORT_LIMIT: u64 = 64 << 30;
+
+fn valid_upload_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+fn upload_part_path(directory: &std::path::Path, id: &str) -> std::path::PathBuf {
+    directory.join("backups").join(format!(".upload-{id}.part"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportCaller {
+    Administrator,
+    Recovery,
+}
+
+/// The import endpoints are reachable without a session because a gateway
+/// that has no administrator yet must be recoverable from a backup. Either an
+/// administrator session authorizes, or — only while no administrator exists
+/// — the bootstrap token, the same secret that creates the first account.
+async fn import_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> Result<ImportCaller, (StatusCode, &'static str)> {
+    if let Some(token) = session_cookie(headers)
+        && let Ok(Some(session)) = state.store.session(token).await
+        && session.role == UserRole::Admin
+    {
+        return Ok(ImportCaller::Administrator);
+    }
+    if state.store.initialized().await.unwrap_or(true) {
+        return Err((StatusCode::UNAUTHORIZED, "administrator role required"));
+    }
+    let supplied = token.unwrap_or_default();
+    if supplied.is_empty()
+        || crate::crypto::token_hash(supplied) != crate::crypto::token_hash(&state.bootstrap_token)
+    {
+        return Err((StatusCode::UNAUTHORIZED, "bootstrap token required"));
+    }
+    Ok(ImportCaller::Recovery)
+}
+
+/// Validates a backup for this gateway and starts restoring it.
+///
+/// Everything that can fail cheaply is checked before the gateway is
+/// disturbed: the phrase, the snapshot's integrity and schema, and whether
+/// this installation can adopt the backup's master key.
+async fn start_restore(
+    state: AppState,
+    backup_id: &str,
+    recovery_password: &str,
+) -> Result<String, (StatusCode, String)> {
+    if let Err(message) = crate::backup::validate_id(backup_id) {
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
+    let backups = state.data_directory.join("backups");
+    let archive = backups.join(format!("{backup_id}.sepia"));
+    if !archive.is_file() {
+        return Err((StatusCode::NOT_FOUND, "backup not found".into()));
+    }
+    let operation = state.maintenance().try_operation().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "a backup, restore or database transition is already in progress".to_string(),
+        )
+    })?;
+    let snapshot = backups.join(format!(".{backup_id}.restore.db"));
+    let _ = std::fs::remove_file(&snapshot);
+    let metadata = crate::backup::decrypt_archive(&archive, &snapshot, recovery_password)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    // A rejected restore leaves no decrypted snapshot behind.
+    let rejected = |status: StatusCode, message: String| {
+        let _ = std::fs::remove_file(&snapshot);
+        (status, message)
+    };
+    if let Err(message) = crate::restore::validate_restore_target(&snapshot, &state.store).await {
+        return Err(rejected(StatusCode::CONFLICT, message));
+    }
+    let key_source = crate::KeyStore::source(&state.data_directory)
+        .map_err(|message| rejected(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    if key_source == crate::crypto::KeySource::Environment
+        && metadata.master_key() != state.keys.backup_master_key()
+    {
+        return Err(rejected(
+            StatusCode::CONFLICT,
+            "this gateway's master key is fixed by SEPIA_MASTER_KEY and differs from the backup's; start the gateway with the backup's key or without the variable".into(),
+        ));
+    }
+    let record = crate::restore::begin_restore(&state.data_directory, backup_id)
+        .map_err(|message| rejected(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    let restore_id = record.id.clone();
+    tokio::spawn(async move {
+        let _ = crate::restore::run_restore(
+            state,
+            crate::database_admin::LiveRuntime,
+            record,
+            snapshot,
+            metadata.master_key(),
+            metadata.settings,
+            operation,
+        )
+        .await;
+    });
+    Ok(restore_id)
+}
+
+async fn backup_import_begin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<BackupImportBeginInput>,
+) -> Response {
+    if input.total_bytes == 0 || input.total_bytes > BACKUP_IMPORT_LIMIT {
+        return error(StatusCode::BAD_REQUEST, "backup file size is unsupported");
+    }
+    if let Err((status, message)) = import_caller(&state, &headers, input.token.as_deref()).await {
+        return error(status, message);
+    }
+    let dir = state.data_directory.join("backups");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup directory unavailable",
+        );
+    }
+    // One upload at a time: an unfinished upload is discarded by the next.
+    let stale = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".upload-") && name.ends_with(".part"))
+        })
+        .collect::<Vec<_>>();
+    for path in stale {
+        let _ = std::fs::remove_file(path);
+    }
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let part = upload_part_path(&state.data_directory, &id);
+    if crate::db_settings::write_private_file(&part, &[]).is_err() {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup upload could not be started",
+        );
+    }
+    Json(json!({"upload_id": id})).into_response()
+}
+
+async fn backup_import_chunk(
+    State(state): State<AppState>,
+    Query(query): Query<BackupImportChunkQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !valid_upload_id(&query.upload_id) {
+        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    }
+    let part = upload_part_path(&state.data_directory, &query.upload_id);
+    let Ok(current) = std::fs::metadata(&part) else {
+        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    };
+    // The offset is the uploader's resume position: a replayed or skipped
+    // chunk can never append to the wrong place.
+    if current.len() != query.offset || current.len() + body.len() as u64 > BACKUP_IMPORT_LIMIT {
+        return error(StatusCode::CONFLICT, "backup upload offset mismatch");
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&part) else {
+        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    };
+    if std::io::Write::write_all(&mut file, &body).is_err() {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup upload write failed",
+        );
+    }
+    Json(json!({"bytes": current.len() + body.len() as u64})).into_response()
+}
+
+async fn backup_import_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<BackupImportFinishInput>,
+) -> Response {
+    let caller = match import_caller(&state, &headers, input.token.as_deref()).await {
+        Ok(caller) => caller,
+        Err((status, message)) => return error(status, message),
+    };
+    if !valid_upload_id(&input.upload_id) {
+        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    }
+    let part = upload_part_path(&state.data_directory, &input.upload_id);
+    if !part.is_file() {
+        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    }
+    let record =
+        match crate::backup::import_archive(&state.data_directory, &part, &input.recovery_password)
+        {
+            Ok(record) => record,
+            Err(message) => {
+                let _ = std::fs::remove_file(&part);
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+        };
+    if caller == ImportCaller::Recovery {
+        return match start_restore(state.clone(), &record.id, &input.recovery_password).await {
+            Ok(restore_id) => (
+                StatusCode::ACCEPTED,
+                Json(json!({"backup": record, "restore_id": restore_id, "phase": "draining"})),
+            )
+                .into_response(),
+            Err((status, message)) => error(status, message),
+        };
+    }
+    Json(json!({"backup": record})).into_response()
+}
+
+async fn backup_import_abort(
+    State(state): State<AppState>,
+    Query(query): Query<BackupImportChunkQuery>,
+) -> Response {
+    if !valid_upload_id(&query.upload_id) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let _ = std::fs::remove_file(upload_part_path(&state.data_directory, &query.upload_id));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn backup_restore(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Json(input): Json<BackupRestoreInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    if !input.confirm {
+        return error(StatusCode::BAD_REQUEST, "confirm the restore");
+    }
+    match start_restore(state, &id, &input.recovery_password).await {
+        Ok(restore_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"restore_id": restore_id, "phase": "draining"})),
+        )
+            .into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+
+/// `GET /backups/restore/{id}` — progress by 256-bit id only, readable while
+/// the gateway freezes and restarts. Carries no connection or key material.
+async fn backup_restore_status(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match crate::restore::read_restore_state(&state.data_directory) {
+        Ok(Some(record)) if valid_upload_id(&id) && record.id == id => Json(record).into_response(),
+        _ => error(StatusCode::NOT_FOUND, "restore not found"),
+    }
+}
+
 async fn backup_delete(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -3537,6 +3820,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/backups/{id}/verify", post(backup_verify))
         .route("/backups/{id}/restore-check", post(backup_restore_check))
+        .route("/backups/{id}/restore", post(backup_restore))
         .route("/backups/{id}/download", get(backup_download))
         .route("/backups/{id}", axum::routing::delete(backup_delete))
         .route(
@@ -3689,6 +3973,14 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/database-transition/{id}",
             get(crate::database_admin::database_transition_status),
         )
+        .route("/backups/import/begin", post(backup_import_begin))
+        .route("/backups/import/chunk", post(backup_import_chunk))
+        .route("/backups/import/finish", post(backup_import_finish))
+        .route(
+            "/backups/import/abort",
+            axum::routing::delete(backup_import_abort),
+        )
+        .route("/backups/restore/{id}", get(backup_restore_status))
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
         .route("/version", get(crate::self_update::version))

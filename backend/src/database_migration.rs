@@ -82,7 +82,7 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
 
 /// Tables an older source database may predate. A destination always has them
 /// after its own migrations, so a source without the table imports zero rows.
-const OPTIONAL_TABLES: &[&str] = &[
+pub(crate) const OPTIONAL_TABLES: &[&str] = &[
     "admin_totp",
     "model_source_metadata",
     "provider_model_sync",
@@ -101,7 +101,7 @@ const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
-const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
+pub(crate) const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
     ("providers", "enabled"),
     ("provider_model_sync", "enabled"),
     ("provider_monitor", "enabled"),
@@ -126,7 +126,7 @@ const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
 
 /// PostgreSQL tables whose `id` is a BIGINT identity column. Their sequences
 /// must continue after the largest explicitly imported id.
-const IDENTITY_TABLES: &[&str] = &[
+pub(crate) const IDENTITY_TABLES: &[&str] = &[
     "providers",
     "provider_endpoints",
     "provider_keys",
@@ -169,7 +169,7 @@ impl ImportSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColumnKind {
+pub(crate) enum ColumnKind {
     Integer,
     Boolean,
     Text,
@@ -178,11 +178,11 @@ enum ColumnKind {
 }
 
 #[derive(Debug, Clone)]
-struct SourceColumn {
-    name: String,
-    declared_type: String,
-    kind: ColumnKind,
-    integer_primary_key: i64,
+pub(crate) struct SourceColumn {
+    pub(crate) name: String,
+    pub(crate) declared_type: String,
+    pub(crate) kind: ColumnKind,
+    pub(crate) integer_primary_key: i64,
 }
 
 /// Import every application table from `source_path` into `target`.
@@ -507,7 +507,7 @@ async fn validate_schema(
     }
 }
 
-async fn read_source_columns(
+pub(crate) async fn read_source_columns(
     source: &mut SqliteConnection,
     table: &str,
 ) -> Result<Vec<SourceColumn>, String> {
@@ -544,7 +544,7 @@ async fn read_source_columns(
     Ok(columns)
 }
 
-fn classify_declared_type(declared: &str) -> Result<ColumnKind, String> {
+pub(crate) fn classify_declared_type(declared: &str) -> Result<ColumnKind, String> {
     let normalized = declared.trim().to_ascii_uppercase();
     if normalized.contains("INT") {
         return Ok(ColumnKind::Integer);
@@ -756,7 +756,9 @@ fn primary_key_order(columns: &[SourceColumn]) -> String {
 /// Advance every identity sequence in the same transaction as the import.
 /// `ALTER SEQUENCE ... RESTART` is transactional, unlike `setval`, so a
 /// failure here rolls the imported rows back with the sequence changes.
-async fn reset_identity_sequences(transaction: &mut DatabaseTransaction<'_>) -> Result<(), String> {
+pub(crate) async fn reset_identity_sequences(
+    transaction: &mut DatabaseTransaction<'_>,
+) -> Result<(), String> {
     for table in IDENTITY_TABLES {
         let max_sql = format!(
             "SELECT MAX({}) FROM {}",
@@ -808,13 +810,13 @@ async fn reset_identity_sequences(transaction: &mut DatabaseTransaction<'_>) -> 
     Ok(())
 }
 
-fn is_boolean_column(table: &str, column: &str) -> bool {
+pub(crate) fn is_boolean_column(table: &str, column: &str) -> bool {
     BOOLEAN_COLUMNS
         .iter()
         .any(|(known_table, known_column)| *known_table == table && *known_column == column)
 }
 
-fn is_optional_table(table: &str) -> bool {
+pub(crate) fn is_optional_table(table: &str) -> bool {
     OPTIONAL_TABLES.contains(&table)
 }
 

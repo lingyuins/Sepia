@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Download, LoaderCircle, RefreshCw, ShieldCheck, Trash2, TriangleAlert } from 'lucide-react'
+import { Check, Download, LoaderCircle, RefreshCw, RotateCcw, ShieldCheck, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import {
@@ -24,6 +24,7 @@ import {
 } from '../backup'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { Field, Modal, Toggle } from './UI'
+import { BackupRestoreDialog } from './BackupRestoreDialog'
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -49,6 +50,7 @@ export function BackupSection() {
   const [verifyPhrase, setVerifyPhrase] = useState('')
   const [results, setResults] = useState<Record<string, string>>({})
   const [pendingDelete, setPendingDelete] = useState<BackupRecord | null>(null)
+  const [restoring, setRestoring] = useState<{ mode: 'import' | 'existing'; id?: string } | null>(null)
 
   // `keepDrafts` re-reads the list after an action without discarding edits the
   // operator typed into the schedule or destination forms.
@@ -316,6 +318,10 @@ export function BackupSection() {
                 <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={locked || !status.configured}>
                   {t('backupNowWithoutBodies')}
                 </button>
+                <button type="button" className="button secondary" onClick={() => setRestoring({ mode: 'import' })} disabled={locked}>
+                  <Upload size={14} />
+                  {t('backupImportButton')}
+                </button>
                 <button type="button" className="button secondary" onClick={() => void loadStatus()} disabled={loading || locked}>
                   {loading ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}
                   {t('refresh')}
@@ -371,6 +377,9 @@ export function BackupSection() {
                             <a className="icon-button" title={t('backupDownload')} href={backupDownloadPath(record.id)} download={`${record.id}.sepia`} aria-label={t('backupDownload')}>
                               <Download size={15} />
                             </a>
+                          <button type="button" className="icon-button" title={t('backupRestoreStart')} disabled={locked} onClick={() => setRestoring({ mode: 'existing', id: record.id })}>
+                            <RotateCcw size={15} />
+                          </button>
                             <button
                               type="button"
                               className="icon-button danger-icon"
@@ -393,6 +402,17 @@ export function BackupSection() {
         )}
       </section>
 
+      {restoring && (
+        <BackupRestoreDialog
+          open
+          mode={restoring.mode}
+          backupId={restoring.id}
+          onClose={() => {
+            setRestoring(null)
+            void loadStatus(true)
+          }}
+        />
+      )}
       {pendingDelete && (
         <Modal open onClose={() => setPendingDelete(null)} title={t('backupDeleteTitle')} description={t('backupDeleteDescription', { id: pendingDelete.id })}>
           <div className="dialog-actions">

@@ -387,10 +387,41 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     );
     let bytes = downloaded.bytes().await.unwrap();
     assert_eq!(bytes.len() as u64, created["bytes"].as_u64().unwrap());
-    assert_eq!(&bytes[..8], b"SEPIABK1");
+    assert_eq!(&bytes[..8], b"SEPIABK2");
     // The archive on disk is ciphertext: the recovery phrase never appears.
     let archive = directory.path().join("backups").join(format!("{id}.sepia"));
     assert_eq!(std::fs::read(&archive).unwrap(), bytes.to_vec());
+    assert!(
+        !bytes
+            .windows(22)
+            .any(|window| window == b"gateway recovery".as_slice())
+    );
+
+    // Archives written before settings travelled inside them (format 1) still
+    // restore, without settings. Rebuild one from this archive's framing.
+    let settings_at = 8 + 16 + 12 + 48 + 12 + 48;
+    let sealed_len = u32::from_be_bytes(
+        bytes[settings_at + 12..settings_at + 16]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut legacy = b"SEPIABK1".to_vec();
+    legacy.extend_from_slice(&bytes[8..settings_at]);
+    legacy.extend_from_slice(&bytes[settings_at + 16 + sealed_len..]);
+    let legacy_archive = directory.path().join("legacy.sepia");
+    std::fs::write(&legacy_archive, &legacy).unwrap();
+    let legacy_out = directory.path().join("legacy.db");
+    let legacy_metadata =
+        sepia_gateway::backup::decrypt_archive(&legacy_archive, &legacy_out, RECOVERY_PHRASE)
+            .unwrap();
+    assert!(legacy_metadata.settings.is_none());
+    // The same snapshot: the rebuilt archive decrypts to an identical database.
+    let current_out = directory.path().join("current.db");
+    sepia_gateway::backup::decrypt_archive(&archive, &current_out, RECOVERY_PHRASE).unwrap();
+    assert_eq!(
+        std::fs::read(&legacy_out).unwrap(),
+        std::fs::read(&current_out).unwrap()
+    );
 
     let verified: Value = client
         .post(format!("{base}/api/v1/backups/{id}/verify"))
@@ -424,7 +455,7 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
         .await
         .unwrap();
     assert_eq!(checked["key_compatible"], true);
-    assert_eq!(checked["restore_supported"], false);
+    assert_eq!(checked["restore_supported"], true);
 
     // Only one verified backup exists: it is protected.
     let protected = client

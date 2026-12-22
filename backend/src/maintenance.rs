@@ -111,6 +111,8 @@ pub async fn gate(
         || path == "/api/v1/database/prepare"
         || path == "/api/v1/database/test"
         || path.starts_with("/api/v1/database-transition/")
+        || path.starts_with("/api/v1/backups/import/")
+        || path.starts_with("/api/v1/backups/restore/")
         || path == "/api/v1/version"
         || path == "/api/v1/events"
         || (!path.starts_with("/api/")

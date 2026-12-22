@@ -173,21 +173,30 @@ async fn start_gateway(
     frontend: &Path,
     switching: bool,
 ) -> Result<Startup, String> {
-    let keys =
-        if cfg!(debug_assertions) && std::env::var_os("SEPIA_DEV_INSECURE_KEYSTORE").is_some() {
-            KeyStore::at(&directory.join("development-master-key"))?
-        } else {
-            KeyStore::production_with_override(
-                std::env::var("SEPIA_MASTER_KEY").ok().as_deref(),
-                directory,
-            )?
-        };
+    let key_source = KeyStore::source(directory)?;
+    let mut keys = KeyStore::load(&key_source, directory)?;
     let (config, _) = db_settings::effective_config(directory)?;
     if switching {
         db_settings::preflight(&config, directory, &keys, "connect").await?;
     }
     let database_guard = db_settings::acquire_instance_lock_raw(&config, directory).await?;
+    // A restore that committed its database but did not finish installing
+    // the backup's master key leaves that key staged in the data directory.
+    // The database decides which key is right: when its marker opens with the
+    // staged key the restore committed and the key is installed; otherwise
+    // the database was never replaced and the running key stays.
+    if let Some(staged) = sepia_gateway::backup::take_staged_master_key(directory)? {
+        let candidate = KeyStore::from_backup_master(staged);
+        if db_settings::verify_existing_keystore(&config, directory, &candidate)
+            .await
+            .is_ok_and(|marker| marker)
+        {
+            KeyStore::install(&key_source, staged)?;
+            keys = candidate;
+        }
+    }
     db_settings::verify_existing_keystore(&config, directory, &keys).await?;
+    sepia_gateway::restore::finish_restore(directory)?;
     let store = sepia_gateway::Store::connect_url(&db_settings::resolve_url(&config, directory)?)
         .await
         .map_err(|_| "database connection or schema initialization failed")?;

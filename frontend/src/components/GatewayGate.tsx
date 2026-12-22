@@ -4,6 +4,7 @@ import { api, ApiError } from '../api'
 import type { Language } from '../i18n'
 import { useWorkspace, useTranslation } from '../workspace'
 import { authenticationRequest, authenticationResponse, passkeySupported } from '../passkey'
+import { BackupRestoreDialog } from './BackupRestoreDialog'
 
 const languages: Language[] = ['English', '简体中文', '日本語']
 
@@ -70,6 +71,7 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
   const [confirmationVisible, setConfirmationVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [recovering, setRecovering] = useState(false)
   const confirmationRef = useRef<HTMLInputElement>(null)
 
   const submit = async (event: React.FormEvent) => {
@@ -139,6 +141,8 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
           <button type="submit" className="button primary gateway-setup-submit" disabled={busy}>{busy ? <LoaderCircle className="gateway-setup-spinner" size={17} /> : <ShieldCheck size={17} />}{busy ? t('gatewayAuthenticating') : t('gatewayInitialize')}</button>
           <span className="sr-only" aria-live="polite">{busy ? t('gatewayAuthenticating') : ''}</span>
         </form>
+        <button type="button" className="button text-button gateway-setup-recover" onClick={() => setRecovering(true)}>{t('backupRecoverFromBackup')}</button>
+        {recovering && <BackupRestoreDialog open mode="recovery" token={token.trim()} onClose={() => setRecovering(false)} />}
       </div>
     </section>
   </>

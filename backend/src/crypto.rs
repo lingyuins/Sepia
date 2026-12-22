@@ -115,13 +115,76 @@ impl KeyStore {
         };
         Self::production_with_override(Some(encoded.trim()), directory)
     }
+    /// Where this installation keeps its master key, resolved exactly as the
+    /// gateway does at startup. A restore installs a backup's key in the
+    /// place the next start reads it from.
+    pub fn source(data_directory: &Path) -> Result<KeySource, String> {
+        if cfg!(debug_assertions) && std::env::var_os("SEPIA_DEV_INSECURE_KEYSTORE").is_some() {
+            return Ok(KeySource::Development(
+                data_directory.join("development-master-key"),
+            ));
+        }
+        if std::env::var_os("SEPIA_MASTER_KEY").is_some() {
+            return Ok(KeySource::Environment);
+        }
+        let entry =
+            keyring::Entry::new("dev.sepia.gateway", "master-key").map_err(|e| e.to_string())?;
+        if entry
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .is_some()
+        {
+            return Ok(KeySource::File(data_directory.join("master-key")));
+        }
+        Ok(KeySource::Keyring)
+    }
+    /// Loads the master key from `source`.
+    pub fn load(source: &KeySource, data_directory: &Path) -> Result<Self, String> {
+        match source {
+            KeySource::Environment => Self::production_with_override(
+                std::env::var("SEPIA_MASTER_KEY").ok().as_deref(),
+                data_directory,
+            ),
+            KeySource::Development(path) | KeySource::File(path) => Self::at(path),
+            KeySource::Keyring => {
+                let entry = keyring::Entry::new("dev.sepia.gateway", "master-key")
+                    .map_err(|e| e.to_string())?;
+                if entry
+                    .get_credential()
+                    .downcast_ref::<keyring::mock::MockCredential>()
+                    .is_some()
+                {
+                    // `source` maps a mock keyring to the data-directory file;
+                    // reaching this means the keyring changed under us.
+                    return Err("OS keyring unavailable".into());
+                }
+                Self::from_keyring(entry, data_directory)
+            }
+        }
+    }
+    /// Installs `master` as the master key the next gateway start loads.
+    /// A key fixed by the environment cannot be rewritten.
+    pub fn install(source: &KeySource, master: [u8; 32]) -> Result<(), String> {
+        match source {
+            KeySource::Environment => {
+                Err("the master key is fixed by SEPIA_MASTER_KEY and cannot be replaced".into())
+            }
+            KeySource::Development(path) | KeySource::File(path) => {
+                crate::db_settings::write_private_file(path, BASE64.encode(master).as_bytes())
+            }
+            KeySource::Keyring => keyring::Entry::new("dev.sepia.gateway", "master-key")
+                .map_err(|e| e.to_string())?
+                .set_password(&BASE64.encode(master))
+                .map_err(|e| format!("OS keyring unavailable: {e}")),
+        }
+    }
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new_from_slice(&*self.master).expect("32 byte key")
     }
     pub(crate) fn backup_master_key(&self) -> [u8; 32] {
         *self.master
     }
-    pub(crate) fn from_backup_master(master: [u8; 32]) -> Self {
+    pub fn from_backup_master(master: [u8; 32]) -> Self {
         Self::from_master(master)
     }
     pub fn encrypt(&self, plaintext: &str) -> Result<(String, String), String> {
@@ -150,6 +213,17 @@ impl KeyStore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// `SEPIA_MASTER_KEY`: fixed by the environment, never rewritten.
+    Environment,
+    /// Debug builds with `SEPIA_DEV_INSECURE_KEYSTORE`.
+    Development(PathBuf),
+    /// No persistent OS keyring (containers): `<data dir>/master-key`.
+    File(PathBuf),
+    /// The OS credential store.
+    Keyring,
+}
 pub fn random_token(prefix: &str) -> String {
     let mut bytes = [0; 32];
     OsRng.fill_bytes(&mut bytes);

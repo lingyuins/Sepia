@@ -2694,6 +2694,18 @@ kbd { font-family: var(--font-mono); }
 .backup-table .backup-result { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--success); font-size: 12px; }
 .backup-table .row-actions .icon-button { width: 36px; height: 36px; text-decoration: none; }
 .backup-table .icon-button:disabled { opacity: .45; cursor: not-allowed; }
+.gateway-setup-recover { width: 100%; min-height: 40px; margin-top: 10px; font-size: 13px; color: var(--text-secondary); text-decoration: underline; text-underline-offset: 3px; }
+.gateway-setup-recover:hover { color: var(--text); }
+.backup-restore-form { display: grid; gap: 14px; }
+.backup-restore-file { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; border: 1px dashed var(--border); border-radius: var(--radius-sm, 8px); color: var(--text-secondary); font-size: 14px; cursor: pointer; overflow-wrap: anywhere; }
+.backup-restore-file:hover { border-color: var(--accent); color: var(--text); }
+.backup-restore-file input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.backup-restore-confirm { display: flex; align-items: flex-start; gap: 10px; color: var(--text); font-size: 14px; cursor: pointer; }
+.backup-restore-confirm input { width: 16px; height: 16px; margin-top: 3px; accent-color: var(--accent); }
+.backup-restore-progress { display: grid; justify-items: center; gap: 10px; padding: 18px 4px 6px; text-align: center; color: var(--text-secondary); }
+.backup-restore-progress p { margin: 0; font-size: 14px; }
+.backup-restore-progress progress { width: 100%; max-width: 360px; height: 8px; accent-color: var(--accent); }
+.backup-restore-progress .dialog-actions { width: 100%; margin-top: 6px; }
 @media (max-width: 560px) {
   .database-facts { grid-template-columns: minmax(0, 1fr); }
 }

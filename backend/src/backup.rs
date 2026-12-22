@@ -19,18 +19,68 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 8] = b"SEPIABK1";
+/// Archive format 2: the header also carries the gateway's backup settings.
+const MAGIC: &[u8; 8] = b"SEPIABK2";
+/// Format 1 archives, written before backup settings travelled inside them.
+const LEGACY_MAGIC: &[u8; 8] = b"SEPIABK1";
+/// Identifies the chunk framing in every chunk's AAD. Format 2 kept it, so a
+/// format 1 reader rejects a format 2 archive at the header, never mid-stream.
+const CHUNK_MAGIC: &[u8; 8] = b"SEPIABK1";
+/// Upper bound for the encrypted settings block.
+const SETTINGS_LIMIT: usize = 64 * 1024;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 const CHUNK_LEN: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The gateway's backup settings as they travel inside an archive. Each entry
+/// is the verbatim content of the data-directory file it restores to.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ArchiveSettings {
+    /// `backup-recovery-key.json`: salt and the phrase-derived wrap key,
+    /// sealed under the archive's master key.
+    pub recovery: Option<Vec<u8>>,
+    /// `backup-config.json`: schedule, retention and size cap.
+    pub config: Option<Vec<u8>>,
+    /// `backup-remote.json`: S3 destination, its secret sealed under the
+    /// master key.
+    pub remote: Option<Vec<u8>>,
+}
+#[derive(Clone, PartialEq, Eq)]
 pub struct ArchiveMetadata {
     pub bytes: u64,
     pub sha256: String,
-    pub(crate) master_key: [u8; KEY_LEN],
+    master_key: [u8; KEY_LEN],
+    /// `None` for a format 1 archive.
+    pub settings: Option<ArchiveSettings>,
+}
+impl ArchiveMetadata {
+    /// The master key the archive carries, for installing it on restore.
+    pub fn master_key(&self) -> [u8; KEY_LEN] {
+        self.master_key
+    }
+}
+// Never prints the key: metadata can reach logs.
+impl std::fmt::Debug for ArchiveMetadata {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ArchiveMetadata")
+            .field("bytes", &self.bytes)
+            .field("sha256", &self.sha256)
+            .field("master_key", &"<redacted>")
+            .field(
+                "settings",
+                &self.settings.as_ref().map(|settings| {
+                    (
+                        settings.recovery.as_ref().map(Vec::len),
+                        settings.config.as_ref().map(Vec::len),
+                        settings.remote.as_ref().map(Vec::len),
+                    )
+                }),
+            )
+            .finish()
+    }
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct BackupConfig {
@@ -182,6 +232,8 @@ fn random_nonce() -> [u8; NONCE_LEN] {
     nonce
 }
 
+/// Encrypts a snapshot without the gateway's backup settings; used where no
+/// data directory is involved.
 pub fn encrypt_archive(
     source: &Path,
     destination: &Path,
@@ -191,7 +243,14 @@ pub fn encrypt_archive(
     let mut salt = [0; SALT_LEN];
     rand::rng().fill_bytes(&mut salt);
     let wrap_key = kdf(password, &salt)?;
-    encrypt_with_key(source, destination, &wrap_key, &salt, master_key)
+    encrypt_with_key(
+        source,
+        destination,
+        &wrap_key,
+        &salt,
+        master_key,
+        &ArchiveSettings::default(),
+    )
 }
 fn encrypt_with_key(
     source: &Path,
@@ -199,6 +258,7 @@ fn encrypt_with_key(
     wrap_key: &[u8; KEY_LEN],
     salt: &[u8; SALT_LEN],
     master_key: &[u8; KEY_LEN],
+    settings: &ArchiveSettings,
 ) -> Result<ArchiveMetadata, String> {
     if destination.exists() {
         return Err("backup destination already exists".into());
@@ -228,6 +288,26 @@ fn encrypt_with_key(
             },
         )
         .map_err(|_| "backup master key wrap failed")?;
+    use base64::Engine;
+    let settings_json = serde_json::to_vec(&serde_json::json!({
+        "recovery": settings.recovery.as_ref().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        "config": settings.config.as_ref().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+        "remote": settings.remote.as_ref().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }))
+    .map_err(|_| "backup settings encoding failed")?;
+    if settings_json.len() > SETTINGS_LIMIT {
+        return Err("backup settings too large".into());
+    }
+    let settings_nonce = random_nonce();
+    let sealed = cipher(&data_key)
+        .encrypt(
+            Nonce::from_slice(&settings_nonce),
+            Payload {
+                msg: &settings_json,
+                aad: b"sepia-backup-settings-v1",
+            },
+        )
+        .map_err(|_| "backup settings wrap failed")?;
     output
         .write_all(MAGIC)
         .and_then(|_| output.write_all(salt))
@@ -235,6 +315,9 @@ fn encrypt_with_key(
         .and_then(|_| output.write_all(&wrapped))
         .and_then(|_| output.write_all(&master_nonce))
         .and_then(|_| output.write_all(&wrapped_master))
+        .and_then(|_| output.write_all(&settings_nonce))
+        .and_then(|_| output.write_all(&(sealed.len() as u32).to_be_bytes()))
+        .and_then(|_| output.write_all(&sealed))
         .map_err(|_| "backup header write failed")?;
     let mut digest = Sha256::new();
     let mut size = 0u64;
@@ -252,7 +335,7 @@ fn encrypt_with_key(
         }
         let iv = random_nonce();
         let mut aad = [0; 12];
-        aad[..8].copy_from_slice(MAGIC);
+        aad[..8].copy_from_slice(CHUNK_MAGIC);
         aad[8..].copy_from_slice(&seq.to_be_bytes());
         let encrypted = cipher(&data_key)
             .encrypt(
@@ -275,7 +358,7 @@ fn encrypt_with_key(
     }
     let hash = digest.clone().finalize();
     let mut aad = Vec::new();
-    aad.extend_from_slice(MAGIC);
+    aad.extend_from_slice(CHUNK_MAGIC);
     aad.extend_from_slice(&seq.to_be_bytes());
     aad.extend_from_slice(&size.to_be_bytes());
     aad.extend_from_slice(&hash);
@@ -321,7 +404,7 @@ pub fn decrypt_archive(
     file.read_exact(&mut magic)
         .and_then(|_| file.read_exact(&mut salt))
         .map_err(|_| "backup header truncated")?;
-    if &magic != MAGIC {
+    if &magic != MAGIC && &magic != LEGACY_MAGIC {
         return Err("backup format unsupported".into());
     }
     let key = kdf(password, &salt)?;
@@ -341,7 +424,7 @@ fn decrypt_inner(
     input
         .read_exact(&mut magic)
         .map_err(|_| "backup truncated")?;
-    if &magic != MAGIC {
+    if &magic != MAGIC && &magic != LEGACY_MAGIC {
         return Err("backup format unsupported".into());
     }
     let mut salt = [0; SALT_LEN];
@@ -356,6 +439,18 @@ fn decrypt_inner(
         .and_then(|_| input.read_exact(&mut master_nonce))
         .and_then(|_| input.read_exact(&mut wrapped_master))
         .map_err(|_| "backup header truncated")?;
+    let mut settings_nonce = [0; NONCE_LEN];
+    let mut settings_len = [0; 4];
+    if &magic == MAGIC {
+        input
+            .read_exact(&mut settings_nonce)
+            .and_then(|_| input.read_exact(&mut settings_len))
+            .map_err(|_| "backup header truncated")?;
+    }
+    let settings_length = u32::from_be_bytes(settings_len) as usize;
+    if settings_length > SETTINGS_LIMIT + TAG_LEN {
+        return Err("backup settings block invalid".into());
+    }
     let data_bytes = cipher(wrap_key)
         .decrypt(
             Nonce::from_slice(&data_nonce),
@@ -378,6 +473,23 @@ fn decrypt_inner(
     let master_key: [u8; KEY_LEN] = master_bytes
         .try_into()
         .map_err(|_| "backup master key invalid")?;
+    let mut settings = None;
+    if &magic == MAGIC {
+        let mut sealed = vec![0; settings_length];
+        input
+            .read_exact(&mut sealed)
+            .map_err(|_| "backup header truncated")?;
+        let plain = cipher(&data_key)
+            .decrypt(
+                Nonce::from_slice(&settings_nonce),
+                Payload {
+                    msg: &sealed,
+                    aad: b"sepia-backup-settings-v1",
+                },
+            )
+            .map_err(|_| "backup settings authentication failed")?;
+        settings = Some(parse_settings(&plain)?);
+    }
     let mut output = private_create(&staging)?;
     let mut digest = Sha256::new();
     let mut size = 0u64;
@@ -402,7 +514,7 @@ fn decrypt_inner(
                 .read_exact(&mut tag)
                 .map_err(|_| "backup footer truncated")?;
             let mut aad = Vec::new();
-            aad.extend_from_slice(MAGIC);
+            aad.extend_from_slice(CHUNK_MAGIC);
             aad.extend_from_slice(&seq.to_be_bytes());
             aad.extend_from_slice(&size.to_be_bytes());
             aad.extend_from_slice(&digest.clone().finalize());
@@ -432,7 +544,7 @@ fn decrypt_inner(
             .read_exact(&mut encrypted)
             .map_err(|_| "backup chunk truncated")?;
         let mut aad = [0; 12];
-        aad[..8].copy_from_slice(MAGIC);
+        aad[..8].copy_from_slice(CHUNK_MAGIC);
         aad[8..].copy_from_slice(&seq.to_be_bytes());
         let plain = cipher(&data_key)
             .decrypt(
@@ -466,7 +578,144 @@ fn decrypt_inner(
         bytes: size,
         sha256: hex::encode(digest.finalize()),
         master_key,
+        settings,
     })
+}
+
+/// Decodes the settings block of a format 2 archive. Only the three known
+/// files are accepted, each bounded, so a crafted archive cannot plant an
+/// arbitrary file in the data directory.
+fn parse_settings(plain: &[u8]) -> Result<ArchiveSettings, String> {
+    use base64::Engine;
+    let value: serde_json::Value =
+        serde_json::from_slice(plain).map_err(|_| "backup settings invalid")?;
+    let decode = |key: &str| -> Result<Option<Vec<u8>>, String> {
+        match value.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(encoded)) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "backup settings invalid")?;
+                if bytes.len() > SETTINGS_LIMIT {
+                    return Err("backup settings invalid".into());
+                }
+                Ok(Some(bytes))
+            }
+            Some(_) => Err("backup settings invalid".into()),
+        }
+    };
+    Ok(ArchiveSettings {
+        recovery: decode("recovery")?,
+        config: decode("config")?,
+        remote: decode("remote")?,
+    })
+}
+
+/// Puts the backup's own backup settings in place after its data was restored.
+/// An archive without a setting leaves the gateway's current one untouched.
+pub fn apply_restore_settings(directory: &Path, settings: &ArchiveSettings) -> Result<(), String> {
+    for (path, contents) in [
+        (recovery_path(directory), settings.recovery.as_ref()),
+        (config_path(directory), settings.config.as_ref()),
+        (remote_path(directory), settings.remote.as_ref()),
+    ] {
+        if let Some(contents) = contents {
+            crate::db_settings::write_private_file(&path, contents)?;
+        }
+    }
+    Ok(())
+}
+
+/// The backup's master key, staged while a restore runs.
+///
+/// It is written before the database commit and removed after the key is
+/// installed. If the process stops in between, startup decides with the
+/// database marker which of the two keys is the right one.
+fn staged_key_path(directory: &Path) -> PathBuf {
+    directory.join("restore-staged-master-key")
+}
+pub fn stage_master_key(directory: &Path, master: [u8; KEY_LEN]) -> Result<(), String> {
+    use base64::Engine;
+    crate::db_settings::write_private_file(
+        &staged_key_path(directory),
+        base64::engine::general_purpose::STANDARD
+            .encode(master)
+            .as_bytes(),
+    )
+}
+pub fn take_staged_master_key(directory: &Path) -> Result<Option<[u8; KEY_LEN]>, String> {
+    use base64::Engine;
+    let path = staged_key_path(directory);
+    let encoded = match fs::read_to_string(&path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("staged master key is unreadable".into()),
+    };
+    let _ = fs::remove_file(&path);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| "staged master key is invalid".to_string())?;
+    decoded
+        .try_into()
+        .map(Some)
+        .map_err(|_| "staged master key has the wrong length".to_string())
+}
+pub fn clear_staged_master_key(directory: &Path) -> Result<(), String> {
+    match fs::remove_file(staged_key_path(directory)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("staged master key could not be removed".into()),
+    }
+}
+/// Registers an archive uploaded from another gateway as a local backup.
+///
+/// The file is moved into place under a fresh id and decrypted once with the
+/// supplied phrase, so an unreadable or foreign archive is rejected before it
+/// appears in the list.
+pub fn import_archive(
+    directory: &Path,
+    upload: &Path,
+    recovery_password: &str,
+) -> Result<BackupRecord, String> {
+    let mut file = File::open(upload).map_err(|_| "uploaded backup unavailable")?;
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)
+        .map_err(|_| "uploaded backup is too small to be a backup")?;
+    if &magic != MAGIC && &magic != LEGACY_MAGIC {
+        return Err("the file is not a Sepia backup".into());
+    }
+    let dir = directory.join("backups");
+    fs::create_dir_all(&dir).map_err(|_| "backup directory unavailable")?;
+    let id = format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        hex::encode(rand::random::<[u8; 6]>())
+    );
+    let archive = dir.join(format!("{id}.sepia"));
+    fs::rename(upload, &archive).map_err(|_| "uploaded backup could not be stored")?;
+    let check = dir.join(format!(".{id}.import-check.db"));
+    let guard = Cleanup(Some(check.clone()));
+    let outcome = decrypt_archive(&archive, &check, recovery_password).map(|_| ());
+    drop(guard);
+    if let Err(message) = outcome {
+        let _ = fs::remove_file(&archive);
+        return Err(message);
+    }
+    let record = BackupRecord {
+        id: id.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        bytes: fs::metadata(&archive)
+            .map_err(|_| "backup archive unavailable")?
+            .len(),
+        sha256: String::new(),
+        include_bodies: true,
+        verified: true,
+        remote: "not_configured".into(),
+        remote_attempts: 0,
+        error: String::new(),
+    };
+    write_record(directory, &record)?;
+    Ok(record)
 }
 
 fn recovery_path(directory: &Path) -> PathBuf {
@@ -809,11 +1058,6 @@ async fn run_backup(
         .try_operation()
         .map_err(|_| "backup or database transition active")?;
     let recovery = saved_recovery(&state.data_directory, &state.keys)?;
-    if state.store.pool.kind() != crate::database::DatabaseKind::Sqlite {
-        return Err(
-            "consistent server database snapshots are not available for this engine".into(),
-        );
-    }
     let dir = state.data_directory.join("backups");
     fs::create_dir_all(&dir).map_err(|_| "backup directory unavailable")?;
     let id = format!(
@@ -824,9 +1068,15 @@ async fn run_backup(
     let archive = dir.join(format!("{id}.sepia"));
     let snapshot = dir.join(format!(".{id}.snapshot.tmp"));
     let guard = Cleanup(Some(snapshot.clone()));
-    let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
-    let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
-    sqlite_snapshot(&crate::db_settings::sqlite_path(&url)?, &snapshot).await?;
+    if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
+        let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
+        let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
+        sqlite_snapshot(&crate::db_settings::sqlite_path(&url)?, &snapshot).await?;
+    } else {
+        // Server engines are read in one consistent snapshot and written to
+        // a portable SQLite file, so every archive restores into any engine.
+        crate::restore::snapshot_from_store(&state.store, &snapshot).await?;
+    }
     if !include_bodies {
         let opts = SqliteConnectOptions::new().filename(&snapshot);
         let mut conn = SqliteConnection::connect_with(&opts)
@@ -840,12 +1090,18 @@ async fn run_backup(
     }
     let salt: &[u8; SALT_LEN] = recovery[..SALT_LEN].try_into().unwrap();
     let key: &[u8; KEY_LEN] = recovery[SALT_LEN..].try_into().unwrap();
+    let settings = ArchiveSettings {
+        recovery: fs::read(recovery_path(&state.data_directory)).ok(),
+        config: fs::read(config_path(&state.data_directory)).ok(),
+        remote: fs::read(remote_path(&state.data_directory)).ok(),
+    };
     let metadata = encrypt_with_key(
         &snapshot,
         &archive,
         key,
         salt,
         &state.keys.backup_master_key(),
+        &settings,
     )?;
     drop(guard);
     let mut record = BackupRecord {
@@ -920,7 +1176,7 @@ pub async fn restore_preflight(
         .map_err(|_| "backup verify close failed")?;
     drop(guard);
     Ok(
-        serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":false,"reason":"restore requires a stopped gateway and a separately staged matching master key"}),
+        serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":true}),
     )
 }
 fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
