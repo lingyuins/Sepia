@@ -61,7 +61,8 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 领域 | 能力 |
 | --- | --- |
 | 供应商与模型 | 管理 OpenAI、Anthropic、Gemini 兼容上游；多上游密钥、逐密钥模型范围限定、模型发现、统一多渠道地址故障转移、启停与分组；内置请求改写（静态请求头、参数正则替换、参数默认值、系统提示词替换） |
-| 智能路由 | 按模型或模式匹配路由；十一种内置策略（会话粘滞、顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移，新路由默认使用会话粘滞；全局与逐路由尝试预算均为 0–64（全局默认 3，路由默认继承；0 仅对可恢复失败无限重试）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测 |
+| 供应商在线监测 | 「设置 → 网关」配置间隔、超时、连续失败/恢复阈值及 HTTP 状态码例外；对启用监测的供应商周期探测，并在趋势页展示最近 24 次检查。例外仅适用于已收到的 HTTP 响应；超时、连接失败或无可用密钥仍按失败处理 |
+| 智能路由 | 按模型或模式匹配路由；十一种内置策略（会话粘滞、顺序优先、加权、轮询、随机、P2C、最少使用、成本优先、延迟优先、上下文适配、粘性）叠加故障转移，新路由默认使用会话粘滞；全局与逐路由尝试预算均为 0–64（全局默认 3，路由默认继承；0 仅对可恢复失败无限重试）；多密钥轮换、失败冷却、最终上游模型记录；路由测试对每个候选发送一次真实最小推理探测
 | 统一协议 | 原生及跨协议 JSON/SSE 转换，支持文本、函数工具、工具调用/结果及图像、音频、文件内容的显式映射 |
 | OpenAI Responses | 函数工具、多模态输入、`previous_response_id`、会话、输入项目分页、后台轮询/取消及流事件回放 |
 | 辅助端点 | embeddings、rerank、moderations、图像生成/编辑、语音合成/转写/翻译、视频生成与轮询、搜索及 Suno 风格代理，原样透传至 OpenAI 上游并复用鉴权、路由、配额与故障转移 |
@@ -73,7 +74,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，29 个管理工具（19 读 + 10 写）。可查供应商、路由、密钥、模型目录、分组、插件、设置、代理池、用量、分析、时间序列、实时路由、渠道报错、请求详情与审计。写入覆盖供应商创建/编辑、路由增改删、启停、定价、模型名归一化规则与真实路由探针。以客户端密钥鉴权并逐请求复核授权，读写权限默认关闭，调用审计随请求保留期清理 |
 | AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
-| 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题；设置 → 导航可独立切换 Sepia 分组侧栏或 Octopus 浮动导航（窄屏图标底栏、宽屏文字侧栏），保留隐藏与排序偏好 |
+| 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题；设置 → 导航可独立切换 Sepia 分组侧栏或 Octopus 浮动导航（窄屏图标底栏、宽屏文字侧栏），保留隐藏与排序偏好。设置含常规、网关、路由、AI、代理、外观、安全、导航与数据库九个标签页 |
 | 应用内更新 | 「系统」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
 | 安全与持久化 | SQLite / PostgreSQL / MySQL 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
@@ -130,7 +131,7 @@ docker pull lingyuins/sepia:latest
 
 1. 在控制台添加供应商：填写上游地址与 API 密钥，用「获取模型」批量检测并勾选可用模型，保存；已保存供应商可另用「推理测试」验证真实推理链路。上游地址可直接填原始域名（如 `https://api.example.com`），也可填带版本号的地址（如 `https://api.example.com/v1`）——网关会自动补全各协议的路径（Gemini 亦接受 `…/v1beta`）。
 2. 创建路由：按顺序选择候选模型，启用路由；可用路由测试逐候选验证连通性。
-3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。可填完整自定义密钥；留空自动生成。要复制新密钥，先在「设置 → 安全」绑定验证器，再从密钥列表使用 6 位动态码验证后复制。
+3. 创建客户端密钥：授权对应路由或模型，按需设置额度与限速。可填完整自定义密钥；留空自动生成。新密钥复制默认要求管理员验证器的 6 位动态码；管理员可在「设置 → 安全」关闭此复制验证要求，关闭后仍须管理员会话。该选项不改变密钥创建或登录验证。
 4. 将客户端基础地址指向 `http://127.0.0.1:5000/v1`，使用 **Sepia 签发的客户端密钥**（不是上游密钥）。
 
 在 shell 中设置 `SEPIA_CLIENT_KEY` 后，先列出该密钥可用的模型：
@@ -504,6 +505,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 
 - 金额预留和结算采用本次尝试准入时实际渠道与原始模型的价格。切换渠道会重新核算预留。后续调价、补价或删除模型不会改写历史费用和计价覆盖。新记录即使费用舍入为零也能记录计价状态。旧记录缺少该状态，仅将有正费用的成功记录计入已计价。
 - 供应商健康按各次尝试的实际结果统计。在途和取消请求不计入失败。删除客户端密钥后，历史费用仍计入账单并单独汇总。同名密钥的趋势按 ID 区分。
+- 供应商在线监测是独立于推理请求的周期性探测：只检查启用监测的供应商，按网关设置的间隔、超时与连续失败/恢复阈值更新在线状态；到达的 HTTP 状态码可按例外列表视为成功，但连接失败、超时和无可用密钥不会被例外状态码掩盖。趋势页每个供应商展示最近 24 次检查。它不代表每个模型都可用，也不生成推理请求记录。
 - 在供应商编辑器中可以修改自定义渠道分组名称，删除前须解除供应商和密钥策略的引用。获取模型与测试使用当前草稿的静态请求头。已保存供应商可开启每小时自动获取上游模型；所有启用密钥的目录并集是权威列表，成功同步时会删除上游已移除的模型及其该渠道路由候选，并按匹配模式补入新候选。任一密钥发现失败或全部返回空目录时，本轮不改目录，避免部分结果导致误删。AI 生成路由时会列出跳过的失效服务，其他可用服务继续工作。
 - 路由的「匹配模式」留空时，只能手动添加候选。填写 `gpt-*` 等模式后，同步会补回所有匹配但缺失的候选，单独的 `*` 匹配全部模型。已有路由若只想保留手选模型，请清空匹配模式，移除多余候选后保存。上游已下架的模型仍会在同步时移除。
 - 辅助请求遇到 429 时，在尝试预算内优先轮换同一地址的可用密钥。已绑定的异步任务仍使用原提交密钥。
@@ -596,7 +598,7 @@ CARGO_TARGET_DIR=/path/to/disposable/sepia-target CARGO_INCREMENTAL=0 RUSTFLAGS=
 
 ## 安全说明
 
-- 客户端密钥仍用哈希鉴权；新密钥另以网关主密钥加密保存，创建及列表 API 不返回明文。仅管理员可使用验证器 App 的一次性 6 位动态码复制，绑定及复制不改变登录流程。升级前的密钥继续有效，但只有哈希，不能从列表复制。请分别保护数据库与主密钥，并妥善备份验证器；不要将密钥写入前端存储、日志或提交。
+- 客户端密钥仍用哈希鉴权；新密钥另以网关主密钥加密保存，创建及列表 API 不返回明文。复制新密钥默认要求管理员验证器的一次性 6 位动态码；管理员可在「设置 → 安全」关闭复制时的动态码要求，但仍须管理员会话。此设置不改变登录流程。升级前的密钥继续有效，但只有哈希，不能从列表复制。请分别保护数据库与主密钥，并妥善备份验证器；不要将密钥写入前端存储、日志或提交。
 - 管理员密码使用 Argon2 哈希，会话通过 HttpOnly Cookie 保存。
 - 密码登录限制每分钟同一 IP/用户名最多 10 次、同一 IP 最多 30 次凭据错误；在途验证临时预留额度，成功或取消会释放。全局最多接纳 36 个登录请求，密码验证最多并行 4 个，其余排队；失败额度或接纳容量耗尽时返回 HTTP 429。
 - 上游密钥使用 AES-GCM 加密；桌面条目的生产主密钥默认由操作系统 Keyring（Windows 凭据管理器 / macOS 钥匙串）保护。没有持久 Keyring 且未设置 `SEPIA_MASTER_KEY` 时（如 Linux/容器），主密钥自动生成并持久化到数据目录的 `master-key` 文件（Unix 0600），重启不丢；密钥与数据同目录，需整体保护。显式 `SEPIA_MASTER_KEY` 优先且不能轮换。数据库中的加密校验标记会在监听前拒绝更换后的主密钥。
@@ -614,6 +616,8 @@ CARGO_TARGET_DIR=/path/to/disposable/sepia-target CARGO_INCREMENTAL=0 RUSTFLAGS=
 | 容器镜像 | [GHCR](https://github.com/lingyuins/Sepia/pkgs/container/sepia) · [Docker Hub](https://hub.docker.com/r/lingyuins/sepia) |
 
 提交问题时请附上版本、部署方式、复现步骤与脱敏日志。
+
+数据库切换、备份、恢复与单实例约束见「部署 → 数据库后端、Redis 与数据迁移」。供应商在线监测参数位于「设置 → 网关」，最近检测趋势位于趋势页；代理池与模型目录同步分别位于「设置 → 代理」和模型广场。
 
 ## 📜 许可证
 
@@ -667,7 +671,8 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Area | What you can do |
 | --- | --- |
 | Providers and models | Manage OpenAI-, Anthropic-, and Gemini-compatible upstreams with multiple upstream keys, per-key model scopes, model discovery, unified multi-address channels with address failover, enablement, and groups; built-in request rewriting (static headers, regex parameter replacement, parameter defaults, system-prompt replacement) |
-| Routing | Match routes by model or pattern; eleven built-in strategies (conversation-sticky, priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) with failover. New routes default to conversation-sticky. Global and per-route attempt budgets are 0–64, with a global default of 3 and inheritance by default. A value of 0 retries recoverable failures without a cap. Multi-key rotation, cooldowns, final upstream-model recording, and real per-candidate inference probes are supported. |
+| Provider availability monitoring | Configure interval, timeout, consecutive failure/recovery thresholds, and HTTP status exemptions under Settings → Gateway; enabled providers are probed periodically and Trends shows the latest 24 checks. Exemptions apply only after an HTTP response is received; transport failures, timeouts, and unavailable keys remain failures. |
+| Routing | Match routes by model or pattern; eleven built-in strategies (conversation-sticky, priority, weighted, round-robin, random, P2C, least-used, cost-optimized, latency, context-fit, sticky) with failover. New routes default to conversation-sticky. Global and per-route attempt budgets are 0–64, with a global default of 3 and inheritance by default. A value of 0 retries recoverable failures without a cap. Multi-key rotation, cooldowns, final upstream-model recording, and real per-candidate inference probes are supported.
 | Unified protocols | Native and cross-protocol JSON/SSE conversion for text, function tools, tool calls/results, and explicit image, audio, and file mappings |
 | OpenAI Responses | Function tools, multimodal input, `previous_response_id`, conversations, input-item pagination, background polling/cancellation, and stream-event replay |
 | Auxiliary endpoints | Embeddings, rerank, moderations, image generation/edits, speech/transcription/translation, video generation with polling, search, and a Suno-style proxy pass bodies through verbatim to OpenAI upstreams, reusing auth, routing, quotas, and failover |
@@ -679,7 +684,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | MCP server | Built-in `/mcp` Streamable HTTP endpoint with 29 management tools (19 read + 10 write). Read providers, routes, keys, model catalog, groups, plugins, settings, proxy pools, usage, analytics, series, live routing, channel errors, request logs and audit entries. Writes cover provider creation and editing, route management, enablement, pricing, model-name normalization rules and real route probes. Each request rechecks client-key grants, which default off. Audit retention follows request retention. |
 | AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
-| Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes; Settings → Navigation independently switches between the Sepia grouped sidebar and Octopus floating navigation (bottom icons on narrow screens, a text rail on wide screens), preserving hidden destinations and ordering |
+| Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes; Settings → Navigation independently switches between the Sepia grouped sidebar and Octopus floating navigation (bottom icons on narrow screens, a text rail on wide screens), preserving hidden destinations and ordering. Settings contains nine tabs, including database management. |
 | In-app updates | The System page checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
 | Security and persistence | SQLite configuration and observability, encrypted upstream keys and plugin secrets, HttpOnly administrator sessions, and no credential forwarding through upstream redirects |
 
@@ -736,7 +741,7 @@ docker pull lingyuins/sepia:latest
 
 1. Add a provider in the console: enter the upstream endpoint and API key, use "Fetch models" to detect every key's catalog and check the models to add, then save; saved providers also offer an "Inference test" that probes real inference independently of catalog discovery. The endpoint accepts the raw host (`https://api.example.com`) or the versioned base (`https://api.example.com/v1`) — the gateway completes each protocol's path automatically (Gemini also accepts `…/v1beta`).
 2. Create a route: select ordered candidate models and enable it; the route test verifies each candidate with a real probe.
-3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Leave the secret blank to generate one, or enter a custom value. Enroll an authenticator in Settings → Security, then use a six-digit code to copy a new key from the list.
+3. Create a client key authorized for that route or its models, with optional budgets and rate limits. Leave the secret blank to generate one, or enter a custom value. Copying a new key requires an administrator authenticator's six-digit code by default. An administrator can disable this copy-time check in Settings → Security; an administrator session is still required, and login/key creation behavior is unchanged.
 4. Point your client's base URL at `http://127.0.0.1:5000/v1` and use the **Sepia-issued client key** (not the upstream key).
 
 Set `SEPIA_CLIENT_KEY` in your shell, then list the models accessible to it:
@@ -1085,6 +1090,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 
 - Amount reservations and settlement use the selected provider and original model prices captured at admission. Switching channels adjusts the reservation. Later price changes or model removal leave historical charges and coverage intact. New records retain pricing status even when the cost rounds to zero. For older records without this flag, only positive charges on successful requests count as priced.
 - Provider health reflects each attempt’s own outcome. Failure counts exclude active and cancelled requests. Bills retain a separate subtotal for deleted keys. Trends distinguish identically named keys by ID.
+- Provider availability monitoring is separate from inference traffic. It periodically probes providers with monitoring enabled and updates online state using gateway-wide interval, timeout, and consecutive failure/recovery thresholds. Reached HTTP statuses can be exempted, but exemptions do not hide connection failures, timeouts, or missing eligible keys. Trends show the latest 24 checks per provider. This does not prove that every model works and does not create inference request records.
 - Rename custom channel groups in the provider editor. Remove provider and key policy references before deleting a group. Discovery and tests use the current draft headers. Saved providers can sync the upstream catalog hourly. The union from all enabled keys on the first address is authoritative: removed models and their channel candidates are deleted, and new matching candidates are added automatically. If any key discovery fails or every key returns an empty catalog, the current catalog is left unchanged to avoid destructive partial results. AI route generation reports skipped services and continues with available ones.
 - Leave a route’s **Match patterns** empty to add candidates manually. Sync restores any missing matches for patterns such as `gpt-*`. A single `*` matches every model. To keep only handpicked models on an existing route, clear the patterns, remove unwanted candidates and save. Sync still removes models withdrawn upstream.
 - Auxiliary requests try another eligible key at the same address after a 429 within the attempt budget. Bound async tasks keep their original key.
@@ -1177,7 +1183,7 @@ Do not use `cargo clean` as a release step; it may remove targets shared by othe
 
 ## Security notes
 
-- Client keys still authenticate by hash. New keys may be custom or generated, and are also encrypted with the gateway master key. Create and list responses never contain plaintext. Administrators enroll an authenticator under Settings → Security, then provide a fresh six-digit code to copy a key. This does not change login. Pre-upgrade keys remain valid but cannot be recovered. Protect the database and master key separately, back up the authenticator, and never write keys to frontend storage, logs, or commits.
+- Client keys still authenticate by hash. New keys may be custom or generated, and are also encrypted with the gateway master key. Create and list responses never contain plaintext. Copying a new key requires an administrator authenticator's fresh six-digit code by default. An administrator can disable this copy-time check in Settings → Security; an administrator session remains required, and login behavior is unchanged. Pre-upgrade keys remain valid but cannot be recovered. Protect the database and master key separately, back up the authenticator, and never write keys to frontend storage, logs, or commits.
 - Administrator passwords use Argon2 hashes; sessions use HttpOnly cookies.
 - Password login allows up to 10 invalid-credential attempts per IP/username and 30 per IP per minute. In-flight verification reserves allowance temporarily; success or cancellation releases it. At most 36 login requests are admitted globally, with four password verifications running and the rest queued. Exhausted failure allowance or admission capacity returns HTTP 429.
 - Upstream keys use AES-GCM encryption. Desktop production master keys use the OS keyring (Windows Credential Manager / macOS Keychain) by default. Without a persistent keyring and without `SEPIA_MASTER_KEY` (e.g. Linux/containers), the master key is generated once and persisted to the `master-key` file in the data directory (0600 on Unix) so restarts keep working; key and data share one trust boundary and must be protected together. An explicit `SEPIA_MASTER_KEY` takes precedence and cannot be rotated. An encrypted database marker rejects a changed master key before the gateway starts listening.
@@ -1195,6 +1201,8 @@ Do not use `cargo clean` as a release step; it may remove targets shared by othe
 | Container images | [GHCR](https://github.com/lingyuins/Sepia/pkgs/container/sepia) · [Docker Hub](https://hub.docker.com/r/lingyuins/sepia) |
 
 For bug reports, include the version, deployment method, reproduction steps, and redacted logs.
+
+Database switching, backup/restore, and the single-instance constraint are documented under “Deployment → Database backends, Redis, and data migration.” Provider-monitor settings are under Settings → Gateway, with recent check history on Trends. Proxy pools and model-catalog sync are under Settings → Proxy and Model Plaza, respectively.
 
 ## 📜 License
 
