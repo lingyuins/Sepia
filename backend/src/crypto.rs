@@ -118,6 +118,12 @@ impl KeyStore {
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new_from_slice(&*self.master).expect("32 byte key")
     }
+    pub(crate) fn backup_master_key(&self) -> [u8; 32] {
+        *self.master
+    }
+    pub(crate) fn from_backup_master(master: [u8; 32]) -> Self {
+        Self::from_master(master)
+    }
     pub fn encrypt(&self, plaintext: &str) -> Result<(String, String), String> {
         let mut nonce = [0; 12];
         OsRng.fill_bytes(&mut nonce);

@@ -3,6 +3,7 @@ use crate::updates::ProviderUpdate;
 use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -10,7 +11,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, Sse},
     },
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -543,7 +544,8 @@ async fn auth(
                 // from the URI seen here; accept both forms defensively.
                 let raw = request.uri().path();
                 let path = raw.strip_prefix("/api/v1").unwrap_or(raw);
-                let admin_only = path.starts_with("/users")
+                let admin_only = path.starts_with("/backups")
+                    || path.starts_with("/users")
                     || path.starts_with("/settings")
                     || path.starts_with("/auth/totp/")
                     || path.starts_with("/update")
@@ -576,6 +578,229 @@ async fn auth(
         _ => error(StatusCode::UNAUTHORIZED, "invalid session"),
     }
 }
+#[derive(Deserialize)]
+struct BackupRecoveryInput {
+    recovery_password: String,
+}
+#[derive(Deserialize)]
+struct BackupConfigInput {
+    enabled: bool,
+    daily_time: String,
+    include_bodies: bool,
+    keep_daily: usize,
+    keep_weekly: usize,
+    keep_monthly: usize,
+    max_bytes: u64,
+}
+#[derive(Deserialize)]
+struct BackupCreateInput {
+    include_bodies: bool,
+}
+#[derive(Deserialize)]
+struct BackupRemoteInput {
+    endpoint: String,
+    bucket: String,
+    region: String,
+    access_key: String,
+    secret_key: String,
+    prefix: String,
+}
+fn admin_only(session: &AdminSession) -> Option<Response> {
+    (session.role != UserRole::Admin)
+        .then(|| error(StatusCode::FORBIDDEN, "administrator role required"))
+}
+async fn backup_status(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remote":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::list(&state.data_directory)})).into_response()
+}
+async fn backup_remote(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<BackupRemoteInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    let remote = crate::backup::RemoteInput {
+        endpoint: input.endpoint,
+        bucket: input.bucket,
+        region: input.region,
+        access_key: input.access_key,
+        secret_key: input.secret_key,
+        prefix: input.prefix,
+    };
+    match crate::backup::save_remote(&state.data_directory, &state.keys, &remote) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn backup_remote_delete(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::clear_remote(&state.data_directory) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+async fn backup_recovery_setup(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<BackupRecoveryInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::configure_recovery(
+        &state.data_directory,
+        &state.keys,
+        &input.recovery_password,
+    ) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn backup_config(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<BackupConfigInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    let value = crate::backup::BackupConfig {
+        enabled: input.enabled,
+        daily_time: input.daily_time,
+        include_bodies: input.include_bodies,
+        keep_daily: input.keep_daily,
+        keep_weekly: input.keep_weekly,
+        keep_monthly: input.keep_monthly,
+        max_bytes: input.max_bytes,
+    };
+    if value.enabled && !crate::backup::recovery_configured(&state.data_directory) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "configure a backup recovery password first",
+        );
+    }
+    match crate::backup::save_config(&state.data_directory, &value) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn backup_create(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<BackupCreateInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::create_backup(&state, input.include_bodies).await {
+        Ok(record) => Json(record).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+async fn backup_verify(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Json(input): Json<BackupRecoveryInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::verify_archive(&state.data_directory, &id, &input.recovery_password).await
+    {
+        Ok(record) => Json(record).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+async fn backup_delete(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::delete(&state.data_directory, &id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+async fn backup_download(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    if let Err(e) = crate::backup::validate_id(&id) {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
+    let path = state
+        .data_directory
+        .join("backups")
+        .join(format!("{id}.sepia"));
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return error(StatusCode::NOT_FOUND, "backup not found");
+    };
+    let stream = async_stream::stream! {
+        use tokio::io::AsyncReadExt;
+        let mut file = file;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n])),
+                Err(_) => break,
+            }
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"sepia-backup.sepia\"",
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+async fn backup_restore_check(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Json(input): Json<BackupRecoveryInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::restore_preflight(
+        &state.data_directory,
+        &id,
+        &input.recovery_password,
+        &state.keys,
+    )
+    .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn users(State(state): State<AppState>) -> Response {
     match state.store.users().await {
         Ok(users) => Json(json!({
@@ -3301,6 +3526,19 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .post(crate::database_admin::database_switch),
         )
         .route("/database/test", post(crate::database_admin::database_test))
+        .route(
+            "/backups",
+            get(backup_status).put(backup_config).post(backup_create),
+        )
+        .route("/backups/recovery", post(backup_recovery_setup))
+        .route(
+            "/backups/remote",
+            put(backup_remote).delete(backup_remote_delete),
+        )
+        .route("/backups/{id}/verify", post(backup_verify))
+        .route("/backups/{id}/restore-check", post(backup_restore_check))
+        .route("/backups/{id}/download", get(backup_download))
+        .route("/backups/{id}", axum::routing::delete(backup_delete))
         .route(
             "/database/prepare",
             post(crate::database_admin::database_prepare),

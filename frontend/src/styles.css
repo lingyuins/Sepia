@@ -2675,6 +2675,25 @@ kbd { font-family: var(--font-mono); }
 .database-transition-complete .database-transition-icon, .database-transition-rolled-back .database-transition-icon { color: var(--success); background: color-mix(in srgb, var(--success) 14%, transparent); }
 .database-transition-stopped .database-transition-icon, .database-transition-unknown .database-transition-icon, .database-transition-timeout .database-transition-icon { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
 .database-transition-card .button { margin-top: 8px; }
+/* Backups (Settings → Database) */
+.backup-configured-icon { flex-shrink: 0; color: var(--success); }
+.backup-form { margin-top: 18px; }
+.backup-row-title { padding-top: 0; }
+.backup-row-title > div { min-width: 0; }
+.backup-bodies-row { padding: 8px 0 0; border-bottom: 0; }
+.backup-bodies-row > span { color: var(--text-secondary); font-size: 13px; }
+.backup-form > .setting-note { margin-top: 14px; }
+.backup-form > .setting-note:first-of-type { margin-top: 12px; }
+.backup-list-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--border); }
+.backup-list-head h4 { font-size: 13px; font-weight: 600; color: var(--text); }
+.backup-list-head .database-actions { margin-top: 0; }
+.backup-verify-row { max-width: 420px; margin-top: 6px; }
+.backup-table-wrap { margin-top: 20px; overflow-x: auto; border: 1px solid var(--border); }
+.backup-table th:first-child, .backup-table td:first-child { width: 30%; }
+.backup-table td > strong + .backup-id, .backup-table td > .backup-id { display: block; margin-top: 4px; color: var(--text-muted); font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.backup-table .backup-result { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--success); font-size: 12px; }
+.backup-table .row-actions .icon-button { width: 36px; height: 36px; text-decoration: none; }
+.backup-table .icon-button:disabled { opacity: .45; cursor: not-allowed; }
 @media (max-width: 560px) {
   .database-facts { grid-template-columns: minmax(0, 1fr); }
 }

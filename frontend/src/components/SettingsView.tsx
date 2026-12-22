@@ -35,6 +35,7 @@ import { PasskeySection, TotpSection, UserManagementSection } from './UserSecuri
 import { AiPoolSection } from './AiPoolSection'
 import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
 import { DatabaseSection } from './DatabaseSection'
+import { BackupSection } from './BackupSection'
 
 type SettingsTab =
   | 'General'
@@ -1136,7 +1137,12 @@ export default function SettingsView() {
 
           {tab === 'Database' && (
             isAdmin
-              ? <DatabaseSection />
+              ? (
+                <>
+                  <DatabaseSection />
+                  <BackupSection />
+                </>
+              )
               : <p className="setting-note">{t('settingsAdminOnly')}</p>
           )}
 

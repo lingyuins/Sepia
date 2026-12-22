@@ -2,6 +2,7 @@ pub mod admin;
 pub mod ai;
 pub mod attempts;
 pub mod auxiliary;
+pub mod backup;
 pub mod bootstrap;
 pub(crate) mod client_ip;
 pub mod controls;

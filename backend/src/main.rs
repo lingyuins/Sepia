@@ -389,14 +389,18 @@ fn start_background(state: &AppState) {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
+    let model_sync_state = state.clone();
     tokio::spawn(async move {
         loop {
-            if let Some(activity) = state.maintenance().try_activity() {
-                match state.store.due_provider_model_syncs().await {
+            if let Some(activity) = model_sync_state.maintenance().try_activity() {
+                match model_sync_state.store.due_provider_model_syncs().await {
                     Ok(provider_ids) => {
                         for provider_id in provider_ids {
-                            if let Err(message) =
-                                sepia_gateway::model_sync::sync_provider(&state, provider_id).await
+                            if let Err(message) = sepia_gateway::model_sync::sync_provider(
+                                &model_sync_state,
+                                provider_id,
+                            )
+                            .await
                             {
                                 eprintln!(
                                     "provider model sync failed for {provider_id}: {message}"
@@ -409,6 +413,20 @@ fn start_background(state: &AppState) {
                     }
                 }
                 drop(activity);
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    let backup_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            if sepia_gateway::backup::scheduler_tick_due(
+                &backup_state.data_directory,
+                chrono::Local::now().naive_local(),
+            ) && let Err(message) =
+                sepia_gateway::backup::create_scheduled_backup(&backup_state).await
+            {
+                eprintln!("scheduled backup failed: {message}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
