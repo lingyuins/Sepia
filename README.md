@@ -75,7 +75,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
 | 运行控制台 | 管理员初始化与登录、多用户角色（admin/editor/viewer）与 Passkey 通行密钥、供应商/路由/密钥/插件配置、模型广场、请求日志、Token/费用分析与运行参数设置；中文、English、日本語，Sepia 明暗与 Octopus 暖色皮肤主题；设置 → 导航可独立切换 Sepia 分组侧栏或 Octopus 浮动导航（窄屏图标底栏、宽屏文字侧栏），保留隐藏与排序偏好。设置含常规、网关、路由、AI、代理、外观、安全、导航与数据库九个标签页 |
-| 应用内更新 | 「系统」页检查 GitHub Release，下载当前平台发布包并校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
+| 应用内更新 | 「系统」页检查 GitHub Release，在后台下载当前平台发布包并显示进度，校验 SHA256 后暂存到数据目录并自动重启；容器内更新同样生效且随数据卷保留，镜像升级到更新版本后自动清理旧暂存 |
 | 安全与持久化 | SQLite / PostgreSQL / MySQL 存储配置与观测数据，上游密钥与插件 secret 加密，管理员 HttpOnly 会话 Cookie，上游重定向不转发凭据 |
 
 在供应商表单选择 **OpenAI 兼容** 后，可选择跟随客户端、Chat 优先、Responses 优先、仅 Chat Completions 或仅 Responses。前三种模式可在同一供应商内回退到另一端点。已有 `openai` 和 `openai-responses` 渠道分别对应跟随客户端和 Responses 优先。
@@ -325,9 +325,10 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 ### 应用内更新
 
-控制台「系统」页显示网关当前版本，可检查 GitHub Release 中的最新版本并一键更新：网关下载当前平台的 `.tar.gz` 发布包，校验随包发布的 `.sha256`，将新版二进制与前端暂存到数据目录（`<数据目录>/updates/<版本>/`），随后自动重启进入新版本，页面在网关恢复后自动刷新；重启超时会显示错误，不会盲目刷新页面。
+控制台「系统」页显示网关当前版本，可检查 GitHub Release 中的最新版本并一键更新：点击后网关立即开始下载，下载在后台进行并显示进度，页面可以随时离开，回来后继续显示；网关校验随包发布的 `.sha256`，将新版二进制与前端暂存到数据目录（`<数据目录>/updates/<版本>/`），随后自动重启进入新版本，页面在网关恢复后自动刷新。重启失败或超时会显示原因，不会盲目刷新页面。
 
-- 更新只接受 semver 更高的版本；下载、校验或解包失败不会改动现有安装。
+- 更新只接受 semver 更高的版本；下载、校验或解包失败不会改动现有安装，失败原因显示在页面上，可以直接重试。
+- 下载连接中断，或连续 30 秒没有收到数据时，网关会自动重新下载，最多尝试 3 次。
 - Docker 中同样可用：镜像内的二进制只读，但更新暂存在 `/data` 卷中，容器启动时入口二进制会自动交接到暂存的新版本，容器重启后更新依然生效。重建或升级到包含更新版本的镜像后，旧暂存会被自动清理。
 - 更新需要管理员会话；检查与下载默认走 GitHub，可用 `SEPIA_UPDATE_SOURCE` 指向镜像源，用 `SEPIA_GITHUB_TOKEN` 提升速率限制。
 
@@ -688,7 +689,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
 | Operations console | Administrator bootstrap/login, multi-user roles (admin/editor/viewer) and passkeys, provider/route/key/plugin management, Model Plaza, request logs, token/cost analytics, and runtime settings, with Chinese, English, Japanese, and Sepia light/dark plus Octopus warm-skin themes; Settings → Navigation independently switches between the Sepia grouped sidebar and Octopus floating navigation (bottom icons on narrow screens, a text rail on wide screens), preserving hidden destinations and ordering. Settings contains nine tabs, including database management. |
-| In-app updates | The System page checks GitHub Releases, downloads the platform archive, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
+| In-app updates | The System page checks GitHub Releases, downloads the platform archive in the background with live progress, verifies its SHA256, stages it in the data directory, and restarts into the new version; container updates persist in the data volume, and stale staging is cleaned once the image ships a newer version |
 | Security and persistence | SQLite configuration and observability, encrypted upstream keys and plugin secrets, HttpOnly administrator sessions, and no credential forwarding through upstream redirects |
 
 Client keys, providers and smart routes list enabled rows first and disabled rows last. When creating or editing a route, only enabled providers can be added as candidates; existing candidates from disabled providers stay in the saved configuration. The provider list offers a confirmed permanent removal: it deletes the provider, upstream credentials, model catalog and async task bindings, removes its route candidates, and deletes only routes left empty by that removal. Requests, attempts and captured bodies are retained. Use the enable/disable switch for a temporary pause; permanent removal cannot be undone.
@@ -913,9 +914,10 @@ The console is a PWA: when served over HTTPS (or localhost), browsers offer "Ins
 
 ### In-app updates
 
-The console's System page shows the running gateway version, checks the latest GitHub Release, and applies updates in one click: the gateway downloads the platform `.tar.gz` archive, verifies the published `.sha256`, stages the new binary and frontend under the data directory (`<data dir>/updates/<version>/`), then restarts into the new version. The page reloads once the gateway is back; a restart timeout shows an error instead of blindly reloading.
+The console's System page shows the running gateway version, checks the latest GitHub Release, and applies updates in one click: the gateway starts the download at once and finishes it in the background while the page shows its progress, so the page can be left and picked up again later. The gateway verifies the published `.sha256`, stages the new binary and frontend under the data directory (`<data dir>/updates/<version>/`), then restarts into the new version. The page reloads once the gateway is back; a failed or timed-out restart shows the reason instead of blindly reloading.
 
-- Only semver-newer releases are accepted; a failed download, checksum, or extraction never touches the existing installation.
+- Only semver-newer releases are accepted; a failed download, checksum, or extraction never touches the existing installation, the reason is shown on the page, and the update can be retried at once.
+- A dropped connection or 30 seconds without data makes the gateway download the archive again, up to 3 attempts in total.
 - Works inside Docker: the image binary is read-only, but updates stage into the `/data` volume. On startup the entrypoint binary hands off to the staged version, so updates survive container restarts. Rebuilding or upgrading to an image that already ships a newer version cleans the stale staging automatically.
 - Updating requires an administrator session. Checks and downloads use GitHub by default; point `SEPIA_UPDATE_SOURCE` at a mirror and set `SEPIA_GITHUB_TOKEN` to raise rate limits.
 

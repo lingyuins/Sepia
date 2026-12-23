@@ -4060,6 +4060,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(refresh_proxy_subscription),
         )
         .route("/update/check", get(crate::self_update::check_update))
+        .route("/update/status", get(crate::self_update::update_status))
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
         .route("/users/{id}/role", post(set_user_role))

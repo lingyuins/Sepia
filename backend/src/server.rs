@@ -58,6 +58,9 @@ pub struct AppState {
     /// memory only, never persisted (terminal accounting stays in SQLite).
     pub live: crate::live::LiveRequests,
     pub response_tasks: crate::response_api::ResponseTasks,
+    /// Progress, phases and last failure of the in-app update, which runs
+    /// off its apply request.
+    pub self_update: crate::self_update::UpdateJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -136,6 +139,7 @@ impl AppState {
             events: Default::default(),
             live: crate::live::LiveRequests::new(),
             response_tasks: Default::default(),
+            self_update: Default::default(),
         }
     }
 }

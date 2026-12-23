@@ -2,6 +2,10 @@
 //! release archive for this platform, stage it under the data directory and
 //! restart into the staged binary. Staging lives in `SEPIA_DATA_DIR` so an
 //! update survives container restarts even when the image binary is read-only.
+//!
+//! The download runs off the apply request (a reverse proxy drops a request
+//! that stays unanswered for minutes); the console follows it through
+//! `GET /update/status`.
 
 use crate::server::AppState;
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
@@ -22,7 +26,89 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// The child waits for the parent to exit before binding the listen port, so
 /// the handoff cannot lose a bind race against the process it replaces.
 pub const HANDOFF_PARENT_PID_ENV: &str = "SEPIA_HANDOFF_PARENT_PID";
-static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Longest silence allowed inside the archive transfer. A stalled route
+/// fails the attempt instead of holding the update open indefinitely.
+const DOWNLOAD_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Archive transfers per update: dropped and stalled connections are common
+/// on slow routes, and none of them is a verdict on the release itself.
+const DOWNLOAD_ATTEMPTS: usize = 3;
+const DOWNLOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Downloading,
+    Verifying,
+    Restarting,
+    Failed,
+}
+
+/// The console's view of the update. An archive of unknown size leaves
+/// `total_bytes` empty rather than reporting a made-up figure.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct UpdateJob {
+    pub phase: UpdatePhase,
+    pub version: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// The gateway's one in-app update, shared by the apply handler, the job it
+/// spawns and the console's status poll.
+#[derive(Clone, Default)]
+pub struct UpdateJobs(std::sync::Arc<std::sync::Mutex<UpdateJob>>);
+
+impl UpdateJobs {
+    fn change<T>(&self, change: impl FnOnce(&mut UpdateJob) -> T) -> T {
+        let mut job = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut job)
+    }
+    pub fn snapshot(&self) -> UpdateJob {
+        self.change(|job| job.clone())
+    }
+    /// Claims the updater for `version`. Refused while another update is
+    /// downloading or about to restart the gateway.
+    fn begin(&self, version: &str) -> bool {
+        self.change(|job| {
+            if matches!(
+                job.phase,
+                UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::Restarting
+            ) {
+                return false;
+            }
+            *job = UpdateJob {
+                phase: UpdatePhase::Downloading,
+                version: Some(version.to_string()),
+                ..UpdateJob::default()
+            };
+            true
+        })
+    }
+    fn set_phase(&self, phase: UpdatePhase) {
+        self.change(|job| job.phase = phase);
+    }
+    fn progress(&self, downloaded_bytes: u64, total_bytes: Option<u64>) {
+        self.change(|job| {
+            job.downloaded_bytes = downloaded_bytes;
+            if total_bytes.is_some() {
+                job.total_bytes = total_bytes;
+            }
+        });
+    }
+    fn fail(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.change(|job| {
+            job.phase = UpdatePhase::Failed;
+            job.error = Some(message);
+        });
+    }
+}
 
 pub fn current_version() -> semver::Version {
     semver::Version::parse(CURRENT_VERSION).expect("crate version is valid semver")
@@ -471,11 +557,52 @@ pub fn restart_process(
         std::process::exit(0);
     }
 }
+/// A failed archive transfer. Only `retryable` ones are attempted again: a
+/// size-limit breach or a full disk fails the same way every time.
+#[derive(Debug)]
+struct DownloadFailure {
+    message: String,
+    retryable: bool,
+}
+impl DownloadFailure {
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+/// Failure dominates, a reached response is never erased by a later neutral
+/// verdict: the proxy-health rule shared by every update request.
+fn merge_health(current: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (current, next) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// Reports a failed handoff without letting a dead stderr abort the failure
+/// handling. A gateway that took over through a Windows handoff inherits its
+/// launcher's pipes; once their reader is gone every write fails, and
+/// `eprintln!` would panic before the staged update is discarded and the
+/// console is told, leaving the update stuck on "restarting".
+fn report_handoff_failure(writer: &mut impl std::io::Write, message: &str) {
+    let _ = writeln!(writer, "{message}");
+}
+
 pub fn schedule_restart(
     data_directory: PathBuf,
     tunnels: crate::tunnel::TunnelSupervisor,
     proxies: crate::proxy::ProxyRuntime,
     operation: crate::maintenance::OperationGuard,
+    updates: UpdateJobs,
 ) {
     tokio::spawn(async move {
         let _operation = operation;
@@ -485,8 +612,11 @@ pub fn schedule_restart(
             if let Err(message) = validate_staged_binary(&binary, &frontend, &data_directory).await
             {
                 let report = format!("self-update handoff rejected: {message}");
-                eprintln!("{report}");
+                report_handoff_failure(&mut std::io::stderr(), &report);
                 discard_staged_update(&data_directory);
+                // The gateway stays up: the console must stop waiting for a
+                // restart and show why.
+                updates.fail(report.clone());
                 tunnels.resume_after_handoff(Some(report)).await;
                 return;
             }
@@ -497,8 +627,9 @@ pub fn schedule_restart(
             proxies.set_ready(std::collections::HashSet::new());
             if let Err(message) = restart_process(&binary, &frontend, &data_directory) {
                 let report = format!("self-update handoff failed: {message}");
-                eprintln!("{report}");
+                report_handoff_failure(&mut std::io::stderr(), &report);
                 discard_staged_update(&data_directory);
+                updates.fail(report.clone());
                 tunnels.resume_after_handoff(Some(report)).await;
             }
         }
@@ -588,7 +719,8 @@ async fn download_archive(
     client: &reqwest::Client,
     url: &str,
     destination: &Path,
-) -> (Result<String, String>, Option<bool>) {
+    progress: &(dyn Fn(u64, Option<u64>) + Sync),
+) -> (Result<String, DownloadFailure>, Option<bool>) {
     let sent = client.get(url).send().await;
     let proxy_health = match &sent {
         Ok(response) => Some(response.status().as_u16() != 407),
@@ -598,40 +730,97 @@ async fn download_archive(
         Ok(response) => response,
         Err(error) => {
             return (
-                Err(format!("update download unreachable: {error}")),
+                Err(DownloadFailure::retryable(format!(
+                    "update download unreachable: {error}"
+                ))),
                 proxy_health,
             );
         }
     };
     let status = response.status();
     if !status.is_success() {
-        return (Err(format!("update download HTTP {status}")), proxy_health);
+        return (
+            Err(DownloadFailure::retryable(format!(
+                "update download HTTP {status}"
+            ))),
+            proxy_health,
+        );
     }
+    let total_bytes = response.content_length();
     let result = async {
-        let mut file = tokio::fs::File::create(destination)
+        let file = tokio::fs::File::create(destination)
             .await
-            .map_err(|error| format!("update download: {error}"))?;
-        let mut hasher = Sha256::new();
-        let mut total = 0u64;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| format!("update download: {error}"))?;
-            total += chunk.len() as u64;
-            if total > MAX_ARCHIVE_BYTES {
-                return Err("update archive exceeds the size limit".to_string());
-            }
-            hasher.update(&chunk);
-            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-                .await
-                .map_err(|error| format!("update download: {error}"))?;
-        }
-        tokio::io::AsyncWriteExt::flush(&mut file)
-            .await
-            .map_err(|error| format!("update download: {error}"))?;
-        Ok(hex::encode(hasher.finalize()))
+            .map_err(|error| DownloadFailure::fatal(format!("update download: {error}")))?;
+        stream_archive(
+            response.bytes_stream(),
+            file,
+            DOWNLOAD_IDLE,
+            total_bytes,
+            progress,
+        )
+        .await
     }
     .await;
     (result, proxy_health)
+}
+
+/// Streams the archive body to `file` while hashing it and reporting every
+/// chunk. A transfer that falls silent for `idle` or ends short of the size
+/// it announced is retryable: neither says anything about the release.
+async fn stream_archive<S, C, E>(
+    mut stream: S,
+    mut file: tokio::fs::File,
+    idle: std::time::Duration,
+    total_bytes: Option<u64>,
+    progress: &(dyn Fn(u64, Option<u64>) + Sync),
+) -> Result<String, DownloadFailure>
+where
+    S: futures_util::Stream<Item = Result<C, E>> + Unpin,
+    C: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    loop {
+        let chunk = match tokio::time::timeout(idle, stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(error))) => {
+                return Err(DownloadFailure::retryable(format!(
+                    "update download: {error}"
+                )));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(DownloadFailure::retryable(format!(
+                    "update download stalled: no data for {} seconds",
+                    idle.as_secs()
+                )));
+            }
+        };
+        let bytes = chunk.as_ref();
+        downloaded += bytes.len() as u64;
+        if downloaded > MAX_ARCHIVE_BYTES {
+            return Err(DownloadFailure::fatal(
+                "update archive exceeds the size limit",
+            ));
+        }
+        hasher.update(bytes);
+        tokio::io::AsyncWriteExt::write_all(&mut file, bytes)
+            .await
+            .map_err(|error| DownloadFailure::fatal(format!("update download: {error}")))?;
+        progress(downloaded, total_bytes);
+    }
+    if let Some(total) = total_bytes
+        && downloaded != total
+    {
+        return Err(DownloadFailure::retryable(format!(
+            "update download ended early: {downloaded} of {total} bytes"
+        )));
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|error| DownloadFailure::fatal(format!("update download: {error}")))?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Streamed SHA256-hashing download reused by the sing-box archive fetch.
@@ -640,15 +829,20 @@ pub async fn download_archive_for_tunnel(
     url: &str,
     destination: &Path,
 ) -> Result<String, String> {
-    download_archive(client, url, destination).await.0
+    download_archive(client, url, destination, &|_: u64, _: Option<u64>| {})
+        .await
+        .0
+        .map_err(|failure| failure.message)
 }
 /// Download, verify and extract the release for this platform into a fresh
 /// temporary directory, validate the complete bundle, then atomically publish
-/// an immutable version directory reference in the update marker.
+/// an immutable version directory reference in the update marker. `job`
+/// receives the archive transfer's progress and the phases after it.
 pub async fn stage_release(
     client: &reqwest::Client,
     data_directory: &Path,
     release: &Release,
+    job: &UpdateJobs,
 ) -> (Result<(), String>, Option<bool>) {
     let mut proxy_health: Option<bool> = None;
     let stage = async {
@@ -675,15 +869,26 @@ pub async fn stage_release(
         let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
-            let (digest, archive_health) = download_archive(client, &archive_url, &temporary).await;
-            // Failure dominates; a reached checksum response is never erased
-            // by a later neutral (timeout/decode) archive verdict.
-            proxy_health = match (proxy_health, archive_health) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                _ => None,
+            let progress = |downloaded: u64, total: Option<u64>| job.progress(downloaded, total);
+            let mut attempts_left = DOWNLOAD_ATTEMPTS - 1;
+            let digest = loop {
+                // A retry starts the transfer over, so the progress does too.
+                job.progress(0, None);
+                let (attempted, archive_health) =
+                    download_archive(client, &archive_url, &temporary, &progress).await;
+                // Failure dominates; a reached checksum response is never
+                // erased by a later neutral (timeout/decode) archive verdict.
+                proxy_health = merge_health(proxy_health, archive_health);
+                match attempted {
+                    Ok(digest) => break digest,
+                    Err(failure) if failure.retryable && attempts_left > 0 => {
+                        attempts_left -= 1;
+                        tokio::time::sleep(DOWNLOAD_RETRY_DELAY).await;
+                    }
+                    Err(failure) => return Err(failure.message),
+                }
             };
-            let digest = digest?;
+            job.set_phase(UpdatePhase::Verifying);
             if digest != expected {
                 return Err(format!(
                     "update archive SHA256 mismatch: expected {expected}, got {digest}"
@@ -811,10 +1016,18 @@ pub(crate) async fn check_update_value(state: &AppState) -> Result<Value, String
         "platform_supported": platform_artifact().is_some(),
     }))
 }
+/// Snapshot of the running or last finished update. The console polls it
+/// while an update is in progress.
+pub async fn update_status(State(state): State<AppState>) -> axum::response::Response {
+    Json(state.self_update.snapshot()).into_response()
+}
 pub async fn apply_update(State(state): State<AppState>) -> axum::response::Response {
-    let Ok(_guard) = APPLY_LOCK.try_lock() else {
-        return error(StatusCode::CONFLICT, "an update is already in progress");
-    };
+    if platform_artifact().is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "self-update is not available on this platform",
+        );
+    }
     let Ok(operation) = state.maintenance().try_operation() else {
         return error(
             StatusCode::CONFLICT,
@@ -853,31 +1066,55 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
     if release.version <= current_version() {
         return error(StatusCode::BAD_REQUEST, "no newer release is available");
     }
-    if platform_artifact().is_none() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "self-update is not available on this platform",
-        );
+    let version = release.version.to_string();
+    if !state.self_update.begin(&version) {
+        return error(StatusCode::CONFLICT, "an update is already in progress");
     }
-    let (staged, stage_health) =
-        stage_release(&client.client, &state.data_directory, &release).await;
+    // The archive transfer takes minutes on a slow route, far longer than a
+    // reverse proxy keeps a request open, so it runs on its own.
+    tokio::spawn(install_update(state.clone(), client, release, operation));
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"version": version, "status": "downloading"})),
+    )
+        .into_response()
+}
+
+/// Downloads, verifies and stages the release off the request, then hands
+/// over to `schedule_restart`. A failure releases the maintenance operation
+/// and reaches the console through the job state.
+async fn install_update(
+    state: AppState,
+    client: crate::proxy::Selection,
+    release: Release,
+    operation: crate::maintenance::OperationGuard,
+) {
+    let (staged, stage_health) = stage_release(
+        &client.client,
+        &state.data_directory,
+        &release,
+        &state.self_update,
+    )
+    .await;
     if let Some(healthy) = stage_health {
         state
             .proxies
             .record(&state.store, &client, healthy, 0, "update download failed")
             .await;
     }
-    if let Err(message) = staged {
-        return error(StatusCode::BAD_GATEWAY, message);
+    match staged {
+        Ok(()) => {
+            state.self_update.set_phase(UpdatePhase::Restarting);
+            schedule_restart(
+                state.data_directory.clone(),
+                state.tunnels.clone(),
+                state.proxies.clone(),
+                operation,
+                state.self_update.clone(),
+            );
+        }
+        Err(message) => state.self_update.fail(message),
     }
-    let version = release.version.to_string();
-    schedule_restart(
-        state.data_directory.clone(),
-        state.tunnels.clone(),
-        state.proxies.clone(),
-        operation,
-    );
-    Json(json!({"version": version, "restarting": true})).into_response()
 }
 
 #[cfg(test)]
@@ -986,6 +1223,104 @@ mod tests {
         assert_eq!(release.assets.len(), 2);
         assert!(parse_release(&json!({"tag_name": "not-semver"})).is_err());
         assert!(parse_release(&json!({})).is_err());
+    }
+
+    async fn receive(
+        directory: &Path,
+        chunks: impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Unpin,
+        announced: Option<u64>,
+    ) -> (Result<String, DownloadFailure>, Vec<(u64, Option<u64>)>) {
+        let file = tokio::fs::File::create(directory.join("archive.part"))
+            .await
+            .unwrap();
+        let reported = std::sync::Mutex::new(Vec::new());
+        let result = stream_archive(
+            chunks,
+            file,
+            std::time::Duration::from_secs(5),
+            announced,
+            &|downloaded: u64, total: Option<u64>| {
+                reported.lock().unwrap().push((downloaded, total))
+            },
+        )
+        .await;
+        (result, reported.into_inner().unwrap())
+    }
+
+    // A silent source must fail the transfer: the old loop awaited the next
+    // chunk forever, and the update hung until a reverse proxy dropped it.
+    #[tokio::test]
+    async fn a_stalled_archive_transfer_fails_instead_of_hanging() {
+        let directory = tempfile::tempdir().unwrap();
+        let chunks = futures_util::stream::iter([Ok::<Vec<u8>, std::io::Error>(vec![1, 2, 3])])
+            .chain(futures_util::stream::pending());
+        let file = tokio::fs::File::create(directory.path().join("archive.part"))
+            .await
+            .unwrap();
+        let failure = stream_archive(
+            chunks,
+            file,
+            std::time::Duration::from_millis(100),
+            Some(10),
+            &|_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(failure.retryable, "{failure:?}");
+        assert!(failure.message.contains("stalled"), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_transfer_returns_its_hash_and_reports_each_chunk() {
+        let directory = tempfile::tempdir().unwrap();
+        let chunks = futures_util::stream::iter([
+            Ok::<Vec<u8>, std::io::Error>(b"ab".to_vec()),
+            Ok(b"cd".to_vec()),
+        ]);
+        let (result, reported) = receive(directory.path(), chunks, Some(4)).await;
+        let digest = result.unwrap();
+        assert_eq!(
+            digest,
+            "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
+        );
+        assert_eq!(reported, vec![(2, Some(4)), (4, Some(4))]);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_short_of_its_announced_size_is_retried_not_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let chunks = futures_util::stream::iter([Ok::<Vec<u8>, std::io::Error>(b"ab".to_vec())]);
+        let (result, _) = receive(directory.path(), chunks, Some(4)).await;
+        let failure = result.unwrap_err();
+        // A cut-off transfer says nothing about the release, so it must not
+        // surface as a checksum mismatch.
+        assert!(failure.retryable, "{failure:?}");
+        assert!(failure.message.contains("ended early"), "{failure:?}");
+    }
+
+    struct ClosedPipe;
+
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the launcher's pipe has no reader",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+    }
+
+    // A failed handoff used to be reported with `eprintln!`, which panics on
+    // a closed stderr; the panic skipped the cleanup, and the update stayed
+    // on "restarting" although the gateway was still running.
+    #[test]
+    fn a_failed_handoff_report_survives_a_dead_stderr() {
+        report_handoff_failure(&mut ClosedPipe, "self-update handoff rejected");
     }
 
     #[test]

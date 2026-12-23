@@ -285,6 +285,7 @@ async fn start_gateway(
         events: Default::default(),
         live: sepia_gateway::live::LiveRequests::new(),
         response_tasks: Default::default(),
+        self_update: Default::default(),
     };
     Ok(Startup {
         listener,

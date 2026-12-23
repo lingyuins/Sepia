@@ -2616,6 +2616,12 @@ kbd { font-family: var(--font-mono); }
 /* The latest release's publish time sits at the right end of the updates
    card's title row, left of the check button — not glued to the version. */
 .system-update-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 12px; }
+.update-progress { display: grid; gap: 8px; margin: 0 0 16px; }
+.update-progress-row { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
+.update-progress-track { height: 6px; border-radius: 999px; background: var(--surface-recessed); overflow: hidden; }
+.update-progress-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s ease; }
+.update-progress-track.is-indeterminate .update-progress-fill { width: 38%; animation: update-progress-sweep 1.4s ease-in-out infinite; }
+@keyframes update-progress-sweep { from { transform: translateX(-100%); } to { transform: translateX(263%); } }
 .system-published { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 
 /* Ranking list */

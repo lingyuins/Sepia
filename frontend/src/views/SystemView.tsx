@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, ExternalLink, Github, RefreshCw, Server } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api } from '../api'
+import { formatBackupSize } from '../backup'
 import {
+  followUpdate,
   formatVersion,
+  parseUpdateStatus,
+  resumedUpdatePhase,
+  updateActive,
   updateActionEnabled,
   updateButtonLabel,
-  waitForRestart,
+  updatePercent,
+  type FollowOutcome,
   type UpdateCheckResult,
+  type UpdateStatus,
 } from '../self-update'
 import { SectionHeading, StatusText } from '../components/UI'
 
@@ -22,6 +29,11 @@ export function SystemView() {
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null)
   const [updatePhase, setUpdatePhase] = useState<'idle' | 'checking' | 'applying' | 'restarting'>('idle')
   const [updateError, setUpdateError] = useState('')
+  // The gateway's own snapshot of the update it runs in the background, and
+  // the outcome when that update stopped short of a restart.
+  const [updateJob, setUpdateJob] = useState<UpdateStatus | null>(null)
+  const [updateFailure, setUpdateFailure] = useState<FollowOutcome | null>(null)
+  const following = useRef(false)
 
   const checkUpdate = useCallback(async () => {
     setUpdatePhase('checking')
@@ -35,32 +47,97 @@ export function SystemView() {
     }
   }, [])
 
-  useEffect(() => {
-    void checkUpdate()
-  }, [checkUpdate])
-
-  const applyUpdate = async () => {
-    if (!updateCheck?.update_available || !updateCheck.platform_supported) return
-    const previous = version
-    setUpdatePhase('applying')
-    setUpdateError('')
+  // One read of the gateway: its update snapshot and the version it serves.
+  // Either request fails while the gateway restarts, which is expected.
+  const readUpdate = useCallback(async () => {
+    let status: UpdateStatus | null = null
+    let running = ''
     try {
-      await api('/api/v1/update', { method: 'POST' })
-      setUpdatePhase('restarting')
-      const restarted = await waitForRestart(previous, async () => (await api<{ version: string }>('/api/v1/version')).version)
-      if (restarted) {
+      status = parseUpdateStatus(await api('/api/v1/update/status'))
+    } catch {
+      // Unreachable, or a gateway that does not report update jobs.
+    }
+    try {
+      running = (await api<{ version: string }>('/api/v1/version')).version
+    } catch {
+      // Unreachable.
+    }
+    return { status, version: running }
+  }, [])
+
+  // Follows the update the gateway runs on its own until the new version
+  // answers or the update stops. Only one follow runs at a time: the System
+  // page can be re-entered while an update is still in flight.
+  const followRunningUpdate = useCallback(
+    async (previous: string) => {
+      if (following.current) return
+      following.current = true
+      const outcome = await followUpdate(previous, readUpdate, {
+        onStatus: (status) => {
+          setUpdateJob(status)
+          if (status.phase === 'restarting') setUpdatePhase('restarting')
+        },
+      })
+      following.current = false
+      if (outcome.kind === 'restarted') {
         window.location.reload()
         return
       }
       // A timeout is not a success: reloading a gateway that never came back
       // would leave the console on a dead page with no explanation.
+      setUpdateJob(null)
       setUpdatePhase('idle')
-      setUpdateError(t('updateRestartTimeout'))
+      setUpdateFailure(outcome)
+    },
+    [readUpdate],
+  )
+
+  useEffect(() => {
+    void (async () => {
+      await checkUpdate()
+      // An update started before this page loaded (a reload, another tab)
+      // keeps running in the gateway; follow it instead of showing an idle
+      // console.
+      const { status } = await readUpdate()
+      const phase = status ? resumedUpdatePhase(status) : 'idle'
+      if (phase === 'idle') return
+      setUpdateJob(status)
+      setUpdatePhase(phase)
+      void followRunningUpdate(version)
+    })()
+  }, [checkUpdate, readUpdate, followRunningUpdate])
+
+  const applyUpdate = async () => {
+    if (!updateCheck?.update_available || !updateCheck.platform_supported) return
+    setUpdatePhase('applying')
+    setUpdateError('')
+    setUpdateFailure(null)
+    setUpdateJob({
+      phase: 'downloading',
+      version: updateCheck.latest_version,
+      downloaded_bytes: 0,
+      total_bytes: null,
+      error: null,
+    })
+    try {
+      // The gateway answers once the download has started and finishes it in
+      // the background, so a slow link cannot outlive a proxy's request
+      // timeout.
+      await api('/api/v1/update', { method: 'POST' })
     } catch (cause) {
       setUpdatePhase('idle')
+      setUpdateJob(null)
       setUpdateError(cause instanceof Error ? cause.message : String(cause))
+      return
     }
+    await followRunningUpdate(version)
   }
+
+  const updateProgress = updateJob && updateActive(updateJob) ? updatePercent(updateJob) : null
+  const updateMessage =
+    updateError
+    || (updateFailure?.kind === 'failed' ? updateFailure.error || t('updateFailed') : '')
+    || (updateFailure?.kind === 'timeout' ? t('updateRestartTimeout') : '')
 
   return (
     <>
@@ -110,6 +187,34 @@ export function SystemView() {
               </button>
             </div>
           </div>
+          {updateJob && updateActive(updateJob) && (
+            <div className="update-progress" role="status" aria-live="polite">
+              <div className="update-progress-row">
+                <span>
+                  {updateJob.phase === 'downloading'
+                    ? t('updateDownloading', { version: formatVersion(updateJob.version ?? '') })
+                    : updateJob.phase === 'verifying'
+                      ? t('updateVerifying')
+                      : t('updateRestarting')}
+                </span>
+                {updateProgress !== null && (
+                  <span className="mono tabular">
+                    {updateProgress}% · {formatBackupSize(updateJob.downloaded_bytes, locale)} /{' '}
+                    {formatBackupSize(updateJob.total_bytes ?? 0, locale)}
+                  </span>
+                )}
+              </div>
+              <div className={`update-progress-track${updateProgress === null ? ' is-indeterminate' : ''}`}>
+                <div
+                  className="update-progress-fill"
+                  style={updateProgress === null ? undefined : { width: `${updateProgress}%` }}
+                />
+              </div>
+              {updateJob.phase === 'downloading' && (
+                <p className="setting-note">{t('updateBackgroundHint')}</p>
+              )}
+            </div>
+          )}
           <dl className="system-facts">
             <div>
               <dt>{t('projectRepository')}</dt>
@@ -151,9 +256,9 @@ export function SystemView() {
             <p className="setting-note">{t('updatePlatformUnsupported')}</p>
           )}
           {updatePhase === 'restarting' && <p className="setting-note">{t('updateRestartingHint')}</p>}
-          {updateError && (
+          {updateMessage && (
             <p className="setting-note update-error" role="alert">
-              {updateError}
+              {updateMessage}
             </p>
           )}
         </section>

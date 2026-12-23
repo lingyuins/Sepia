@@ -316,7 +316,7 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
     let parsed = self_update::parse_release(&release.body(&base)).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
-    self_update::stage_release(&client, directory.path(), &parsed)
+    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
         .await
         .0
         .unwrap();
@@ -354,7 +354,7 @@ async fn staging_a_second_release_replaces_the_marker() {
         let source_address = mock_release_server(release.clone()).await;
         let base = format!("http://{source_address}");
         let parsed = self_update::parse_release(&release.body(&base)).unwrap();
-        self_update::stage_release(&client, directory.path(), &parsed)
+        self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
             .await
             .0
             .unwrap();
@@ -378,7 +378,7 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
     let parsed = self_update::parse_release(&release.body(&base)).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
-    let error = self_update::stage_release(&client, directory.path(), &parsed)
+    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
         .await
         .0
         .unwrap_err();
@@ -402,7 +402,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let original_address = mock_release_server(original.clone()).await;
     let base = format!("http://{original_address}");
     let parsed = self_update::parse_release(&original.body(&base)).unwrap();
-    self_update::stage_release(&client, directory.path(), &parsed)
+    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
         .await
         .0
         .unwrap();
@@ -423,7 +423,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let incomplete_address = mock_release_server(incomplete.clone()).await;
     let base = format!("http://{incomplete_address}");
     let parsed = self_update::parse_release(&incomplete.body(&base)).unwrap();
-    let error = self_update::stage_release(&client, directory.path(), &parsed)
+    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
         .await
         .0
         .unwrap_err();
@@ -454,7 +454,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let retry_address = mock_release_server(retry.clone()).await;
     let base = format!("http://{retry_address}");
     let parsed = self_update::parse_release(&retry.body(&base)).unwrap();
-    self_update::stage_release(&client, directory.path(), &parsed)
+    self_update::stage_release(&client, directory.path(), &parsed, &Default::default())
         .await
         .0
         .unwrap();
@@ -547,6 +547,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
         tunnels.clone(),
         proxies.clone(),
         operation,
+        Default::default(),
     );
     let mut reported = false;
     for _ in 0..80 {
@@ -649,11 +650,102 @@ async fn handoff_selects_newer_staging_and_cleans_stale_versions() {
     assert!(!updates_directory(directory.path()).join(&older).exists());
 }
 
+/// Polls the console update status until `ready` accepts it.
+async fn wait_for_update_status(
+    client: &reqwest::Client,
+    address: SocketAddr,
+    cookie: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..400 {
+        let status: Value = client
+            .get(format!("http://{address}/api/v1/update/status"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ready(&status) {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the update status never reached the expected phase");
+}
+
+/// Serves `release` with the archive download held open after its first 64
+/// bytes until `release_gate` fires, so an update can be observed while it is
+/// still downloading.
+async fn gated_release_server(
+    release: MockRelease,
+    release_gate: std::sync::Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let prefix = package_prefix(&release.version);
+    let handler = get(
+        move |State((release, release_gate)): State<(
+            MockRelease,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+              request: axum::extract::Request| {
+            let (release, release_gate) = (release.clone(), release_gate.clone());
+            async move {
+                let path = request.uri().path().to_string();
+                if path == "/latest" {
+                    let host = request
+                        .headers()
+                        .get("host")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("127.0.0.1")
+                        .to_string();
+                    Json(release.body(&format!("http://{host}"))).into_response()
+                } else if path == format!("/download/{prefix}.tar.gz") {
+                    let held = 64usize.min(release.archive.len());
+                    let total = release.archive.len().to_string();
+                    let rest = release.archive[held..].to_vec();
+                    let stream = async_stream::stream! {
+                        yield Ok::<Vec<u8>, std::io::Error>(release.archive[..held].to_vec());
+                        release_gate.notified().await;
+                        for part in rest.chunks(4096) {
+                            yield Ok(part.to_vec());
+                        }
+                    };
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "application/gzip"),
+                            (axum::http::header::CONTENT_LENGTH, total.as_str()),
+                        ],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response()
+                } else if path == format!("/download/{prefix}.tar.gz.sha256") {
+                    format!("{}  {prefix}.tar.gz\n", release.checksum).into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        },
+    );
+    serve(
+        Router::new()
+            .fallback(handler)
+            .with_state((release, release_gate)),
+    )
+    .await
+}
+
+/// The apply request must not wait for the download. A reverse proxy in
+/// front of the gateway drops a request that stays unanswered for a few
+/// minutes (504 in production), which used to abort the update with it. The
+/// download now runs on its own and reports its progress; the request returns
+/// at once and a second apply while it runs is refused.
 #[tokio::test]
-async fn apply_update_stages_the_release_and_reports_the_restart() {
+async fn apply_update_returns_while_the_download_is_still_running() {
     let version = newer_version();
     let release = MockRelease::new(&version, b"new binary", b"<html>new</html>", None);
-    let source_address = mock_release_server(release).await;
+    let release_gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let source_address = gated_release_server(release.clone(), release_gate.clone()).await;
     let directory = tempfile::tempdir().unwrap();
     let (address, cookie) = gateway(directory.path()).await;
     let source_guard = ENV_LOCK.lock().await;
@@ -663,26 +755,161 @@ async fn apply_update_stages_the_release_and_reports_the_restart() {
             format!("http://{source_address}/latest"),
         )
     };
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::new();
+    let apply = client
+        .post(format!("http://{address}/api/v1/update"))
+        .header("cookie", &cookie)
+        .send();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), apply)
+        .await
+        .expect("apply must return before the download finishes")
+        .unwrap();
+    unsafe { std::env::remove_var("SEPIA_UPDATE_SOURCE") };
+    drop(source_guard);
+    assert_eq!(response.status(), 202);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["version"], version);
+    assert_eq!(body["status"], "downloading");
+    assert!(read_marker(directory.path()).is_none());
+
+    let downloading = wait_for_update_status(&client, address, &cookie, |status| {
+        status["downloaded_bytes"].as_u64().unwrap_or(0) >= 64
+    })
+    .await;
+    assert_eq!(downloading["phase"], "downloading");
+    assert_eq!(downloading["downloaded_bytes"], 64);
+    assert_eq!(downloading["total_bytes"], release.archive.len() as u64);
+    assert_eq!(downloading["version"], version);
+
+    let refused = client
         .post(format!("http://{address}/api/v1/update"))
         .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
-    unsafe { std::env::remove_var("SEPIA_UPDATE_SOURCE") };
-    drop(source_guard);
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["version"], version);
-    assert_eq!(body["restarting"], true);
+    assert_eq!(refused.status(), 409, "one update at a time");
+
+    release_gate.notify_one();
+    let staged = wait_for_update_status(&client, address, &cookie, |status| {
+        status["phase"] == "restarting" || status["phase"] == "failed"
+    })
+    .await;
+    assert_eq!(
+        staged["phase"], "restarting",
+        "the completed download stages the release: {staged}"
+    );
+    assert_eq!(staged["downloaded_bytes"], release.archive.len() as u64);
     assert_eq!(
         std::fs::read(staged_binary_path(directory.path(), &version)).unwrap(),
         b"new binary"
     );
     assert_eq!(read_marker(directory.path()).unwrap().version, version);
+
     // schedule_restart fires after 750ms; the staged fixture bytes are not a
-    // real executable, so spawn/exec fails harmlessly and the test process is
-    // never replaced. Real end-to-end restart is exercised separately.
+    // real executable, so the startup check rejects the handoff and the
+    // console must see that failure instead of waiting for a restart that
+    // never comes. The test process itself is never replaced.
+    let failed = wait_for_update_status(&client, address, &cookie, |status| {
+        status["phase"] == "failed"
+    })
+    .await;
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("self-update handoff rejected"), "{error}");
+    assert!(read_marker(directory.path()).is_none());
+}
+
+/// A connection that drops in the middle of the archive is retried from the
+/// start instead of failing the update: the third attempt completes and the
+/// release stages.
+#[tokio::test]
+async fn a_dropped_download_is_retried_before_the_update_fails() {
+    let version = newer_version();
+    let release = MockRelease::new(&version, b"new binary", b"<html>new</html>", None);
+    let prefix = package_prefix(&version);
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler = get(
+        move |State((release, hits)): State<(
+            MockRelease,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+              request: axum::extract::Request| {
+            let (release, hits) = (release.clone(), hits.clone());
+            async move {
+                let path = request.uri().path().to_string();
+                if path == "/latest" {
+                    let host = request
+                        .headers()
+                        .get("host")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("127.0.0.1")
+                        .to_string();
+                    Json(release.body(&format!("http://{host}"))).into_response()
+                } else if path == format!("/download/{prefix}.tar.gz") {
+                    let attempt = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    // The first two attempts promise the whole archive but
+                    // drop the connection after its first 32 bytes.
+                    let total = release.archive.len().to_string();
+                    let head = release.archive[..32].to_vec();
+                    let body = if attempt <= 2 {
+                        axum::body::Body::from_stream(async_stream::stream! {
+                            yield Ok::<Vec<u8>, std::io::Error>(head);
+                        })
+                    } else {
+                        axum::body::Body::from(release.archive.clone())
+                    };
+                    ([(axum::http::header::CONTENT_LENGTH, total.as_str())], body).into_response()
+                } else if path == format!("/download/{prefix}.tar.gz.sha256") {
+                    format!("{}  {prefix}.tar.gz\n", release.checksum).into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        },
+    );
+    let source_address = serve(
+        Router::new()
+            .fallback(handler)
+            .with_state((release, hits.clone())),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (address, cookie) = gateway(directory.path()).await;
+    let source_guard = ENV_LOCK.lock().await;
+    unsafe {
+        std::env::set_var(
+            "SEPIA_UPDATE_SOURCE",
+            format!("http://{source_address}/latest"),
+        )
+    };
+    let client = reqwest::Client::new();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client
+            .post(format!("http://{address}/api/v1/update"))
+            .header("cookie", &cookie)
+            .send(),
+    )
+    .await
+    .expect("apply must return before the download finishes")
+    .unwrap();
+    unsafe { std::env::remove_var("SEPIA_UPDATE_SOURCE") };
+    drop(source_guard);
+    assert_eq!(response.status(), 202);
+
+    let finished = wait_for_update_status(&client, address, &cookie, |status| {
+        status["phase"] == "failed"
+    })
+    .await;
+    let error = finished["error"].as_str().unwrap();
+    assert!(
+        error.contains("self-update handoff rejected"),
+        "both dropped transfers are retried and the complete archive is staged: {error}"
+    );
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "two dropped transfers, then one complete download"
+    );
 }
 
 /// A reached checksum response must never be erased by a later NEUTRAL archive
@@ -729,7 +956,8 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
         .timeout(std::time::Duration::from_millis(500))
         .build()
         .unwrap();
-    let (result, health) = self_update::stage_release(&client, directory.path(), &parsed).await;
+    let (result, health) =
+        self_update::stage_release(&client, directory.path(), &parsed, &Default::default()).await;
     assert!(result.is_err(), "the stalled archive must fail staging");
     assert_eq!(
         health,
@@ -914,6 +1142,7 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
         tunnels.clone(),
         proxies.clone(),
         operation,
+        Default::default(),
     );
     let mut failed = false;
     for _ in 0..100 {
