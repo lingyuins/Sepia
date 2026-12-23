@@ -24,6 +24,8 @@ const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
 const MYSQL_URL: &str = "SEPIA_TEST_MYSQL_URL";
 
 /// Freezes and drains like the live gateway but never restarts the process.
+/// Since nothing restarts it, the freeze ends with the run: the state is left
+/// open, as the restarted process would be.
 struct TestRuntime;
 
 impl sepia_gateway::database_admin::TransitionRuntime for TestRuntime {
@@ -46,7 +48,7 @@ impl sepia_gateway::database_admin::TransitionRuntime for TestRuntime {
     }
 
     fn keep_closed(&self, freeze: Self::Freeze) {
-        freeze.keep_closed();
+        drop(freeze);
     }
 
     fn restart<'a>(

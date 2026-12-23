@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use futures_util::TryStreamExt;
 use sqlx::{
-    Connection, Row, SqliteConnection,
+    Column, Connection, Row, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous},
 };
 
@@ -79,6 +79,26 @@ async fn open_snapshot(path: &Path) -> Result<SqliteConnection, String> {
         .map_err(|_| "backup snapshot is not a readable SQLite database".to_string())
 }
 
+/// A text column as UTF-8. MySQL reports every TEXT column as a blob through
+/// the Any driver; the schema keeps text in them, so there the bytes are read
+/// and decoded.
+fn text(row: &sqlx::any::AnyRow, index: usize) -> Result<Option<String>, sqlx::Error> {
+    use sqlx_core::any::AnyTypeInfoKind;
+    let kind = row
+        .columns()
+        .get(index)
+        .map(|column| column.type_info().kind());
+    if matches!(kind, Some(AnyTypeInfoKind::Blob)) {
+        return row
+            .try_get::<Option<Vec<u8>>, _>(index)?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+            })
+            .transpose();
+    }
+    row.try_get::<Option<String>, _>(index)
+}
+
 /// Reads one row of a server-engine table in the SQLite column's shape.
 /// Booleans are BOOLEAN on PostgreSQL and SMALLINT on MySQL; both land as
 /// 0/1 INTEGER.
@@ -108,10 +128,7 @@ fn read_value(
             .try_get::<Option<i64>, _>(index)
             .map_err(fail)?
             .map(|value| Value::Int(i64::from(value != 0))),
-        ColumnKind::Text => row
-            .try_get::<Option<String>, _>(index)
-            .map_err(fail)?
-            .map(Value::Text),
+        ColumnKind::Text => text(row, index).map_err(fail)?.map(Value::Text),
         ColumnKind::Blob => row
             .try_get::<Option<Vec<u8>>, _>(index)
             .map_err(fail)?
@@ -199,7 +216,14 @@ pub async fn snapshot_from_store(source: &Store, destination: &Path) -> Result<(
             // source follows its own dialect, the snapshot is always SQLite.
             let source_columns = columns
                 .iter()
-                .map(|column| quote(kind, &column.name))
+                .map(|column| match (kind, column.kind) {
+                    // MySQL's BOOLEAN is TINYINT, which the Any driver cannot
+                    // read; integers and flags are read as plain integers.
+                    (DatabaseKind::MySql, ColumnKind::Integer | ColumnKind::Boolean) => {
+                        format!("CAST({} AS SIGNED)", quote(kind, &column.name))
+                    }
+                    _ => quote(kind, &column.name),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let snapshot_columns = columns
