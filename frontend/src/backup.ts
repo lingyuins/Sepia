@@ -153,7 +153,9 @@ export function scheduleDraft(config: BackupConfig): BackupScheduleDraft {
   }
 }
 
-const wholeNumber = (value: string) => /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN
+// `null` for anything but a whole number: a blank or negative field must be
+// reported here, never sent as a value the gateway can only reject.
+const wholeNumber = (value: string) => /^\d+$/.test(value.trim()) ? Number(value.trim()) : null
 
 export function backupConfigRequest(
   draft: BackupScheduleDraft,
@@ -163,9 +165,15 @@ export function backupConfigRequest(
   const keepDaily = wholeNumber(draft.keepDaily)
   const keepWeekly = wholeNumber(draft.keepWeekly)
   const keepMonthly = wholeNumber(draft.keepMonthly)
-  if (keepDaily > 366 || keepWeekly > 104 || keepMonthly > 120) return { issue: 'backupRetentionInvalid' }
+  if (
+    keepDaily === null || keepDaily > 366 ||
+    keepWeekly === null || keepWeekly > 104 ||
+    keepMonthly === null || keepMonthly > 120
+  ) {
+    return { issue: 'backupRetentionInvalid' }
+  }
   const capGiB = wholeNumber(draft.capGiB)
-  if (!(capGiB >= 1 && capGiB <= 1024)) return { issue: 'backupCapInvalid' }
+  if (capGiB === null || capGiB < 1 || capGiB > 1024) return { issue: 'backupCapInvalid' }
   return {
     request: {
       enabled: draft.enabled,
@@ -190,8 +198,9 @@ export function remoteDraft(remote: BackupRemote): RemoteDraft {
   }
 }
 
-// A blank secret on a configured destination keeps the stored one; on a new
-// destination every field is required.
+// The gateway never echoes either credential, so on a configured destination
+// a blank access key or secret keeps the stored one; on a new destination
+// every field is required.
 export function validateRemoteDraft(draft: RemoteDraft, configured: boolean): BackupIssue | null {
   let origin: URL | null = null
   try {
@@ -214,7 +223,7 @@ export function validateRemoteDraft(draft: RemoteDraft, configured: boolean): Ba
   if (
     !draft.bucket.trim() ||
     !draft.region.trim() ||
-    !draft.accessKey.trim() ||
+    (!draft.accessKey.trim() && !configured) ||
     (!draft.secretKey.trim() && !configured) ||
     draft.prefix.split('/').some((part) => part === '..' || part === '.')
   ) {
@@ -223,15 +232,15 @@ export function validateRemoteDraft(draft: RemoteDraft, configured: boolean): Ba
   return null
 }
 
-export function remoteRequest(draft: RemoteDraft, configured: boolean) {
+export function remoteRequest(draft: RemoteDraft) {
   const secretKey = draft.secretKey.trim()
   return {
     endpoint: draft.endpoint.trim(),
     bucket: draft.bucket.trim(),
     region: draft.region.trim(),
     access_key: draft.accessKey.trim(),
-    // The gateway treats an empty secret as "keep the stored one".
-    secret_key: configured && !secretKey ? '' : secretKey,
+    // The gateway treats an empty credential as "keep the stored one".
+    secret_key: secretKey,
     prefix: draft.prefix.trim(),
   }
 }

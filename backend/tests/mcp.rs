@@ -616,11 +616,20 @@ struct McpGateway {
 
 impl McpGateway {
     async fn start() -> Self {
+        Self::start_with_metadata_source(None).await
+    }
+
+    /// `source` replaces the primary metadata source, so a catalog sync can
+    /// succeed without the network.
+    async fn start_with_metadata_source(source: Option<String>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&directory.path().join("mcp-http.db"))
             .await
             .unwrap();
-        let state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
+        let mut state = sepia_gateway::server::AppState::for_testing(store.clone()).await;
+        if let Some(source) = source {
+            state.metadata_source = source;
+        }
         let events = state.events.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1499,6 +1508,59 @@ async fn mcp_write_arguments_are_typed_and_partial_updates_preserve_state() {
 }
 
 #[tokio::test]
+async fn mcp_sync_model_metadata_publishes_the_console_refresh_domains() {
+    let catalog = serde_json::json!({
+        "openai": {"models": {
+            "gpt-x": {"id": "gpt-x", "name": "GPT-X", "last_updated": "2026-01-01",
+                "limit": {"context": 128000},
+                "cost": {"input": 2.5, "output": 10, "cache_read": 0.25}}
+        }}
+    });
+    let mock = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/models",
+                    axum::routing::get(move || {
+                        let catalog = catalog.clone();
+                        async move { axum::Json(catalog) }
+                    }),
+                ),
+            )
+            .into_future(),
+        );
+        address
+    };
+    let mut gateway =
+        McpGateway::start_with_metadata_source(Some(format!("http://{mock}/models"))).await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let mut refreshes = gateway.events.subscribe();
+
+    let synced = gateway
+        .call(
+            &writer.plaintext,
+            "sync_model_metadata",
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(synced["result"]["isError"], false, "{synced:?}");
+    // MCP bypasses the console's mutation middleware, so the tool itself
+    // must tell open consoles that prices and contexts changed.
+    let published = refreshes
+        .try_recv()
+        .expect("a successful sync must publish a refresh");
+    assert_eq!(published, vec!["providers", "routes"]);
+}
+
+#[tokio::test]
 async fn mcp_extended_tools_share_the_console_contracts() {
     let mut gateway = McpGateway::start().await;
     let reader = gateway
@@ -1611,6 +1673,23 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         )
         .await;
     assert_eq!(updated["result"]["isError"], false, "{updated:?}");
+    // Reads redact header values, so the audit row of the write must not
+    // become the way to read one back.
+    let audit = gateway.store.mcp_audit(100).await.unwrap();
+    let call = audit
+        .iter()
+        .find(|row| row.tool == "update_provider" && row.ok)
+        .expect("the successful update is audited");
+    assert!(
+        call.args_summary.contains("\"value\":\"***\""),
+        "{}",
+        call.args_summary
+    );
+    assert!(
+        !call.args_summary.contains("acme"),
+        "the audit row carries a header value: {}",
+        call.args_summary
+    );
     assert_eq!(tool_payload(&updated)["protocol"], "anthropic");
     assert_eq!(tool_payload(&updated)["proxy_pool_id"], pool.id);
     let provider = gateway.store.provider(id).await.unwrap();
@@ -1810,7 +1889,7 @@ async fn mcp_extended_tools_share_the_console_contracts() {
     }
     let stored = gateway.store.settings().await.unwrap();
     assert_eq!(stored["max_attempts"], 0);
-    assert!(stored.get("sing_box_path").is_none());
+    assert!(!stored.contains_key("sing_box_path"));
 
     // Channel groups: built-ins are closed, references block deletion.
     let group = gateway

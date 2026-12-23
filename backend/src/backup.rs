@@ -199,6 +199,47 @@ fn staging_path(path: &Path) -> Result<(PathBuf, Cleanup), String> {
     }
     Err("backup staging filename unavailable".into())
 }
+
+/// Runs archive work off the async workers. Encryption, decryption, hashing
+/// and the recovery-phrase derivation are synchronous and read or write the
+/// whole archive; on a worker thread they would stall inference and streams
+/// for as long as a multi-gigabyte archive takes.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => Err(format!("archive task did not finish: {error}")),
+    }
+}
+
+/// Decrypts an archive on a blocking thread; see [`blocking`].
+pub(crate) async fn decrypt_on_worker(
+    archive: &Path,
+    destination: &Path,
+    recovery_password: &str,
+) -> Result<ArchiveMetadata, String> {
+    let (archive, destination) = (archive.to_path_buf(), destination.to_path_buf());
+    let phrase = recovery_password.to_string();
+    blocking(move || decrypt_archive(&archive, &destination, &phrase)).await
+}
+
+/// SHA-256 of a whole file, for the signed payload hash of an upload.
+fn file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|_| "backup file unavailable")?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|_| "backup checksum failed")?;
+        if n == 0 {
+            return Ok(hex::encode(hash.finalize()));
+        }
+        hash.update(&buffer[..n]);
+    }
+}
+
 fn private_create(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -628,9 +669,11 @@ pub fn apply_restore_settings(directory: &Path, settings: &ArchiveSettings) -> R
 
 /// The backup's master key, staged while a restore runs.
 ///
-/// It is written before the database commit and removed after the key is
-/// installed. If the process stops in between, startup decides with the
-/// database marker which of the two keys is the right one.
+/// It is written before the database commit and removed once startup has
+/// decided with the database marker whether it is the key in use: installed
+/// because the restore committed, or discarded because it never did. Reading
+/// it never removes it — a start that cannot reach the database must find
+/// it again on the next one.
 fn staged_key_path(directory: &Path) -> PathBuf {
     directory.join("restore-staged-master-key")
 }
@@ -643,7 +686,7 @@ pub fn stage_master_key(directory: &Path, master: [u8; KEY_LEN]) -> Result<(), S
             .as_bytes(),
     )
 }
-pub fn take_staged_master_key(directory: &Path) -> Result<Option<[u8; KEY_LEN]>, String> {
+pub fn read_staged_master_key(directory: &Path) -> Result<Option<[u8; KEY_LEN]>, String> {
     use base64::Engine;
     let path = staged_key_path(directory);
     let encoded = match fs::read_to_string(&path) {
@@ -651,7 +694,6 @@ pub fn take_staged_master_key(directory: &Path) -> Result<Option<[u8; KEY_LEN]>,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("staged master key is unreadable".into()),
     };
-    let _ = fs::remove_file(&path);
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .map_err(|_| "staged master key is invalid".to_string())?;
@@ -667,12 +709,41 @@ pub fn clear_staged_master_key(directory: &Path) -> Result<(), String> {
         Err(_) => Err("staged master key could not be removed".into()),
     }
 }
+
+/// Work files an interrupted process left in the backup directory: decrypted
+/// snapshots and verification copies, an unfinished archive, an abandoned
+/// upload. None of them is ever resumed after a restart, and the decrypted
+/// ones hold the whole database, so a start removes them.
+pub fn remove_interrupted_work(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory.join("backups")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let temporary = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with('.')
+                && [
+                    ".tmp",
+                    ".part",
+                    ".restore.db",
+                    ".restore-check.db",
+                    ".verify.db",
+                    ".import-check.db",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        });
+        if temporary {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Registers an archive uploaded from another gateway as a local backup.
 ///
 /// The file is moved into place under a fresh id and decrypted once with the
 /// supplied phrase, so an unreadable or foreign archive is rejected before it
 /// appears in the list.
-pub fn import_archive(
+pub async fn import_archive(
     directory: &Path,
     upload: &Path,
     recovery_password: &str,
@@ -695,7 +766,9 @@ pub fn import_archive(
     fs::rename(upload, &archive).map_err(|_| "uploaded backup could not be stored")?;
     let check = dir.join(format!(".{id}.import-check.db"));
     let guard = Cleanup(Some(check.clone()));
-    let outcome = decrypt_archive(&archive, &check, recovery_password).map(|_| ());
+    let outcome = decrypt_on_worker(&archive, &check, recovery_password)
+        .await
+        .map(|_| ());
     drop(guard);
     if let Err(message) = outcome {
         let _ = fs::remove_file(&archive);
@@ -778,6 +851,10 @@ pub fn save_remote(
     {
         return Err("S3 endpoint must use HTTPS except for loopback testing".into());
     }
+    // The console never echoes either credential, so a blank one keeps the
+    // stored value; a first destination needs both.
+    let stored = load_remote(directory);
+    let missing = |value: &str| value.is_empty() && stored.is_none();
     if input.bucket.is_empty()
         || !input
             .bucket
@@ -785,11 +862,10 @@ pub fn save_remote(
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         || input.region.is_empty()
         || input.region.len() > 64
-        || input.access_key.is_empty()
         || input.access_key.len() > 256
         || input.secret_key.len() > 512
-        // A blank secret keeps the stored one; a first destination needs one.
-        || (input.secret_key.is_empty() && load_remote(directory).is_none())
+        || missing(&input.access_key)
+        || missing(&input.secret_key)
         || input
             .prefix
             .split('/')
@@ -797,17 +873,22 @@ pub fn save_remote(
     {
         return Err("S3 backup destination fields are invalid".into());
     }
-    let (secret_nonce, secret_ciphertext) = if input.secret_key.is_empty() {
-        let stored = load_remote(directory).ok_or("S3 secret key required")?;
-        (stored.secret_nonce, stored.secret_ciphertext)
-    } else {
-        keys.encrypt(&input.secret_key)?
+    let access_key = match (&stored, input.access_key.as_str()) {
+        (Some(stored), "") => stored.access_key.clone(),
+        (_, value) => value.to_string(),
+    };
+    let (secret_nonce, secret_ciphertext) = match (&stored, input.secret_key.as_str()) {
+        (Some(stored), "") => (
+            stored.secret_nonce.clone(),
+            stored.secret_ciphertext.clone(),
+        ),
+        (_, secret) => keys.encrypt(secret)?,
     };
     let value = RemoteStored {
         endpoint: input.endpoint.trim_end_matches('/').into(),
         bucket: input.bucket.clone(),
         region: input.region.clone(),
-        access_key: input.access_key.clone(),
+        access_key,
         prefix: input.prefix.trim_matches('/').to_owned(),
         secret_nonce,
         secret_ciphertext,
@@ -1057,7 +1138,10 @@ async fn run_backup(
         .maintenance()
         .try_operation()
         .map_err(|_| "backup or database transition active")?;
-    let recovery = saved_recovery(&state.data_directory, &state.keys)?;
+    let recovery = {
+        let (directory, keys) = (state.data_directory.clone(), state.keys.clone());
+        blocking(move || saved_recovery(&directory, &keys)).await?
+    };
     let dir = state.data_directory.join("backups");
     fs::create_dir_all(&dir).map_err(|_| "backup directory unavailable")?;
     let id = format!(
@@ -1086,23 +1170,30 @@ async fn run_backup(
             .execute(&mut conn)
             .await
             .map_err(|_| "snapshot body exclusion failed")?;
+        // DELETE only frees the pages: rebuilt, the file neither carries the
+        // bodies nor the space they took.
+        sqlx::query("VACUUM")
+            .execute(&mut conn)
+            .await
+            .map_err(|_| "snapshot body exclusion failed")?;
         conn.close().await.map_err(|_| "snapshot close failed")?
     }
-    let salt: &[u8; SALT_LEN] = recovery[..SALT_LEN].try_into().unwrap();
-    let key: &[u8; KEY_LEN] = recovery[SALT_LEN..].try_into().unwrap();
+    let salt: [u8; SALT_LEN] = recovery[..SALT_LEN].try_into().unwrap();
+    let key: [u8; KEY_LEN] = recovery[SALT_LEN..].try_into().unwrap();
     let settings = ArchiveSettings {
         recovery: fs::read(recovery_path(&state.data_directory)).ok(),
         config: fs::read(config_path(&state.data_directory)).ok(),
         remote: fs::read(remote_path(&state.data_directory)).ok(),
     };
-    let metadata = encrypt_with_key(
-        &snapshot,
-        &archive,
-        key,
-        salt,
-        &state.keys.backup_master_key(),
-        &settings,
-    )?;
+    let metadata = {
+        let (snapshot, archive, master_key) = (
+            snapshot.clone(),
+            archive.clone(),
+            state.keys.backup_master_key(),
+        );
+        blocking(move || encrypt_with_key(&snapshot, &archive, &key, &salt, &master_key, &settings))
+            .await?
+    };
     drop(guard);
     let mut record = BackupRecord {
         id: id.clone(),
@@ -1125,23 +1216,23 @@ async fn run_backup(
     Ok(record)
 }
 pub async fn restore_preflight(
-    directory: &Path,
+    state: &crate::server::AppState,
     id: &str,
     recovery_password: &str,
-    keys: &crate::KeyStore,
 ) -> Result<serde_json::Value, String> {
+    let directory = &state.data_directory;
     validate_id(id)?;
     let expected_bytes = list(directory)
         .into_iter()
         .find(|record| record.id == id)
         .map(|record| record.bytes)
         .ok_or("backup not found")?;
-    let archive = download_remote(directory, keys, id, expected_bytes).await?;
+    let archive = download_remote(directory, &state.keys, id, expected_bytes).await?;
     let temp = directory
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_archive(&archive, &temp, recovery_password)?;
+    let metadata = decrypt_on_worker(&archive, &temp, recovery_password).await?;
     let opts = SqliteConnectOptions::new()
         .filename(&temp)
         .read_only(true)
@@ -1174,6 +1265,13 @@ pub async fn restore_preflight(
     conn.close()
         .await
         .map_err(|_| "backup verify close failed")?;
+    // The checks a restore runs, so the answer is never "restorable" for an
+    // archive the restore endpoint would refuse.
+    if let Some(message) =
+        crate::restore::restore_blockers(state, &temp, metadata.master_key()).await
+    {
+        return Err(message);
+    }
     drop(guard);
     Ok(
         serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":true}),
@@ -1237,19 +1335,8 @@ async fn remote_request(
         path
     );
     let payload_hash = if let Some(file) = body_path {
-        let mut file = File::open(file).map_err(|_| "backup file unavailable")?;
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let n = file
-                .read(&mut buffer)
-                .map_err(|_| "backup checksum failed")?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n])
-        }
-        hex::encode(hash.finalize())
+        let file = file.to_path_buf();
+        blocking(move || file_sha256(&file)).await?
     } else {
         hex::encode(Sha256::digest([]))
     };
@@ -1405,7 +1492,7 @@ pub async fn verify_archive(
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_archive(&archive, &temp, password)?;
+    let metadata = decrypt_on_worker(&archive, &temp, password).await?;
     let opts = SqliteConnectOptions::new()
         .filename(&temp)
         .read_only(true)
@@ -1516,6 +1603,64 @@ pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reading_the_staged_key_keeps_it_until_it_is_cleared() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(read_staged_master_key(directory.path()).unwrap(), None);
+        stage_master_key(directory.path(), [5; KEY_LEN]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                read_staged_master_key(directory.path()).unwrap(),
+                Some([5; KEY_LEN]),
+                "reading must not consume the key a later start still needs"
+            );
+        }
+        clear_staged_master_key(directory.path()).unwrap();
+        assert_eq!(read_staged_master_key(directory.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn interrupted_work_is_removed_and_records_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let backups = directory.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        for name in [
+            ".20260101T000000Z-0123456789ab.restore.db",
+            ".20260101T000000Z-0123456789ab.restore-check.db",
+            ".20260101T000000Z-0123456789ab.verify.db",
+            ".20260101T000000Z-0123456789ab.import-check.db",
+            ".20260101T000000Z-0123456789ab.snapshot.tmp",
+            ".20260101T000000Z-0123456789ab.sepia.0123456789abcdef.tmp",
+            ".upload-0123456789abcdef0123456789abcdef.part",
+        ] {
+            fs::write(backups.join(name), b"work").unwrap();
+        }
+        for name in [
+            "20260101T000000Z-0123456789ab.json",
+            "20260101T000000Z-0123456789ab.sepia",
+        ] {
+            fs::write(backups.join(name), b"kept").unwrap();
+        }
+
+        remove_interrupted_work(directory.path());
+
+        let mut left: Vec<String> = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "20260101T000000Z-0123456789ab.json",
+                "20260101T000000Z-0123456789ab.sepia"
+            ]
+        );
+        fs::remove_dir_all(directory.path()).unwrap();
+        remove_interrupted_work(directory.path());
+    }
+
     #[test]
     fn archive_roundtrip_and_rejects_wrong_password_truncation_and_tampering() {
         let d = tempfile::tempdir().unwrap();

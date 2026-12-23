@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-const { parseRestoreState, restorePhaseKey, restorePollDelay, uploadArchive, UPLOAD_CHUNK_BYTES } = await import('./backup-restore.ts')
+const { ApiError } = await import('./api.ts')
+const {
+  BOOTSTRAP_TOKEN_HEADER,
+  MIN_UPLOAD_CHUNK_BYTES,
+  parseRestoreState,
+  restorePhaseKey,
+  restorePollDelay,
+  uploadArchive,
+  UPLOAD_CHUNK_BYTES,
+  withBootstrapToken,
+} = await import('./backup-restore.ts')
 
 test('restore state parsing accepts the gateway record and rejects anything else', () => {
   const id = 'a'.repeat(32)
@@ -64,4 +74,58 @@ test('an upload that loses its offset stops instead of corrupting the archive', 
   await assert.rejects(() => uploadArchive(file, send), /offset mismatch/)
   const refusing = async () => ({ message: 'administrator role required' })
   await assert.rejects(() => uploadArchive(file, refusing), /did not start/)
+})
+
+test('a recovery upload carries the bootstrap token on every import request', () => {
+  const chunk = withBootstrapToken(
+    { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Blob([new Uint8Array(3)]) },
+    'sepia_bootstrap_token',
+  )
+  // Raw chunk bytes keep their content type and gain the token as a header.
+  // The API client merges headers by spreading, so they must survive that.
+  assert.ok(chunk.body instanceof Blob)
+  assert.deepEqual({ ...chunk.headers }, {
+    'content-type': 'application/octet-stream',
+    [BOOTSTRAP_TOKEN_HEADER]: 'sepia_bootstrap_token',
+  })
+  const tokenFirst = withBootstrapToken(
+    { method: 'POST', headers: new Headers({ 'x-other': 'kept' }), body: new Blob([new Uint8Array(1)]) },
+    'sepia_bootstrap_token',
+  )
+  assert.deepEqual({ ...tokenFirst.headers }, { 'x-other': 'kept', [BOOTSTRAP_TOKEN_HEADER]: 'sepia_bootstrap_token' })
+  // A JSON request keeps the token beside its other fields.
+  const begun = withBootstrapToken({ method: 'POST', body: JSON.stringify({ total_bytes: 3 }) }, 'sepia_bootstrap_token')
+  assert.deepEqual(JSON.parse(String(begun.body)), { total_bytes: 3, token: 'sepia_bootstrap_token' })
+})
+
+test('a chunk larger than the gateway accepts is resent in smaller pieces', async () => {
+  const file = new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 1024)])
+  const sizes = []
+  const send = async (path, init) => {
+    if (path.endsWith('/import/begin')) return { upload_id: 'u'.repeat(32) }
+    const offset = Number(new URL(path, 'http://gateway').searchParams.get('offset'))
+    sizes.push(init.body.size)
+    if (init.body.size > 1024 * 1024) throw new ApiError('Request failed (413)', 413)
+    return { bytes: offset + init.body.size }
+  }
+  assert.equal(await uploadArchive(file, send), 'u'.repeat(32))
+  assert.deepEqual(sizes, [
+    UPLOAD_CHUNK_BYTES,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    1024 * 1024,
+    1024 * 1024,
+    1024 * 1024,
+    1024,
+  ])
+
+  // A gateway that refuses even the smallest piece is reported, not retried forever.
+  const attempts = []
+  const refusing = async (path, init) => {
+    if (path.endsWith('/import/begin')) return { upload_id: 'u'.repeat(32) }
+    attempts.push(init.body.size)
+    throw new ApiError('Request failed (413)', 413)
+  }
+  await assert.rejects(() => uploadArchive(file, refusing), /413/)
+  assert.equal(Math.min(...attempts), MIN_UPLOAD_CHUNK_BYTES)
 })

@@ -1970,11 +1970,15 @@ fn definitions() -> Vec<McpTool> {
             "Fetch model metadata (display names, context lengths, reference prices) from the configured sources and fill UNSET channel prices; configured prices are never overwritten. Same as the console's sync button: every source is best-effort and the result lists a warning per source that failed.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
-                // The sync refreshes the runtime snapshot and publishes
-                // providers+routes itself.
-                crate::admin::sync_model_metadata_value(&state)
-                    .await
-                    .map_err(|(_, message)| message)
+                // The shared sync refreshes the runtime snapshot and, when
+                // that refresh fails, publishes providers+routes itself. A
+                // successful sync publishes here: unlike the console, an
+                // MCP call has no mutation middleware to do it.
+                let synced = crate::admin::sync_model_metadata_value(&state).await;
+                if synced.is_ok() {
+                    state.events.publish(&["providers", "routes"]);
+                }
+                synced.map_err(|(_, message)| message)
             }),
         ),
         tool(
@@ -2141,6 +2145,11 @@ fn mask_secrets(value: &mut Value) {
                     .any(|needle| lowered.contains(needle))
                 {
                     *entry = json!("***");
+                } else if lowered == "headers" {
+                    // A rewrite header keeps its secret in `value`, under a
+                    // name the rule above never matches; reads redact it, so
+                    // the audit row must not become the way to read it back.
+                    mask_header_values(entry);
                 } else {
                     mask_secrets(entry);
                 }
@@ -2148,6 +2157,20 @@ fn mask_secrets(value: &mut Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(mask_secrets),
         _ => {}
+    }
+}
+
+/// Replaces the `value` of every rewrite header rule with the mask.
+fn mask_header_values(headers: &mut Value) {
+    let Value::Array(rules) = headers else {
+        return;
+    };
+    for rule in rules {
+        if let Value::Object(rule) = rule
+            && rule.contains_key("value")
+        {
+            rule.insert("value".into(), json!("***"));
+        }
     }
 }
 

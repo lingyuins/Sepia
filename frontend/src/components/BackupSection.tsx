@@ -96,7 +96,7 @@ export function BackupSection() {
       setRecoveryPhrase('')
       setRecoveryConfirm('')
       notify(t('backupRecoverySaved'))
-      await loadStatus()
+      await loadStatus(true)
     })
 
   const saveSchedule = () =>
@@ -109,7 +109,7 @@ export function BackupSection() {
       setScheduleIssue(null)
       await api(backupPath(), { method: 'PUT', body: JSON.stringify(outcome.request) })
       notify(t('backupScheduleSaved'))
-      await loadStatus()
+      await loadStatus(true)
     })
 
   const saveRemote = () =>
@@ -117,17 +117,17 @@ export function BackupSection() {
       const issue = validateRemoteDraft(remote, status?.remote.configured ?? false)
       setRemoteIssue(issue)
       if (issue) return
-      await api(`${backupPath()}/remote`, { method: 'PUT', body: JSON.stringify(remoteRequest(remote, status?.remote.configured ?? false)) })
+      await api(`${backupPath()}/remote`, { method: 'PUT', body: JSON.stringify(remoteRequest(remote)) })
       setRemote({ ...remote, secretKey: '' })
       notify(t('backupRemoteSaved'))
-      await loadStatus()
+      await loadStatus(true)
     })
 
   const removeRemote = () =>
     run('remote', async () => {
       await api(`${backupPath()}/remote`, { method: 'DELETE' })
       notify(t('backupRemoteRemoved'))
-      await loadStatus()
+      await loadStatus(true)
     })
 
   const createNow = (includeBodies: boolean) =>
@@ -286,7 +286,13 @@ export function BackupSection() {
               <Field label={t('backupRemoteBucket')} value={remote.bucket} placeholder="sepia-backups" autoComplete="off" onChange={(next) => { setRemote({ ...remote, bucket: next }); setRemoteIssue(null) }} />
               <Field label={t('backupRemoteRegion')} value={remote.region} placeholder="us-east-1" autoComplete="off" onChange={(next) => { setRemote({ ...remote, region: next }); setRemoteIssue(null) }} />
               <Field label={t('backupRemotePrefix')} value={remote.prefix} hint={t('backupRemotePrefixHint')} autoComplete="off" onChange={(next) => { setRemote({ ...remote, prefix: next }); setRemoteIssue(null) }} />
-              <Field label={t('backupRemoteAccessKey')} value={remote.accessKey} autoComplete="off" onChange={(next) => { setRemote({ ...remote, accessKey: next }); setRemoteIssue(null) }} />
+              <Field
+                label={t('backupRemoteAccessKey')}
+                value={remote.accessKey}
+                autoComplete="off"
+                hint={status.remote.configured ? t('backupRemoteAccessKeyKeep') : undefined}
+                onChange={(next) => { setRemote({ ...remote, accessKey: next }); setRemoteIssue(null) }}
+              />
               <Field
                 label={t('backupRemoteSecretKey')}
                 value={remote.secretKey}

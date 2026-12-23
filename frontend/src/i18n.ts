@@ -1840,6 +1840,7 @@ export const translations = {
   backupRemoteAccessKey: ['Access key', 'Access Key', 'アクセスキー'],
   backupRemoteSecretKey: ['Secret key', 'Secret Key', 'シークレットキー'],
   backupRemoteSecretKeep: ['Leave blank to keep the stored secret key.', '留空则保留已保存的 Secret Key。', '空欄にすると保存済みのシークレットキーを維持します。'],
+  backupRemoteAccessKeyKeep: ['Leave blank to keep the stored access key.', '留空则保留已保存的 Access Key。', '空欄にすると保存済みのアクセスキーを維持します。'],
   backupRemoteSave: ['Save remote copy', '保存远程副本', 'リモートコピーを保存'],
   backupRemoteRemove: ['Remove remote copy', '移除远程副本', 'リモートコピーを削除'],
   backupRemoteSaved: ['Remote copy settings saved.', '远程副本设置已保存。', 'リモートコピーの設定を保存しました。'],
@@ -1900,6 +1901,7 @@ export const translations = {
   backupRestoreFailedPhase: ['Restore failed', '恢复失败', '復元に失敗'],
   backupRestoreComplete: ['Restored', '已恢复', '復元済み'],
   backupRestoreTimeout: ['The gateway did not come back in time. Refresh the page to check its state.', '网关未在限定时间内启动完成，请刷新页面查看状态。', 'ゲートウェイが時間内に再起動しませんでした。ページを更新して状態を確認してください。'],
+  backupRestoreKeepWaiting: ['Keep waiting', '继续等待', '待機を続ける'],
   backupRestoreClose: ['Close', '关闭', '閉じる'],
   backupRestoreBack: ['Back to the form', '返回修改', '入力に戻る'],
 } as const

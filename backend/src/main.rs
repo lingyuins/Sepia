@@ -180,12 +180,16 @@ async fn start_gateway(
         db_settings::preflight(&config, directory, &keys, "connect").await?;
     }
     let database_guard = db_settings::acquire_instance_lock_raw(&config, directory).await?;
+    // Only this process owns the data directory from here on, so work an
+    // interrupted start or restore left behind is never picked up again.
+    sepia_gateway::backup::remove_interrupted_work(directory);
     // A restore that committed its database but did not finish installing
     // the backup's master key leaves that key staged in the data directory.
     // The database decides which key is right: when its marker opens with the
-    // staged key the restore committed and the key is installed; otherwise
-    // the database was never replaced and the running key stays.
-    if let Some(staged) = sepia_gateway::backup::take_staged_master_key(directory)? {
+    // staged key the restore committed and the key is installed. The file is
+    // only removed once that decision could actually be made, so a start
+    // that cannot reach the database leaves it for the next one.
+    if let Some(staged) = sepia_gateway::backup::read_staged_master_key(directory)? {
         let candidate = KeyStore::from_backup_master(staged);
         if db_settings::verify_existing_keystore(&config, directory, &candidate)
             .await
@@ -193,6 +197,14 @@ async fn start_gateway(
         {
             KeyStore::install(&key_source, staged)?;
             keys = candidate;
+            let _ = sepia_gateway::backup::clear_staged_master_key(directory);
+        } else if db_settings::verify_existing_keystore(&config, directory, &keys)
+            .await
+            .is_ok()
+        {
+            // The database was read and does not use the staged key: the
+            // restore never committed, so the staged key is stale.
+            let _ = sepia_gateway::backup::clear_staged_master_key(directory);
         }
     }
     db_settings::verify_existing_keystore(&config, directory, &keys).await?;

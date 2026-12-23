@@ -680,11 +680,19 @@ async fn backup_recovery_setup(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::configure_recovery(
-        &state.data_directory,
-        &state.keys,
-        &input.recovery_password,
-    ) {
+    // Deriving the wrap key is an Argon2 run; it stays off the async workers.
+    let configured = {
+        let (directory, keys, phrase) = (
+            state.data_directory.clone(),
+            state.keys.clone(),
+            input.recovery_password.clone(),
+        );
+        crate::backup::blocking(move || {
+            crate::backup::configure_recovery(&directory, &keys, &phrase)
+        })
+        .await
+    };
+    match configured {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
@@ -778,16 +786,28 @@ fn upload_part_path(directory: &std::path::Path, id: &str) -> std::path::PathBuf
     directory.join("backups").join(format!(".upload-{id}.part"))
 }
 
+/// The bootstrap token of a recovery upload. A chunk's body is raw archive
+/// bytes, so on a gateway without an administrator the token travels in a
+/// header.
+const BOOTSTRAP_TOKEN_HEADER: &str = "x-sepia-bootstrap-token";
+
+fn header_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(BOOTSTRAP_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportCaller {
     Administrator,
     Recovery,
 }
 
-/// The import endpoints are reachable without a session because a gateway
-/// that has no administrator yet must be recoverable from a backup. Either an
-/// administrator session authorizes, or — only while no administrator exists
-/// — the bootstrap token, the same secret that creates the first account.
+/// Every import endpoint requires one of two callers: an administrator
+/// session, or — only while no administrator exists, so that a new gateway
+/// can recover from a backup instead of creating a throwaway account — the
+/// bootstrap token, the same secret that creates the first account. An
+/// upload id alone authorises nothing.
 async fn import_caller(
     state: &AppState,
     headers: &HeaderMap,
@@ -837,25 +857,18 @@ async fn start_restore(
     })?;
     let snapshot = backups.join(format!(".{backup_id}.restore.db"));
     let _ = std::fs::remove_file(&snapshot);
-    let metadata = crate::backup::decrypt_archive(&archive, &snapshot, recovery_password)
+    let metadata = crate::backup::decrypt_on_worker(&archive, &snapshot, recovery_password)
+        .await
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     // A rejected restore leaves no decrypted snapshot behind.
     let rejected = |status: StatusCode, message: String| {
         let _ = std::fs::remove_file(&snapshot);
         (status, message)
     };
-    if let Err(message) = crate::restore::validate_restore_target(&snapshot, &state.store).await {
-        return Err(rejected(StatusCode::CONFLICT, message));
-    }
-    let key_source = crate::KeyStore::source(&state.data_directory)
-        .map_err(|message| rejected(StatusCode::INTERNAL_SERVER_ERROR, message))?;
-    if key_source == crate::crypto::KeySource::Environment
-        && metadata.master_key() != state.keys.backup_master_key()
+    if let Some(message) =
+        crate::restore::restore_blockers(&state, &snapshot, metadata.master_key()).await
     {
-        return Err(rejected(
-            StatusCode::CONFLICT,
-            "this gateway's master key is fixed by SEPIA_MASTER_KEY and differs from the backup's; start the gateway with the backup's key or without the variable".into(),
-        ));
+        return Err(rejected(StatusCode::CONFLICT, message));
     }
     let record = crate::restore::begin_restore(&state.data_directory, backup_id)
         .map_err(|message| rejected(StatusCode::INTERNAL_SERVER_ERROR, message))?;
@@ -893,7 +906,9 @@ async fn backup_import_begin(
             "backup directory unavailable",
         );
     }
-    // One upload at a time: an unfinished upload is discarded by the next.
+    // An upload nothing has been written to for a day was abandoned; a live
+    // one keeps its file, so two uploads no longer discard each other.
+    const ABANDONED_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let stale = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -903,6 +918,13 @@ async fn backup_import_begin(
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with(".upload-") && name.ends_with(".part"))
+        })
+        .filter(|path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|idle| idle > ABANDONED_UPLOAD)
         })
         .collect::<Vec<_>>();
     for path in stale {
@@ -921,9 +943,13 @@ async fn backup_import_begin(
 
 async fn backup_import_chunk(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<BackupImportChunkQuery>,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err((status, message)) = import_caller(&state, &headers, header_token(&headers)).await {
+        return error(status, message);
+    }
     if !valid_upload_id(&query.upload_id) {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
@@ -966,6 +992,7 @@ async fn backup_import_finish(
     }
     let record =
         match crate::backup::import_archive(&state.data_directory, &part, &input.recovery_password)
+            .await
         {
             Ok(record) => record,
             Err(message) => {
@@ -988,8 +1015,12 @@ async fn backup_import_finish(
 
 async fn backup_import_abort(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<BackupImportChunkQuery>,
 ) -> Response {
+    if let Err((status, message)) = import_caller(&state, &headers, header_token(&headers)).await {
+        return error(status, message);
+    }
     if !valid_upload_id(&query.upload_id) {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -1092,14 +1123,7 @@ async fn backup_restore_check(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::restore_preflight(
-        &state.data_directory,
-        &id,
-        &input.recovery_password,
-        &state.keys,
-    )
-    .await
-    {
+    match crate::backup::restore_preflight(&state, &id, &input.recovery_password).await {
         Ok(value) => Json(value).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }

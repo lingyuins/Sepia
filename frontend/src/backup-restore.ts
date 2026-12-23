@@ -16,8 +16,16 @@ export type RestoreState = {
 }
 
 export const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
+// The gateway's request-body cap can be configured below one chunk; the same
+// range is then resent in pieces no smaller than this.
+export const MIN_UPLOAD_CHUNK_BYTES = 256 * 1024
 export const MAX_UPLOAD_BYTES = 64 * 1024 ** 3
 export const RESTORE_TIMEOUT_MS = 180_000
+
+// Chunks are raw archive bytes, so a recovery upload (no administrator yet)
+// carries its bootstrap token in this header; its JSON requests carry the
+// token as a field.
+export const BOOTSTRAP_TOKEN_HEADER = 'x-sepia-bootstrap-token'
 
 export const restoreStatusPath = (restoreId: string) => `/api/v1/backups/restore/${encodeURIComponent(restoreId)}`
 export const restoreStartPath = (backupId: string) => `/api/v1/backups/${encodeURIComponent(backupId)}/restore`
@@ -73,17 +81,42 @@ export function uploadArchive(
     const uploadId = (raw as { upload_id?: unknown }).upload_id
     if (typeof uploadId !== 'string' || uploadId.length !== 32) throw new Error('gateway did not start the upload')
     let offset = 0
+    let chunkBytes = UPLOAD_CHUNK_BYTES
     while (offset < file.size) {
-      const end = Math.min(file.size, offset + UPLOAD_CHUNK_BYTES)
-      const response = (await send(
-        `/api/v1/backups/import/chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
-        { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file.slice(offset, end) },
-      )) as { bytes?: unknown }
+      const end = Math.min(file.size, offset + chunkBytes)
+      let response: { bytes?: unknown }
+      try {
+        response = (await send(
+          `/api/v1/backups/import/chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
+          { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file.slice(offset, end) },
+        )) as { bytes?: unknown }
+      } catch (cause) {
+        const tooLarge = cause instanceof Error && 'status' in cause && cause.status === 413
+        if (tooLarge && chunkBytes > MIN_UPLOAD_CHUNK_BYTES) {
+          chunkBytes = Math.max(MIN_UPLOAD_CHUNK_BYTES, chunkBytes / 2)
+          continue
+        }
+        throw cause
+      }
       if (response.bytes !== end) throw new Error('backup upload offset mismatch')
       offset = end
       onProgress?.(offset, file.size)
     }
     return uploadId
   })
+}
+
+/**
+ * Adds the caller of a recovery upload to one import request; see `BOOTSTRAP_TOKEN_HEADER`.
+ * The headers stay a plain object: the API client merges them by spreading.
+ */
+export function withBootstrapToken(init: RequestInit, token: string): RequestInit {
+  if (init.body instanceof Blob) {
+    return {
+      ...init,
+      headers: { ...Object.fromEntries(new Headers(init.headers)), [BOOTSTRAP_TOKEN_HEADER]: token },
+    }
+  }
+  return { ...init, body: JSON.stringify({ ...JSON.parse(String(init.body)), token }) }
 }
 

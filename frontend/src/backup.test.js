@@ -7,6 +7,7 @@ const {
   formatBackupSize,
   parseBackupStatus,
   recoveryPhraseIssue,
+  remoteRequest,
   remoteStateKey,
   scheduleDraft,
   validateRemoteDraft,
@@ -50,6 +51,17 @@ test('schedule draft rejects impossible time, retention and capacity', () => {
   assert.deepEqual(backupConfigRequest(draft({ capGiB: '0' })), { issue: 'backupCapInvalid' })
   assert.deepEqual(backupConfigRequest(draft({ capGiB: '1.5' })), { issue: 'backupCapInvalid' })
   assert.deepEqual(backupConfigRequest(draft({ capGiB: '' })), { issue: 'backupCapInvalid' })
+  // A blank, negative or non-numeric count is reported here, never sent as
+  // a value the gateway can only reject.
+  for (const field of ['keepDaily', 'keepWeekly', 'keepMonthly']) {
+    for (const value of ['', ' ', '-1', 'abc']) {
+      assert.deepEqual(
+        backupConfigRequest(draft({ [field]: value })),
+        { issue: 'backupRetentionInvalid' },
+        `${field} = ${JSON.stringify(value)}`,
+      )
+    }
+  }
 })
 
 test('status parsing tolerates missing fields and sorts newest first', () => {
@@ -82,10 +94,21 @@ test('status parsing tolerates missing fields and sorts newest first', () => {
 test('remote destination requires an HTTPS origin and complete credentials', () => {
   const valid = { endpoint: 'https://objects.example.com/', bucket: 'sepia', region: 'us-east-1', accessKey: 'key', secretKey: 'secret', prefix: 'backups' }
   assert.equal(validateRemoteDraft(valid, false), null)
-  // A configured destination keeps its stored secret when the field is blank.
+  // A configured destination keeps a stored credential when its field is
+  // blank; a new one needs both.
   assert.equal(validateRemoteDraft({ ...valid, secretKey: '' }, true), null)
+  assert.equal(validateRemoteDraft({ ...valid, accessKey: '' }, true), null)
   assert.equal(validateRemoteDraft({ ...valid, secretKey: '' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, accessKey: '' }, true), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft({ ...valid, accessKey: '' }, false), 'backupRemoteInvalid')
+  assert.deepEqual(remoteRequest({ ...valid, accessKey: ' ', secretKey: '' }), {
+    endpoint: 'https://objects.example.com/',
+    bucket: 'sepia',
+    region: 'us-east-1',
+    access_key: '',
+    secret_key: '',
+    prefix: 'backups',
+  })
+  assert.equal(remoteRequest({ ...valid }).access_key, 'key')
   // Loopback HTTP is the only plain-HTTP exception.
   assert.equal(validateRemoteDraft({ ...valid, endpoint: 'http://127.0.0.1:9000' }, false), null)
   assert.equal(validateRemoteDraft({ ...valid, endpoint: 'http://objects.example.com' }, false), 'backupRemoteInvalid')

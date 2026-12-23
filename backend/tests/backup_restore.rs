@@ -137,7 +137,9 @@ async fn restore_archive(state: &AppState, archive: &Path) -> restore::RestoreSt
     std::fs::create_dir_all(&uploads).unwrap();
     let upload = uploads.join(".test-upload.part");
     std::fs::copy(archive, &upload).unwrap();
-    let record = backup::import_archive(&state.data_directory, &upload, RECOVERY_PHRASE).unwrap();
+    let record = backup::import_archive(&state.data_directory, &upload, RECOVERY_PHRASE)
+        .await
+        .unwrap();
     let snapshot = uploads.join(format!(".{}.restore.db", record.id));
     let metadata = backup::decrypt_archive(
         &uploads.join(format!("{}.sepia", record.id)),
@@ -408,6 +410,23 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
     backup::encrypt_archive(&snapshot, &replacement, RECOVERY_PHRASE, &[7u8; 32]).unwrap();
     std::fs::copy(&replacement, &archive).unwrap();
 
+    // The restore check answers the same question the restore does: this
+    // archive is intact, but it cannot be restored here.
+    let base = serve(state.clone()).await;
+    let admin = login(&base, "admin").await;
+    let checked = reqwest::Client::new()
+        .post(format!("{base}/api/v1/backups/{}/restore-check", record.id))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        checked.status(),
+        400,
+        "an archive without an administrator is not restorable"
+    );
+
     // The endpoint's preflight refuses it before any row is touched.
     let staged = directory
         .path()
@@ -566,6 +585,39 @@ async fn a_backup_file_is_uploaded_in_chunks_and_registered_as_a_local_backup() 
     let upload = begun["upload_id"].as_str().unwrap().to_string();
     assert_eq!(upload.len(), 32);
 
+    // The upload id alone authorises nothing: a chunk or an abort needs the
+    // same caller that started the upload.
+    let foreign = client
+        .post(format!(
+            "{base}/api/v1/backups/import/chunk?upload_id={upload}&offset=0"
+        ))
+        .body(bytes[..16].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 401);
+    let foreign_abort = client
+        .delete(format!(
+            "{base}/api/v1/backups/import/abort?upload_id={upload}&offset=0"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_abort.status(), 401);
+
+    // Another upload started meanwhile leaves this one in place.
+    let other: Value = client
+        .post(format!("{base}/api/v1/backups/import/begin"))
+        .header("cookie", &admin)
+        .json(&json!({"total_bytes": bytes.len()}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(other["upload_id"].as_str().unwrap(), upload);
+
     // A chunk at the wrong offset is refused and changes nothing.
     let misplaced = client
         .post(format!(
@@ -615,6 +667,120 @@ async fn a_backup_file_is_uploaded_in_chunks_and_registered_as_a_local_backup() 
             .exists()
     );
     assert_eq!(backup::list(&state.data_directory).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uninitialized_gateway_accepts_upload_chunks_only_with_its_bootstrap_token() {
+    let directory = tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("sepia.db"))
+        .await
+        .unwrap();
+    store.verify_keystore(&KeyStore::testing()).await.unwrap();
+    let mut state = state_for(store, directory.path(), KeyStore::testing()).await;
+    state.bootstrap_token = "sepia_bootstrap_restore".into();
+    let base = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+
+    let begun: Value = client
+        .post(format!("{base}/api/v1/backups/import/begin"))
+        .json(&json!({"total_bytes": 8, "token": "sepia_bootstrap_restore"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload = begun["upload_id"].as_str().unwrap().to_string();
+    let chunk = format!("{base}/api/v1/backups/import/chunk?upload_id={upload}&offset=0");
+
+    // The chunk body is raw archive bytes, so the token travels in a header;
+    // the upload id alone authorises nothing.
+    let anonymous = client.post(&chunk).body(vec![0u8; 8]).send().await.unwrap();
+    assert_eq!(anonymous.status(), 401);
+    let wrong = client
+        .post(&chunk)
+        .header("x-sepia-bootstrap-token", "not the token")
+        .body(vec![0u8; 8])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let accepted: Value = client
+        .post(&chunk)
+        .header("x-sepia-bootstrap-token", "sepia_bootstrap_restore")
+        .body(vec![0u8; 8])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(accepted["bytes"], 8);
+    let aborted = client
+        .delete(format!(
+            "{base}/api/v1/backups/import/abort?upload_id={upload}&offset=0"
+        ))
+        .header("x-sepia-bootstrap-token", "sepia_bootstrap_restore")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(aborted.status(), 204);
+    assert!(
+        !directory
+            .path()
+            .join("backups")
+            .join(format!(".upload-{upload}.part"))
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_key_stage_lifts_the_maintenance_freeze() {
+    let source = tempdir().unwrap();
+    let source_store = Store::connect(&source.path().join("sepia.db"))
+        .await
+        .unwrap();
+    let source_state = state_for(source_store, source.path(), KeyStore::testing()).await;
+    seed(&source_state.store, &source_state.keys, "From the backup").await;
+    let record = create_backup(&source_state, true).await;
+    let archive = source
+        .path()
+        .join("backups")
+        .join(format!("{}.sepia", record.id));
+
+    // A gateway with another master key, and a directory where the staged key
+    // would be written: staging it fails before the database is touched.
+    let target = tempdir().unwrap();
+    let target_store = Store::connect(&target.path().join("sepia.db"))
+        .await
+        .unwrap();
+    let target_keys = KeyStore::from_backup_master([9; 32]);
+    let target_state = state_for(target_store, target.path(), target_keys.clone()).await;
+    target_state
+        .store
+        .verify_keystore(&target_keys)
+        .await
+        .unwrap();
+    target_state
+        .store
+        .bootstrap("newadmin", ADMIN_PASSWORD, "t", "t")
+        .await
+        .unwrap();
+    std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
+
+    let outcome = restore_archive(&target_state, &archive).await;
+    assert_eq!(outcome.phase, "failed", "{}", outcome.message);
+    let users = target_state.store.users().await.unwrap();
+    assert_eq!(users.len(), 1, "the backup's administrator must not arrive");
+    assert_eq!(users[0].username, "newadmin");
+    assert!(
+        target_state.maintenance().try_activity().is_some(),
+        "a restore that never touched the database must not leave admission frozen"
+    );
+    assert!(
+        target_state.maintenance().try_operation().is_ok(),
+        "the operation slot must be free again"
+    );
 }
 
 // ---------------------------------------------------------------------------

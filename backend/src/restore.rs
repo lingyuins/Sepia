@@ -148,14 +148,28 @@ pub async fn snapshot_from_store(source: &Store, destination: &Path) -> Result<(
         .run(&target)
         .await
         .map_err(|_| "snapshot schema initialization failed".to_string())?;
-    let snapshot = source
+    let mut connection = source
         .pool
         .raw()
+        .acquire()
+        .await
+        .map_err(|error| format!("cannot reach the source database: {error}"))?;
+    if kind == DatabaseKind::MySql {
+        // MySQL fixes a transaction's isolation before the transaction
+        // starts; inside one, `SET TRANSACTION` is refused. Without SESSION
+        // this sets the level of the next transaction on this connection
+        // only, so the pooled connection keeps its READ COMMITTED default.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| format!("cannot isolate the source snapshot: {error}"))?;
+    }
+    let snapshot = connection
         .begin()
         .await
         .map_err(|error| format!("cannot start the source read snapshot: {error}"))?;
     let mut snapshot = snapshot;
-    if kind != DatabaseKind::Sqlite {
+    if kind == DatabaseKind::Postgres {
         // First statement of the transaction: every later read in it sees the
         // same committed state.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -181,18 +195,25 @@ pub async fn snapshot_from_store(source: &Store, destination: &Path) -> Result<(
         let mut write = write;
         for table in IMPORT_TABLE_ORDER {
             let columns = &layout[table];
-            let column_list = columns
+            // Each identifier is quoted for the database that reads it: the
+            // source follows its own dialect, the snapshot is always SQLite.
+            let source_columns = columns
+                .iter()
+                .map(|column| quote(kind, &column.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let snapshot_columns = columns
                 .iter()
                 .map(|column| quote(DatabaseKind::Sqlite, &column.name))
                 .collect::<Vec<_>>()
                 .join(", ");
             let select_sql = format!(
-                "SELECT {column_list} FROM {}{}",
+                "SELECT {source_columns} FROM {}{}",
                 quote(kind, table),
                 order_clause(kind, columns)
             );
             let insert_sql = format!(
-                "INSERT INTO {} ({column_list}) VALUES ({})",
+                "INSERT INTO {} ({snapshot_columns}) VALUES ({})",
                 quote(DatabaseKind::Sqlite, table),
                 vec!["?"; columns.len()].join(", ")
             );
@@ -281,6 +302,33 @@ pub async fn validate_restore_target(snapshot_path: &Path, target: &Store) -> Re
             })?;
     }
     Ok(())
+}
+
+/// Everything a restore checks before it disturbs the gateway, so the
+/// restore check answers exactly what a restore would do: the snapshot fits
+/// this gateway's schema and carries an administrator, and a master key
+/// fixed by `SEPIA_MASTER_KEY` is the backup's own. `None` means restorable.
+pub async fn restore_blockers(
+    state: &AppState,
+    snapshot: &Path,
+    backup_master_key: [u8; 32],
+) -> Option<String> {
+    if let Err(message) = validate_restore_target(snapshot, &state.store).await {
+        return Some(message);
+    }
+    match KeyStore::source(&state.data_directory) {
+        Ok(crate::crypto::KeySource::Environment)
+            if backup_master_key != state.keys.backup_master_key() =>
+        {
+            Some(
+                "this gateway's master key is fixed by SEPIA_MASTER_KEY and differs from the backup's; \
+                 start the gateway with the backup's key or without the variable"
+                    .into(),
+            )
+        }
+        Ok(_) => None,
+        Err(message) => Some(message),
+    }
 }
 
 async fn copy_table(
@@ -576,9 +624,10 @@ pub async fn run_restore<R: TransitionRuntime>(
     let key_changes = master_key != state.keys.backup_master_key();
     // Stage the backup's key before the database commit: whichever step is
     // interrupted, startup reads the database marker to decide which key is
-    // the right one.
+    // the right one. A failure here leaves the database untouched, so the
+    // freeze lifts with its guard and the gateway keeps serving the previous
+    // data.
     if key_changes && let Err(message) = crate::backup::stage_master_key(&directory, master_key) {
-        runtime.keep_closed(freeze);
         set_phase(&directory, &mut record, "failed", &message);
         return record;
     }
@@ -653,6 +702,9 @@ pub async fn run_restore<R: TransitionRuntime>(
         ),
     );
     runtime.keep_closed(freeze);
+    // The restart replaces or exits the process without unwinding this task,
+    // so the decrypted snapshot is removed here rather than on drop.
+    let _ = std::fs::remove_file(&snapshot_path);
     if let Err(message) = runtime.restart(&state).await {
         set_phase(
             &directory,

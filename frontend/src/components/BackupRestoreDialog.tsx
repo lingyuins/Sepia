@@ -1,7 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, LoaderCircle, RotateCcw, Upload } from 'lucide-react'
 import { api, ApiError } from '../api'
-import { RESTORE_TIMEOUT_MS, parseRestoreState, restorePollDelay, restoreStartPath, restoreStatusPath, uploadArchive } from '../backup-restore'
+import {
+  RESTORE_TIMEOUT_MS,
+  parseRestoreState,
+  restorePollDelay,
+  restoreStartPath,
+  restoreStatusPath,
+  uploadArchive,
+  withBootstrapToken,
+} from '../backup-restore'
 import { useTranslation } from '../workspace'
 import { Field, Modal } from './UI'
 
@@ -41,10 +49,16 @@ export function BackupRestoreDialog({
   const [statusMessage, setStatusMessage] = useState('')
   const [failure, setFailure] = useState('')
   const cancelled = useRef(false)
+  // A restore outlives the dialog's patience: the gateway keeps running it,
+  // so the record stays reachable from the timeout message.
+  const [restoreId, setRestoreId] = useState('')
+  const [timedOut, setTimedOut] = useState(false)
 
   useEffect(() => {
     if (!open) return
     cancelled.current = false
+    setRestoreId('')
+    setTimedOut(false)
     setFile(null)
     setPhrase('')
     setBootstrapToken(token ?? '')
@@ -97,12 +111,14 @@ export function BackupRestoreDialog({
         )
       }
     }
+    setTimedOut(true)
     setStep('failed')
     setFailure(t('backupRestoreTimeout'))
   }
 
   const start = async () => {
     setFailure('')
+    setTimedOut(false)
     if (mode !== 'existing') {
       if (!file) {
         setFailure(t('backupRestoreFileRequired'))
@@ -133,14 +149,13 @@ export function BackupRestoreDialog({
         setProgress([0, source.size])
         const uploadId = await uploadArchive(
           source,
-          // Chunks carry the upload id in their URL; only the begin request
-          // needs the bootstrap token on a gateway without an administrator.
+          // Every import request names its caller. On a gateway without an
+          // administrator that is the bootstrap token: a field of the JSON
+          // requests, a header of the raw chunk bodies. With an administrator
+          // the session cookie already does.
           (path, init) => {
-            if (init.body instanceof Blob || mode !== 'recovery') return api(path, init)
-            return api(path, {
-              ...init,
-              body: JSON.stringify({ ...JSON.parse(String(init.body)), token: bootstrapToken.trim() }),
-            })
+            const token = bootstrapToken.trim()
+            return api(path, mode === 'recovery' && token ? withBootstrapToken(init, token) : init)
           },
           (done, total) => setProgress([done, total]),
         )
@@ -161,12 +176,20 @@ export function BackupRestoreDialog({
         }
       }
       if (!id) throw new ApiError('gateway did not start the restore', 500)
+      setRestoreId(id)
       await follow(id)
     } catch (cause) {
       if (cancelled.current) return
       setStep('failed')
       setFailure(errorText(cause))
     }
+  }
+
+  const keepWaiting = async () => {
+    setTimedOut(false)
+    setFailure('')
+    setStep('restoring')
+    await follow(restoreId)
   }
 
   const busy = step !== 'form' && step !== 'failed'
@@ -249,6 +272,11 @@ export function BackupRestoreDialog({
         <div className="backup-restore-progress" role="alert">
           <p className="database-error">{t('backupRestoreFailed', { message: failure })}</p>
           <div className="dialog-actions">
+            {timedOut && restoreId && (
+              <button type="button" className="button primary" onClick={() => void keepWaiting()} disabled={busy}>
+                {t('backupRestoreKeepWaiting')}
+              </button>
+            )}
             <button type="button" className="button secondary" onClick={() => setStep('form')} disabled={busy}>
               {t('backupRestoreBack')}
             </button>

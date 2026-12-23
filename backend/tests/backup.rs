@@ -467,6 +467,84 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     assert_eq!(protected.status(), 409);
 }
 
+#[tokio::test]
+async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
+    let directory = tempdir().unwrap();
+    let (state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+
+    // One recorded request whose captured body spans many snapshot pages.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("sepia.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at) \
+         VALUES ('body-request', 'openai', 'backup-model', 'success', '2026-01-01T00:00:00+00:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    const MARKER: &[u8] = b"PROMPT-THAT-MUST-STAY-OUT-";
+    state
+        .store
+        .save_request_body(
+            "body-request",
+            &String::from_utf8(MARKER.repeat(4096)).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let created = client
+        .post(format!("{base}/api/v1/backups/recovery"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 204);
+
+    let mut sizes = Vec::new();
+    for include_bodies in [true, false] {
+        let record: Value = client
+            .post(format!("{base}/api/v1/backups"))
+            .header("cookie", &admin)
+            .json(&json!({"include_bodies": include_bodies}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = record["id"].as_str().unwrap();
+        let decrypted = directory.path().join(format!("{id}.decrypted.db"));
+        decrypt_archive(
+            &directory.path().join("backups").join(format!("{id}.sepia")),
+            &decrypted,
+            RECOVERY_PHRASE,
+        )
+        .unwrap();
+        // A body the archive excludes is nowhere in it, not even in pages
+        // SQLite merely marked free.
+        let present = std::fs::read(&decrypted)
+            .unwrap()
+            .windows(MARKER.len())
+            .any(|window| window == MARKER);
+        assert_eq!(present, include_bodies, "include_bodies = {include_bodies}");
+        sizes.push(record["bytes"].as_u64().unwrap());
+    }
+    assert!(
+        sizes[1] < sizes[0],
+        "an archive without request bodies must be smaller: {sizes:?}"
+    );
+}
+
 /// A minimal S3-compatible endpoint that re-derives the SigV4 signature
 /// from the raw request it received, independently of the gateway code.
 async fn mock_s3(directory: PathBuf) -> String {
@@ -685,6 +763,21 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         .await
         .unwrap();
     assert_eq!(edited.status(), 204);
+
+    // A blank access key keeps the stored one as well, so another field can
+    // be edited without re-entering a credential the console never echoes.
+    let edited = client
+        .put(format!("{base}/api/v1/backups/remote"))
+        .header("cookie", &admin)
+        .json(&json!({"endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": "", "secret_key": "", "prefix": "sepia 2026"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        edited.status(),
+        204,
+        "a blank access key must keep the stored one"
+    );
     let again: Value = client
         .post(format!("{base}/api/v1/backups"))
         .header("cookie", &admin)
