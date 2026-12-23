@@ -158,7 +158,7 @@ curl --fail-with-body http://127.0.0.1:5000/v1/chat/completions \
 
 ### 桌面发布包
 
-GitHub Release 为 Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 提供 `.tar.gz` 及对应 `.sha256`。下载并校验后解压，从包根目录启动；数据库迁移已编译进二进制，无需另附 SQL 文件：
+GitHub Release 为 Windows x64、Linux x64 和 Linux ARM64 提供 `.tar.gz` 及对应 `.sha256`（macOS 安装包暂时停发）。下载并校验后解压，从包根目录启动；数据库迁移已编译进二进制，无需另附 SQL 文件：
 
 ```sh
 # Linux / macOS
@@ -771,7 +771,7 @@ curl --fail-with-body http://127.0.0.1:5000/v1/chat/completions \
 
 ### Desktop release packages
 
-GitHub Releases provide `.tar.gz` archives and `.sha256` checksums for Windows x64, macOS Intel, macOS Apple Silicon, Linux x64, and Linux ARM64. Download, verify, and extract the matching archive, then run from its package root. Database migrations are embedded in the binary; separate SQL files are not required:
+GitHub Releases provide `.tar.gz` archives and `.sha256` checksums for Windows x64, Linux x64, and Linux ARM64 (macOS packages are paused for now). Download, verify, and extract the matching archive, then run from its package root. Database migrations are embedded in the binary; separate SQL files are not required:
 
 ```sh
 # Linux / macOS
@@ -1150,7 +1150,7 @@ git diff --check
 git status --short
 ```
 
-`release-version.mjs` checks the Cargo package version, frontend package and lockfile versions, Cargo lockfile, and README version examples without compiling or installing dependencies. After reviewing the diff, commit the version files, push `main`, then push the annotated `vX.Y.Z` tag. The Release workflow runs all frontend and Rust checks, native packaging and smoke tests for five platforms, dual-architecture Docker builds, and container checks on GitHub runners. It publishes the GitHub Release and images only after all required jobs pass.
+`release-version.mjs` checks the Cargo package version, frontend package and lockfile versions, Cargo lockfile, and README version examples without compiling or installing dependencies. After reviewing the diff, commit the version files, push `main`, then push the annotated `vX.Y.Z` tag. The Release workflow runs all frontend and Rust checks, native packaging and smoke tests for Windows x64, Linux x64, and Linux ARM64, dual-architecture Docker builds, and container checks on GitHub runners. It publishes the GitHub Release and images only after all required jobs pass.
 
 For an optional remote preflight before tagging, run:
 

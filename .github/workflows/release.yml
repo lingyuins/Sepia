@@ -109,19 +109,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS builds are paused: GitHub's hosted macOS runners stopped
+        # acquiring these jobs (cancelled while queued with no steps run),
+        # which blocked every release. Add macos-15-intel (macos-x64) and
+        # macos-15 (macos-arm64) back here and raise the archive count in the
+        # release job when they are resumed.
         include:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             artifact: windows-x64
             executable: sepia-gateway.exe
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact: macos-x64
-            executable: sepia-gateway
-          - os: macos-15
-            target: aarch64-apple-darwin
-            artifact: macos-arm64
-            executable: sepia-gateway
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x64
@@ -487,7 +484,7 @@ jobs:
       - name: Verify all native archive checksums
         working-directory: dist
         run: |
-          [[ $(find . -maxdepth 1 -name '*.tar.gz' | wc -l) -eq 5 ]]
+          [[ $(find . -maxdepth 1 -name '*.tar.gz' | wc -l) -eq 3 ]]
           sha256sum -c ./*.sha256
       - uses: softprops/action-gh-release@v3
         with:
