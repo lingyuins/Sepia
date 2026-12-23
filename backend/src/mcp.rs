@@ -1226,6 +1226,24 @@ fn definitions() -> Vec<McpTool> {
             }),
         ),
         tool(
+            "get_fingerprint_history",
+            false,
+            "Stored model fingerprint tests of one provider model, newest first (up to 20): decision, predicted model, probability in basis points, error and time. Input errors are not tests and never appear here.",
+            schema(
+                json!({
+                    "id": integer("Provider id"),
+                    "model": string("Model id served by that provider")
+                }),
+                &["id", "model"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let model = args.str("model")?.trim();
+                state.store.provider(id).await?;
+                Ok(json!({"runs": state.store.fingerprint_runs(id, model).await?}))
+            }),
+        ),
+        tool(
             "check_update",
             false,
             "Compare the running version with the latest GitHub release: latest version, release notes, publish time, whether an update is available and whether this platform has a package. Reads the release feed only; nothing is downloaded, staged or applied.",
@@ -1925,6 +1943,25 @@ fn definitions() -> Vec<McpTool> {
                     .await
                     .map_err(|(_, message)| message)?;
                 Ok(json!({"provider_id": id, "model": model, "result": outcome.to_json()}))
+            }),
+        ),
+        tool(
+            "fingerprint_model",
+            true,
+            "Identify which model a provider really serves: sends three diagnostic prompts to one provider model through its saved key and scores them offline against the reference detector (small upstream cost, no request-log record). Reports a decision (scored / partial / unscorable / not_model) with ranked candidates and probabilities. Every attempted test is stored in the provider's fingerprint history, failures included; get_fingerprint_history reads it back.",
+            schema(
+                json!({
+                    "id": integer("Provider id"),
+                    "model": string("Model id served by that provider")
+                }),
+                &["id", "model"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let model = args.str("model")?.trim();
+                crate::admin::fingerprint_provider_value(&state, id, model)
+                    .await
+                    .map_err(|(_, message)| message)
             }),
         ),
         tool(

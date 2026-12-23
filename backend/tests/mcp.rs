@@ -869,7 +869,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     let read_tools = gateway.tools(&reader.plaintext).await;
     assert_eq!(
         read_tools.len(),
-        22,
+        23,
         "read-only key saw write tools: {read_tools:?}"
     );
     assert!(read_tools.contains(&"get_usage".to_string()));
@@ -893,7 +893,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     );
 
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 42, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 44, "writer lost tools: {write_tools:?}");
 }
 
 #[tokio::test]
@@ -1211,7 +1211,7 @@ async fn mcp_tool_schemas_stay_plain_and_fully_described() {
         .iter()
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
-    assert_eq!(tools.len(), 42);
+    assert_eq!(tools.len(), 44);
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1512,12 +1512,12 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         .await
         .unwrap();
 
-    // The three new reads are public to readers; the ten new writes are not.
+    // The later read tools are public to readers; the later write tools are not.
     gateway.handshake(&reader.plaintext).await;
     let read_tools = gateway.tools(&reader.plaintext).await;
     assert_eq!(
         read_tools.len(),
-        22,
+        23,
         "read-only key saw write tools: {read_tools:?}"
     );
     for tool in [
@@ -1533,7 +1533,7 @@ async fn mcp_extended_tools_share_the_console_contracts() {
     assert!(!read_tools.contains(&"set_settings".to_string()));
     gateway.handshake(&writer.plaintext).await;
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 42, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 44, "writer lost tools: {write_tools:?}");
 
     let created = gateway
         .call(
@@ -1693,6 +1693,34 @@ async fn mcp_extended_tools_share_the_console_contracts() {
             "{tested:?}"
         );
     }
+
+    // A fingerprint test of a model the provider does not serve is an input
+    // error, not a test: it is rejected before the reference bank loads and
+    // never becomes history. (An attempted test needs the reference bank and
+    // a key; `probes.rs` covers it with a local bank.)
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "fingerprint_model",
+            serde_json::json!({"id": id, "model": "ghost"}),
+        )
+        .await;
+    assert!(
+        tool_payload(&rejected)["error"]
+            .as_str()
+            .unwrap()
+            .contains("provider does not serve this model"),
+        "{rejected:?}"
+    );
+    let history = gateway
+        .call(
+            &writer.plaintext,
+            "get_fingerprint_history",
+            serde_json::json!({"id": id, "model": "m"}),
+        )
+        .await;
+    let history = tool_payload(&history);
+    assert_eq!(history["runs"], serde_json::json!([]), "{history:?}");
 
     // Route flags and route rewrite rules follow the same partial-update rule.
     let route = gateway

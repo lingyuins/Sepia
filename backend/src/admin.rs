@@ -2780,24 +2780,37 @@ async fn fingerprint_provider(
     Path(id): Path<i64>,
     Json(input): Json<FingerprintInput>,
 ) -> Response {
-    let model = input.model.trim();
+    match fingerprint_provider_value(&state, id, input.model.trim()).await {
+        Ok(value) => Json(value).into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+/// One model fingerprint test for a provider, shared by the console's Model
+/// Plaza action and the MCP `fingerprint_model` tool. The test becomes
+/// history whether it succeeds or fails; the error carries the console's
+/// HTTP status.
+pub(crate) async fn fingerprint_provider_value(
+    state: &AppState,
+    id: i64,
+    model: &str,
+) -> Result<Value, (StatusCode, String)> {
     if model.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "model is required");
+        return Err((StatusCode::BAD_REQUEST, "model is required".to_string()));
     }
     let provider = match state.store.providers().await {
         Ok(providers) => match providers.into_iter().find(|provider| provider.id == id) {
             Some(provider) => provider,
-            None => return error(StatusCode::NOT_FOUND, "provider not found"),
+            None => return Err((StatusCode::NOT_FOUND, "provider not found".to_string())),
         },
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, message)),
     };
     if !provider.models.iter().any(|candidate| candidate == model) {
-        return error(
+        return Err((
             StatusCode::BAD_REQUEST,
-            "provider does not serve this model",
-        );
+            "provider does not serve this model".to_string(),
+        ));
     }
-    let outcome = crate::fingerprint::detect(&state, &provider, model).await;
+    let outcome = crate::fingerprint::detect(state, &provider, model).await;
     // Every attempted test becomes history — a failed one included — so an
     // earlier result stays reviewable. A history write failure is logged and
     // never changes the diagnosis.
@@ -2813,11 +2826,11 @@ async fn fingerprint_provider(
         eprintln!("fingerprint history write failed: {write}");
     }
     match outcome {
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => Ok(value),
         Err(message) if message == crate::probe::NO_KEY_SERVES_MODEL => {
-            error(StatusCode::BAD_REQUEST, message)
+            Err((StatusCode::BAD_REQUEST, message))
         }
-        Err(message) => error(StatusCode::BAD_GATEWAY, message),
+        Err(message) => Err((StatusCode::BAD_GATEWAY, message)),
     }
 }
 
