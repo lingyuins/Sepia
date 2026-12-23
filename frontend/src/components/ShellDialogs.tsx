@@ -206,11 +206,11 @@ export function HelpDialog({ open, onClose }: { open: boolean; onClose: () => vo
                 <p>{t('mcpHelpFullLog')}</p>
               </div>
               <div className="protocol-row">
-                <code className="mono">list_providers · list_routes · get_usage · get_analytics · get_usage_series · get_live_usage · get_live_routing · get_key_usage · list_client_keys · get_model_catalog · list_requests · list_channel_errors · get_request_attempts · get_request_bodies · list_groups · list_plugins · get_settings · list_proxy_pools · list_audit</code>
+                <code className="mono">list_providers · list_routes · get_usage · get_analytics · get_usage_series · get_live_usage · get_live_routing · get_key_usage · list_client_keys · get_model_catalog · list_requests · list_channel_errors · get_request_attempts · get_request_bodies · list_groups · list_plugins · get_settings · list_proxy_pools · list_live_requests · get_provider_monitor_history · check_update · list_audit</code>
                 <p>{t('mcpHelpRead')}</p>
               </div>
               <div className="protocol-row">
-                <code className="mono">create_provider · update_provider · create_route · update_route · delete_route · set_provider_enabled · set_route_enabled · set_model_price · set_normalize_rules · test_route</code>
+                <code className="mono">create_provider · update_provider · create_route · update_route · delete_route · set_provider_enabled · set_route_enabled · set_model_price · set_normalize_rules · set_settings · upsert_channel_group · delete_channel_group · create_model_group · update_model_group · delete_model_group · sync_provider_models · sync_model_metadata · test_provider · probe_provider · test_route</code>
                 <p>{t('mcpHelpWrite')}</p>
               </div>
               <div className="help-note">

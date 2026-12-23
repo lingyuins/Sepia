@@ -869,7 +869,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     let read_tools = gateway.tools(&reader.plaintext).await;
     assert_eq!(
         read_tools.len(),
-        19,
+        22,
         "read-only key saw write tools: {read_tools:?}"
     );
     assert!(read_tools.contains(&"get_usage".to_string()));
@@ -893,7 +893,7 @@ async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     );
 
     let write_tools = gateway.tools(&writer.plaintext).await;
-    assert_eq!(write_tools.len(), 29, "writer lost tools: {write_tools:?}");
+    assert_eq!(write_tools.len(), 42, "writer lost tools: {write_tools:?}");
 }
 
 #[tokio::test]
@@ -1211,7 +1211,7 @@ async fn mcp_tool_schemas_stay_plain_and_fully_described() {
         .iter()
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
-    assert_eq!(tools.len(), 29);
+    assert_eq!(tools.len(), 42);
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1496,6 +1496,455 @@ async fn mcp_write_arguments_are_typed_and_partial_updates_preserve_state() {
     assert_eq!(renamed["strategy"], "weighted");
     assert_eq!(renamed["weights"], serde_json::json!([3]));
     assert_eq!(renamed["patterns"], serde_json::json!(["boundary"]));
+}
+
+#[tokio::test]
+async fn mcp_extended_tools_share_the_console_contracts() {
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+
+    // The three new reads are public to readers; the ten new writes are not.
+    gateway.handshake(&reader.plaintext).await;
+    let read_tools = gateway.tools(&reader.plaintext).await;
+    assert_eq!(
+        read_tools.len(),
+        22,
+        "read-only key saw write tools: {read_tools:?}"
+    );
+    for tool in [
+        "list_live_requests",
+        "get_provider_monitor_history",
+        "check_update",
+    ] {
+        assert!(
+            read_tools.contains(&tool.to_string()),
+            "{tool} is not a read tool"
+        );
+    }
+    assert!(!read_tools.contains(&"set_settings".to_string()));
+    gateway.handshake(&writer.plaintext).await;
+    let write_tools = gateway.tools(&writer.plaintext).await;
+    assert_eq!(write_tools.len(), 42, "writer lost tools: {write_tools:?}");
+
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({"name":"extended","protocol":"openai","endpoint":"http://127.0.0.1:9/v1","models":["m"]}),
+        )
+        .await;
+    assert_eq!(created["result"]["isError"], false, "{created:?}");
+    let id = tool_payload(&created)["id"].as_i64().unwrap();
+    let pool = gateway
+        .store
+        .create_proxy_pool("egress", 3, 60)
+        .await
+        .unwrap();
+
+    // Every invalid field is rejected before the first write.
+    for (args, needle) in [
+        (
+            serde_json::json!({"id": id, "proxy_pool_id": 9999, "name": "never"}),
+            "proxy pool not found",
+        ),
+        (
+            serde_json::json!({"id": id, "protocol": "grpc"}),
+            "unknown provider protocol",
+        ),
+        (
+            serde_json::json!({"id": id, "proxy_pool_id": "1"}),
+            "must be an integer or null",
+        ),
+        (
+            serde_json::json!({"id": id, "monitor": {"enabled": true, "interval_seconds": 1}}),
+            "monitor interval",
+        ),
+        (
+            serde_json::json!({"id": id, "rewrite": {"headers": [{"name": "authorization", "value": "x"}]}}),
+            "",
+        ),
+    ] {
+        let rejected = gateway
+            .call(&writer.plaintext, "update_provider", args)
+            .await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+        if !needle.is_empty() {
+            assert!(
+                tool_payload(&rejected)["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(needle),
+                "{rejected:?}"
+            );
+        }
+    }
+    let untouched = gateway.store.provider(id).await.unwrap();
+    assert_eq!(untouched.name, "extended");
+    assert_eq!(untouched.proxy_pool_id, None);
+    assert!(untouched.rewrite.headers.is_empty());
+    assert!(!gateway.store.provider_monitor(id).await.unwrap().enabled);
+
+    // One call changes the protocol, proxy binding, rewrite rules, monitor
+    // and automatic model sync together.
+    let updated = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({
+                "id": id, "protocol": "anthropic", "proxy_pool_id": pool.id,
+                "rewrite": {
+                    "headers": [{"name": "x-tenant", "value": "acme"}],
+                    "param_defaults": [{"field": "temperature", "value": 0.2}]
+                },
+                "monitor": {"enabled": true, "interval_seconds": 30},
+                "auto_sync_models": true
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["isError"], false, "{updated:?}");
+    assert_eq!(tool_payload(&updated)["protocol"], "anthropic");
+    assert_eq!(tool_payload(&updated)["proxy_pool_id"], pool.id);
+    let provider = gateway.store.provider(id).await.unwrap();
+    assert_eq!(
+        provider.protocol,
+        sepia_gateway::ProviderProtocol::Anthropic
+    );
+    assert_eq!(provider.proxy_pool_id, Some(pool.id));
+    assert_eq!(provider.rewrite.headers[0].value, "acme");
+    assert_eq!(provider.rewrite.param_defaults.len(), 1);
+    let monitor = gateway.store.provider_monitor(id).await.unwrap();
+    assert!(monitor.enabled);
+    assert_eq!(monitor.interval_seconds, 30);
+    assert!(gateway.store.provider_model_sync_state(id).await.unwrap().0);
+
+    // Echoing a redacted read back keeps the stored header secret, and an
+    // omitted rule list is kept; only an explicit empty list clears.
+    let listed = gateway
+        .call(&writer.plaintext, "list_providers", serde_json::json!({}))
+        .await;
+    let row = tool_payload(&listed)["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(row["headers"][0]["value"], "[redacted]");
+    let echoed = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id": id, "rewrite": {"headers": row["headers"]}}),
+        )
+        .await;
+    assert_eq!(echoed["result"]["isError"], false, "{echoed:?}");
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id": id, "rewrite": {"headers": []}}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false, "{cleared:?}");
+    let provider = gateway.store.provider(id).await.unwrap();
+    assert!(provider.rewrite.headers.is_empty());
+    assert_eq!(provider.rewrite.param_defaults.len(), 1);
+
+    // A plain partial update still keeps the new fields; null detaches the pool.
+    let renamed = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id": id, "name": "renamed", "proxy_pool_id": serde_json::Value::Null}),
+        )
+        .await;
+    assert_eq!(tool_payload(&renamed)["name"], "renamed");
+    assert_eq!(
+        tool_payload(&renamed)["proxy_pool_id"],
+        serde_json::Value::Null
+    );
+    let provider = gateway.store.provider(id).await.unwrap();
+    assert_eq!(
+        provider.protocol,
+        sepia_gateway::ProviderProtocol::Anthropic
+    );
+    assert_eq!(provider.proxy_pool_id, None);
+
+    // Keyless providers report the console's own failure, never a key.
+    for tool in ["test_provider", "probe_provider"] {
+        let tested = gateway
+            .call(&writer.plaintext, tool, serde_json::json!({"id": id}))
+            .await;
+        assert_eq!(tested["result"]["isError"], true, "{tested:?}");
+        assert!(
+            tool_payload(&tested)["error"]
+                .as_str()
+                .unwrap()
+                .contains("provider has no enabled key"),
+            "{tested:?}"
+        );
+    }
+
+    // Route flags and route rewrite rules follow the same partial-update rule.
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug": "flags", "candidates": [[id, "m"]]}),
+        )
+        .await;
+    let route_id = tool_payload(&route)["id"].as_i64().unwrap();
+    let flagged = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({
+                "id": route_id, "is_default": true, "list_members": true,
+                "rewrite": {"prompt_replace": [{"pattern": "acme", "replacement": "globex"}]}
+            }),
+        )
+        .await;
+    assert_eq!(flagged["result"]["isError"], false, "{flagged:?}");
+    assert_eq!(tool_payload(&flagged)["is_default"], true);
+    assert_eq!(tool_payload(&flagged)["list_members"], true);
+    assert_eq!(
+        tool_payload(&flagged)["prompt_replace"][0]["replacement"],
+        "globex"
+    );
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "is_default": false, "rewrite": {"headers": [{"name": "cookie", "value": "1"}]}}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected:?}");
+    let route = gateway.store.route_by_id(route_id).await.unwrap().unwrap();
+    assert!(route.is_default);
+    assert!(route.rewrite.headers.is_empty());
+    assert_eq!(route.rewrite.prompt_replace.len(), 1);
+
+    // Settings: a mixed batch is validated whole, then written together.
+    let settings = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            serde_json::json!({"max_attempts": 0, "log_bodies": true, "body_retention_days": 30}),
+        )
+        .await;
+    assert_eq!(settings["result"]["isError"], false, "{settings:?}");
+    assert_eq!(
+        tool_payload(&settings)["updated"],
+        serde_json::json!(["body_retention_days", "log_bodies", "max_attempts"])
+    );
+    let stored = gateway.store.settings().await.unwrap();
+    assert_eq!(stored["max_attempts"], 0);
+    assert_eq!(stored["log_bodies"], true);
+    for (args, needle) in [
+        (serde_json::json!({"max_attempts": 65}), "max_attempts"),
+        (
+            serde_json::json!({"log_bodies": "yes"}),
+            "log_bodies must be a boolean",
+        ),
+        (
+            serde_json::json!({"sing_box_path": "/tmp/sing-box"}),
+            "cannot be changed through MCP",
+        ),
+        (
+            serde_json::json!({"mcp_server_enabled": false}),
+            "cannot be changed through MCP",
+        ),
+        (
+            serde_json::json!({"model_normalize_router_prefixes": []}),
+            "set_normalize_rules",
+        ),
+        (
+            serde_json::json!({"not_a_setting": 1}),
+            "unsupported workspace setting",
+        ),
+        (serde_json::json!({}), "pass at least one setting"),
+    ] {
+        let rejected = gateway
+            .call(&writer.plaintext, "set_settings", args.clone())
+            .await;
+        assert_eq!(rejected["result"]["isError"], true, "{args:?}");
+        let error = tool_payload(&rejected)["error"].to_string();
+        assert!(error.contains(needle), "{args:?} -> {error}");
+    }
+    let stored = gateway.store.settings().await.unwrap();
+    assert_eq!(stored["max_attempts"], 0);
+    assert!(stored.get("sing_box_path").is_none());
+
+    // Channel groups: built-ins are closed, references block deletion.
+    let group = gateway
+        .call(
+            &writer.plaintext,
+            "upsert_channel_group",
+            serde_json::json!({"id": "budget", "name": "Budget", "description": "cheap channels"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&group)["description"], "cheap channels");
+    let renamed = gateway
+        .call(
+            &writer.plaintext,
+            "upsert_channel_group",
+            serde_json::json!({"id": "budget", "name": "Budget channels"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&renamed)["name"], "Budget channels");
+    assert_eq!(tool_payload(&renamed)["description"], "cheap channels");
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "upsert_channel_group",
+            serde_json::json!({"id": "official", "name": "Renamed"}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id": id, "group_id": "budget"}),
+        )
+        .await;
+    assert_eq!(gateway.store.provider(id).await.unwrap().group_id, "budget");
+    let referenced = gateway
+        .call(
+            &writer.plaintext,
+            "delete_channel_group",
+            serde_json::json!({"id": "budget"}),
+        )
+        .await;
+    assert!(
+        tool_payload(&referenced)["error"]
+            .as_str()
+            .unwrap()
+            .contains("referenced by a provider"),
+        "{referenced:?}"
+    );
+    gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            serde_json::json!({"id": id, "group_id": "official"}),
+        )
+        .await;
+    let deleted = gateway
+        .call(
+            &writer.plaintext,
+            "delete_channel_group",
+            serde_json::json!({"id": "budget"}),
+        )
+        .await;
+    assert_eq!(tool_payload(&deleted)["deleted"], "budget");
+    assert!(
+        gateway
+            .store
+            .channel_groups()
+            .await
+            .unwrap()
+            .iter()
+            .all(|group| group.id != "budget")
+    );
+
+    // Model groups: full replacement on update, the built-in group is closed.
+    let group = gateway
+        .call(
+            &writer.plaintext,
+            "create_model_group",
+            serde_json::json!({"name": "cheap", "description": "cheap set", "members": ["a", "b"]}),
+        )
+        .await;
+    let group_id = tool_payload(&group)["id"].as_i64().unwrap();
+    let updated = gateway
+        .call(
+            &writer.plaintext,
+            "update_model_group",
+            serde_json::json!({"id": group_id, "name": "cheap models", "members": ["a"]}),
+        )
+        .await;
+    assert_eq!(tool_payload(&updated)["members"], serde_json::json!(["a"]));
+    assert_eq!(tool_payload(&updated)["description"], "cheap set");
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "update_model_group",
+            serde_json::json!({"id": -1, "name": "all", "members": []}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let deleted = gateway
+        .call(
+            &writer.plaintext,
+            "delete_model_group",
+            serde_json::json!({"id": group_id}),
+        )
+        .await;
+    assert_eq!(tool_payload(&deleted)["deleted"], group_id);
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "delete_model_group",
+            serde_json::json!({"id": group_id}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+
+    // The new reads answer the console shapes.
+    let live = gateway
+        .call(
+            &writer.plaintext,
+            "list_live_requests",
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(tool_payload(&live)["requests"], serde_json::json!([]));
+    let history = gateway
+        .call(
+            &writer.plaintext,
+            "get_provider_monitor_history",
+            serde_json::json!({"limit": 5}),
+        )
+        .await;
+    assert_eq!(
+        tool_payload(&history)["checks"],
+        serde_json::json!([]),
+        "a monitor that has never run reported a check"
+    );
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "get_provider_monitor_history",
+            serde_json::json!({"limit": 0}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+
+    // Every call above was audited under the calling key.
+    let audit = gateway.store.mcp_audit(200).await.unwrap();
+    assert!(audit.iter().all(|row| row.key_name == "writer"));
+    for tool in [
+        "set_settings",
+        "upsert_channel_group",
+        "create_model_group",
+        "delete_model_group",
+        "list_live_requests",
+    ] {
+        assert!(
+            audit.iter().any(|row| row.tool == tool && row.ok),
+            "{tool} was not audited"
+        );
+    }
 }
 
 #[tokio::test]

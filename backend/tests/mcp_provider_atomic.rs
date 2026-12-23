@@ -73,7 +73,7 @@ async fn provider_patch_rolls_back_metadata_and_pruning_when_endpoint_sync_fails
                 name: Some("renamed"),
                 endpoint: Some("http://127.0.0.1:10/v1"),
                 models: Some(&["m".to_string()][..]),
-                group: None,
+                ..Default::default()
             },
         )
         .await
@@ -148,6 +148,7 @@ async fn provider_patch_commits_address_and_metadata_together_and_keeps_key_iden
                 endpoint: Some("http://127.0.0.1:10/v1/"),
                 models: Some(&["m".to_string()][..]),
                 group: Some("official"),
+                ..Default::default()
             },
         )
         .await

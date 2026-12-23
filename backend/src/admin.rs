@@ -296,6 +296,27 @@ pub struct ProviderProbeInput {
     #[serde(flatten)]
     test: ProviderTestInput,
 }
+impl ProviderTestInput {
+    /// A catalog test against one saved key (by id, or the first key of the
+    /// first address when `None`): no draft secret, endpoint, protocol or
+    /// header override. The MCP surface only tests stored configuration.
+    pub(crate) fn for_saved_key(key_id: Option<i64>) -> Self {
+        Self {
+            key_id,
+            ..Default::default()
+        }
+    }
+}
+impl ProviderProbeInput {
+    /// An inference probe of `model` (the provider's first model when `None`)
+    /// through a saved key; see [`ProviderTestInput::for_saved_key`].
+    pub(crate) fn for_saved_key(model: Option<String>, key_id: Option<i64>) -> Self {
+        Self {
+            model,
+            test: ProviderTestInput::for_saved_key(key_id),
+        }
+    }
+}
 #[derive(Deserialize)]
 struct FingerprintInput {
     model: String,
@@ -1280,6 +1301,17 @@ async fn sync_provider_models(State(state): State<AppState>, Path(id): Path<i64>
 }
 
 async fn sync_model_metadata(State(state): State<AppState>) -> Response {
+    match sync_model_metadata_value(&state).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+/// Multi-source model metadata sync shared by the console button and the MCP
+/// `sync_model_metadata` tool. Returns the same summary; the error carries the
+/// console's HTTP status.
+pub(crate) async fn sync_model_metadata_value(
+    state: &AppState,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     let source = state.metadata_source.clone();
     let client = state.http();
     // Fetch all configured sources concurrently. Every source is best-effort
@@ -1413,10 +1445,10 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
         }
     }
     if entries.is_empty() {
-        return error(
+        return Err((
             StatusCode::BAD_GATEWAY,
             "no metadata source returned models".to_string(),
-        );
+        ));
     }
     let source_label = labels.join(" + ");
     let prices_filled = match state
@@ -1425,15 +1457,21 @@ async fn sync_model_metadata(State(state): State<AppState>) -> Response {
         .await
     {
         Ok(filled) => filled,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, message)),
     };
     // Prices/contexts feed cost-optimized and context-fit ordering.
-    if let Some(response) = refresh_runtime_after_write(&state, &["providers", "routes"]).await {
-        return response;
+    if let Err(message) = state.snapshots.refresh(&state.store).await {
+        eprintln!("management: runtime snapshot refresh failed: {message}");
+        state.events.publish(&["providers", "routes"]);
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot".to_string(),
+        ));
     }
     let (_, fetched_at) = state.store.catalog_meta().await.unwrap_or((None, None));
-    Json(json!({"count": entries.len(), "prices_filled": prices_filled, "source": source_label, "sources": sources, "warnings": warnings, "fetched_at": fetched_at}))
-        .into_response()
+    Ok(
+        json!({"count": entries.len(), "prices_filled": prices_filled, "source": source_label, "sources": sources, "warnings": warnings, "fetched_at": fetched_at}),
+    )
 }
 #[derive(Deserialize)]
 struct ModelSourcesQuery {
@@ -2528,16 +2566,26 @@ async fn test_provider(
         },
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let (provider, secret) = match resolve_test_target(
+    match test_provider_value(
         &state,
         provider,
         input.map(|Json(input)| input).unwrap_or_default(),
     )
     .await
     {
-        Ok(target) => target,
-        Err(response) => return *response,
-    };
+        Ok(models) => Json(json!({"models":models})).into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+/// Catalog discovery for one provider, shared by the console test action and
+/// the MCP `test_provider` tool: the same key selection, proxy binding and
+/// passive proxy-health attribution in both.
+pub(crate) async fn test_provider_value(
+    state: &AppState,
+    provider: crate::Provider,
+    input: ProviderTestInput,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let (provider, secret) = resolve_test_target(state, provider, input).await?;
     let snapshot = state.snapshots.get();
     let selection = state
         .proxies
@@ -2551,7 +2599,7 @@ async fn test_provider(
         )
         .await;
     let (result, proxy_health) = if provider.plugin_id.is_some() {
-        crate::plugin::provider_models(&state, &provider, &secret, &selection).await
+        crate::plugin::provider_models(state, &provider, &secret, &selection).await
     } else {
         crate::discovery::discover_models(&selection.client, &provider, &secret).await
     };
@@ -2567,10 +2615,7 @@ async fn test_provider(
             )
             .await;
     }
-    match result {
-        Ok(models) => Json(json!({"models":models})).into_response(),
-        Err(message) => error(StatusCode::BAD_GATEWAY, message),
-    }
+    result.map_err(|message| (StatusCode::BAD_GATEWAY, message))
 }
 /// Real inference probe for one provider key, independent of catalog
 /// discovery: a key can list models while `/chat/completions` is broken.
@@ -2589,6 +2634,21 @@ async fn probe_provider(
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     let input = input.map(|Json(input)| input).unwrap_or_default();
+    match probe_provider_value(&state, provider, input).await {
+        Ok((model, outcome)) => {
+            Json(json!({"model":model,"result":outcome.to_json()})).into_response()
+        }
+        Err((status, message)) => error(status, message),
+    }
+}
+/// Real inference probe for one provider key, shared by the console probe
+/// action and the MCP `probe_provider` tool. Returns the probed model and the
+/// decoded outcome; never writes request-log records.
+pub(crate) async fn probe_provider_value(
+    state: &AppState,
+    provider: crate::Provider,
+    input: ProviderProbeInput,
+) -> Result<(String, crate::probe::ProbeOutcome), (StatusCode, String)> {
     let model = match input
         .model
         .filter(|model| !model.trim().is_empty())
@@ -2596,22 +2656,19 @@ async fn probe_provider(
     {
         Some(model) => model,
         None => {
-            return error(
+            return Err((
                 StatusCode::BAD_REQUEST,
-                "provider has no model to probe; add a model first",
-            );
+                "provider has no model to probe; add a model first".to_string(),
+            ));
         }
     };
-    let (provider, secret) = match resolve_test_target(&state, provider, input.test).await {
-        Ok(target) => target,
-        Err(response) => return *response,
-    };
+    let (provider, secret) = resolve_test_target(state, provider, input.test).await?;
     let legs = crate::server::candidate_protocols(
         &provider,
         &crate::server::InboundProtocol::Provider(crate::protocol::Protocol::OpenAI),
     );
     let outcome = crate::probe::probe_model_for(
-        &state,
+        state,
         &provider,
         &secret,
         &model,
@@ -2619,20 +2676,24 @@ async fn probe_provider(
         &crate::rewrite::RewriteConfig::default(),
     )
     .await;
-    Json(json!({"model":model,"result":outcome.to_json()})).into_response()
+    Ok((model, outcome))
 }
+/// Resolves the provider row and decrypted upstream secret a catalog test or
+/// inference probe uses: an explicit secret wins, otherwise a saved key (by
+/// stable id, or the first address positionally). The error carries the HTTP
+/// status the console answers with; the MCP surface keeps only the message.
 async fn resolve_test_target(
     state: &AppState,
     mut provider: crate::Provider,
     input: ProviderTestInput,
-) -> Result<(crate::Provider, String), Box<Response>> {
+) -> Result<(crate::Provider, String), (StatusCode, String)> {
     if let Some(headers) = input.headers {
         let rewrite = crate::rewrite::RewriteConfig {
             headers,
             ..Default::default()
         };
         if let Err(message) = crate::rewrite::validate(&rewrite) {
-            return Err(Box::new(error(StatusCode::BAD_REQUEST, message)));
+            return Err((StatusCode::BAD_REQUEST, message));
         }
         provider.rewrite.headers = rewrite.headers;
     }
@@ -2659,12 +2720,12 @@ async fn resolve_test_target(
         .store
         .provider_endpoints(provider.id)
         .await
-        .map_err(|message| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, message)))?;
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let keys = state
         .store
         .provider_keys(provider.id)
         .await
-        .map_err(|message| Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, message)))?;
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let key = if let Some(key_id) = input.key_id {
         // An id follows its owning address unless the user explicitly tests a
         // draft endpoint. Positional detection still targets the first address.
@@ -2676,14 +2737,15 @@ async fn resolve_test_target(
             .nth(input.key_index.unwrap_or(0))
     }
     .ok_or_else(|| {
-        Box::new(error(
+        (
             StatusCode::BAD_REQUEST,
             if input.key_id.is_some() || input.key_index.is_some() {
                 "provider key not found"
             } else {
                 "provider has no enabled key"
-            },
-        ))
+            }
+            .to_string(),
+        )
     })?;
     if !explicit_endpoint {
         let address = match key.endpoint_id {
@@ -2692,10 +2754,10 @@ async fn resolve_test_target(
                     .iter()
                     .find(|address| address.id == id)
                     .ok_or_else(|| {
-                        Box::new(error(
+                        (
                             StatusCode::BAD_REQUEST,
-                            "provider key address not found",
-                        ))
+                            "provider key address not found".to_string(),
+                        )
                     })?,
             ),
             None => addresses.first(),
@@ -2708,7 +2770,7 @@ async fn resolve_test_target(
         .store
         .upstream_key_by_id(provider.id, key.id, &state.keys)
         .await
-        .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))?;
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     Ok((provider, secret))
 }
 /// Test a configured model against lmfpd's three-challenge reference detector.
@@ -3052,16 +3114,24 @@ async fn update_settings(
     // Apply a new retention window immediately instead of waiting for the
     // next hourly sweep; the sweep publishes the requests/analytics hint.
     if retention_changed {
-        let store = state.store.clone();
-        let events = state.events.clone();
-        tokio::spawn(async move {
-            if let Err(message) = store.enforce_retention(&events).await {
-                eprintln!("retention sweep failed: {message}");
-            }
-        });
+        apply_retention_now(&state);
     }
     StatusCode::OK.into_response()
 }
+
+/// Starts one retention sweep in the background: the caller has just saved a
+/// new `body_retention_days`, and waiting for the hourly sweep would keep the
+/// old window's rows for up to an hour.
+pub(crate) fn apply_retention_now(state: &AppState) {
+    let store = state.store.clone();
+    let events = state.events.clone();
+    tokio::spawn(async move {
+        if let Err(message) = store.enforce_retention(&events).await {
+            eprintln!("retention sweep failed: {message}");
+        }
+    });
+}
+
 async fn settings(State(state): State<AppState>) -> Response {
     match state.store.settings().await {
         Ok(settings) => Json(json!(settings)).into_response(),

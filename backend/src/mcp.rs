@@ -27,7 +27,7 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::{
-    ClientKey,
+    ClientKey, Store,
     server::{AppState, error},
 };
 
@@ -170,6 +170,28 @@ impl Args {
                 .as_i64()
                 .map(Some)
                 .ok_or_else(|| format!("{key} must be an integer")),
+        }
+    }
+    /// Three-state optional integer: absent keeps the stored value, an explicit
+    /// null clears it, an integer sets it.
+    fn optional_nullable_i64(&self, key: &str) -> Result<Option<Option<i64>>, String> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(value) => value
+                .as_i64()
+                .map(|value| Some(Some(value)))
+                .ok_or_else(|| format!("{key} must be an integer or null")),
+        }
+    }
+    fn optional_object(
+        &self,
+        key: &str,
+    ) -> Result<Option<&serde_json::Map<String, Value>>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(map)) => Ok(Some(map)),
+            Some(_) => Err(format!("{key} must be an object")),
         }
     }
     fn bool(&self, key: &str) -> Result<bool, String> {
@@ -514,6 +536,7 @@ fn provider_json(provider: &crate::Provider, mode: &str) -> Value {
         "group_id": provider.group_id,
         "enabled": provider.enabled,
         "plugin_id": provider.plugin_id,
+        "proxy_pool_id": provider.proxy_pool_id,
     })
 }
 
@@ -540,6 +563,283 @@ fn route_json(route: &crate::Route) -> Value {
 
 fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
     crate::ProviderProtocol::parse(value)
+}
+
+/// The optional `rewrite` argument of the provider and route update tools.
+/// Each list is optional so an omitted one keeps its stored rules.
+#[derive(serde::Deserialize)]
+struct RewritePatch {
+    #[serde(default)]
+    headers: Option<Vec<crate::rewrite::HeaderRule>>,
+    #[serde(default)]
+    param_replace: Option<Vec<crate::rewrite::ParamReplaceRule>>,
+    #[serde(default)]
+    prompt_replace: Option<Vec<crate::rewrite::PromptReplaceRule>>,
+    #[serde(default)]
+    param_defaults: Option<Vec<crate::rewrite::ParamDefaultRule>>,
+}
+
+fn rewrite_schema(description: &str) -> Value {
+    let rule = |properties: Value, required: &[&str]| {
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        })
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "headers": {
+                "type": "array",
+                "items": rule(json!({
+                    "name": string("Header name; sensitive headers such as authorization, cookie, host and x-api-key are rejected"),
+                    "value": string("Header value")
+                }), &["name", "value"]),
+                "description": "Static outbound headers"
+            },
+            "param_replace": {
+                "type": "array",
+                "items": rule(json!({
+                    "field": string("Top-level body field, mainly model"),
+                    "pattern": string("Rust regex; no lookaround or backreferences"),
+                    "replacement": string("Replacement text; $1 inserts a capture")
+                }), &["field", "pattern", "replacement"]),
+                "description": "Regex rewrites of existing top-level string body fields"
+            },
+            "prompt_replace": {
+                "type": "array",
+                "items": rule(json!({
+                    "pattern": string("Rust regex; no lookaround or backreferences"),
+                    "replacement": string("Replacement text; $1 inserts a capture")
+                }), &["pattern", "replacement"]),
+                "description": "Regex rewrites of system-prompt text only"
+            },
+            "param_defaults": {
+                "type": "array",
+                "items": rule(json!({
+                    "field": string("Top-level body field"),
+                    "value": {"description": "JSON value inserted only when the field is absent"}
+                }), &["field", "value"]),
+                "description": "Only-if-absent body field defaults"
+            }
+        },
+        "additionalProperties": false,
+        "description": description
+    })
+}
+
+/// Merges the optional `rewrite` argument over the stored rules: a list
+/// present in the argument replaces the stored one, an omitted list is kept.
+/// Reads expose header values as `[redacted]`, so an unchanged redacted value
+/// sent back keeps its stored secret instead of overwriting it.
+fn rewrite_patch(
+    args: &Args,
+    stored: &crate::rewrite::RewriteConfig,
+) -> Result<crate::rewrite::RewriteConfig, String> {
+    let Some(fields) = args.optional_object("rewrite")? else {
+        return Ok(stored.clone());
+    };
+    let patch: RewritePatch = serde_json::from_value(Value::Object(fields.clone())).map_err(|_| {
+        "rewrite must hold arrays of rule objects: headers {name, value}, param_replace {field, pattern, replacement}, prompt_replace {pattern, replacement}, param_defaults {field, value}".to_string()
+    })?;
+    let mut rewrite = stored.clone();
+    if let Some(headers) = patch.headers {
+        rewrite.headers = headers;
+    }
+    if let Some(param_replace) = patch.param_replace {
+        rewrite.param_replace = param_replace;
+    }
+    if let Some(prompt_replace) = patch.prompt_replace {
+        rewrite.prompt_replace = prompt_replace;
+    }
+    if let Some(param_defaults) = patch.param_defaults {
+        rewrite.param_defaults = param_defaults;
+    }
+    crate::rewrite::restore_redacted_headers(&mut rewrite.headers, &stored.headers);
+    crate::rewrite::validate(&rewrite)?;
+    Ok(rewrite)
+}
+
+/// Value shape of one workspace setting `set_settings` may write. The store's
+/// `validate_setting` owns the range contract; the kind only checks the JSON
+/// type so a value such as the string "false" is rejected before it is stored.
+#[derive(Clone, Copy)]
+enum SettingKind {
+    Integer,
+    Boolean,
+    Text,
+    Codes,
+    Enum(&'static [&'static str]),
+}
+
+impl SettingKind {
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::Integer => value.is_u64(),
+            Self::Boolean => value.is_boolean(),
+            Self::Text => value.is_string(),
+            Self::Codes => value
+                .as_array()
+                .is_some_and(|codes| codes.iter().all(Value::is_u64)),
+            Self::Enum(values) => value.as_str().is_some_and(|value| values.contains(&value)),
+        }
+    }
+
+    fn expected(self) -> &'static str {
+        match self {
+            Self::Integer => "an integer",
+            Self::Boolean => "a boolean",
+            Self::Text => "a string",
+            Self::Codes => "an array of integers",
+            Self::Enum(_) => "one of the listed values",
+        }
+    }
+
+    fn schema(self, description: &str) -> Value {
+        match self {
+            Self::Enum(values) => {
+                json!({"type": "string", "enum": values, "description": description})
+            }
+            Self::Codes => {
+                json!({"type": "array", "items": {"type": "integer"}, "description": description})
+            }
+            Self::Integer => integer(description),
+            Self::Boolean => boolean(description),
+            Self::Text => string(description),
+        }
+    }
+}
+
+/// Every setting `set_settings` accepts, with its value shape. The store's
+/// allow-list is wider; settings missing here stay console-only.
+const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
+    (
+        "connect_timeout_seconds",
+        SettingKind::Integer,
+        "Outbound connection timeout, 1-60 seconds",
+    ),
+    (
+        "first_byte_timeout_seconds",
+        SettingKind::Integer,
+        "Wait for upstream response headers, 1-600 seconds",
+    ),
+    (
+        "stream_idle_timeout_seconds",
+        SettingKind::Integer,
+        "Longest gap between upstream stream chunks, 1-600 seconds",
+    ),
+    (
+        "max_attempts",
+        SettingKind::Integer,
+        "Failover attempt budget per request, 0-64; 0 retries every candidate in rounds until one succeeds",
+    ),
+    (
+        "retry_after_cap_seconds",
+        SettingKind::Integer,
+        "Longest upstream Retry-After wait honored, 1-60 seconds",
+    ),
+    (
+        "provider_monitor_interval_seconds",
+        SettingKind::Integer,
+        "Seconds between provider availability checks, 5-86400",
+    ),
+    (
+        "provider_monitor_timeout_seconds",
+        SettingKind::Integer,
+        "Per-check probe timeout, 1-120 seconds",
+    ),
+    (
+        "provider_monitor_failure_threshold",
+        SettingKind::Integer,
+        "Consecutive failed checks before a provider is marked offline, 1-10",
+    ),
+    (
+        "provider_monitor_recovery_threshold",
+        SettingKind::Integer,
+        "Consecutive successful checks before it is marked online again, 1-10",
+    ),
+    (
+        "provider_monitor_exempt_status_codes",
+        SettingKind::Codes,
+        "Upstream HTTP status codes that count as reachable rather than failed, 100-599",
+    ),
+    (
+        "log_bodies",
+        SettingKind::Boolean,
+        "Record client request and response bodies of new requests",
+    ),
+    (
+        "body_retention_days",
+        SettingKind::Integer,
+        "Days to keep request history and captured bodies, 0-3650; 0 keeps them forever",
+    ),
+    (
+        "retry_empty_stream",
+        SettingKind::Boolean,
+        "Try the next candidate when a stream ends before any usable output",
+    ),
+    (
+        "anthropic_fake_stream",
+        SettingKind::Boolean,
+        "Send Anthropic streaming requests upstream as non-streaming and re-emit the reply as a stream",
+    ),
+    (
+        "normalize_text_tool_calls",
+        SettingKind::Boolean,
+        "Parse tool calls an upstream emitted as plain text inside a stream",
+    ),
+    (
+        "ai_pool_enabled",
+        SettingKind::Boolean,
+        "Enable the AI service pool",
+    ),
+    (
+        "proxy_pool_enabled",
+        SettingKind::Boolean,
+        "Master switch for outbound proxy pools",
+    ),
+    (
+        "workspace_name",
+        SettingKind::Text,
+        "Workspace name shown in the console",
+    ),
+    (
+        "gateway_deployment",
+        SettingKind::Enum(&["local", "cloud"]),
+        "Deployment shown for the gateway address",
+    ),
+    (
+        "gateway_protocol",
+        SettingKind::Enum(&["http", "https"]),
+        "Protocol of the gateway address shown in the console",
+    ),
+    (
+        "gateway_host",
+        SettingKind::Text,
+        "Host of the gateway address shown in the console",
+    ),
+    (
+        "gateway_port",
+        SettingKind::Text,
+        "Port of the gateway address shown in the console",
+    ),
+];
+
+/// Why `set_settings` refuses a store-recognized setting, when it does.
+fn console_only_setting(key: &str) -> Option<&'static str> {
+    match key {
+        "sing_box_path" => {
+            Some("it names a local executable the gateway spawns; change it in the console")
+        }
+        "mcp_server_enabled" => Some(
+            "disabling the MCP server through MCP would lock every MCP client out; change it in the console",
+        ),
+        "require_totp_for_key_copy" => Some("it guards console key copy; change it in the console"),
+        key if crate::normalize::is_normalize_key(key) => Some("use the set_normalize_rules tool"),
+        _ => None,
+    }
 }
 
 /// The management tools. Read tools need the key's MCP grant; write tools
@@ -904,6 +1204,37 @@ fn definitions() -> Vec<McpTool> {
             }),
         ),
         tool(
+            "list_live_requests",
+            false,
+            "Streaming requests in flight right now (process memory, cleared when each stream ends or disconnects): per request the output characters accumulated so far and any token usage the upstream reported mid-stream. OpenAI-style upstreams report usage only at the end, so tokens often stay 0 while characters grow. Empty when nothing is running.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                Ok(json!({"requests": state.live.snapshot()}))
+            }),
+        ),
+        tool(
+            "get_provider_monitor_history",
+            false,
+            "Recent availability checks of every provider whose monitor is enabled, oldest first, at most limit checks per provider.",
+            schema(
+                json!({"limit": integer("Checks per provider, 1-128; defaults to 24")}),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let limit = args.optional_i64("limit")?.unwrap_or(24);
+                Ok(json!({"checks": state.store.provider_monitor_history(limit).await?}))
+            }),
+        ),
+        tool(
+            "check_update",
+            false,
+            "Compare the running version with the latest GitHub release: latest version, release notes, publish time, whether an update is available and whether this platform has a package. Reads the release feed only; nothing is downloaded, staged or applied.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                crate::self_update::check_update_value(&state).await
+            }),
+        ),
+        tool(
             "create_provider",
             true,
             "Create a single-address provider without upstream keys (add keys in the console before it can serve inference). Models are required and non-empty.",
@@ -949,20 +1280,75 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "update_provider",
             true,
-            "Partially update a provider: only the fields you pass change. Protocol, keys, plugin binding, rewrite rules and enabled state stay as stored; unified-channel addresses must be edited in the console.",
+            "Partially update a provider: only the fields you pass change. Keys, plugin binding, channel mode and enabled state stay as stored; unified-channel addresses must be edited in the console.",
             schema(
                 json!({
                     "id": integer("Provider id"),
                     "name": string("New display name"),
                     "endpoint": string("New HTTP(S) base URL (single-address providers only)"),
                     "models": strings("Replacement model list; prunes route candidates that no longer exist"),
-                    "group_id": string("New channel group id")
+                    "group_id": string("New channel group id"),
+                    "protocol": {"type": "string", "enum": ["openai", "openai-chat-first", "openai-responses", "openai-chat-only", "openai-responses-only", "anthropic", "gemini"], "description": "New upstream protocol and OpenAI endpoint policy"},
+                    "proxy_pool_id": {"type": ["integer", "null"], "description": "Outbound proxy pool to bind; null connects directly; omit to keep the stored binding"},
+                    "rewrite": rewrite_schema("Replaces the stored rewrite rules list by list: a list present here replaces the stored one (an empty array clears it), an omitted list is kept. Header values read back as [redacted] keep their stored value when sent unchanged."),
+                    "monitor": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": boolean("Run periodic availability checks for this provider"),
+                            "interval_seconds": integer("Seconds between checks, 5-86400"),
+                            "timeout_seconds": integer("Per-check timeout, 1-120 seconds"),
+                            "failure_threshold": integer("Consecutive failed checks before it is marked offline, 1-10"),
+                            "recovery_threshold": integer("Consecutive successful checks before it is marked online again, 1-10")
+                        },
+                        "required": ["enabled"],
+                        "additionalProperties": false,
+                        "description": "Availability monitor settings; omitted numbers keep the stored ones"
+                    },
+                    "auto_sync_models": boolean("Enable or disable the hourly automatic model catalog sync")
                 }),
                 &["id"],
             ),
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;
                 let models = args.optional_strings("models")?;
+                let existing = state.store.provider(id).await?;
+                // Every field is parsed and validated before the first write,
+                // so a rejected rule or monitor range never leaves a
+                // half-applied edit.
+                let rewrite = rewrite_patch(&args, &existing.rewrite)?;
+                let monitor = match args.optional_object("monitor")? {
+                    Some(fields) => {
+                        let fields = Args(Value::Object(fields.clone()));
+                        let current = state.store.provider_monitor(id).await?;
+                        let interval_seconds = fields
+                            .optional_i64("interval_seconds")?
+                            .unwrap_or(current.interval_seconds);
+                        let timeout_seconds = fields
+                            .optional_i64("timeout_seconds")?
+                            .unwrap_or(current.timeout_seconds);
+                        let failure_threshold = fields
+                            .optional_i64("failure_threshold")?
+                            .unwrap_or(current.failure_threshold);
+                        let recovery_threshold = fields
+                            .optional_i64("recovery_threshold")?
+                            .unwrap_or(current.recovery_threshold);
+                        Store::validate_provider_monitor_policy(
+                            interval_seconds,
+                            timeout_seconds,
+                            failure_threshold,
+                            recovery_threshold,
+                        )?;
+                        Some((
+                            fields.bool("enabled")?,
+                            interval_seconds,
+                            timeout_seconds,
+                            failure_threshold,
+                            recovery_threshold,
+                        ))
+                    }
+                    None => None,
+                };
+                let auto_sync_models = args.optional_bool("auto_sync_models")?;
                 let provider = state
                     .store
                     .patch_provider(
@@ -972,9 +1358,38 @@ fn definitions() -> Vec<McpTool> {
                             endpoint: args.optional_non_empty_str("endpoint")?,
                             models: models.as_deref(),
                             group: args.optional_non_empty_str("group_id")?,
+                            protocol: args
+                                .optional_non_empty_str("protocol")?
+                                .map(parse_protocol)
+                                .transpose()?,
+                            proxy_pool_id: args.optional_nullable_i64("proxy_pool_id")?,
+                            rewrite: Some(&rewrite),
                         },
                     )
                     .await?;
+                if let Some((
+                    enabled,
+                    interval_seconds,
+                    timeout_seconds,
+                    failure_threshold,
+                    recovery_threshold,
+                )) = monitor
+                {
+                    state
+                        .store
+                        .update_provider_monitor(
+                            id,
+                            enabled,
+                            interval_seconds,
+                            timeout_seconds,
+                            failure_threshold,
+                            recovery_threshold,
+                        )
+                        .await?;
+                }
+                if let Some(enabled) = auto_sync_models {
+                    state.store.set_provider_model_sync(id, enabled).await?;
+                }
                 publish(&state, &["providers", "routes"]).await?;
                 let mode = state.store.provider_mode(id).await?;
                 Ok(provider_json(&provider, &mode))
@@ -1076,7 +1491,7 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "update_route",
             true,
-            "Partially update a route: only the fields you pass change. Default-route flag, model-list visibility, enabled state and rewrite rules stay as stored.",
+            "Partially update a route: only the fields you pass change. Enabled state stays as stored.",
             schema(
                 json!({
                     "id": integer("Route id"),
@@ -1087,7 +1502,10 @@ fn definitions() -> Vec<McpTool> {
                     "candidates": candidate_pairs("Replacement [provider_id, model] pairs; each pair is [integer provider id, string model]"),
                     "strategy": {"type": "string", "enum": ["conversation-sticky", "priority", "weighted", "round-robin", "random", "p2c", "least-used", "cost-optimized", "latency", "context-fit", "sticky"]},
                     "weights": {"type": "array", "items": {"type": "integer"}, "description": "Per-candidate weights 1-100; must match the resulting candidates"},
-                    "max_attempts": {"type": ["integer", "null"], "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; null clears the override (inherit the gateway setting); omit to keep"}
+                    "max_attempts": {"type": ["integer", "null"], "description": "Attempt budget 1-64; 0 = retry all candidates in rounds until one succeeds; null clears the override (inherit the gateway setting); omit to keep"},
+                    "is_default": boolean("Serve this route when no other route matches; omit to keep"),
+                    "list_members": boolean("List the candidate models in /v1/models; omit to keep"),
+                    "rewrite": rewrite_schema("Replaces the stored rewrite rules list by list: a list present here replaces the stored one (an empty array clears it), an omitted list is kept. Header values read back as [redacted] keep their stored value when sent unchanged.")
                 }),
                 &["id"],
             ),
@@ -1098,6 +1516,7 @@ fn definitions() -> Vec<McpTool> {
                     .route_by_id(id)
                     .await?
                     .ok_or("route not found")?;
+                let rewrite = rewrite_patch(&args, &existing.rewrite)?;
                 let candidates = args
                     .optional_candidates("candidates")?
                     .unwrap_or_else(|| existing.candidates.clone());
@@ -1144,13 +1563,17 @@ fn definitions() -> Vec<McpTool> {
                             name,
                             description,
                             patterns: &patterns,
-                            is_default: existing.is_default,
-                            list_members: existing.list_members,
+                            is_default: args
+                                .optional_bool("is_default")?
+                                .unwrap_or(existing.is_default),
+                            list_members: args
+                                .optional_bool("list_members")?
+                                .unwrap_or(existing.list_members),
                             enabled: existing.enabled,
                             candidates: &candidates,
                             strategy,
                             weights: weights.as_deref(),
-                            rewrite: &existing.rewrite,
+                            rewrite: &rewrite,
                         },
                         max_attempts,
                     )
@@ -1395,6 +1818,261 @@ fn definitions() -> Vec<McpTool> {
                     "functional_suffixes": rules.functional_suffixes,
                     "explicit_mappings": rules.explicit_mappings.iter().map(|(variant, canonical)| json!({"variant": variant, "canonical": canonical})).collect::<Vec<_>>(),
                 }))
+            }),
+        ),
+        tool(
+            "set_settings",
+            true,
+            "Change gateway workspace settings. Pass only the settings to change; every other setting keeps its stored value and the whole change is validated before anything is written. Normalization rules use set_normalize_rules; the MCP server switch, the key-copy TOTP requirement and the sidecar executable path stay console-only.",
+            schema(
+                Value::Object(
+                    WRITABLE_SETTINGS
+                        .iter()
+                        .map(|(key, kind, description)| (key.to_string(), kind.schema(description)))
+                        .collect(),
+                ),
+                &[],
+            ),
+            handler(|state, args, _caller| async move {
+                let mut entries = std::collections::HashMap::new();
+                for (key, value) in args.object()? {
+                    if let Some(reason) = console_only_setting(key) {
+                        return Err(format!("{key} cannot be changed through MCP: {reason}"));
+                    }
+                    let Some((_, kind, _)) =
+                        WRITABLE_SETTINGS.iter().find(|(name, _, _)| name == key)
+                    else {
+                        return Err(format!("unsupported workspace setting {key}"));
+                    };
+                    if !kind.matches(value) {
+                        return Err(format!("{key} must be {}", kind.expected()));
+                    }
+                    entries.insert(key.clone(), value.clone());
+                }
+                if entries.is_empty() {
+                    return Err("pass at least one setting to change".into());
+                }
+                state.store.set_settings_batch(&entries).await?;
+                let retention_changed = entries.contains_key("body_retention_days");
+                publish(&state, &["settings"]).await?;
+                // A shorter retention window applies now, not at the next
+                // hourly sweep, exactly like a console save.
+                if retention_changed {
+                    crate::admin::apply_retention_now(&state);
+                }
+                let mut updated: Vec<&String> = entries.keys().collect();
+                updated.sort();
+                Ok(json!({"updated": updated}))
+            }),
+        ),
+        tool(
+            "sync_provider_models",
+            true,
+            "Discover one provider's current model catalog from its saved keys and merge it, like the console's manual model sync: new models are added, stale models and their route candidates removed, and every route's match patterns reconciled with the new catalog. Any key discovery failure or an empty result aborts without changes.",
+            schema(json!({"id": integer("Provider id")}), &["id"]),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                state.store.provider(id).await?;
+                // The sync refreshes the runtime snapshot and publishes
+                // providers+routes itself, on success and on a refresh failure.
+                let result = crate::model_sync::sync_provider(&state, id).await?;
+                serde_json::to_value(result).map_err(|e| e.to_string())
+            }),
+        ),
+        tool(
+            "test_provider",
+            true,
+            "Catalog discovery for one saved provider: lists the models its upstream key can see, like the console's key test. Uses stored configuration only and writes nothing; key material is never returned.",
+            schema(
+                json!({
+                    "id": integer("Provider id"),
+                    "key_id": integer("Saved upstream key id; defaults to the first key of the first address")
+                }),
+                &["id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let provider = state.store.provider(id).await?;
+                let input =
+                    crate::admin::ProviderTestInput::for_saved_key(args.optional_i64("key_id")?);
+                let models = crate::admin::test_provider_value(&state, provider, input)
+                    .await
+                    .map_err(|(_, message)| message)?;
+                Ok(json!({"provider_id": id, "models": models}))
+            }),
+        ),
+        tool(
+            "probe_provider",
+            true,
+            "Real minimal inference ping through one saved provider key, like the console's inference test: one small non-streaming request through the same legs and rewriting as inference (small upstream cost, no request-log record). Reports ok, latency, the endpoint leg used, any error, the reply and the effective model. Independent of test_provider: a key can list models while chat requests fail.",
+            schema(
+                json!({
+                    "id": integer("Provider id"),
+                    "key_id": integer("Saved upstream key id; defaults to the first key of the first address"),
+                    "model": string("Model to probe; defaults to the provider's first model")
+                }),
+                &["id"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let provider = state.store.provider(id).await?;
+                let model = args.optional_non_empty_str("model")?.map(str::to_string);
+                let input = crate::admin::ProviderProbeInput::for_saved_key(
+                    model,
+                    args.optional_i64("key_id")?,
+                );
+                let (model, outcome) = crate::admin::probe_provider_value(&state, provider, input)
+                    .await
+                    .map_err(|(_, message)| message)?;
+                Ok(json!({"provider_id": id, "model": model, "result": outcome.to_json()}))
+            }),
+        ),
+        tool(
+            "sync_model_metadata",
+            true,
+            "Fetch model metadata (display names, context lengths, reference prices) from the configured sources and fill UNSET channel prices; configured prices are never overwritten. Same as the console's sync button: every source is best-effort and the result lists a warning per source that failed.",
+            schema(json!({}), &[]),
+            handler(|state, _args, _caller| async move {
+                // The sync refreshes the runtime snapshot and publishes
+                // providers+routes itself.
+                crate::admin::sync_model_metadata_value(&state)
+                    .await
+                    .map_err(|(_, message)| message)
+            }),
+        ),
+        tool(
+            "upsert_channel_group",
+            true,
+            "Create a channel group, or rename and re-describe one whose id already exists. Group ids cannot be built-in (official, free, team) and names must be unique.",
+            schema(
+                json!({
+                    "id": string("Group id, e.g. budget"),
+                    "name": string("Display name"),
+                    "description": string("Optional description; an existing description is kept when omitted on an update")
+                }),
+                &["id", "name"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.str("id")?;
+                // The built-in guard lives in the callers, not `set_group`:
+                // the store also seeds built-in rows for older databases.
+                if crate::policy::is_builtin_channel_group(id.trim()) {
+                    return Err("built-in channel group cannot be modified".into());
+                }
+                let description = match args.optional_str("description")? {
+                    Some(description) => description.trim().to_string(),
+                    None => state
+                        .store
+                        .channel_groups()
+                        .await?
+                        .into_iter()
+                        .find(|group| group.id == id.trim())
+                        .map(|group| group.description)
+                        .unwrap_or_default(),
+                };
+                state
+                    .store
+                    .set_group(id, args.str("name")?, &description)
+                    .await?;
+                publish(&state, &["groups"]).await?;
+                let group = state
+                    .store
+                    .channel_groups()
+                    .await?
+                    .into_iter()
+                    .find(|group| group.id == id.trim())
+                    .ok_or("channel group not saved")?;
+                Ok(json!({"id": group.id, "name": group.name, "description": group.description}))
+            }),
+        ),
+        tool(
+            "delete_channel_group",
+            true,
+            "Delete a custom channel group. Rejected while a provider or a client-key policy still references it; built-in groups cannot be deleted.",
+            schema(json!({"id": string("Group id")}), &["id"]),
+            handler(|state, args, _caller| async move {
+                let id = args.str("id")?;
+                state.store.delete_channel_group(id).await?;
+                publish(&state, &["groups"]).await?;
+                Ok(json!({"deleted": id}))
+            }),
+        ),
+        tool(
+            "create_model_group",
+            true,
+            "Create a model group: a named set of model ids that client keys can be granted as one unit.",
+            schema(
+                json!({
+                    "name": string("Group name"),
+                    "description": string("Optional description"),
+                    "members": strings("Model ids in the group")
+                }),
+                &["name", "members"],
+            ),
+            handler(|state, args, _caller| async move {
+                let group = state
+                    .store
+                    .create_model_group(
+                        args.str("name")?,
+                        args.optional_str("description")?.unwrap_or(""),
+                        &args.strings("members")?,
+                    )
+                    .await?;
+                publish(&state, &["modelGroups"]).await?;
+                serde_json::to_value(&group).map_err(|e| e.to_string())
+            }),
+        ),
+        tool(
+            "update_model_group",
+            true,
+            "Replace a model group's name, description and full member list. The built-in all-routes group (id -1) cannot be edited.",
+            schema(
+                json!({
+                    "id": integer("Model group id"),
+                    "name": string("New group name"),
+                    "description": string("New description; omit to keep the stored one"),
+                    "members": strings("Replacement member list")
+                }),
+                &["id", "name", "members"],
+            ),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                let description = match args.optional_str("description")? {
+                    Some(description) => description.to_string(),
+                    None => {
+                        state
+                            .store
+                            .model_groups()
+                            .await?
+                            .into_iter()
+                            .find(|group| group.id == id)
+                            .ok_or("model group not found")?
+                            .description
+                    }
+                };
+                let group = state
+                    .store
+                    .update_model_group(
+                        id,
+                        args.str("name")?,
+                        &description,
+                        &args.strings("members")?,
+                    )
+                    .await?;
+                publish(&state, &["modelGroups"]).await?;
+                serde_json::to_value(&group).map_err(|e| e.to_string())
+            }),
+        ),
+        tool(
+            "delete_model_group",
+            true,
+            "Delete a model group. Rejected while a client-key policy still references it; the built-in all-routes group (id -1) cannot be deleted.",
+            schema(json!({"id": integer("Model group id")}), &["id"]),
+            handler(|state, args, _caller| async move {
+                let id = args.i64("id")?;
+                state.store.delete_model_group(id).await?;
+                publish(&state, &["modelGroups"]).await?;
+                Ok(json!({"deleted": id}))
             }),
         ),
     ]

@@ -51,15 +51,23 @@ pub struct ProviderUpdate<'a> {
     pub rewrite: &'a crate::rewrite::RewriteConfig,
 }
 /// Partial provider edit for the MCP surface: only the fields an agent may
-/// change are exposed, everything else (protocol, plugin binding, channel mode,
-/// rewrite rules, enabled state) is read back and preserved. `None` keeps the
-/// stored value; an explicit empty `models` list is rejected, never a wipe.
+/// change are exposed, everything else (plugin binding, channel mode, enabled
+/// state) is read back and preserved. `None` keeps the stored value; an
+/// explicit empty `models` list is rejected, never a wipe.
 #[derive(Debug, Default)]
 pub struct ProviderPatch<'a> {
     pub name: Option<&'a str>,
     pub endpoint: Option<&'a str>,
     pub models: Option<&'a [String]>,
     pub group: Option<&'a str>,
+    /// Upstream protocol; `None` keeps the stored one.
+    pub protocol: Option<ProviderProtocol>,
+    /// Outbound proxy pool binding, three-state: `None` keeps the stored
+    /// binding, `Some(None)` connects directly, `Some(Some(id))` binds a pool
+    /// that must exist.
+    pub proxy_pool_id: Option<Option<i64>>,
+    /// Built-in outbound request rewriting; `None` keeps the stored rules.
+    pub rewrite: Option<&'a crate::rewrite::RewriteConfig>,
 }
 
 pub(crate) fn validate_provider_fields(
@@ -254,6 +262,14 @@ impl Store {
         let name = patch.name.unwrap_or(&existing.name);
         let models = patch.models.unwrap_or(&existing.models);
         let endpoint_value = endpoint.as_deref().unwrap_or(&existing.endpoint);
+        let protocol = patch.protocol.unwrap_or(existing.protocol);
+        let proxy_pool_id = patch.proxy_pool_id.unwrap_or(existing.proxy_pool_id);
+        if let Some(pool_id) = proxy_pool_id
+            && self.proxy_pool(pool_id).await?.is_none()
+        {
+            return Err("proxy pool not found".into());
+        }
+        let rewrite = patch.rewrite.unwrap_or(&existing.rewrite);
         validate_provider_fields(
             name,
             endpoint_value,
@@ -276,15 +292,15 @@ impl Store {
             ProviderUpdate {
                 id,
                 name,
-                protocol: existing.protocol,
+                protocol,
                 endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
                 models,
                 group: patch.group.unwrap_or(&existing.group_id),
                 enabled: existing.enabled,
                 plugin_id: existing.plugin_id.as_deref(),
                 mode: &mode,
-                proxy_pool_id: existing.proxy_pool_id,
-                rewrite: &existing.rewrite,
+                proxy_pool_id,
+                rewrite,
             },
         )
         .await?;

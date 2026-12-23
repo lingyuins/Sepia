@@ -1259,6 +1259,25 @@ impl Store {
             error: row.get("error"),
         }
     }
+    /// Range contract for one provider's availability monitor; shared by the
+    /// save path and callers that validate a whole patch before writing.
+    pub fn validate_provider_monitor_policy(
+        interval_seconds: i64,
+        timeout_seconds: i64,
+        failure_threshold: i64,
+        recovery_threshold: i64,
+    ) -> Result<(), String> {
+        if !(5..=86_400).contains(&interval_seconds) {
+            return Err("monitor interval must be between 5 and 86400 seconds".into());
+        }
+        if !(1..=120).contains(&timeout_seconds) {
+            return Err("monitor timeout must be between 1 and 120 seconds".into());
+        }
+        if !(1..=10).contains(&failure_threshold) || !(1..=10).contains(&recovery_threshold) {
+            return Err("monitor thresholds must be between 1 and 10".into());
+        }
+        Ok(())
+    }
     pub async fn provider_monitor(&self, provider_id: i64) -> Result<ProviderMonitor, String> {
         let row = sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
             .bind(provider_id)
@@ -1309,15 +1328,12 @@ impl Store {
         failure_threshold: i64,
         recovery_threshold: i64,
     ) -> Result<ProviderMonitor, String> {
-        if !(5..=86_400).contains(&interval_seconds) {
-            return Err("monitor interval must be between 5 and 86400 seconds".into());
-        }
-        if !(1..=120).contains(&timeout_seconds) {
-            return Err("monitor timeout must be between 1 and 120 seconds".into());
-        }
-        if !(1..=10).contains(&failure_threshold) || !(1..=10).contains(&recovery_threshold) {
-            return Err("monitor thresholds must be between 1 and 10".into());
-        }
+        Self::validate_provider_monitor_policy(
+            interval_seconds,
+            timeout_seconds,
+            failure_threshold,
+            recovery_threshold,
+        )?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         let exists = sqlx::query_scalar::<_, i64>("SELECT id FROM providers WHERE id = ?")
             .bind(provider_id)

@@ -770,10 +770,15 @@ pub async fn version() -> axum::response::Response {
     Json(json!({"version": CURRENT_VERSION})).into_response()
 }
 pub async fn check_update(State(state): State<AppState>) -> axum::response::Response {
-    let client = match github_client() {
-        Ok(client) => client,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
+    match check_update_value(&state).await {
+        Ok(result) => Json(result).into_response(),
+        Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+/// Latest-release lookup shared by the console System page and the MCP
+/// `check_update` tool. Reads GitHub only; nothing is downloaded or staged.
+pub(crate) async fn check_update_value(state: &AppState) -> Result<Value, String> {
+    let client = github_client()?;
     let snapshot = state.snapshots.get();
     let client = state
         .proxies
@@ -795,19 +800,16 @@ pub async fn check_update(State(state): State<AppState>) -> axum::response::Resp
             .record(&state.store, &client, healthy, 0, "update check failed")
             .await;
     }
-    match checked {
-        Ok(release) => Json(json!({
-            "current_version": CURRENT_VERSION,
-            "latest_version": release.version.to_string(),
-            "update_available": release.version > current_version(),
-            "release_notes": release.notes,
-            "published_at": release.published_at,
-            "release_url": release.url,
-            "platform_supported": platform_artifact().is_some(),
-        }))
-        .into_response(),
-        Err(message) => error(StatusCode::BAD_GATEWAY, message),
-    }
+    let release = checked?;
+    Ok(json!({
+        "current_version": CURRENT_VERSION,
+        "latest_version": release.version.to_string(),
+        "update_available": release.version > current_version(),
+        "release_notes": release.notes,
+        "published_at": release.published_at,
+        "release_url": release.url,
+        "platform_supported": platform_artifact().is_some(),
+    }))
 }
 pub async fn apply_update(State(state): State<AppState>) -> axum::response::Response {
     let Ok(_guard) = APPLY_LOCK.try_lock() else {
