@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Activity, AlertCircle, Check, ChevronDown, Copy, Pencil, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
+import { Activity, AlertCircle, Check, ChevronDown, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
-import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type ChannelGroup, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint } from '../workspace'
+import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint } from '../workspace'
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
+import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
 import { planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 export type { Provider } from '../workspace'
@@ -42,8 +43,7 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
 
 export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
-  const { channelGroups, plugins, notify, run, session } = useWorkspace()
-  const canEdit = Boolean(session?.can_edit)
+  const { channelGroups, plugins, notify, run } = useWorkspace()
   const t = useTranslation()
   const [family, setFamily] = useState<'openai' | 'anthropic' | 'gemini'>('openai')
   const [openAIPolicy, setOpenAIPolicy] = useState<OpenAIEndpointPolicy>('openai')
@@ -56,13 +56,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [testing, setTesting] = useState(false)
   const [keyDrafts, setKeyDrafts] = useState<KeyDraft[]>(() => initialDrafts(provider).keys)
   const [groupOpen, setGroupOpen] = useState(false)
-  const [groupEditingId, setGroupEditingId] = useState<string | null>(null)
-  const [groupName, setGroupName] = useState('')
-  const [groupDescription, setGroupDescription] = useState('')
-  const [groupError, setGroupError] = useState('')
-  const [groupBusy, setGroupBusy] = useState(false)
-  const [groupDeleteTarget, setGroupDeleteTarget] = useState<ChannelGroup | null>(null)
-  const [groupDeleteError, setGroupDeleteError] = useState('')
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
   const [autoSyncModels, setAutoSyncModels] = useState(provider?.autoSyncModels ?? false)
   const [modelSyncBusy, setModelSyncBusy] = useState(false)
@@ -111,13 +104,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setRemovedKeyIds([])
     setProbing(false)
     setGroupOpen(false)
-    setGroupEditingId(null)
-    setGroupName('')
-    setGroupDescription('')
-    setGroupError('')
-    setGroupBusy(false)
-    setGroupDeleteTarget(null)
-    setGroupDeleteError('')
     setTesting(false)
     setRewrite(rewriteOf(provider))
     setProxyPoolId(provider?.proxyPoolId ?? null)
@@ -333,74 +319,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       await onSave(saved, wireKeys, removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  const resetGroupForm = () => {
-    setGroupEditingId(null)
-    setGroupName('')
-    setGroupDescription('')
-    setGroupError('')
-  }
-  const openGroupManager = () => {
-    resetGroupForm()
-    setGroupDeleteError('')
-    setGroupOpen(true)
-  }
-  const startEditGroup = (item: ChannelGroup) => {
-    setGroupEditingId(item.id)
-    setGroupName(item.name)
-    setGroupDescription(item.description)
-    setGroupError('')
-  }
-  const saveGroup = async (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!canEdit || groupBusy) return
-    const name = groupName.trim()
-    if (!name) { setGroupError(t('groupNameRequired')); return }
-    if (channelGroups.some((item) => item.id !== groupEditingId && item.name.toLowerCase() === name.toLowerCase())) { setGroupError(t('groupExists')); return }
-    setGroupBusy(true)
-    setGroupError('')
-    try {
-      if (groupEditingId) {
-        await run(() => api(`/api/v1/groups/${encodeURIComponent(groupEditingId)}`, {
-          method: 'PUT',
-          body: JSON.stringify({ name, description: groupDescription.trim() }),
-        }), ['groups'])
-        notify(t('groupRenamed'))
-        resetGroupForm()
-      } else {
-        const id = `group-${Date.now()}`
-        await run(() => api('/api/v1/groups', {
-          method: 'POST',
-          body: JSON.stringify({ id, name, description: groupDescription.trim() }),
-        }), ['groups'])
-        setGroup(id)
-        setGroupOpen(false)
-        resetGroupForm()
-        notify(t('groupCreated'))
-      }
-    } catch (cause) {
-      setGroupError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setGroupBusy(false)
-    }
-  }
-  const deleteGroup = async (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!canEdit || !groupDeleteTarget || groupBusy) return
-    setGroupBusy(true)
-    setGroupDeleteError('')
-    try {
-      const id = groupDeleteTarget.id
-      await run(() => api(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }), ['groups'])
-      if (group === id) setGroup('official')
-      if (groupEditingId === id) resetGroupForm()
-      notify(t('groupDeleted'))
-      setGroupDeleteTarget(null)
-    } catch (cause) {
-      setGroupDeleteError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setGroupBusy(false)
-    }
-  }
+  const openGroupManager = () => setGroupOpen(true)
   const groupLabel = (id: string) => {
     if (id === 'official') return t('officialChannels')
     if (id === 'free') return t('freeChannels')
@@ -699,62 +618,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     </div>
     <div className="dialog-actions"><button type="button" className="button primary" onClick={() => setModelSettingsOpen(false)}>{t('done')}</button></div>
   </Modal>
-  <Modal open={groupOpen && !groupDeleteTarget} onClose={() => { if (!groupBusy) { setGroupOpen(false); resetGroupForm() } }} title={groupEditingId ? t('renameGroup') : t('manageChannelGroups')} description={t('manageChannelGroupsHint')} size="nested-dialog channel-groups-dialog">
-    <div className="channel-group-manager">
-      <div className="channel-group-list">
-        {channelGroups.map((item) => {
-          const builtin = item.id === 'official' || item.id === 'free' || item.id === 'team'
-          const description = item.id === 'official' ? t('officialGroupHint') : item.id === 'free' ? t('freeGroupHint') : item.id === 'team' ? t('teamGroupHint') : item.description
-          return <div className={`channel-group-row ${builtin ? 'is-builtin' : ''}`} key={item.id}>
-            <div className="channel-group-row-copy">
-              <div className="channel-group-row-title">
-                <strong>{groupLabel(item.id)}</strong>
-                {builtin && <span className="channel-group-builtin-badge">{t('modelGroupBuiltin')}</span>}
-              </div>
-              {description && <small>{description}</small>}
-            </div>
-            {!builtin && canEdit && (
-              <div className="channel-group-row-actions">
-                <button type="button" className="icon-button" disabled={groupBusy} aria-label={t('editNamed', { name: item.name })} title={t('editNamed', { name: item.name })} onClick={() => startEditGroup(item)}>
-                  <Pencil size={15} />
-                </button>
-                <button type="button" className="icon-button danger-icon" disabled={groupBusy} aria-label={t('deleteNamed', { name: item.name })} title={t('deleteNamed', { name: item.name })} onClick={() => { setGroupDeleteError(''); setGroupDeleteTarget(item) }}>
-                  <Trash2 size={15} />
-                </button>
-              </div>
-            )}
-          </div>
-        })}
-        {!channelGroups.length && <p className="channel-group-empty">{t('keyNoGroups')}</p>}
-      </div>
-      {canEdit ? (
-        <form className="channel-group-form" onSubmit={saveGroup}>
-          <div className="channel-group-form-head">
-            <strong>{groupEditingId ? t('renameGroup') : t('createGroup')}</strong>
-            {groupEditingId && <button type="button" className="button text-button" disabled={groupBusy} onClick={resetGroupForm}>{t('cancel')}</button>}
-          </div>
-          <Field label={t('groupName')} value={groupName} onChange={setGroupName} required placeholder={t('groupNamePlaceholder')} />
-          <Field label={t('groupDescription')} value={groupDescription} onChange={setGroupDescription} placeholder={t('groupDescriptionPlaceholder')} />
-          {groupError && <p className="key-policy-error" role="alert">{groupError}</p>}
-          <DialogActions onClose={() => { if (!groupBusy) { setGroupOpen(false); resetGroupForm() } }} label={groupEditingId ? t('saveChanges') : t('createGroup')} disabled={groupBusy} />
-        </form>
-      ) : (
-        <div className="dialog-actions">
-          <button type="button" className="button secondary" onClick={() => { setGroupOpen(false); resetGroupForm() }}>{t('close')}</button>
-        </div>
-      )}
-    </div>
-  </Modal>
-  <Modal open={!!groupDeleteTarget} onClose={() => { if (!groupBusy) { setGroupDeleteTarget(null); setGroupDeleteError('') } }} title={t('deleteGroupTitle')} description={t('deleteGroupWarning', { name: groupDeleteTarget?.name || '' })} size="nested-dialog">
-    <div className="delete-warning">
-      <Trash2 size={17} />
-      <span>{t('deleteGroupReferences')}</span>
-    </div>
-    <form onSubmit={deleteGroup}>
-      {groupDeleteError && <p className="key-policy-error" role="alert">{groupDeleteError}</p>}
-      <DialogActions onClose={() => { if (!groupBusy) { setGroupDeleteTarget(null); setGroupDeleteError('') } }} label={groupBusy ? t('loading') : t('deleteGroupConfirm')} disabled={groupBusy} danger />
-    </form>
-  </Modal>
+  {groupOpen && <ChannelGroupsDialog
+    onClose={() => setGroupOpen(false)}
+    onCreated={(id) => { setGroup(id); setGroupOpen(false) }}
+    onDeleted={(id) => { if (group === id) setGroup('official') }}
+  />}
   </>
 }
 

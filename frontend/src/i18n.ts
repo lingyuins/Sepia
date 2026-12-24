@@ -828,7 +828,7 @@ export const translations = {
   groupDeleted: ['Channel group deleted', '渠道分组已删除', 'チャネルグループを削除しました'],
   deleteGroupTitle: ['Delete channel group', '删除渠道分组', 'チャネルグループを削除'],
   deleteGroupWarning: ['Delete “{name}”?', '删除“{name}”？', '「{name}」を削除しますか？'],
-  deleteGroupReferences: ['Channels and client key policies that still reference this group block deletion.', '仍引用该分组的渠道和客户端密钥策略会阻止删除。', 'このグループを参照しているチャネルやクライアントキーポリシーがあると削除できません。'],
+  deleteGroupReferences: ['Routes are not affected. The group cannot be deleted while channels still belong to it or a client key policy references it.', '删除分组不影响路由。仍有渠道归属于该分组，或客户端密钥策略引用了它时，无法删除。', 'ルートには影響しません。このグループに属するチャネルや、このグループを参照するクライアントキーポリシーがある間は削除できません。'],
   deleteGroupConfirm: ['Delete group', '删除分组', 'グループを削除'],
   noGroup: ['Ungrouped', '未分组', '未グループ'],
   channel: ['Channel', '渠道', 'チャネル'],

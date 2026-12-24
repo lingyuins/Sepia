@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
 import { api, providerInput, providerMonitorInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
+import { ChannelGroupsDialog } from '../components/ChannelGroupsDialog'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { enabledFirst } from '../management-list'
@@ -35,6 +36,12 @@ export function ProvidersView() {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('All')
   const [groupFilter, setGroupFilter] = useState('all')
+  const [groupsOpen, setGroupsOpen] = useState(false)
+  // A filter left on a group that was deleted would show an empty list
+  // with no way to tell why; fall back to every group.
+  useEffect(() => {
+    if (groupFilter !== 'all' && !channelGroups.some((item) => item.id === groupFilter)) setGroupFilter('all')
+  }, [channelGroups, groupFilter])
 
   const filtered = enabledFirst(
     providers.filter(
@@ -136,6 +143,7 @@ export function ProvidersView() {
               ...channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id) })),
             ]}
             onChange={setGroupFilter}
+            onCreate={() => setGroupsOpen(true)}
           />
           <div className="filter-tabs">
             {['All', 'Active', 'Paused'].map((item) => (
@@ -351,6 +359,8 @@ export function ProvidersView() {
           />
         </form>
       </Modal>
+
+      {groupsOpen && <ChannelGroupsDialog onClose={() => setGroupsOpen(false)} />}
     </>
   )
 }
