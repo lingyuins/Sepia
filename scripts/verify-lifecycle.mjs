@@ -132,8 +132,23 @@ try {
   await buildRelease(next)
   await key('persisted')
   assert.equal((await api('update/check')).latest_version, next)
-  assert.equal((await api('update', {})).restarting, true)
-  await waitFor('version', value => value.version === next)
+  // The apply answers as soon as the download has started; the transfer,
+  // the staging and the restart run on their own and are followed through
+  // update/status until the new version answers.
+  const applied = await api('update', {}, 202)
+  assert.deepEqual(applied, { version: next, status: 'downloading' })
+  const restarted = Date.now() + 60000
+  for (;;) {
+    try {
+      const { phase, error } = await api('update/status')
+      assert.notEqual(phase, 'failed', `update failed: ${error}`)
+      if ((await api('version')).version === next) break
+    } catch (err) {
+      if (!(err instanceof TypeError && err.cause)) throw err
+    }
+    assert.ok(Date.now() < restarted, 'Timeout waiting for the restarted gateway')
+    await delay(150)
+  }
   assert.equal((await api('keys'))[0].name, 'persisted')
   assert.equal((await api('update/check')).update_available, false)
   assert.ok((await (await fetch(base)).text()).includes(`<!-- staged ${next} -->`))
