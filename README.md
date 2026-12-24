@@ -71,6 +71,7 @@ Sepia 是一个自托管的多供应商 AI 网关。连接上游模型服务，�
 | 请求观测与费用 | 实时显示在途请求、已生成字数、首字延迟与耗时；终态记录客户端 IP/User-Agent、缓存读取/写入与推理 Token；缓存读写可分别计价（未设置时回退输入价）；可选正文记录（默认关闭，1 MiB 截断）；保留期 0 = 永久，超期请求、尝试与正文分批清理；重启恢复孤儿请求并退还未结算预留 |
 | 概览与分析 | 可调整布局的概览看板，滑动/日历/自定义时间窗口与密钥筛选，模型或上游模型/客户端用量排名、实时尝试链路图、Token 活动、密钥额度与账单；洞察、趋势、排行和 MCP 调用审计独立成页 |
 | 出站代理池 | 设置 → 代理管理 HTTP/HTTPS/SOCKS5/SOCKS5H 节点、订阅与粘贴导入；vmess/vless/trojan/ss 通过本地 sing-box 边车转发；供应商绑定、轮询与被动健康冷却，无可用节点时回退直连（不是强制代理或断网保护） |
+| 本地隐私保护 | 「设置 → 隐私」开关（默认关闭）。聊天请求在网关本地按规则检测邮箱、电话、中国大陆手机号与身份证号、账号、银行卡、IP、URL、API 密钥/密钥，按策略脱敏（替换为占位符，并在 JSON 与流式回复中还原）、拦截或提醒；支持分类开关、白名单、自定义正则和试运行。只检测正文、工具参数和工具结果，签名与加密续传内容原样转发；占位符由网关主密钥派生，命中的原文不写入请求记录 |
 | MCP 服务器 | 内置 `/mcp` Streamable HTTP 端点，44 个管理工具（23 读 + 21 写）。可查供应商、路由、密钥、模型目录、分组、插件、设置、代理池、用量、分析、时间序列、实时路由、在途请求、服务商在线监测历史、渠道报错、请求详情、审计与版本更新检查。写入覆盖供应商创建/编辑（协议、代理池、请求改写、在线监测、自动模型同步）、路由增改删、启停、定价、网关设置、分组增删改、模型元数据同步、服务商模型同步、目录检测、推理测试、模型名归一化规则与真实路由探针。以客户端密钥鉴权并逐请求复核授权，读写权限默认关闭，调用审计随请求保留期清理 |
 | AI 辅助管理 | 可选 OpenAI 兼容 AI 服务池（默认关闭）；按模型家族分批生成路由提案，人工勾选后走正常路由 API 创建；模型名归一化规则编辑器与离线 AI 工作流 |
 | 插件系统 | 本地 `.zip` 安装（manifest 权限校验、SHA256 记录、semver 拒降级），wasmtime 沙箱执行（fuel/epoch 超时、内存上限、无 WASI）；请求/路由/响应改写、观测、插件供应商与 RPC 钩子及 kv/secret/http/log 宿主能力；控制台启停、配置编辑、沙箱 iframe 插件 UI 与卸载 |
@@ -627,7 +628,7 @@ CARGO_TARGET_DIR=/path/to/disposable/sepia-target CARGO_INCREMENTAL=0 RUSTFLAGS=
 
 Sepia 依据 [GNU General Public License v3.0](./LICENSE) 发布。完整许可证文本保留在 `LICENSE` 文件中。
 
-概览仪表盘移植自 [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA)（MIT 许可），其版权与许可声明保留在 [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md)。
+概览仪表盘移植自 [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA)（MIT 许可），其版权与许可声明保留在 [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md)。内置隐私检测规则移植自 [AstrLink](https://github.com/Calcium-Ion/AstrLink)（Apache-2.0 许可），其许可声明同样保留在该文件中。
 
 ---
 
@@ -685,6 +686,7 @@ The repository contains a working React 18 + TypeScript console, a Rust/Axum gat
 | Request observation and costs | In-flight requests with generated character counts, time-to-first-byte and elapsed time; terminal logs retain client IP/User-Agent, cache-read/write and reasoning tokens; separate cache prices fall back to input pricing when unset; optional body capture (off by default, 1 MiB cap); retention 0 = forever, otherwise requests, attempts and bodies are pruned in batches; startup cancels orphaned requests and refunds unsettled reservations |
 | Overview and analytics | Arrangeable dashboard with sliding/calendar/custom windows, key filters, requested/upstream-model or client rankings, live attempt chains, token activity, key quotas and receipts; separate Insights, Trends, Ranking and MCP Audit pages |
 | Outbound proxy pools | Settings → Proxy manages HTTP/HTTPS/SOCKS5/SOCKS5H nodes, subscriptions and pasted links; vmess/vless/trojan/ss run through a local sing-box sidecar; provider bindings, round-robin selection and passive health cooldowns; unavailable pools fall back to direct access, not fail-closed routing |
+| Local privacy protection | Settings → Privacy switch (off by default). Chat requests are checked on the gateway for email addresses, phone numbers, mainland China mobile and ID numbers, accounts, payment cards, IP addresses, URLs and API keys/secrets, then redacted (placeholders are restored in JSON and streamed replies), blocked or warned per policy; per-category switches, an allowlist, custom regex rules and a dry run. Only text, tool arguments and tool results are inspected; signatures and encrypted continuation data pass untouched. Placeholders derive from the gateway master key, and matched values never reach request records |
 | MCP server | Built-in `/mcp` Streamable HTTP endpoint with 44 management tools (23 read + 21 write). Read providers, routes, keys, model catalog, groups, plugins, settings, proxy pools, usage, analytics, series, live routing, in-flight requests, provider monitor history, channel errors, request logs, audit entries and update checks. Writes cover provider creation and editing (protocol, proxy pool, request rewriting, availability monitor, automatic model sync), route management, enablement, pricing, gateway settings, channel and model groups, model metadata sync, provider model sync, catalog tests, inference probes, model-name normalization rules and real route probes. Each request rechecks client-key grants, which default off. Audit retention follows request retention. |
 | AI-assisted management | Optional OpenAI-compatible AI service pool (off by default); family-atomic batched route proposals reviewed and applied through the normal route API; model-name normalization rule editor with an offline AI workflow |
 | Plugin system | Local `.zip` install with manifest-validated permissions, SHA256 recording, and semver downgrade rejection; wasmtime sandboxed execution (fuel/epoch timeouts, memory caps, no WASI); relay/route/response rewrite, observation, plugin-backed provider, and RPC hooks plus kv/secret/http/log host capabilities; console enable/disable, config editing, sandboxed iframe plugin UI, and uninstall |
@@ -1216,4 +1218,4 @@ Database switching, backup/restore, and the single-instance constraint are docum
 
 Sepia is released under the [GNU General Public License v3.0](./LICENSE). The complete license text is preserved in `LICENSE`.
 
-The Overview dashboard is ported from [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA) (MIT licensed); its copyright and permission notice is kept in [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md).
+The Overview dashboard is ported from [Oh-My-CPA](https://github.com/WizisCool/Oh-My-CPA) (MIT licensed); its copyright and permission notice is kept in [`frontend/THIRD_PARTY_NOTICES.md`](./frontend/THIRD_PARTY_NOTICES.md). The built-in privacy detection rules are ported from [AstrLink](https://github.com/Calcium-Ion/AstrLink) (Apache-2.0 licensed); its license notice is kept in the same file.

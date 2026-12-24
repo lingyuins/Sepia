@@ -672,6 +672,11 @@ enum SettingKind {
     Text,
     Codes,
     Enum(&'static [&'static str]),
+    /// An array of strings whose values the store validates (privacy kinds
+    /// and allowlist entries).
+    Strings,
+    /// Custom privacy detection rules; the privacy module owns the shape.
+    PrivacyRule,
 }
 
 impl SettingKind {
@@ -684,6 +689,12 @@ impl SettingKind {
                 .as_array()
                 .is_some_and(|codes| codes.iter().all(Value::is_u64)),
             Self::Enum(values) => value.as_str().is_some_and(|value| values.contains(&value)),
+            Self::Strings => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            Self::PrivacyRule => {
+                crate::privacy::validate_setting("privacy_custom_rules", value).is_ok()
+            }
         }
     }
 
@@ -694,6 +705,8 @@ impl SettingKind {
             Self::Text => "a string",
             Self::Codes => "an array of integers",
             Self::Enum(_) => "one of the listed values",
+            Self::Strings => "an array of strings",
+            Self::PrivacyRule => "an array of {kind, pattern} rules with valid regex patterns",
         }
     }
 
@@ -704,6 +717,12 @@ impl SettingKind {
             }
             Self::Codes => {
                 json!({"type": "array", "items": {"type": "integer"}, "description": description})
+            }
+            Self::Strings => {
+                json!({"type": "array", "items": {"type": "string"}, "description": description})
+            }
+            Self::PrivacyRule => {
+                json!({"type": "array", "items": {"type": "object"}, "description": description})
             }
             Self::Integer => integer(description),
             Self::Boolean => boolean(description),
@@ -799,6 +818,36 @@ const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
         "proxy_pool_enabled",
         SettingKind::Boolean,
         "Master switch for outbound proxy pools",
+    ),
+    (
+        "privacy_enabled",
+        SettingKind::Boolean,
+        "Master switch for local privacy protection of chat requests (off by default)",
+    ),
+    (
+        "privacy_action",
+        SettingKind::Enum(&["warn", "block", "redact"]),
+        "What a request with sensitive content gets: a warning header and record, a rejection, or placeholders restored in the reply",
+    ),
+    (
+        "privacy_restore",
+        SettingKind::Boolean,
+        "Replace request placeholders with their original values in the reply",
+    ),
+    (
+        "privacy_kinds",
+        SettingKind::Strings,
+        "Enabled detection categories: email, phone, cn_mobile, id_card, account, payment_card, ip_address, url, common_secret; an empty array enables every category",
+    ),
+    (
+        "privacy_allowlist",
+        SettingKind::Strings,
+        "Values never redacted: exact literals, host names covering their addresses and URLs, or CIDR blocks",
+    ),
+    (
+        "privacy_custom_rules",
+        SettingKind::PrivacyRule,
+        "Additional detection rules: [{kind, pattern}] with a Rust regex; a group named value limits the match to that group",
     ),
     (
         "workspace_name",

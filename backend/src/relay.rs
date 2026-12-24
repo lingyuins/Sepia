@@ -523,6 +523,9 @@ pub struct StreamContext {
     /// client disconnect (the stream is dropped mid-flight).
     pub inflight: Option<crate::strategy::InflightGuard>,
     pub log_bodies: bool,
+    /// Placeholders the privacy policy put into the request and the values
+    /// they stand for; empty when nothing was redacted.
+    pub redactions: Vec<crate::privacy::Redaction>,
     pub inbound_protocol: Protocol,
     pub response_context: Option<crate::responses::ResponseContext>,
     pub response_state: Option<(i64, String)>,
@@ -834,6 +837,10 @@ pub(crate) fn stream_response(
         // Dropped at stream end AND on client disconnect: the live snapshot
         // must never outlive the stream it describes.
         let _live_guard = crate::live::LiveGuard::new(context.live.clone(), context.request_id.clone());
+        // Placeholders the request carried are restored before any protocol
+        // encoder sees the text; a tail that could still start a placeholder
+        // is held back until the next frame or the terminal frame.
+        let mut restorer = crate::privacy::Restorer::new(&context.redactions);
         let is_responses = inbound == crate::server::InboundProtocol::OpenAIResponses;
         let response_budget = is_responses.then(crate::stream_capture::ResponseBudget::new);
         let mut responses = match inbound {
@@ -873,7 +880,27 @@ pub(crate) fn stream_response(
             let Some(batch) = feed.next().await else { break };
                 match batch {
                     Ok(decoded) => {
-                        let events: Vec<_> = decoded.into_iter().filter(|event| !matches!(event, StreamEvent::Start { .. })).collect();
+                        let mut events: Vec<_> = Vec::new();
+                        for event in decoded {
+                            if matches!(event, StreamEvent::Stop(_))
+                                && let Some(restorer) = restorer.as_mut()
+                            {
+                                events.extend(restorer.finish());
+                            }
+                            match restorer.as_mut() {
+                                Some(restorer) => events.extend(
+                                    restorer
+                                        .restore_event(event)
+                                        .into_iter()
+                                        .filter(|event| !matches!(event, StreamEvent::Start { .. })),
+                                ),
+                                None => {
+                                    if !matches!(event, StreamEvent::Start { .. }) {
+                                        events.push(event);
+                                    }
+                                }
+                            }
+                        }
                         let (stops, events): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| matches!(event, StreamEvent::Stop(_)));
                         if let Some(stop) = stops.into_iter().next() {
                             terminal_reason = match stop { StreamEvent::Stop(reason) => Some(reason), _ => None };

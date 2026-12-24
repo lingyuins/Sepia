@@ -441,6 +441,12 @@ impl Store {
             "provider_monitor_failure_threshold",
             "provider_monitor_recovery_threshold",
             "provider_monitor_exempt_status_codes",
+            "privacy_enabled",
+            "privacy_action",
+            "privacy_restore",
+            "privacy_kinds",
+            "privacy_allowlist",
+            "privacy_custom_rules",
             "log_bodies",
             "retry_empty_stream",
             "anthropic_fake_stream",
@@ -464,6 +470,7 @@ impl Store {
         {
             return Err("unsupported workspace setting".into());
         }
+        crate::privacy::validate_setting(key, value)?;
         // Range contract shared with snapshot::bounded_seconds so a persisted
         // value can never disagree with what the runtime would accept.
         if let Some((_, max)) = NUMERIC_SETTINGS.iter().find(|(name, _)| *name == key) {

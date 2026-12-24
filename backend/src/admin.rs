@@ -3169,6 +3169,58 @@ pub(crate) fn apply_retention_now(state: &AppState) {
     });
 }
 
+/// Tries the privacy policy against one piece of text. The optional
+/// `settings` object overlays unsaved privacy_* drafts, so the console can
+/// preview a change before storing it. Nothing is persisted or published.
+async fn privacy_dry_run(
+    State(state): State<AppState>,
+    Json(input): Json<PrivacyDryRunInput>,
+) -> Response {
+    if input.text.len() > 1024 * 1024 {
+        return error(StatusCode::BAD_REQUEST, "text exceeds 1 MiB");
+    }
+    let mut settings = match state.store.settings().await {
+        Ok(settings) => settings,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    for (key, value) in input.settings {
+        if !crate::privacy::SETTING_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if let Err(message) = crate::privacy::validate_setting(&key, &value) {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+        settings.insert(key, value);
+    }
+    let Some(policy) = crate::privacy::policy(&settings) else {
+        return Json(json!({"enabled": false, "findings": []})).into_response();
+    };
+    let key = crate::privacy::placeholder_key(&state.keys.backup_master_key());
+    let findings: Vec<Value> = crate::privacy::dry_run(&policy, &key, &input.text)
+        .into_iter()
+        // Offsets are UTF-16 code units, the index a browser's string
+        // slicing uses, so the console can highlight the span as is.
+        .map(|(kind, start, end, placeholder)| {
+            let utf16 = |index: usize| input.text[..index].encode_utf16().count();
+            json!({"kind": kind.as_str(), "start": utf16(start), "end": utf16(end), "placeholder": placeholder})
+        })
+        .collect();
+    Json(json!({
+        "enabled": true,
+        "action": policy.action,
+        "restore": policy.restore,
+        "findings": findings,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PrivacyDryRunInput {
+    text: String,
+    #[serde(default)]
+    settings: std::collections::HashMap<String, Value>,
+}
+
 async fn settings(State(state): State<AppState>) -> Response {
     match state.store.settings().await {
         Ok(settings) => Json(json!(settings)).into_response(),
@@ -4006,6 +4058,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             axum::routing::put(update_model_group).delete(delete_model_group),
         )
         .route("/settings", get(settings).post(update_settings))
+        .route("/privacy/dry-run", post(privacy_dry_run))
         .route("/analytics", get(analytics))
         .route("/usage", get(usage))
         .route("/usage/series", get(usage_series))

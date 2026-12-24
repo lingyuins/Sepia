@@ -6,6 +6,7 @@ import {
   Copy,
   Database,
   Download,
+  EyeOff,
   HardDrive,
   Monitor,
   Moon,
@@ -36,6 +37,7 @@ import { AiPoolSection } from './AiPoolSection'
 import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
 import { DatabaseSection } from './DatabaseSection'
 import { BackupSection } from './BackupSection'
+import { PrivacySection } from './PrivacySection'
 
 type SettingsTab =
   | 'General'
@@ -46,6 +48,7 @@ type SettingsTab =
   | 'Appearance'
   | 'Security'
   | 'Navigation'
+  | 'Privacy'
   | 'Database'
 
 const tabs = [
@@ -61,6 +64,7 @@ const tabs = [
   { name: 'Proxy', icon: Network, key: 'proxy', description: 'proxyDescription' },
   { name: 'Appearance', icon: Sun, key: 'appearance', description: 'appearanceDescription' },
   { name: 'Security', icon: ShieldCheck, key: 'security', description: 'securityDescription' },
+  { name: 'Privacy', icon: EyeOff, key: 'privacy', description: 'privacyTabDescription' },
   { name: 'Navigation', icon: PanelLeft, key: 'navCustomize', description: 'navCustomizeDescription' },
   // The ninth destination is the approved admin-only database exception.
   { name: 'Database', icon: Database, key: 'database', description: 'databaseDescription' },
@@ -1145,6 +1149,8 @@ export default function SettingsView() {
               )
               : <p className="setting-note">{t('settingsAdminOnly')}</p>
           )}
+
+          {tab === 'Privacy' && <PrivacySection isAdmin={isAdmin} />}
 
           {tab === 'Security' && (
             <>

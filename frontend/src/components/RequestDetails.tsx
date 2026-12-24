@@ -11,6 +11,7 @@ import {
 import { formatRequestDateTime } from '../analytics'
 import { api, mapAttempt, type ApiAttempt } from '../api'
 import { requestCacheHitRate, requestTotalTokens, realInputTokens } from '../request-tokens'
+import { privacyFindingRows, privacyKinds } from '../privacy'
 import { bodyPreview, BODY_PREVIEW_CHARS } from '../request-body'
 import { isActiveStatus, statusMeta, type StatusTone } from '../status'
 import type { TranslationKey } from '../i18n'
@@ -394,6 +395,20 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <dt>{t('reasoningTokens')}</dt>
           <dd className="tabular">{request.reasoningTokens.toLocaleString(locale)}</dd>
         </div>
+        {request.privacy && (
+          <div className="request-detail-wide">
+            <dt>{t('privacyOutcome')}</dt>
+            <dd>
+              {t(request.privacy.decision === 'block' ? 'privacyDecisionBlock' : request.privacy.decision === 'warn' ? 'privacyDecisionWarn' : request.privacy.decision === 'redact' ? 'privacyDecisionRedact' : 'privacyDecisionAllow')}
+              {privacyFindingRows(request.privacy.findings).map((row) => (
+                <span key={row.kind}>
+                  {' · '}
+                  {t(privacyKinds.find((kind) => kind.id === row.kind)?.labelKey ?? 'privacyKindEmail')} × {row.count}
+                </span>
+              ))}
+            </dd>
+          </div>
+        )}
         {request.firstByteMs !== null && (
           <div>
             <dt>{t('firstByte')}</dt>

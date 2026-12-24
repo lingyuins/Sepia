@@ -28,6 +28,9 @@ pub struct RequestRecord {
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
     pub has_body: bool,
+    /// Privacy-policy outcome of the request (`{decision, findings}`), or
+    /// `None` when protection was off or nothing sensitive was found.
+    pub privacy: Option<serde_json::Value>,
     /// Every distinct attempt error of a non-successful request, in attempt
     /// order; a successful retry hides the transient errors it recovered from.
     pub errors: Vec<String>,
@@ -434,6 +437,23 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Records what the privacy policy did with a request. Categories and
+    /// counts only: the matched plaintext is never stored.
+    pub async fn set_request_privacy(
+        &self,
+        request_id: &str,
+        decision: &str,
+        findings: &serde_json::Value,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE requests SET privacy = ? WHERE id = ?")
+            .bind(serde_json::json!({"decision": decision, "findings": findings}).to_string())
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Persists the client's User-Agent header for the usage `client`
     /// dimension. Only this one header is stored, capped at 256 bytes on a
     /// UTF-8 boundary; no cookie/authorization material ever reaches it.
@@ -734,7 +754,7 @@ impl Store {
              r.latency_ms, r.created_at, r.client_ip, r.user_agent, COALESCE(r.first_byte_ms, \
              (SELECT a.latency_ms FROM attempts a WHERE a.request_id = r.id AND a.status = 'streaming' \
              ORDER BY a.id DESC LIMIT 1)) first_byte_ms, r.cached_tokens, r.cache_write_tokens, \
-             r.reasoning_tokens, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, ").push(SERVING_PROVIDER).push(" provider, k.name key \
+             r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, ").push(SERVING_PROVIDER).push(" provider, k.name key \
              FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id",
         );
         if let Some(id) = id {
@@ -778,6 +798,9 @@ impl Store {
                 cache_write_tokens: row.get("cache_write_tokens"),
                 reasoning_tokens: row.get("reasoning_tokens"),
                 has_body: row.get("has_body"),
+                privacy: row
+                    .get::<Option<String>, _>("privacy")
+                    .and_then(|value| serde_json::from_str(&value).ok()),
                 errors: Vec::new(),
             })
             .collect();

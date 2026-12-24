@@ -21,6 +21,9 @@ pub struct ConfigSnapshot {
     /// Upper bound on honoring an upstream `Retry-After` header.
     pub retry_after_cap_seconds: u64,
     pub log_bodies: bool,
+    /// Local privacy policy applied to every chat request; `None` while
+    /// protection is switched off (the default).
+    pub privacy: Option<crate::privacy::Policy>,
     pub retry_empty_stream: bool,
     pub anthropic_fake_stream: bool,
     pub normalize_text_tool_calls: bool,
@@ -122,6 +125,7 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
         ),
         retry_after_cap_seconds: bounded_seconds(&settings, "retry_after_cap_seconds", 5, 60),
         log_bodies: log_bodies(&settings),
+        privacy: crate::privacy::policy(&settings),
         retry_empty_stream: settings
             .get("retry_empty_stream")
             .and_then(serde_json::Value::as_bool)

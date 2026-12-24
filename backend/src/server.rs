@@ -226,6 +226,17 @@ pub fn app(state: AppState) -> Router {
 pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
+/// Adds the privacy warning header to a reply the policy only warned about.
+fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
+    if let Some(warning) = warning
+        && let Ok(value) = axum::http::HeaderValue::from_str(warning)
+    {
+        response
+            .headers_mut()
+            .insert("x-sepia-privacy-warning", value);
+    }
+    response
+}
 #[derive(Clone, Copy)]
 pub enum ProtocolCredential {
     OpenAI,
@@ -614,7 +625,16 @@ pub async fn relay(
             .await;
     }
     let mut response_context = None;
-    if state.snapshots.get().log_bodies {
+    // A request that the privacy policy will redact is logged in its
+    // redacted form once the rewrite is known, never from this raw body.
+    if state.snapshots.get().log_bodies
+        && !state
+            .snapshots
+            .get()
+            .privacy
+            .as_ref()
+            .is_some_and(|policy| policy.action == crate::privacy::Action::Redact)
+    {
         let _ = state
             .store
             .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
@@ -665,6 +685,63 @@ pub async fn relay(
     if !model_allowed(&client, &snapshot.routes, &request.model) {
         guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
+    }
+    // Local privacy protection inspects the request once, before any
+    // candidate is tried: every failover leg then sends the same redacted
+    // body, and one mapping restores the reply. The plaintext↔placeholder
+    // map stays in this handler's memory.
+    let mut redactions: Vec<crate::privacy::Redaction> = Vec::new();
+    let mut privacy_warning = None;
+    if let Some(policy) = &snapshot.privacy {
+        let key = crate::privacy::placeholder_key(&state.keys.backup_master_key());
+        let outcome = crate::privacy::apply(policy, &key, &mut request);
+        if outcome.decision != crate::privacy::Decision::Allow {
+            let findings: serde_json::Map<String, Value> = outcome
+                .counts
+                .iter()
+                .map(|(kind, count)| (kind.as_str().to_owned(), Value::from(*count)))
+                .collect();
+            if let Err(cause) = state
+                .store
+                .set_request_privacy(
+                    &request_id,
+                    outcome.decision_name(),
+                    &Value::Object(findings),
+                )
+                .await
+            {
+                eprintln!("set_request_privacy failed for {request_id}: {cause}");
+            }
+        }
+        match outcome.decision {
+            crate::privacy::Decision::Block => {
+                guard.reject("denied").await;
+                return error(StatusCode::BAD_REQUEST, outcome.block_message());
+            }
+            crate::privacy::Decision::Warn => privacy_warning = Some(outcome.warning_summary()),
+            crate::privacy::Decision::Redact => {
+                redactions = outcome.redactions;
+                if snapshot.log_bodies {
+                    let logging_protocol = match inbound {
+                        InboundProtocol::OpenAIResponses => Protocol::OpenAIResponses,
+                        InboundProtocol::Provider(protocol) => protocol,
+                        InboundProtocol::Gemini { .. } => Protocol::Gemini,
+                    };
+                    if let Ok(body) =
+                        crate::protocol::encode_request(logging_protocol, &request, &request.model)
+                    {
+                        let _ = state
+                            .store
+                            .save_request_body(
+                                &request_id,
+                                &crate::relay::capped_body(&body.to_string()),
+                            )
+                            .await;
+                    }
+                }
+            }
+            crate::privacy::Decision::Allow => {}
+        }
     }
     state.mark_routing(&request_id).await;
     let Some(route) = route_for_model(&snapshot.routes, &request.model) else {
@@ -1388,6 +1465,7 @@ pub async fn relay(
                                     request_first_byte_ms,
                                     inflight: Some(inflight),
                                     log_bodies: snapshot.log_bodies,
+                                    redactions: redactions.clone(),
                                     inbound_protocol,
                                     response_state: response_state
                                         .filter(|_| {
@@ -1399,7 +1477,7 @@ pub async fn relay(
                                     response_context,
                                 },
                             );
-                            return stream;
+                            return with_privacy_warning(stream, privacy_warning.as_deref());
                         }
                         let result = match (persistent, poll_headers) {
                             (Some(_), Some(headers)) => Ok(crate::relay::poll_persistent_response(
@@ -1509,6 +1587,9 @@ pub async fn relay(
                         if snapshot.normalize_text_tool_calls && persistent.is_none() {
                             crate::relay::normalize_text_response(&mut decoded, &request);
                         }
+                        // The reply is restored on the shared model, before any
+                        // protocol encoder quotes it for the client.
+                        crate::privacy::restore_response(&mut decoded, &redactions);
                         // Success telemetry only after the body decoded: headers alone
                         // must not mark the candidate healthy or sticky.
                         let upstream_succeeded = decoded.finish_reason
@@ -1606,21 +1687,24 @@ pub async fn relay(
                             );
                         }
                         if let Some(response) = rendered {
-                            return response;
+                            return with_privacy_warning(response, privacy_warning.as_deref());
                         }
-                        return json_response(
-                            inbound,
-                            ChatResponse {
-                                id: request_id.clone(),
-                                ..decoded.unwrap()
-                            },
-                            response_context.as_ref(),
-                            response_state
-                                .as_ref()
-                                .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
-                            &state,
-                        )
-                        .await;
+                        return with_privacy_warning(
+                            json_response(
+                                inbound,
+                                ChatResponse {
+                                    id: request_id.clone(),
+                                    ..decoded.unwrap()
+                                },
+                                response_context.as_ref(),
+                                response_state
+                                    .as_ref()
+                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                                &state,
+                            )
+                            .await,
+                            privacy_warning.as_deref(),
+                        );
                     }
                 }
             }

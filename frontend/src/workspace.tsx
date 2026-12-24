@@ -3,6 +3,7 @@ import { useGatewayWorkspace, type GatewayWorkspace } from './gateway-workspace'
 
 import { translations, type TranslationKey } from './i18n'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
+import type { RequestPrivacy } from './privacy.ts'
 import { localeOf, translate } from './translation'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 
@@ -134,6 +135,9 @@ export type RequestRecord = {
   route: string
   clientIp: string | null
   userAgent: string | null
+  // What the privacy policy did with the request; null when protection was
+  // off or nothing sensitive was found.
+  privacy: RequestPrivacy | null
   firstByteMs: number | null
   cachedTokens: number
   cacheWriteTokens: number

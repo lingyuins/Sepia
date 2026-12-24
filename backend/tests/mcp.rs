@@ -1891,6 +1891,54 @@ async fn mcp_extended_tools_share_the_console_contracts() {
     assert_eq!(stored["max_attempts"], 0);
     assert!(!stored.contains_key("sing_box_path"));
 
+    // Privacy protection: a valid batch is written whole; an unknown action
+    // or category, a bad CIDR or a broken regex is rejected before any write.
+    let privacy = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            serde_json::json!({
+                "privacy_enabled": true,
+                "privacy_action": "block",
+                "privacy_kinds": ["email", "cn_mobile"],
+                "privacy_allowlist": ["example.com", "10.0.0.0/8"],
+                "privacy_custom_rules": [{"kind": "account", "pattern": r"(?i)ticket\s*#(?P<value>\d{6,})"}]
+            }),
+        )
+        .await;
+    assert_eq!(privacy["result"]["isError"], false, "{privacy:?}");
+    for (args, needle) in [
+        (
+            serde_json::json!({"privacy_action": "delete"}),
+            "one of the listed values",
+        ),
+        (
+            serde_json::json!({"privacy_kinds": ["passport"]}),
+            "unknown category",
+        ),
+        (
+            serde_json::json!({"privacy_allowlist": ["10.0.0.0/99"]}),
+            "invalid CIDR",
+        ),
+        (
+            serde_json::json!({"privacy_custom_rules": [{"kind": "account", "pattern": "("}]}),
+            "valid regex patterns",
+        ),
+    ] {
+        let rejected = gateway
+            .call(&writer.plaintext, "set_settings", args.clone())
+            .await;
+        assert_eq!(rejected["result"]["isError"], true, "{args:?}");
+        let error = tool_payload(&rejected)["error"].to_string();
+        assert!(error.contains(needle), "{args:?} -> {error}");
+    }
+    let stored = gateway.store.settings().await.unwrap();
+    assert_eq!(stored["privacy_action"], "block");
+    assert_eq!(
+        stored["privacy_kinds"],
+        serde_json::json!(["email", "cn_mobile"])
+    );
+
     // Channel groups: built-ins are closed, references block deletion.
     let group = gateway
         .call(

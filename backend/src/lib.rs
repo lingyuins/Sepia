@@ -25,6 +25,7 @@ pub mod observability;
 pub mod plugin;
 mod plugin_session;
 pub mod policy;
+pub mod privacy;
 pub mod probe;
 pub mod protocol;
 pub mod provider_monitor;
