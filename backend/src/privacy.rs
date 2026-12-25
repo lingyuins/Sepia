@@ -283,6 +283,9 @@ enum Validator {
     Iban,
     IdCard,
     GenericSecret,
+    /// A value assigned to a login password: short or low-entropy values are
+    /// accepted, because a missed password leaves the gateway.
+    Credential,
 }
 
 enum Boundary {
@@ -290,6 +293,19 @@ enum Boundary {
     Email,
     Ipv6,
     GenericSecret,
+    Credential,
+}
+
+/// A span adjustment applied after the rule matched.
+enum Adjust {
+    /// Drops sentence punctuation a Chinese sentence leaves glued to a
+    /// value (Chinese text has no spaces to end it): fullwidth marks
+    /// always, ASCII marks only when Han text follows, because a value may
+    /// legitimately end in `!` or `?`.
+    CredentialPunctuation,
+    /// The same for a URL, where an ASCII sentence mark ending the span is
+    /// never part of the address.
+    UrlPunctuation,
 }
 
 /// A compiled detection rule. `value_group` narrows a match to the capture
@@ -301,6 +317,7 @@ struct Spec {
     value_group: Option<usize>,
     validator: Option<Validator>,
     boundary: Option<Boundary>,
+    adjust: Option<Adjust>,
 }
 
 impl Spec {
@@ -318,6 +335,22 @@ impl Spec {
             value_group,
             validator,
             boundary,
+            adjust: None,
+        })
+    }
+
+    /// A login-password rule: any value shape of six or more characters,
+    /// with sentence punctuation trimmed.
+    fn credential(pattern: &str) -> Option<Self> {
+        Self::new(
+            Kind::CommonSecret,
+            pattern,
+            Some(Validator::Credential),
+            Some(Boundary::Credential),
+        )
+        .map(|mut spec| {
+            spec.adjust = Some(Adjust::CredentialPunctuation);
+            spec
         })
     }
 
@@ -331,7 +364,15 @@ impl Spec {
             let Some(group) = group else {
                 continue;
             };
-            let (start, end) = (group.start(), group.end());
+            let (start, mut end) = (group.start(), group.end());
+            if let Some(adjust) = &self.adjust {
+                end = trim_terminal_punctuation(
+                    text,
+                    start,
+                    end,
+                    matches!(adjust, Adjust::UrlPunctuation),
+                );
+            }
             let Some(value) = text.get(start..end).filter(|value| !value.is_empty()) else {
                 continue;
             };
@@ -340,6 +381,7 @@ impl Spec {
                 Some(Boundary::Email) => email_boundary(text, end),
                 Some(Boundary::Ipv6) => ipv6_boundary(text, start, end),
                 Some(Boundary::GenericSecret) => generic_secret_boundary(text, end),
+                Some(Boundary::Credential) => credential_boundary(text, end),
                 None => true,
             };
             let valid = match self.validator {
@@ -349,6 +391,7 @@ impl Spec {
                 Some(Validator::Iban) => valid_iban(value),
                 Some(Validator::IdCard) => valid_id_card(value),
                 Some(Validator::GenericSecret) => plausible_generic_secret(value),
+                Some(Validator::Credential) => plausible_credential(value),
                 None => true,
             };
             if boundary_ok && valid {
@@ -380,9 +423,30 @@ fn builtin_specs() -> Vec<Spec> {
         // JSON and query strings. Only the value is replaced.
         Spec::new(
             Kind::CommonSecret,
-            r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?key|(?:(?:access|auth|refresh)[_-]?)?token|secret|password)["']?\s*[:=]\s*["']?(?P<value>[A-Za-z0-9_./+=-]{12,})"#,
+            r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?key|(?:(?:access|auth|refresh)[_-]?)?token|secret)["']?\s*[:=]\s*["']?(?P<value>[A-Za-z0-9_./+=-]{12,})"#,
             Some(Validator::GenericSecret),
             Some(Boundary::GenericSecret),
+        ),
+        // A login value written in prose, forms, env files or JSON. The value
+        // may be short and may contain any punctuation (and, when quoted,
+        // spaces), so these rules are broader than the API-key rule above: a
+        // missed value leaves the gateway, while a false hit only becomes a
+        // placeholder the reply restores. Quoted values end at their quote,
+        // and a quoted key (`"password": "…"` in JSON or env files) is
+        // followed through its closing quote.
+        Spec::credential(
+            r#"(?i)(?:^|[^A-Za-z0-9])(?:password|passwd|pwd|passphrase)(?:是|为|\s)*["']?[:=：]\s*"(?P<value>[^"]{6,})""#,
+        ),
+        Spec::credential(
+            r#"(?i)(?:^|[^A-Za-z0-9])(?:password|passwd|pwd|passphrase)(?:是|为|\s)*["']?[:=：]\s*'(?P<value>[^']{6,})'"#,
+        ),
+        Spec::credential(
+            r##"(?i)(?:^|[^A-Za-z0-9])(?:password|passwd|pwd|passphrase)(?:是|为|\s)*["']?[:=：]\s*(?P<value>[^\s\p{Han}“”‘’"']{6,})"##,
+        ),
+        // The same in Chinese prose. Chinese has no spaces, so the value
+        // runs until whitespace, a Han character or a quote.
+        Spec::credential(
+            r#"(?:密码|口令|密钥|通行码|验证码)(?:是|为|[:=：]|\s)*["']?(?P<value>[^\s\p{Han}“”‘’"']{6,})"#,
         ),
         Spec::new(
             Kind::PaymentCard,
@@ -432,7 +496,10 @@ fn builtin_specs() -> Vec<Spec> {
             Some(Validator::IdCard),
             None,
         ),
-        Spec::new(Kind::Url, r#"https?://[^\s<>"']+"#, None, None),
+        Spec::new(Kind::Url, r#"https?://[^\s<>"'\p{Han}]+"#, None, None).map(|mut spec| {
+            spec.adjust = Some(Adjust::UrlPunctuation);
+            spec
+        }),
         Spec::new(
             Kind::IpAddress,
             r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
@@ -602,6 +669,57 @@ fn plausible_generic_secret(value: &str) -> bool {
     }
     let lower = value.to_lowercase();
     !STOPWORDS.iter().any(|word| lower.contains(word))
+}
+
+/// A value assigned to a login password: six or more characters that are
+/// not a template or a description of the password.
+fn plausible_credential(value: &str) -> bool {
+    const NON_VALUES: [&str; 8] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "example",
+        "your_",
+        "xxxx",
+        "<",
+        "changeme",
+    ];
+    // A template, markup or code reference (`${PASSWORD}`, `os.environ[`)
+    // is not a value.
+    if value.starts_with(['$', '{', '<', '%']) || value.ends_with(['[', '(', '{', '.', '<']) {
+        return false;
+    }
+    let lower = value.to_lowercase();
+    !NON_VALUES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Rejects a value the text goes on to use as code or a template, such as
+/// `os.environ[PASS]` or `${PASSWORD}`.
+fn credential_boundary(text: &str, end: usize) -> bool {
+    text.as_bytes()
+        .get(end)
+        .is_none_or(|byte| !matches!(byte, b'(' | b'[' | b'{' | b'$' | b'<' | b'%'))
+}
+
+/// Ends a value before sentence punctuation. Fullwidth marks are always
+/// dropped. An ASCII sentence mark is dropped when Han text follows, or —
+/// for a URL, where such a mark never belongs to the address — when
+/// whitespace or the end of the text follows too.
+fn trim_terminal_punctuation(text: &str, start: usize, mut end: usize, url: bool) -> usize {
+    while let Some(last) = text[start..end].chars().next_back() {
+        let next = text[end..].chars().next();
+        let han_follows = next.is_some_and(|next| ('\u{4e00}'..='\u{9fff}').contains(&next));
+        let fullwidth =
+            ('\u{3000}'..='\u{303F}').contains(&last) || ('\u{FF00}'..='\u{FFEF}').contains(&last);
+        let ascii_mark = matches!(last, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}');
+        let ascii_terminal =
+            ascii_mark && (han_follows || (url && next.is_none_or(char::is_whitespace)));
+        if !fullwidth && !ascii_terminal {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    end
 }
 
 /// A dotted reference such as `process.env.API_KEY` or `settings.SECRET_KEY`.
@@ -1462,6 +1580,80 @@ mod tests {
             let outcome = apply(&policy, &key, &mut request);
             assert_eq!(outcome.decision, Decision::Redact, "{text}");
             assert!(!request.messages[0].text.contains("7f3b9c2e"), "{text}");
+        }
+    }
+
+    #[test]
+    fn login_passwords_in_english_and_chinese_prose_are_redacted_whole() {
+        let policy = policy_with(Action::Redact);
+        let key = placeholder_key(&[7; 32]);
+        // Every sensitive value is replaced as a whole, so restoring the
+        // text gives the original back exactly.
+        for original in [
+            "密码是 abc123，请登录",
+            "账号 alice，密码：Tr0ub4dor&3！",
+            "登录密码hunter2",
+            "密码为 \"hunter2\"",
+            "验证码：123456。",
+            "password=Zq7Lm2Xv9Rt4Wb8N",
+            "passphrase: 'correct horse battery'",
+        ] {
+            let mut request = request_with(original);
+            let outcome = apply(&policy, &key, &mut request);
+            assert_eq!(outcome.decision, Decision::Redact, "{original}");
+            assert!(
+                request.messages[0].text.contains("<common_secret_"),
+                "{original} -> {}",
+                request.messages[0].text
+            );
+            assert_eq!(
+                restore_text(&request.messages[0].text, &outcome.redactions),
+                original,
+                "restored text differs"
+            );
+        }
+        // Prose about a password, templates and code references carry no
+        // value.
+        for text in [
+            "The password is not stored here",
+            "修改密码后请重新登录",
+            "password: ${DB_PASS}",
+            "password: <enter yours>",
+            "password = os.environ[\"PASS\"]",
+            "password: changeme",
+        ] {
+            let mut request = request_with(text);
+            let outcome = apply(&policy, &key, &mut request);
+            assert_eq!(outcome.decision, Decision::Allow, "{text}");
+        }
+    }
+
+    #[test]
+    fn urls_keep_sentence_punctuation_out_of_the_span() {
+        let policy = policy_with(Action::Redact);
+        let key = placeholder_key(&[7; 32]);
+        for original in [
+            "登录 https://example.com/login，账号 alice",
+            "访问https://example.com/login后告诉我",
+            "See https://example.com/a?b=1, then reply.",
+            "读 https://example.com/wiki/Foo_(bar) 这一页",
+        ] {
+            let mut request = request_with(original);
+            let outcome = apply(&policy, &key, &mut request);
+            assert_eq!(outcome.counts.get(&Kind::Url), Some(&1), "{original}");
+            let restored = restore_text(&request.messages[0].text, &outcome.redactions);
+            assert_eq!(restored, original);
+            let url = outcome.redactions[0].value.as_str();
+            assert!(
+                url.starts_with("https://example.com/")
+                    && !url.ends_with(['，', ',', '.', '后', ' ']),
+                "{original} -> {url}"
+            );
+            // An address a tool call receives is the exact value.
+            assert!(
+                !request.messages[0].text.contains("example.com"),
+                "{original}"
+            );
         }
     }
 

@@ -48,12 +48,34 @@ async fn upstream_handler(
         .unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     captured.lock().unwrap().push(value.clone());
-    let last_user = value["messages"]
+    let mut last_user = value["messages"]
         .as_array()
         .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
         .and_then(|message| message["content"].as_str())
         .unwrap_or("")
         .to_owned();
+    // A "login:" request makes the model call the login tool with the
+    // placeholders it was given, in the order the user message carried
+    // them (website, then password). A replayed tool call is
+    // answered with plain text.
+    let replayed = value["messages"].as_array().is_some_and(|messages| {
+        messages
+            .iter()
+            .any(|message| !message["tool_calls"].is_null())
+    });
+    if replayed {
+        // The client executed the tool; the model answers in plain text.
+        last_user = "logged in".to_owned();
+    }
+    if last_user.starts_with("login:") {
+        let placeholders = placeholders_of(&last_user);
+        assert_eq!(placeholders.len(), 2, "upstream saw {last_user}");
+        let arguments = format!(
+            "{{\"website\":\"{}\",\"account\":\"alice\",\"password\":\"{}\"}}",
+            placeholders[0], placeholders[1]
+        );
+        return tool_call_reply(&value, &arguments);
+    }
     if value["stream"].as_bool() == Some(true) {
         let middle = last_user
             .char_indices()
@@ -83,6 +105,73 @@ async fn upstream_handler(
         "usage":{"prompt_tokens":5,"completion_tokens":5}
     }))
     .into_response()
+}
+
+/// `<kind_hex>` tokens of a text, in order.
+fn placeholders_of(text: &str) -> Vec<String> {
+    text.split('<')
+        .skip(1)
+        .filter_map(|rest| {
+            let (token, _) = rest.split_once('>')?;
+            let hex = token.rsplit_once('_')?.1;
+            (hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| format!("<{token}>"))
+        })
+        .collect()
+}
+
+/// A `login` tool call whose arguments quote the given JSON. The streamed
+/// form splits the arguments across three frames, cutting through the
+/// middle of both placeholders.
+fn tool_call_reply(request: &Value, arguments: &str) -> Response {
+    let call = json!({"index":0,"id":"call_1","type":"function","function":{"name":"login","arguments":arguments}});
+    if request["stream"].as_bool() != Some(true) {
+        return axum::Json(json!({
+            "id":"chat_t","model":request["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[call]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":5}
+        }))
+        .into_response();
+    }
+    let cuts = [
+        arguments.find('<').unwrap() + 6,
+        arguments.rfind('<').unwrap() + 9,
+    ];
+    let parts = [
+        &arguments[..cuts[0]],
+        &arguments[cuts[0]..cuts[1]],
+        &arguments[cuts[1]..],
+    ];
+    let frame = |delta: Value, finish: Option<&str>| {
+        format!(
+            "data: {}\n\n",
+            json!({"id":"chat_t","model":request["model"],"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        )
+    };
+    let frames = format!(
+        "{}{}{}{}{}data: [DONE]\n\n",
+        frame(
+            json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"login","arguments":""}}]}),
+            None
+        ),
+        frame(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":parts[0]}}]}),
+            None
+        ),
+        frame(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":parts[1]}}]}),
+            None
+        ),
+        frame(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":parts[2]}}]}),
+            None
+        ),
+        frame(json!({}), Some("tool_calls")),
+    );
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(frames))
+        .unwrap()
 }
 
 async fn upstream() -> (SocketAddr, Captured) {
@@ -475,6 +564,118 @@ async fn dry_run_previews_draft_settings_without_saving_them() {
     let (_, header, body) = chat(&gateway, PRIVATE, false).await;
     assert_eq!(header, "");
     assert!(!body.contains("<email_"));
+}
+
+const LOGIN_PROMPT: &str = "login: 登录 https://example.com/login，账号 alice，密码是 Tr0ub4dor&3";
+
+/// Sends `messages` and returns the raw reply body.
+async fn send(gateway: &Gateway, messages: &Value, stream: bool) -> String {
+    let response = gateway
+        .client
+        .post(format!("http://{}/v1/chat/completions", gateway.address))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"pv-model","stream":stream,"messages":messages}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.text().await.unwrap()
+}
+
+/// The arguments of the reply's one tool call, from a JSON body or from the
+/// argument deltas of an SSE body.
+fn tool_arguments(body: &str, stream: bool) -> String {
+    if !stream {
+        return serde_json::from_str::<Value>(body).unwrap()["choices"][0]["message"]["tool_calls"]
+            [0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The website-login scenario: the user names a site, an account and a
+/// password; the model's tool call must reach the client with the
+/// real values while the upstream only ever sees placeholders — across a
+/// streamed call, and again on the next turn when the client replays the
+/// call it received.
+#[tokio::test]
+async fn tool_call_arguments_carry_the_real_login_values() {
+    let (upstream, captured) = upstream().await;
+    let gateway = gateway(upstream, &[("privacy_enabled", json!(true))]).await;
+    for stream in [false, true] {
+        let before = captured.lock().unwrap().len();
+        let mut messages = vec![json!({"role":"user","content":LOGIN_PROMPT})];
+        let body = send(&gateway, &json!(messages), stream).await;
+        let arguments = tool_arguments(&body, stream);
+        let arguments: Value = serde_json::from_str(&arguments)
+            .unwrap_or_else(|error| panic!("{stream} {error}: {body}"));
+        assert_eq!(
+            arguments["website"], "https://example.com/login",
+            "{stream}"
+        );
+        assert_eq!(arguments["account"], "alice", "{stream}");
+        assert_eq!(arguments["password"], "Tr0ub4dor&3", "{stream}");
+
+        // The upstream saw the site and the password as placeholders and
+        // the account as it was typed.
+        let sent = {
+            let captured = captured.lock().unwrap();
+            let content = captured[before]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let placeholders = placeholders_of(&content);
+            assert_eq!(placeholders.len(), 2, "{stream} {content}");
+            let expected = LOGIN_PROMPT
+                .replacen("https://example.com/login", &placeholders[0], 1)
+                .replacen("Tr0ub4dor&3", &placeholders[1], 1);
+            assert_eq!(content, expected, "{stream}");
+            content
+        };
+        assert!(!sent.contains("example.com/login"), "{stream} {sent}");
+        assert!(!sent.contains("Tr0ub4dor&3"), "{stream} {sent}");
+
+        // The client executed the tool and replays the call it received.
+        messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"login","arguments":arguments.to_string()}}]}));
+        messages
+            .push(json!({"role":"tool","tool_call_id":"call_1","content":"logged in as alice"}));
+        let body = send(&gateway, &json!(messages), false).await;
+        assert_eq!(json_text(&body), "logged in", "{stream}");
+        let replayed = {
+            let captured = captured.lock().unwrap();
+            let request = &captured[captured.len() - 1];
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<url_"),
+                "{stream}"
+            );
+            request["messages"][1]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(
+            replayed.contains("<common_secret_") && !replayed.contains("Tr0ub4dor&3"),
+            "{stream} {replayed}"
+        );
+        assert!(
+            replayed.contains("<url_") && !replayed.contains("example.com"),
+            "{stream} {replayed}"
+        );
+    }
 }
 
 fn json_text_error(body: &str) -> String {
