@@ -89,7 +89,33 @@ struct ProbeSpec<'a> {
     model: &'a str,
     legs: &'a [Protocol],
     prompt: &'a str,
+    /// A diagnostic probe that needs the model's whole answer (a fingerprint
+    /// challenge): the reply is kept in full and the output budget follows
+    /// `full_reply_output_budget` instead of the short route-test budget.
     keep_full_reply: bool,
+    /// Outbound time budgets of this probe; `None` uses the gateway's
+    /// configured first-byte and stream-idle settings.
+    budget: Option<crate::relay::Timeouts>,
+}
+
+/// Output budget of a full-reply probe for one outbound protocol, matching
+/// the lmfpd reference request. Messages requires an explicit `max_tokens`
+/// (8192 there as here); Chat Completions, Responses and Gemini send none, so
+/// the model's own limit is the only bound and a reasoning model can finish
+/// thinking before it writes the visible answer. A 2048-token cap cut those
+/// challenges off (`length`) and skipped fingerprint scoring.
+fn full_reply_output_budget(protocol: Protocol) -> Option<u32> {
+    (protocol == Protocol::Anthropic).then_some(8192)
+}
+
+/// The request a probe sends on one leg: the shared request, with the
+/// full-reply budget that this leg's protocol needs.
+fn leg_request(request: &ChatRequest, spec: &ProbeSpec<'_>, protocol: Protocol) -> ChatRequest {
+    let mut leg = request.clone();
+    if spec.keep_full_reply {
+        leg.max_tokens = full_reply_output_budget(protocol);
+    }
+    leg
 }
 
 /// Selection failure when no enabled key of any address serves the model.
@@ -163,11 +189,22 @@ pub async fn probe_prompt_for(
         &target,
         &crate::server::InboundProtocol::Provider(Protocol::OpenAI),
     );
+    let snapshot = state.snapshots.get();
+    // A challenge answer is ~300 numbers long, and a reasoning model thinks
+    // first; the gateway's first-byte budget (a total timeout for a
+    // non-streaming body) is sized for an interactive reply. Fingerprint
+    // probes get their own longer total budget, never a shorter one.
     let spec = ProbeSpec {
         model,
         legs: &legs,
         prompt,
         keep_full_reply: true,
+        budget: Some(crate::relay::Timeouts {
+            first_byte_seconds: snapshot
+                .first_byte_timeout_seconds
+                .max(crate::fingerprint::CHALLENGE_TIMEOUT_SECONDS),
+            stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
+        }),
     };
     Ok(probe_model_for_prompt(
         state,
@@ -194,6 +231,7 @@ pub async fn probe_model_for(
         legs,
         prompt: "ping",
         keep_full_reply: false,
+        budget: None,
     };
     probe_model_for_prompt(state, provider, secret, &spec, route_rewrite).await
 }
@@ -207,8 +245,12 @@ async fn probe_model_for_prompt(
 ) -> ProbeOutcome {
     let rewrite = crate::rewrite::merge(&provider.rewrite, route_rewrite);
     let headers = masked_headers(&rewrite);
+    let snapshot = state.snapshots.get();
+    let timeouts = spec.budget.unwrap_or(crate::relay::Timeouts {
+        first_byte_seconds: snapshot.first_byte_timeout_seconds,
+        stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
+    });
     if provider.plugin_id.is_none() {
-        let snapshot = state.snapshots.get();
         // Probes share the inference outbound path, including the proxy pool.
         let selection = state
             .proxies
@@ -226,10 +268,7 @@ async fn probe_model_for_prompt(
             provider,
             secret,
             spec,
-            crate::relay::Timeouts {
-                first_byte_seconds: snapshot.first_byte_timeout_seconds,
-                stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
-            },
+            timeouts,
             &rewrite,
         )
         .await;
@@ -250,7 +289,6 @@ async fn probe_model_for_prompt(
     }
     // Plugin-backed providers select their proxy ONCE here; provider_fetch
     // reuses this client so the recorded entry is the one actually used.
-    let snapshot = state.snapshots.get();
     let selection = state
         .proxies
         .select(
@@ -265,7 +303,7 @@ async fn probe_model_for_prompt(
     let mut request = ChatRequest {
         model: spec.model.to_string(),
         messages: vec![Message::new(Role::User, spec.prompt)],
-        max_tokens: Some(if spec.keep_full_reply { 2048 } else { 512 }),
+        max_tokens: (!spec.keep_full_reply).then_some(512),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
@@ -278,7 +316,8 @@ async fn probe_model_for_prompt(
         let gemini_model = (*protocol == Protocol::Gemini)
             .then(|| crate::rewrite::effective_model_for(spec.model, &rewrite));
         let encode_model = gemini_model.as_deref().unwrap_or(spec.model);
-        let mut encoded = match crate::protocol::encode_request(*protocol, &request, encode_model) {
+        let leg = leg_request(&request, spec, *protocol);
+        let mut encoded = match crate::protocol::encode_request(*protocol, &leg, encode_model) {
             Ok(body) => body,
             Err(message) => {
                 outcome = Some(failure(started, endpoint, message));
@@ -294,7 +333,7 @@ async fn probe_model_for_prompt(
             state,
             provider,
             secret,
-            &request,
+            &leg,
             &effective_model,
             *protocol,
             &rewrite,
@@ -387,6 +426,7 @@ pub async fn probe_model(
         legs,
         prompt: "ping",
         keep_full_reply: false,
+        budget: None,
     };
     probe_model_with_prompt(client, provider, secret, &spec, timeouts, rewrite).await
 }
@@ -406,7 +446,7 @@ async fn probe_model_with_prompt(
     let mut request = ChatRequest {
         model: spec.model.to_string(),
         messages: vec![Message::new(Role::User, spec.prompt)],
-        max_tokens: Some(if spec.keep_full_reply { 2048 } else { 512 }),
+        max_tokens: (!spec.keep_full_reply).then_some(512),
         ..Default::default()
     };
     crate::rewrite::apply_prompt(&mut request, &rewrite.prompt_replace);
@@ -419,7 +459,8 @@ async fn probe_model_with_prompt(
         let gemini_model = (*protocol == Protocol::Gemini)
             .then(|| crate::rewrite::effective_model_for(spec.model, rewrite));
         let encode_model = gemini_model.as_deref().unwrap_or(spec.model);
-        let mut encoded = match crate::protocol::encode_request(*protocol, &request, encode_model) {
+        let leg = leg_request(&request, spec, *protocol);
+        let mut encoded = match crate::protocol::encode_request(*protocol, &leg, encode_model) {
             Ok(body) => body,
             Err(message) => {
                 last = Some(failure(started, endpoint, message));
@@ -439,7 +480,7 @@ async fn probe_model_with_prompt(
             client,
             provider,
             secret,
-            &request,
+            &leg,
             &effective_model,
             *protocol,
             &overrides,

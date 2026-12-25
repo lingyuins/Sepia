@@ -1196,3 +1196,84 @@ async fn fingerprint_scores_three_probes_from_the_data_dir_cache_without_network
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn fingerprint_challenges_follow_the_reference_request_shape() {
+    // A fingerprint challenge needs the model's whole answer. The request
+    // mirrors the lmfpd reference: no output cap on Chat Completions, 8192 on
+    // Messages, non-streaming. Every answer here ends at the upstream output
+    // limit, which the probe must report as truncated rather than complete.
+    #[derive(Clone, Default)]
+    struct Bodies(Arc<Mutex<Vec<(String, Value)>>>);
+    let bodies = Bodies::default();
+    let handler = any(
+        move |State(bodies): State<Bodies>, request: axum::extract::Request| async move {
+            let path = request.uri().path().to_string();
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            bodies.0.lock().unwrap().push((path.clone(), value));
+            if path.ends_with("/messages") {
+                return axum::Json(json!({
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "gpt-a",
+                    "content": [{"type": "text", "text": "1, 2"}],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 2, "output_tokens": 1}
+                }))
+                .into_response();
+            }
+            axum::Json(json!({
+                "id": "chat_1", "model": "gpt-a",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "1, 2"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1}
+            }))
+            .into_response()
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(bodies.clone())).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("fingerprint-budget.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let state = AppState::for_testing(store.clone()).await;
+
+    for (protocol, path, budget) in [
+        (ProviderProtocol::OpenAI, "/v1/chat/completions", None),
+        (ProviderProtocol::Anthropic, "/v1/messages", Some(8192)),
+    ] {
+        let provider = store
+            .create_provider(
+                NewProvider {
+                    name: format!("fp-{path}"),
+                    protocol,
+                    endpoint: format!("http://{address}"),
+                    models: vec!["gpt-a".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                "gpt-key",
+                &[],
+                &keys,
+            )
+            .await
+            .unwrap();
+        let outcome =
+            sepia_gateway::probe::probe_prompt_for(&state, &provider, "gpt-a", "list numbers")
+                .await
+                .unwrap();
+        assert!(outcome.ok, "{}: {:?}", path, outcome.error);
+        assert!(outcome.truncated, "{path} ends at the output limit");
+        assert_eq!(outcome.full_reply.as_deref(), Some("1, 2"));
+        let sent = bodies.0.lock().unwrap().pop().unwrap();
+        assert_eq!(sent.0, path);
+        assert_eq!(
+            sent.1.get("max_tokens").and_then(Value::as_u64),
+            budget,
+            "{path}"
+        );
+        assert_ne!(sent.1.get("stream").and_then(Value::as_bool), Some(true));
+    }
+}

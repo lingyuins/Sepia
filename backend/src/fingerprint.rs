@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 const SAMPLE_COUNT: usize = 3;
+/// Total budget for one challenge. The reply is ~300 numbers and a reasoning
+/// model thinks first, so this is far above the gateway's first-byte budget.
+pub const CHALLENGE_TIMEOUT_SECONDS: u64 = 300;
 const REFERENCE_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 static DETECTOR: tokio::sync::OnceCell<std::sync::Arc<lmfpd::Detector>> =
     tokio::sync::OnceCell::const_new();
