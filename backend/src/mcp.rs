@@ -722,7 +722,18 @@ impl SettingKind {
                 json!({"type": "array", "items": {"type": "string"}, "description": description})
             }
             Self::PrivacyRule => {
-                json!({"type": "array", "items": {"type": "object"}, "description": description})
+                json!({
+                    "type": "array",
+                    "description": description,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": string("Detection category the match counts as"),
+                            "pattern": string("Rust regular expression; a capture group named value limits the replaced span"),
+                        },
+                        "required": ["kind", "pattern"],
+                    }
+                })
             }
             Self::Integer => integer(description),
             Self::Boolean => boolean(description),
