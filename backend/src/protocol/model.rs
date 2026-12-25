@@ -138,7 +138,76 @@ pub struct ChatRequest {
     pub source_protocol: Protocol,
 }
 
+/// Thinking budget mapped to an effort level. Gemini uses `-1` for its
+/// dynamic budget; the positive thresholds are the ones the Octopus console
+/// applies to Anthropic `budget_tokens`.
+fn budget_level(budget: i64) -> Option<&'static str> {
+    match budget {
+        0 => Some("none"),
+        -1 => Some("adaptive"),
+        n if n < 0 => None,
+        n if n <= 5000 => Some("low"),
+        n if n <= 15000 => Some("medium"),
+        _ => Some("high"),
+    }
+}
+
+/// Normalises one wire thinking control to the level the request log shows:
+/// a named effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` …)
+/// wins over a token budget; `default` and empty values mean "not set".
+pub fn thinking_level(level: Option<&Value>, budget: Option<&Value>) -> Option<String> {
+    if let Some(level) = level
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|level| !level.is_empty() && !level.eq_ignore_ascii_case("default"))
+    {
+        let level = level.to_ascii_lowercase();
+        return (level.len() <= 16
+            && level
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        .then_some(level);
+    }
+    budget
+        .and_then(Value::as_i64)
+        .and_then(budget_level)
+        .map(str::to_owned)
+}
+
 impl ChatRequest {
+    /// The thinking level the client asked for, read from the passthrough
+    /// controls of its own protocol: OpenAI `reasoning_effort`, Anthropic
+    /// `thinking` (`budget_tokens` or `output_config.effort`), the vendor
+    /// `thinking: {type}` / `enable_thinking` switches. `None` when the
+    /// client sent no thinking control.
+    pub fn reasoning_effort(&self) -> Option<String> {
+        let control = |key: &str| self.passthrough.get(key);
+        if let Some(level) = thinking_level(control("reasoning_effort"), None) {
+            return Some(level);
+        }
+        let output_effort = || control("output_config").and_then(|config| config.get("effort"));
+        match control("thinking").and_then(Value::as_object) {
+            Some(thinking) => match thinking.get("type").and_then(Value::as_str) {
+                Some("disabled") => Some("none".into()),
+                Some("enabled") => thinking_level(
+                    output_effort().or_else(|| thinking.get("effort")),
+                    thinking.get("budget_tokens"),
+                )
+                .or_else(|| Some("high".into())),
+                Some("adaptive") => {
+                    thinking_level(output_effort().or_else(|| thinking.get("effort")), None)
+                        .or_else(|| Some("adaptive".into()))
+                }
+                _ => None,
+            },
+            None => match control("enable_thinking").and_then(Value::as_bool) {
+                Some(true) => Some("high".into()),
+                Some(false) => Some("none".into()),
+                None => None,
+            },
+        }
+    }
+
     /// Keep provider extensions (including Anthropic's own metadata) while
     /// excluding OpenAI controls from Anthropic and Gemini request bodies.
     pub(super) fn non_openai_extensions(&self) -> impl Iterator<Item = (String, Value)> {
@@ -591,5 +660,102 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn request_with(passthrough: Value) -> ChatRequest {
+        ChatRequest {
+            passthrough: passthrough.as_object().unwrap().clone(),
+            ..ChatRequest::default()
+        }
+    }
+
+    #[test]
+    fn thinking_level_prefers_a_named_effort_and_maps_budgets() {
+        assert_eq!(
+            thinking_level(Some(&json!(" High ")), None).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            thinking_level(Some(&json!("default")), Some(&json!(4096))).as_deref(),
+            Some("low")
+        );
+        assert_eq!(thinking_level(Some(&json!("")), None), None);
+        // A value that is not a level word is dropped rather than logged.
+        assert_eq!(thinking_level(Some(&json!("high; drop table")), None), None);
+        for (budget, level) in [
+            (0, "none"),
+            (-1, "adaptive"),
+            (5000, "low"),
+            (5001, "medium"),
+            (15000, "medium"),
+            (15001, "high"),
+        ] {
+            assert_eq!(
+                thinking_level(None, Some(&json!(budget))).as_deref(),
+                Some(level),
+                "budget {budget}"
+            );
+        }
+        assert_eq!(thinking_level(None, Some(&json!(-2))), None);
+    }
+
+    #[test]
+    fn reasoning_effort_reads_each_protocol_thinking_control() {
+        // OpenAI Chat Completions and the Responses bridge both carry
+        // `reasoning_effort`.
+        assert_eq!(
+            request_with(json!({"reasoning_effort": "xhigh"}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            request_with(json!({"reasoning_effort": "none"}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("none")
+        );
+        // Anthropic budgets map to a level; an explicit effort wins over them.
+        assert_eq!(
+            request_with(json!({"thinking": {"type": "enabled", "budget_tokens": 8192}}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            request_with(json!({
+                "thinking": {"type": "enabled", "budget_tokens": 8192},
+                "output_config": {"effort": "low"}
+            }))
+            .reasoning_effort()
+            .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            request_with(json!({"thinking": {"type": "adaptive"}}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("adaptive")
+        );
+        assert_eq!(
+            request_with(json!({"thinking": {"type": "disabled"}}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("none")
+        );
+        // Vendor switches without a budget.
+        assert_eq!(
+            request_with(json!({"thinking": {"type": "enabled"}}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            request_with(json!({"enable_thinking": false}))
+                .reasoning_effort()
+                .as_deref(),
+            Some("none")
+        );
+        assert_eq!(request_with(json!({"model": "m"})).reasoning_effort(), None);
     }
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
-import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, type LucideIcon } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, Zap, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
 import { ProviderMark } from './Provider'
 import { statusMeta, type StatusIcon } from '../status'
@@ -226,6 +226,19 @@ export function StatusBadge({ status }: { status: string }) {
         aria-hidden="true"
       />
       {meta.icon === 'unknown' ? status : t(meta.labelKey)}
+    </span>
+  )
+}
+
+/** The thinking level the client asked for, shown beside the model of a
+ *  request-log row. The level is the recorded request control verbatim
+ *  (`low`, `high`, `none` …); rows without one render nothing. */
+export function ThinkingBadge({ level }: { level: string }) {
+  const t = useTranslation()
+  return (
+    <span className="thinking-badge" title={t('thinkingLevel')}>
+      <Zap size={11} aria-hidden="true" />
+      {level}
     </span>
   )
 }

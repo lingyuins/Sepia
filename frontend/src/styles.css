@@ -264,6 +264,9 @@
 .octopus-light-preview { background: #f9f8f5; }
 .octopus-light-preview i { background: #599576; }
 .octopus-light-preview span { background: #ecebe7; }
+.octopus-system-preview { background: linear-gradient(110deg, #1c1a15 50%, #f9f8f5 50%); }
+.octopus-system-preview i { background: #6ba887; }
+.octopus-system-preview span { background: #6ba88766; }
 .octopus-skin-note { margin-top: 12px; }
 .model-avatar { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 50%; overflow: hidden; }
 .model-avatar svg { display: block; }
@@ -280,6 +283,8 @@
 .log-card-chain > strong { color: var(--text); font-size: 14px; font-weight: 600; min-width: 0; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log-card-chain > svg { flex-shrink: 0; opacity: 0.6; }
 .log-badge { flex-shrink: 0; max-width: 26%; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thinking-badge { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; margin-left: 6px; padding: 1px 7px; border-radius: 6px; background: #8b5cf61f; color: #7c3aed; font-size: 12px; font-weight: 500; line-height: 1.5; text-transform: lowercase; white-space: nowrap; }
+[data-theme='dark'] .thinking-badge { color: #b8a3f8; }
 .log-card-resolved { min-width: 0; flex-shrink: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-muted); }
 .log-card-open { margin-left: auto; }
 .log-card-metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px 16px; font-size: 12px; color: var(--text-muted); }

@@ -23,6 +23,10 @@ pub struct RequestRecord {
     /// Raw User-Agent recorded at relay time (capped at 256 bytes); `None` when
     /// the client sent none or the row predates migration 0030.
     pub user_agent: Option<String>,
+    /// Thinking level the client asked for (`low`, `high`, `none` …); `None`
+    /// when the request carried no thinking control or the row predates
+    /// migration 0049.
+    pub reasoning_effort: Option<String>,
     pub first_byte_ms: Option<i64>,
     pub cached_tokens: i64,
     pub cache_write_tokens: i64,
@@ -454,6 +458,22 @@ impl Store {
         Ok(())
     }
 
+    /// Records the thinking level the client asked for, so the request log
+    /// can show it beside the model without re-reading a stored body.
+    pub async fn set_request_reasoning_effort(
+        &self,
+        request_id: &str,
+        effort: &str,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE requests SET reasoning_effort = ? WHERE id = ?")
+            .bind(effort)
+            .bind(request_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Persists the client's User-Agent header for the usage `client`
     /// dimension. Only this one header is stored, capped at 256 bytes on a
     /// UTF-8 boundary; no cookie/authorization material ever reaches it.
@@ -751,7 +771,7 @@ impl Store {
         let mut query = sqlx::QueryBuilder::<sqlx::Any>::new("SELECT r.id, r.protocol, COALESCE(");
         query.push(SERVING_MODEL).push(", r.model) model, \
              r.model requested_model, r.route, r.status, r.input_tokens, r.output_tokens, r.cost_micros, \
-             r.latency_ms, r.created_at, r.client_ip, r.user_agent, COALESCE(r.first_byte_ms, \
+             r.latency_ms, r.created_at, r.client_ip, r.user_agent, r.reasoning_effort, COALESCE(r.first_byte_ms, \
              (SELECT a.latency_ms FROM attempts a WHERE a.request_id = r.id AND a.status = 'streaming' \
              ORDER BY a.id DESC LIMIT 1)) first_byte_ms, r.cached_tokens, r.cache_write_tokens, \
              r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, ").push(SERVING_PROVIDER).push(" provider, k.name key \
@@ -793,6 +813,7 @@ impl Store {
                 key: row.get("key"),
                 client_ip: row.get("client_ip"),
                 user_agent: row.get("user_agent"),
+                reasoning_effort: row.get("reasoning_effort"),
                 first_byte_ms: row.get("first_byte_ms"),
                 cached_tokens: row.get("cached_tokens"),
                 cache_write_tokens: row.get("cache_write_tokens"),

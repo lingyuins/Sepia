@@ -30,6 +30,7 @@ import { Dialog } from '@headlessui/react'
 import { useTranslation, useWorkspace } from '../workspace'
 import { StatusDot } from './UI'
 import { gatewayDisplayHost } from '../gateway'
+import { resolveThemeMode, systemPrefersLight } from '../theme'
 import {
   allPages,
   flatNavPages,
@@ -296,21 +297,10 @@ export function Topbar({
 }) {
   const { settings, setSettings, session } = useWorkspace()
   const t = useTranslation()
-  const octopus = settings.theme.startsWith('Octopus')
-  const isLight =
-    settings.theme === 'Light' ||
-    settings.theme === 'Octopus light' ||
-    (settings.theme === 'System' &&
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-color-scheme: light)').matches)
+  const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
 
   const toggleTheme = () => {
-    setSettings({
-      ...settings,
-      theme: octopus
-        ? isLight ? 'Octopus dark' : 'Octopus light'
-        : isLight ? 'Sepia dark' : 'Light',
-    })
+    setSettings({ ...settings, themeMode: isLight ? 'dark' : 'light' })
   }
 
   return (

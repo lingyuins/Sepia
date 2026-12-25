@@ -38,6 +38,15 @@ import { ProxyPoolSection, TunnelStatusCard } from './ProxyPoolSection'
 import { DatabaseSection } from './DatabaseSection'
 import { BackupSection } from './BackupSection'
 import { PrivacySection } from './PrivacySection'
+import { themeSkins, type ThemeModeChoice, type ThemeSkin } from '../theme'
+
+/** Preview swatch of one theme under the selected colour mode. */
+function themePreview(skin: ThemeSkin, mode: ThemeModeChoice): string {
+  if (mode === 'system') {
+    return skin === 'octopus' ? 'octopus-system-preview' : 'system-preview'
+  }
+  return `${skin === 'octopus' ? 'octopus-' : ''}${mode}-preview`
+}
 
 type SettingsTab =
   | 'General'
@@ -418,7 +427,7 @@ export default function SettingsView() {
       }, null, 2))
     } else {
       const header =
-        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
+        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,reasoning_effort,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
       // Quote-doubling alone does not stop Excel/LibreOffice evaluating a
       // cell that starts with =, +, -, @ or a tab as a formula; client-sent
       // fields (user_agent, model) are attacker-controlled, so neutralize the
@@ -445,6 +454,7 @@ export default function SettingsView() {
                 row.cachedTokens,
                 row.cacheWriteTokens,
                 row.reasoningTokens,
+                row.reasoningEffort ?? '',
                 row.latencyMs,
                 row.firstByteMs ?? '',
                 row.clientIp ?? '',
@@ -977,35 +987,106 @@ export default function SettingsView() {
               <section className="settings-card glass-panel">
                 <h3>{t('theme')}</h3>
                 <div className="theme-options">
-                  {(
-                    [
-                      ['Sepia dark', Moon, 'dark-preview', 'darkTheme'],
-                      ['Light', Sun, 'light-preview', 'lightTheme'],
-                      ['System', Monitor, 'system-preview', 'systemTheme'],
-                      ['Octopus dark', Moon, 'octopus-dark-preview', 'octopusDarkTheme'],
-                      ['Octopus light', Sun, 'octopus-light-preview', 'octopusLightTheme'],
-                    ] as [string, typeof Moon, string, 'darkTheme'][]
-                  ).map(([name, Icon, preview, label]) => (
+                  {themeSkins.map((skin) => (
                     <button
                       type="button"
-                      key={name}
-                      className={`theme-option ${draft.theme === name ? 'selected' : ''}`}
-                      onClick={() => update('theme', name)}
+                      key={skin}
+                      className={`theme-option ${draft.themeSkin === skin ? 'selected' : ''}`}
+                      onClick={() => {
+                        // The log style follows the chosen theme until the
+                        // user picks a style of their own below. Both change
+                        // in one state update: `update` closes over the same
+                        // draft, so two calls would drop the first change.
+                        setDraft({ ...draft, themeSkin: skin, logStyle: skin })
+                      }}
                     >
-                      <div className={`theme-preview ${preview}`}>
+                      <div className={`theme-preview ${themePreview(skin, draft.themeMode)}`}>
                         <i />
                         <span />
                         <span />
                       </div>
                       <span>
-                        <Icon size={14} />
-                        {t(label)}
-                        {draft.theme === name && <Check size={14} />}
+                        {t(skin === 'sepia' ? 'sepiaTheme' : 'octopusTheme')}
+                        {draft.themeSkin === skin && <Check size={14} />}
                       </span>
                     </button>
                   ))}
                 </div>
+                <SettingRow title={t('themeMode')} description={t('themeModeDescription')} descriptionTip>
+                  <div className="segmented" role="group" aria-label={t('themeMode')}>
+                    {(
+                      [
+                        ['dark', Moon, 'darkTheme'],
+                        ['light', Sun, 'lightTheme'],
+                        ['system', Monitor, 'followBrowser'],
+                      ] as const satisfies readonly (readonly [ThemeModeChoice, typeof Moon, TranslationKey])[]
+                    ).map(([mode, Icon, labelKey]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={draft.themeMode === mode ? 'active' : ''}
+                        aria-pressed={draft.themeMode === mode}
+                        onClick={() => update('themeMode', mode)}
+                      >
+                        <Icon size={14} aria-hidden="true" />
+                        {t(labelKey)}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+                <SettingRow title={t('logStyle')} description={t('logStyleDescription')} descriptionTip>
+                  <div className="segmented" role="group" aria-label={t('logStyle')}>
+                    {(
+                      [
+                        ['sepia', 'logStyleSepia'],
+                        ['octopus', 'logStyleOctopus'],
+                      ] as const satisfies readonly (readonly ['sepia' | 'octopus', TranslationKey])[]
+                    ).map(([style, labelKey]) => (
+                      <button
+                        key={style}
+                        type="button"
+                        className={draft.logStyle === style ? 'active' : ''}
+                        aria-pressed={draft.logStyle === style}
+                        onClick={() => update('logStyle', style)}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
                 <p className="setting-note octopus-skin-note">{t('octopusSkinNote')}</p>
+              </section>
+
+              <section className="settings-card glass-panel">
+                <h3>{t('navLayout')}</h3>
+                <SettingRow title={t('navLayout')} description={t('navLayoutDescription')} descriptionTip>
+                  <div className="segmented" role="group" aria-label={t('navLayout')}>
+                    {(
+                      [
+                        ['sepia', 'navLayoutSepia'],
+                        ['octopus', 'navLayoutOctopus'],
+                      ] as const satisfies readonly (readonly [NavLayout, TranslationKey])[]
+                    ).map(([layout, labelKey]) => (
+                      <button
+                        key={layout}
+                        type="button"
+                        className={navPrefs.layout === layout ? 'active' : ''}
+                        aria-pressed={navPrefs.layout === layout}
+                        onClick={() => persistNav(setNavLayout(navPrefs, layout))}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    ))}
+                  </div>
+                </SettingRow>
+                <SettingRow title={t('navWidth')} description={t('navWidthDescription')} descriptionTip>
+                  <SelectField
+                    label={t('navWidth')}
+                    value={String(navPrefs.width)}
+                    options={sidebarWidths.map((width) => String(width))}
+                    onChange={(value) => persistNav(setSidebarWidth(navPrefs, Number(value)))}
+                  />
+                </SettingRow>
               </section>
 
               <section className="settings-card glass-panel">
@@ -1042,34 +1123,6 @@ export default function SettingsView() {
           {tab === 'Navigation' && (
             <section className="settings-card glass-panel">
               <h3>{t('navCustomize')}</h3>
-              <SettingRow title={t('navLayout')} description={t('navLayoutDescription')} descriptionTip>
-                <div className="segmented" role="group" aria-label={t('navLayout')}>
-                  {(
-                    [
-                      ['sepia', 'navLayoutSepia'],
-                      ['octopus', 'navLayoutOctopus'],
-                    ] as const satisfies readonly (readonly [NavLayout, TranslationKey])[]
-                  ).map(([layout, labelKey]) => (
-                    <button
-                      key={layout}
-                      type="button"
-                      className={navPrefs.layout === layout ? 'active' : ''}
-                      aria-pressed={navPrefs.layout === layout}
-                      onClick={() => persistNav(setNavLayout(navPrefs, layout))}
-                    >
-                      {t(labelKey)}
-                    </button>
-                  ))}
-                </div>
-              </SettingRow>
-              <SettingRow title={t('navWidth')} description={t('navWidthDescription')} descriptionTip>
-                <SelectField
-                  label={t('navWidth')}
-                  value={String(navPrefs.width)}
-                  options={sidebarWidths.map((width) => String(width))}
-                  onChange={(value) => persistNav(setSidebarWidth(navPrefs, Number(value)))}
-                />
-              </SettingRow>
               {navGroups.map((group) => {
                 const folded = navPrefs.folded.includes(group.id)
                 const pages = orderedGroupPages(navPrefs, group.id)

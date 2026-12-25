@@ -13,7 +13,7 @@ export type ApiProviderMonitorCheck = { provider_id: number; checked_at: string;
 export type ApiProviderMonitorHistory = { checks: ApiProviderMonitorCheck[] }
 export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; models: string[]; key_count: number; enabled: boolean; group_id: string; auto_sync_models?: boolean; model_sync_last_attempt_at?: string | null; model_sync_last_error?: string; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; monitor?: ApiProviderMonitor; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[]; max_attempts?: number | null } & WireRewrite
-export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
+export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
 export type ApiRequestPage = { items: ApiRequest[]; total: number; page: number; page_size: number }
 export type ApiLiveRequest = { request_id: string; input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; output_chars?: number }
 export type ApiLiveRequests = { requests: ApiLiveRequest[] }
@@ -132,6 +132,7 @@ export function mapRequest(request: ApiRequest): RequestRecord {
     route: request.route || '—',
     clientIp: request.client_ip ?? null,
     userAgent: request.user_agent ?? null,
+    reasoningEffort: request.reasoning_effort ?? null,
     privacy: requestPrivacy(request.privacy),
     firstByteMs: request.first_byte_ms ?? null,
     cachedTokens: request.cached_tokens ?? 0,

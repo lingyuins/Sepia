@@ -1,18 +1,32 @@
 export type ThemeMode = 'dark' | 'light'
 export type ThemeSkin = 'sepia' | 'octopus'
+/** The user's colour-scheme choice; `system` follows the browser preference. */
+export type ThemeModeChoice = ThemeMode | 'system'
+
+export const themeSkins: readonly ThemeSkin[] = ['sepia', 'octopus']
+export const themeModeChoices: readonly ThemeModeChoice[] = ['dark', 'light', 'system']
+
+export function resolveThemeMode(choice: ThemeModeChoice, systemLight = false): ThemeMode {
+  return choice === 'system' ? (systemLight ? 'light' : 'dark') : choice
+}
+
+export function systemPrefersLight(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: light)').matches
+}
+
+/** The theme preference and request-log style implied by a theme stored before
+ *  themes split into a skin and a mode: five combined names such as
+ *  `Octopus light`. The log style keeps what that theme used to show. */
+export function legacyThemePreference(theme: string): { themeSkin: ThemeSkin; themeMode: ThemeModeChoice; logStyle: 'sepia' | 'octopus' } {
+  const themeSkin: ThemeSkin = theme.startsWith('Octopus') ? 'octopus' : 'sepia'
+  const themeMode: ThemeModeChoice =
+    theme.endsWith('light') || theme === 'Light' ? 'light' : theme === 'System' ? 'system' : 'dark'
+  return { themeSkin, themeMode, logStyle: themeSkin === 'octopus' ? 'octopus' : 'sepia' }
+}
 
 // The Octopus skin is a theme family of its own: two fixed Scandi palettes
 // (warm paper light / warm brown dark) with a mint primary, independent of the
 // Sepia accent picker. Everything else keeps the original Sepia behavior.
-export function themeSkin(theme: string): ThemeSkin {
-  return theme.startsWith('Octopus') ? 'octopus' : 'sepia'
-}
-
-export function themeMode(theme: string, systemLight = false): ThemeMode {
-  if (theme === 'Octopus light') return 'light'
-  if (theme === 'Octopus dark') return 'dark'
-  return theme === 'Light' || (theme === 'System' && systemLight) ? 'light' : 'dark'
-}
 
 const darkAccents: Record<string, [string, string]> = {
   Sage: ['#c4eaaa', '#1a2a1a'],
@@ -36,9 +50,13 @@ export function themeTokens(mode: ThemeMode, accent: string, skin: ThemeSkin = '
   return { accent: accentColor, accentText, connection: accentColor, focus: accentColor }
 }
 
-export function applyTheme(root: HTMLElement, settings: { theme: string; accent: string; reducedMotion: boolean; compact: boolean; language: string }, systemLight = false) {
-  const skin = themeSkin(settings.theme)
-  const mode = themeMode(settings.theme, systemLight)
+export function applyTheme(
+  root: HTMLElement,
+  settings: { themeSkin: ThemeSkin; themeMode: ThemeModeChoice; accent: string; reducedMotion: boolean; compact: boolean; language: string },
+  systemLight = false,
+) {
+  const skin = settings.themeSkin
+  const mode = resolveThemeMode(settings.themeMode, systemLight)
   const tokens = themeTokens(mode, settings.accent, skin)
   root.dataset.theme = mode
   root.dataset.skin = skin

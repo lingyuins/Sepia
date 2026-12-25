@@ -44,21 +44,28 @@ test('external settings replace untouched fields without manufacturing a dirty d
 
 test('external settings merge alongside local preference and normalization edits', () => {
   const baseline = { ...defaultSettings, normalizePrefixes: ['router-'] }
-  const local = { ...baseline, theme: 'Light', normalizePrefixes: ['local-'] }
+  const local = { ...baseline, themeMode: 'light', logStyle: 'octopus', normalizePrefixes: ['local-'] }
   const latest = { ...baseline, workspace: 'Other window', retries: '7', normalizePrefixes: ['remote-'] }
   const merged = mergeSettingsDraft(local, baseline, latest)
-  assert.equal(merged.theme, 'Light')
+  assert.equal(merged.themeMode, 'light')
+  assert.equal(merged.logStyle, 'octopus')
   assert.deepEqual(merged.normalizePrefixes, ['local-'])
   assert.equal(merged.workspace, 'Other window')
   assert.equal(merged.retries, '7')
 })
 
 test('browser storage restores interface preferences and ignores server settings', () => {
+  // Storage written before themes split has no skin, mode or log style of its
+  // own, so the server fields alone are spread here.
+  const { themeSkin, themeMode, logStyle, ...serverFields } = defaultSettings
+  assert.equal(themeSkin, 'sepia')
+  assert.equal(themeMode, 'dark')
+  assert.equal(logStyle, 'sepia')
   const raw = JSON.stringify({
     settings: {
-      ...defaultSettings,
+      ...serverFields,
       language: '简体中文',
-      theme: 'Light',
+      theme: 'Octopus light',
       accent: 'Sky',
       reducedMotion: true,
       compact: true,
@@ -77,19 +84,32 @@ test('browser storage restores interface preferences and ignores server settings
       singBoxPath: '/old/sing-box',
     },
   })
+  // The combined theme name saved by an older console still selects the same
+  // look, and with it the log style that theme used to show.
   const restored = readBrowserSettings(raw)
   assert.equal(restored.language, '简体中文')
-  assert.equal(restored.theme, 'Light')
+  assert.equal(restored.themeSkin, 'octopus')
+  assert.equal(restored.themeMode, 'light')
+  assert.equal(restored.logStyle, 'octopus')
   assert.equal(restored.accent, 'Sky')
   assert.equal(restored.reducedMotion, true)
   assert.equal(restored.compact, true)
   assert.deepEqual(pickInterfacePreferences(restored), {
     language: '简体中文',
-    theme: 'Light',
+    themeSkin: 'octopus',
+    themeMode: 'light',
+    logStyle: 'octopus',
     accent: 'Sky',
     reducedMotion: true,
     compact: true,
   })
+  // A stored choice made after the split is never overridden by the legacy name.
+  const explicit = readBrowserSettings(
+    JSON.stringify({ settings: { theme: 'Octopus light', themeSkin: 'sepia', themeMode: 'system', logStyle: 'sepia' } }),
+  )
+  assert.equal(explicit.themeSkin, 'sepia')
+  assert.equal(explicit.themeMode, 'system')
+  assert.equal(explicit.logStyle, 'sepia')
   for (const key of serverSettingKeys) {
     assert.deepEqual(restored[key], defaultSettings[key], key)
   }
@@ -100,7 +120,7 @@ test('browser storage restores interface preferences and ignores server settings
 
 test('settings save sends only the server fields intentionally changed', () => {
   const baseline = readBrowserSettings(JSON.stringify({
-    settings: { language: '简体中文', theme: 'Light' },
+    settings: { language: '简体中文', themeMode: 'light' },
   }))
   const renamed = { ...baseline, workspace: 'Renamed' }
   const workspacePatch = changedServerSettings(renamed, baseline)

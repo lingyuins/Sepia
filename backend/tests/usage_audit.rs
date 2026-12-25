@@ -1952,3 +1952,66 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
     .unwrap();
     assert_eq!(key_after, key_before);
 }
+
+#[tokio::test]
+async fn thinking_level_is_recorded_per_request_and_exposed_on_the_log() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store
+        .create_client_key(key_input("thinking"))
+        .await
+        .unwrap();
+    let key = &created.plaintext;
+    // No route exists, so each request ends as no_route; the thinking control
+    // of the request itself is still recorded.
+    // OpenAI effort.
+    client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"missing","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    // Anthropic budget -> level.
+    client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model":"missing","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    // Gemini thinking level.
+    client
+        .post(format!("{base}/v1beta/models/missing:generateContent"))
+        .header("x-goog-api-key", key)
+        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}))
+        .send()
+        .await
+        .unwrap();
+    // No thinking control -> nothing recorded.
+    client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"missing","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    let rows: Vec<Value> = get_as(&client, format!("{base}/api/v1/requests"), &admin)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    let levels: Vec<Option<&str>> = rows
+        .iter()
+        .map(|row| row["reasoning_effort"].as_str())
+        .collect();
+    assert_eq!(
+        levels.iter().filter(|level| **level == Some("low")).count(),
+        2
+    );
+    assert!(levels.contains(&Some("high")));
+    assert!(levels.contains(&None));
+}

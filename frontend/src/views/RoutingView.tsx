@@ -45,7 +45,7 @@ import {
   parseAttemptBudget,
   type RouteStrategyId,
 } from '../route-strategy'
-import { themeSkin } from '../theme'
+import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { RouteCards } from '../components/RouteCards'
 import { enabledFirst } from '../management-list'
 import { RouteUpdateQueue, type RouteEdit } from '../route-persist'
@@ -623,7 +623,7 @@ export function RoutingView() {
     onChange: (overlays) => setRouteOverlays(overlays),
     onError: (cause) => notifyRef.current(cause instanceof Error ? cause.message : String(cause)),
   }))
-  const octopus = themeSkin(settings.theme) === 'octopus'
+  const octopus = settings.themeSkin === 'octopus'
 
   const visibleRoutes = useMemo(
     () =>
@@ -773,7 +773,7 @@ export function RoutingView() {
             <RouteCards
               routes={filtered}
               canEdit={canEdit}
-              isDark={settings.theme !== 'Octopus light'}
+              isDark={resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'dark'}
               onToggle={(route, enabled) => updateRoute(route.id, enabled)}
               onEdit={(route) => {
                 setEditing(route)

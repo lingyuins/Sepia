@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { themeTokens, themeSkin, themeMode } from './theme.ts'
+import {
+  legacyThemePreference,
+  resolveThemeMode,
+  themeModeChoices,
+  themeSkins,
+  themeTokens,
+} from './theme.ts'
 
 test('uses the existing accent colors in dark mode', () => {
   assert.deepEqual(themeTokens('dark', 'Sage'), { accent: '#c4eaaa', accentText: '#1a2a1a', connection: '#c4eaaa', focus: '#c4eaaa' })
@@ -24,13 +30,19 @@ test('the Octopus skin pins its Scandi mint palette regardless of accent', () =>
   assert.deepEqual(themeTokens('light', 'Sand', 'octopus'), { accent: '#599576', accentText: '#f9f8f5', connection: '#599576', focus: '#599576' })
 })
 
-test('theme families resolve skin and mode independently of the system preference', () => {
-  assert.equal(themeSkin('Octopus dark'), 'octopus')
-  assert.equal(themeSkin('Octopus light'), 'octopus')
-  assert.equal(themeSkin('Sepia dark'), 'sepia')
-  assert.equal(themeSkin('System'), 'sepia')
-  assert.equal(themeMode('Octopus dark', true), 'dark')
-  assert.equal(themeMode('Octopus light', false), 'light')
-  assert.equal(themeMode('System', true), 'light')
-  assert.equal(themeMode('Sepia dark', true), 'dark')
+test('the colour mode resolves on its own for either theme', () => {
+  assert.equal(resolveThemeMode('dark', true), 'dark')
+  assert.equal(resolveThemeMode('light', false), 'light')
+  assert.equal(resolveThemeMode('system', true), 'light')
+  assert.equal(resolveThemeMode('system', false), 'dark')
+  assert.deepEqual(themeSkins, ['sepia', 'octopus'])
+  assert.deepEqual(themeModeChoices, ['dark', 'light', 'system'])
+})
+
+test('a theme saved before skins and modes split keeps its look and log style', () => {
+  assert.deepEqual(legacyThemePreference('Sepia dark'), { themeSkin: 'sepia', themeMode: 'dark', logStyle: 'sepia' })
+  assert.deepEqual(legacyThemePreference('Light'), { themeSkin: 'sepia', themeMode: 'light', logStyle: 'sepia' })
+  assert.deepEqual(legacyThemePreference('System'), { themeSkin: 'sepia', themeMode: 'system', logStyle: 'sepia' })
+  assert.deepEqual(legacyThemePreference('Octopus dark'), { themeSkin: 'octopus', themeMode: 'dark', logStyle: 'octopus' })
+  assert.deepEqual(legacyThemePreference('Octopus light'), { themeSkin: 'octopus', themeMode: 'light', logStyle: 'octopus' })
 })

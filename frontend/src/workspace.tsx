@@ -4,6 +4,7 @@ import { useGatewayWorkspace, type GatewayWorkspace } from './gateway-workspace'
 import { translations, type TranslationKey } from './i18n'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
 import type { RequestPrivacy } from './privacy.ts'
+import type { ThemeModeChoice, ThemeSkin } from './theme.ts'
 import { localeOf, translate } from './translation'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 
@@ -135,6 +136,9 @@ export type RequestRecord = {
   route: string
   clientIp: string | null
   userAgent: string | null
+  // Thinking level the client asked for (low, high, none …); null when the
+  // request carried no thinking control.
+  reasoningEffort: string | null
   // What the privacy policy did with the request; null when protection was
   // off or nothing sensitive was found.
   privacy: RequestPrivacy | null
@@ -186,7 +190,10 @@ export type Settings = {
   affinity: boolean
   affinityTtl: string
   circuitBreaker: boolean
-  theme: string
+  themeSkin: ThemeSkin
+  themeMode: ThemeModeChoice
+  /** Request-log layout; independent of the theme. */
+  logStyle: 'sepia' | 'octopus'
   accent: string
   reducedMotion: boolean
   compact: boolean

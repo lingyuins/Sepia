@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { ProviderCell, StatusBadge } from '../components/UI'
+import { ProviderCell, StatusBadge, ThinkingBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api, mapRequest, type ApiLiveRequests, type ApiRequestPage } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -20,7 +20,7 @@ import {
   liveProgressMap,
   type LiveRequestProgress,
 } from '../request-live'
-import { themeSkin } from '../theme'
+import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
 
@@ -70,6 +70,7 @@ export function RequestsTable({
                     <Bot size={13} />
                     {row.model}
                   </span>
+                  {row.reasoningEffort && <ThinkingBadge level={row.reasoningEffort} />}
                 </td>
                 <td data-label={t('route')}>
                   <code className="mono">{row.route}</code>
@@ -124,7 +125,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
     '/api/v1/requests', 8, { search: query.trim(), provider, status }, workspaceRequests,
   )
   const rows = useMemo(() => result?.items.map(mapRequest) ?? [], [result])
-  const octopus = themeSkin(settings.theme) === 'octopus'
+  const logCards = settings.logStyle === 'octopus'
 
   // Live log stream (Issue #10): while any row is in flight, one 1 s clock
   // drives the elapsed counters AND the progress poll — the gateway keeps
@@ -262,11 +263,11 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
 
       {failed && <div role="alert" className="empty-state">{t('requestLoadFailed')}</div>}
       {!result && loading && <div className="empty-state">{t('loading')}</div>}
-      {result && (octopus ? (
+      {result && (logCards ? (
         <RequestLogCards
           rows={rows}
           onSelect={onSelect}
-          isDark={settings.theme !== 'Octopus light'}
+          isDark={resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'dark'}
           live={live}
           nowMs={nowMs}
         />

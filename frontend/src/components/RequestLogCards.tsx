@@ -25,7 +25,7 @@ import {
   liveCharsPerSecond,
   type LiveRequestProgress,
 } from '../request-live'
-import { StatusBadge } from './UI'
+import { StatusBadge, ThinkingBadge } from './UI'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 
 // Octopus-style log card: brand avatar + requested model → endpoint → channel
@@ -153,6 +153,7 @@ export function RequestLogCards({
               <ModelAvatar model={row.requestedModel} size={36} isDark={isDark} />
               <div className="log-card-chain">
                 <strong className="mono" title={row.requestedModel}>{row.requestedModel}</strong>
+                {row.reasoningEffort && <ThinkingBadge level={row.reasoningEffort} />}
                 <ArrowRight size={13} aria-hidden="true" />
                 <span className="log-badge" style={{ background: `${endpoint.color}1f`, color: endpoint.color }}>
                   {t(endpoint.label)}

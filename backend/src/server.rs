@@ -1,6 +1,8 @@
 use crate::{
     KeyStore, ProviderProtocol, Store,
-    protocol::{ChatResponse, Protocol, StreamEvent, decode_request, decode_response},
+    protocol::{
+        ChatResponse, Protocol, StreamEvent, decode_request, decode_response, thinking_level,
+    },
     relay::{json_response, stream_response},
 };
 use axum::{
@@ -640,6 +642,18 @@ pub async fn relay(
             .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
             .await;
     }
+    // Gemini keeps its thinking control inside `generationConfig`, which the
+    // decoder folds into typed fields rather than the passthrough; it is read
+    // before the body is consumed.
+    let gemini_thinking = match &inbound {
+        InboundProtocol::Gemini { .. } => body
+            .get("generationConfig")
+            .and_then(|config| config.get("thinkingConfig"))
+            .and_then(|config| {
+                thinking_level(config.get("thinkingLevel"), config.get("thinkingBudget"))
+            }),
+        _ => None,
+    };
     let decoded_request = match &inbound {
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
             .map(|(request, mut context)| {
@@ -668,6 +682,12 @@ pub async fn relay(
         .store
         .set_request_model(&request_id, &request.model)
         .await;
+    if let Some(effort) = gemini_thinking.or_else(|| request.reasoning_effort()) {
+        let _ = state
+            .store
+            .set_request_reasoning_effort(&request_id, &effort)
+            .await;
+    }
     // The row now carries its requested model; open consoles show the
     // in-flight card from here until the terminal outcome publishes again.
     state.announce_request();
