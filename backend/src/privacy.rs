@@ -1373,9 +1373,10 @@ mod tests {
     }
 
     fn request_with(text: &str) -> ChatRequest {
-        let mut request = ChatRequest::default();
-        request.messages = vec![crate::protocol::Message::new(Role::User, text)];
-        request
+        ChatRequest {
+            messages: vec![crate::protocol::Message::new(Role::User, text)],
+            ..ChatRequest::default()
+        }
     }
 
     #[test]
