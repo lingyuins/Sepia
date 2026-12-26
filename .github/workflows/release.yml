@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-test.*"
   workflow_dispatch:
 
 permissions:
@@ -15,94 +16,7 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: sepia_test
-          POSTGRES_PASSWORD: postgres-${{ github.run_id }}-${{ github.run_attempt }}
-        ports: ["127.0.0.1::5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sepia_test"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_DATABASE: sepia_test
-          MYSQL_ROOT_HOST: '%'
-          MYSQL_ROOT_PASSWORD: mysql-${{ github.run_id }}-${{ github.run_attempt }}
-        ports: ["127.0.0.1::3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
-          --health-interval 5s --health-timeout 5s --health-retries 30
-      redis:
-        image: redis:7-alpine
-        ports: ["127.0.0.1::6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Check release metadata stays synchronized
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' backend/Cargo.toml | head -n 1)
-          node scripts/release-version.mjs --check "$version"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy,rustfmt
-      - run: npm ci --prefix frontend
-      - run: npm run typecheck --prefix frontend
-      - run: npm test --prefix frontend
-      - run: npm run build --prefix frontend
-      - run: cargo fmt --manifest-path backend/Cargo.toml --check
-      - run: cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
-      - name: Build gateway binary once for lifecycle verification
-        run: cargo build --manifest-path backend/Cargo.toml --locked
-      - name: Install pinned sing-box for real tunnel tests
-        shell: bash
-        run: node scripts/fetch-sing-box.mjs
-      - name: Run backend tests against dedicated SQL and Redis services
-        env:
-          SEPIA_TEST_POSTGRES_URL: postgres://postgres:postgres-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/sepia_test
-          SEPIA_TEST_MYSQL_URL: mysql://root:mysql-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/sepia_test
-          SEPIA_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/0
-          SEPIA_TEST_SING_BOX: ${{ runner.temp }}/sing-box
-        run: cargo test --manifest-path backend/Cargo.toml
-      - name: Install Chromium for browser smoke test
-        working-directory: frontend
-        run: node node_modules/playwright-core/cli.js install --with-deps chromium
-      - name: Run isolated browser console smoke test
-        working-directory: frontend
-        shell: bash
-        env:
-          SEPIA_SMOKE_GATEWAY: ${{ github.workspace }}/backend/target/debug/sepia-gateway
-        run: |
-          export SEPIA_SMOKE_BROWSER="$(node --input-type=module -e "import { chromium } from 'playwright-core'; console.log(chromium.executablePath())")"
-          test -x "$SEPIA_SMOKE_BROWSER"
-          npm run smoke
-      - name: Verify database switch and self-update across real process restarts
-        run: node scripts/verify-lifecycle.mjs
-      - name: Require tag to match Cargo package version
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' backend/Cargo.toml | head -n 1)
-          tag_version=${GITHUB_REF_NAME#v}
-          if [[ -z "$cargo_version" || "$cargo_version" != "$tag_version" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match Cargo version $cargo_version" >&2
-            exit 1
-          fi
-
+    uses: ./.github/workflows/tests.yml
   native:
     needs: verify
     runs-on: ${{ matrix.os }}

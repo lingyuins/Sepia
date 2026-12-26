@@ -1,0 +1,423 @@
+name: Prerelease
+
+# Publishes a test build from a tag named vX.Y.Z-test.N: the same checks,
+# native archives and multi-architecture container images as a release,
+# but as a GitHub prerelease under `test` image tags only. `latest`, the
+# release version tags and `releases/latest` (which the in-app updater
+# reads) are never touched, so a test build never reaches a gateway
+# through self-update.
+
+on:
+  push:
+    tags:
+      - "v*-test.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/tests.yml
+    with:
+      require_version_tag: false
+
+  tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Require the tag to be the package version plus -test.N
+        id: version
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' backend/Cargo.toml | head -n 1)
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(.+)-test\.[0-9]+$ || "${BASH_REMATCH[1]}" != "$cargo_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME must be v$cargo_version-test.N" >&2
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#v}" >>"$GITHUB_OUTPUT"
+  native:
+    needs: [verify, tag]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS builds are paused: GitHub's hosted macOS runners stopped
+        # acquiring these jobs (cancelled while queued with no steps run),
+        # which blocked every release. Add macos-15-intel (macos-x64) and
+        # macos-15 (macos-arm64) back here and raise the archive count in the
+        # release job when they are resumed.
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x64
+            executable: sepia-gateway.exe
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x64
+            executable: sepia-gateway
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-arm64
+            executable: sepia-gateway
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: npm ci --prefix frontend
+      - run: npm run build --prefix frontend
+      - name: Build Linux binary from the Debian Bullseye baseline
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          image="sepia-native-builder-${{ matrix.artifact }}"
+          container="sepia-native-container-${{ matrix.artifact }}"
+          docker build --target backend --tag "$image" .
+          docker create --name "$container" "$image" >/dev/null
+          mkdir -p "backend/target/${{ matrix.target }}/release"
+          docker cp "$container:/out/${{ matrix.executable }}" \
+            "backend/target/${{ matrix.target }}/release/${{ matrix.executable }}"
+          docker rm "$container" >/dev/null
+      - name: Build non-Linux native binary
+        if: ${{ !startsWith(matrix.os, 'ubuntu') }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path backend/Cargo.toml
+      - name: Use the prerelease tag as the package version
+        shell: bash
+        run: echo "PACKAGE_VERSION=${{ needs.tag.outputs.version }}" >>"$GITHUB_ENV"
+      - name: Package native release
+        shell: bash
+        run: bash scripts/package-release.sh "$PACKAGE_VERSION" "${{ matrix.artifact }}" "backend/target/${{ matrix.target }}/release/${{ matrix.executable }}" "dist/sepia-$PACKAGE_VERSION-${{ matrix.artifact }}.tar.gz"
+      - name: Start unpacked native release
+        shell: bash
+        run: |
+          mkdir -p smoke
+          tar -xzf "dist/sepia-$PACKAGE_VERSION-${{ matrix.artifact }}.tar.gz" -C smoke
+          bash scripts/smoke-release.sh "smoke/sepia-$PACKAGE_VERSION-${{ matrix.artifact }}" ${{ matrix.artifact == 'windows-x64' && '15100' || '15000' }}
+      # Prove the Bullseye glibc baseline on the oldest supported hosts instead
+      # of only on the ubuntu-24.04 runner: Debian 11 (glibc 2.31, amd64) and
+      # Ubuntu 20.04 (glibc 2.31, arm64) run the same packaged smoke script.
+      # The official buildpack-deps *-curl variants ship curl + ca-certificates
+      # on those exact bases — installing via apt inside the bare images 404s
+      # once the frozen index's package versions rotate out of the mirror pool.
+      - name: Smoke unpacked release on the oldest supported glibc
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
+        shell: bash
+        run: |
+          image=${{ matrix.artifact == 'linux-arm64' && 'buildpack-deps:focal-curl' || 'buildpack-deps:bullseye-curl' }}
+          docker run --rm --network host \
+            -v "$PWD/smoke/sepia-$PACKAGE_VERSION-${{ matrix.artifact }}:/package:ro" \
+            -v "$PWD/scripts/smoke-release.sh:/smoke-release.sh:ro" \
+            "$image" bash /smoke-release.sh /package 15200
+      - name: Create SHA-256 checksum
+        shell: bash
+        working-directory: dist
+        run: |
+          archive=sepia-$PACKAGE_VERSION-${{ matrix.artifact }}.tar.gz
+          if [[ "${{ matrix.artifact }}" == windows-* ]]; then
+            output=$(certutil -hashfile "$archive" SHA256)
+            hash=$(printf '%s\n' "$output" | sed -n '2p' | tr -d ' \r')
+            if [[ ! "$hash" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+              echo "Unable to parse certutil SHA-256 output" >&2
+              exit 1
+            fi
+            printf '%s  %s\n' "${hash,,}" "$archive" >"$archive.sha256"
+          else
+            sha256sum "$archive" >"$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.artifact }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  docker:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - name: Build container natively without publishing
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          tags: sepia:smoke
+          outputs: type=docker,dest=/tmp/sepia-${{ matrix.arch }}.tar
+          cache-from: type=gha,scope=sepia-${{ matrix.arch }}
+          cache-to: type=gha,scope=sepia-${{ matrix.arch }},mode=max
+          provenance: false
+          sbom: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-${{ matrix.arch }}
+          path: /tmp/sepia-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-publish:
+    needs: docker
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: docker-*
+          path: /tmp/docker-images
+          merge-multiple: true
+      - name: Load AMD64 container for smoke testing
+        run: |
+          docker load --input /tmp/docker-images/sepia-amd64.tar
+          docker tag sepia:smoke sepia:smoke-amd64
+      - name: Verify container persistence and wrong-key rejection
+        shell: bash
+        run: |
+          set -euo pipefail
+          master=MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+          volume=$(docker volume create)
+          container=
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker rm -f "$container" >/dev/null 2>&1 || true
+            fi
+            docker volume rm "$volume" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          container=$(docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY="$master" -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -p 127.0.0.1:15000:5000 -v "$volume:/data" sepia:smoke)
+          ready=false
+          for _ in {1..60}; do
+            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":false}' ]]; then
+              ready=true
+              break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs "$container"
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:15000/ | grep -F '<div id="root"></div>' >/dev/null
+          curl -fsS -X POST http://127.0.0.1:15000/api/v1/auth/bootstrap -H 'Content-Type: application/json' -d '{"username":"admin","password":"release-smoke-password","token":"release-smoke"}' | grep -F '"initialized":true' >/dev/null
+          curl -fsS -X POST http://127.0.0.1:15000/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"release-smoke-password"}' | grep -F '"authenticated":true' >/dev/null
+          docker logs "$container" >"$RUNNER_TEMP/container.log" 2>&1
+          docker rm -f "$container" >/dev/null
+          container=$(docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY="$master" -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -p 127.0.0.1:15000:5000 -v "$volume:/data" sepia:smoke)
+          for _ in {1..60}; do
+            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":true}' ]]; then
+              break
+            fi
+            sleep 1
+          done
+          [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status)" == '{"initialized":true}' ]]
+          curl -fsS -X POST http://127.0.0.1:15000/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"release-smoke-password"}' | grep -F '"authenticated":true' >/dev/null
+          docker rm -f "$container" >/dev/null
+          if docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY=MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE= -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -v "$volume:/data" sepia:smoke >"$RUNNER_TEMP/wrong-key-id"; then
+            container=$(cat "$RUNNER_TEMP/wrong-key-id")
+            for _ in {1..30}; do
+              [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == false ]] && break
+              sleep 1
+            done
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+              echo 'Container accepted a changed master key' >&2
+              exit 1
+            fi
+            docker logs "$container" >"$RUNNER_TEMP/wrong-key.log" 2>&1
+            if ! grep -F 'master key cannot decrypt existing database credentials' "$RUNNER_TEMP/wrong-key.log" >/dev/null; then
+              cat "$RUNNER_TEMP/wrong-key.log" >&2
+              echo 'Container stopped without the expected master-key rejection' >&2
+              exit 1
+            fi
+            docker rm "$container" >/dev/null
+            container=
+          else
+            echo 'Unable to start wrong-key smoke container' >&2
+            exit 1
+          fi
+          if grep -F "$master" "$RUNNER_TEMP/container.log"; then
+            echo 'Container log exposed the master key' >&2
+            exit 1
+          fi
+      - name: Verify bare container run keeps its generated master key
+        shell: bash
+        run: |
+          set -euo pipefail
+          volume=$(docker volume create)
+          container=
+          cleanup() {
+            if [[ -n "$container" ]]; then
+              docker rm -f "$container" >/dev/null 2>&1 || true
+            fi
+            docker volume rm "$volume" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          container=$(docker run -d --name sepia-bare-smoke -e SEPIA_BOOTSTRAP_TOKEN=bare-smoke -p 127.0.0.1:15001:5000 -v "$volume:/data" sepia:smoke)
+          ready=false
+          for _ in {1..60}; do
+            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":false}' ]]; then
+              ready=true
+              break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs "$container"
+            exit 1
+          fi
+          docker exec "$container" test -s /data/master-key
+          curl -fsS -X POST http://127.0.0.1:15001/api/v1/auth/bootstrap -H 'Content-Type: application/json' -d '{"username":"admin","password":"bare-smoke-password","token":"bare-smoke"}' | grep -F '"initialized":true' >/dev/null
+          docker rm -f "$container" >/dev/null
+          container=$(docker run -d --name sepia-bare-smoke -e SEPIA_BOOTSTRAP_TOKEN=bare-smoke -p 127.0.0.1:15001:5000 -v "$volume:/data" sepia:smoke)
+          for _ in {1..60}; do
+            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":true}' ]]; then
+              break
+            fi
+            sleep 1
+          done
+          [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status)" == '{"initialized":true}' ]]
+          curl -fsS -X POST http://127.0.0.1:15001/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"bare-smoke-password"}' | grep -F '"authenticated":true' >/dev/null
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Require Docker Hub configuration
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo 'Set Actions variable DOCKERHUB_USERNAME and secret DOCKERHUB_TOKEN before tagging a release' >&2
+            exit 1
+          fi
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Resolve both registry image tags
+        id: metadata
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ghcr.io/${{ github.repository }}
+            ${{ vars.DOCKERHUB_USERNAME }}/sepia
+          # Test builds never move `latest` or a release version tag:
+          # `test` always points at the newest test build.
+          tags: |
+            type=raw,value=${{ github.ref_name }}
+            type=raw,value=${{ needs.tag.outputs.version }}
+            type=raw,value=test
+      - name: Push both architecture images to both registries
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          ghcr="ghcr.io/${GITHUB_REPOSITORY,,}"
+          hub="${DOCKERHUB_USERNAME}/sepia"
+          declare -A digests
+          for arch in amd64 arm64; do
+            docker load --input "/tmp/docker-images/sepia-${arch}.tar"
+            docker tag "sepia:smoke" "sepia:smoke-${arch}"
+            for repo in "$ghcr" "$hub"; do
+              ref="$repo:build-${GITHUB_SHA::12}-${arch}"
+              docker tag "sepia:smoke-${arch}" "$ref"
+              docker push "$ref"
+              digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Unexpected digest for $ref: $digest" >&2
+                exit 1
+              fi
+              digests["${repo}|${arch}"]="$digest"
+            done
+          done
+          {
+            echo "ghcr_amd64=${digests["$ghcr|amd64"]}"
+            echo "ghcr_arm64=${digests["$ghcr|arm64"]}"
+            echo "hub_amd64=${digests["$hub|amd64"]}"
+            echo "hub_arm64=${digests["$hub|arm64"]}"
+          } >>"$GITHUB_OUTPUT"
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+      - name: Create multi-architecture manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ghcr="ghcr.io/${GITHUB_REPOSITORY,,}"
+          hub="${DOCKERHUB_USERNAME}/sepia"
+          tags="$METADATA_TAGS"
+          for repo in "$ghcr" "$hub"; do
+            if [[ "$repo" == "$ghcr" ]]; then
+              amd64="${{ steps.push.outputs.ghcr_amd64 }}"
+              arm64="${{ steps.push.outputs.ghcr_arm64 }}"
+            else
+              amd64="${{ steps.push.outputs.hub_amd64 }}"
+              arm64="${{ steps.push.outputs.hub_arm64 }}"
+            fi
+            while IFS= read -r tag; do
+              [[ -n "$tag" ]] || continue
+              docker buildx imagetools create \
+                --tag "$tag" \
+                "$repo@$amd64" "$repo@$arm64"
+            done <<<"$tags"
+          done
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          METADATA_TAGS: ${{ steps.metadata.outputs.tags }}
+
+  prerelease:
+    needs: [native, docker-publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: dist/
+          merge-multiple: true
+      - name: Verify all native archive checksums
+        working-directory: dist
+        run: |
+          [[ $(find . -maxdepth 1 -name '*.tar.gz' | wc -l) -eq 3 ]]
+          sha256sum -c ./*.sha256
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: Sepia ${{ github.ref_name }} (test build)
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
+

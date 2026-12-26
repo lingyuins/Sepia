@@ -548,7 +548,7 @@ Vite 将 `/api` 和 `/v1` 代理到 `http://127.0.0.1:5000`。可通过 `SEPIA_G
 | `deploy/` | PostgreSQL、MySQL、Redis 独立 Compose 示例与 systemd 服务单元 |
 | `scripts/release-version.mjs` | 发布版本元数据同步与检查 |
 | `scripts/` | 原生包打包与解压启动检查 |
-| `.github/workflows/` | 唯一验证、构建与发布 workflow |
+| `.github/workflows/` | 验证（`tests.yml`）、正式发布（`release.yml`）与测试版本（`prerelease.yml`）三个 workflow |
 | `start.cmd` | Windows 开发启动脚本 |
 | `temp/` | 本地临时文件，内容不进入 Git |
 
@@ -564,15 +564,19 @@ git diff --check
 git status --short
 ```
 
-`release-version.mjs` 检查 Cargo 包版本、前端包及 lockfile、Cargo lockfile 和 README 版本示例是否一致；它不编译或安装依赖。确认差异后提交版本文件，先推送 `main`，再推送 `vX.Y.Z` 注解 Tag。Release workflow 会在 GitHub runner 上执行全部前端和 Rust 检查、五个原生平台打包及 smoke test、双架构 Docker 构建和容器检查，只有全部通过后才发布 GitHub Release 和镜像。
+`release-version.mjs` 检查 Cargo 包版本、前端包及 lockfile、Cargo lockfile 和 README 版本示例是否一致；它不编译或安装依赖。确认差异后提交版本文件，先推送 `main`，再推送 `vX.Y.Z` 注解 Tag。Release workflow 会在 GitHub runner 上执行全部前端和 Rust 检查、三个原生平台打包及 smoke test、双架构 Docker 构建和容器检查，只有全部通过后才发布 GitHub Release 和镜像。
 
-如果需要在 Tag 前先做一次远程预检，可执行：
+仓库有三个 workflow：
+
+- **Tests**（`tests.yml`）：推送到 `main`、提交 Pull Request 或手动触发时运行全部检查，不打包、不发布。Release 和 Prerelease 把它作为验证作业调用，三处共用同一套检查。
+- **Release**（`release.yml`）：由 `vX.Y.Z` Tag 触发（`v*-test.*` 除外），也可以手动触发做一次远程预检——预检会完成验证和构建，但不创建 Release、不推送镜像。
+- **Prerelease**（`prerelease.yml`）：由 `vX.Y.Z-test.N` 形式的 Tag 触发，其中 `X.Y.Z` 必须等于当前 Cargo 包版本。它会构建同样的原生安装包和双架构镜像，发布为 GitHub 预发布版本，镜像只打 `vX.Y.Z-test.N`、`X.Y.Z-test.N` 和 `test` 标签，不会更新 `latest`，也不会被应用内更新读取。用于在正式发版前测试某个提交。
+
+只验证不需要发布时，也可手动触发 Tests：
 
 ```sh
-gh workflow run release.yml --repo lingyuins/Sepia --ref main
+gh workflow run tests.yml --repo lingyuins/Sepia --ref main
 ```
-
-该 `workflow_dispatch` 运行会完成远程验证和构建，但不创建 Release、不推送镜像。预检通过后仍由正式 `vX.Y.Z` Tag 完成发布；预检和 Tag 会各运行一次 workflow。小改动或仅版本升级时可直接使用 Tag 路径。
 
 下面的命令仅用于**有明确需要的本地开发调试**，不是发布前置条件：
 
@@ -1138,7 +1142,7 @@ Vite proxies `/api` and `/v1` to `http://127.0.0.1:5000`. Set `SEPIA_GATEWAY_URL
 | `deploy/` | Standalone PostgreSQL, MySQL, and Redis Compose examples plus a systemd unit |
 | `scripts/release-version.mjs` | Release metadata synchronization and checks |
 | `scripts/` | Native archive packaging and extracted-startup checks |
-| `.github/workflows/` | Single verification, build, and release workflow |
+| `.github/workflows/` | Three workflows: verification (`tests.yml`), formal release (`release.yml`) and test builds (`prerelease.yml`) |
 | `start.cmd` | Windows development launcher |
 | `temp/` | Local scratch files; contents are excluded from Git |
 
@@ -1156,13 +1160,17 @@ git status --short
 
 `release-version.mjs` checks the Cargo package version, frontend package and lockfile versions, Cargo lockfile, and README version examples without compiling or installing dependencies. After reviewing the diff, commit the version files, push `main`, then push the annotated `vX.Y.Z` tag. The Release workflow runs all frontend and Rust checks, native packaging and smoke tests for Windows x64, Linux x64, and Linux ARM64, dual-architecture Docker builds, and container checks on GitHub runners. It publishes the GitHub Release and images only after all required jobs pass.
 
-For an optional remote preflight before tagging, run:
+The repository has three workflows:
+
+- **Tests** (`tests.yml`): runs every check on pushes to `main`, pull requests and manual dispatch; it does not package or publish. Release and Prerelease call it as their verification job, so all three share one set of checks.
+- **Release** (`release.yml`): triggered by a `vX.Y.Z` tag (excluding `v*-test.*`), or by manual dispatch as a remote preflight that verifies and builds without creating a Release or publishing images.
+- **Prerelease** (`prerelease.yml`): triggered by a tag of the form `vX.Y.Z-test.N`, where `X.Y.Z` must equal the current Cargo package version. It builds the same native archives and dual-architecture images and publishes them as a GitHub pre-release; images are tagged `vX.Y.Z-test.N`, `X.Y.Z-test.N` and `test` only, `latest` is never moved, and the in-app updater never sees them. Use it to try a commit before a formal release.
+
+To run the checks without publishing, dispatch Tests directly:
 
 ```sh
-gh workflow run release.yml --repo lingyuins/Sepia --ref main
+gh workflow run tests.yml --repo lingyuins/Sepia --ref main
 ```
-
-That `workflow_dispatch` run performs remote verification and builds but does not create a Release or publish images. The formal `vX.Y.Z` tag still performs the publication; preflight and tagging each run the workflow. For small changes or version-only updates, use the direct tag path.
 
 The following commands are for **explicit local development debugging**, not release prerequisites:
 
