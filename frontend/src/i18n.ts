@@ -629,6 +629,7 @@ export const translations = {
   logStyleSepia: ['Sepia style', 'Sepia 样式', 'Sepia スタイル'],
   logStyleOctopus: ['Octopus style', 'Octopus 样式', 'Octopus スタイル'],
   thinkingLevel: ['Thinking level requested by the client', '客户端请求的思考等级', 'クライアントが指定した思考レベル'],
+  thinkingLevelLabel: ['Thinking level', '思考等级', '思考レベル'],
   octopusSkinNote: ['The Octopus theme uses the warm Scandi palette and shows the Routing page as cards. The accent picker only applies to the Sepia theme.', 'Octopus 主题使用暖色 Scandi 配色，路由页显示为卡片；强调色选择仅作用于 Sepia 主题。', 'Octopus テーマは暖色系の Scandi パレットを使い、ルーティングをカード表示にします。アクセントカラーは Sepia テーマにのみ適用されます。'],
   accentColor: ['Accent color', '强调色', 'アクセントカラー'],
   reduceMotion: ['Reduce motion', '减少动效', '動きを減らす'],
