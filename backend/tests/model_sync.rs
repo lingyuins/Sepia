@@ -53,18 +53,34 @@ async fn admin(client: &reqwest::Client, address: SocketAddr) -> String {
 }
 
 #[tokio::test]
-async fn provider_model_sync_does_not_prune_when_any_key_catalog_fails() {
+async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let failing_all = Arc::new(AtomicBool::new(false));
+    let upstream_failing_all = failing_all.clone();
     let upstream = serve(Router::new().route(
         "/v1/models",
-        get(|headers: HeaderMap| async move {
-            if headers.get("authorization").unwrap().to_str().unwrap() == "Bearer second-key" {
+        get(move |headers: HeaderMap| async move {
+            if upstream_failing_all.load(Ordering::SeqCst) {
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"error":"temporary failure"})),
                 )
                     .into_response();
             }
-            Json(json!({"data":[{"id":"gpt-new"}]})).into_response()
+            match headers.get("authorization").unwrap().to_str().unwrap() {
+                "Bearer first-key" => (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":"invalid api key"})),
+                )
+                    .into_response(),
+                "Bearer second-key" => {
+                    Json(json!({"data":[{"id":"gpt-new"},{"id":"shared"}]})).into_response()
+                }
+                _ => Json(json!({"data":[{"id":"claude-new"},{"id":"shared"}]})).into_response(),
+            }
         }),
     ))
     .await;
@@ -75,10 +91,10 @@ async fn provider_model_sync_does_not_prune_when_any_key_catalog_fails() {
     let provider = store
         .create_provider(
             NewProvider {
-                name: "catalog partial failure".into(),
+                name: "failing key".into(),
                 protocol: ProviderProtocol::OpenAI,
                 endpoint: format!("http://{upstream}/v1"),
-                models: vec!["gpt-old".into()],
+                models: vec!["gpt-old".into(), "shared".into()],
                 plugin_id: None,
                 mode: "single".into(),
                 rewrite: Default::default(),
@@ -91,6 +107,10 @@ async fn provider_model_sync_does_not_prune_when_any_key_catalog_fails() {
         .unwrap();
     store
         .add_provider_key(provider.id, "second-key", None, None, &KeyStore::testing())
+        .await
+        .unwrap();
+    store
+        .add_provider_key(provider.id, "third-key", None, None, &KeyStore::testing())
         .await
         .unwrap();
     let route = store
@@ -116,19 +136,86 @@ async fn provider_model_sync_does_not_prune_when_any_key_catalog_fails() {
             "http://{address}/api/v1/providers/{}/models/sync",
             provider.id
         ))
-        .header("cookie", cookie)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    // One revoked key must not block the catalog the other keys report: the
+    // union of the keys that answer replaces the catalog, and the failed key
+    // is named in the result.
+    assert_eq!(body["added_models"], 2);
+    assert_eq!(body["removed_models"], 1);
+    assert_eq!(
+        body["key_errors"],
+        json!([{
+            "key_index": 1,
+            "message": "provider returned HTTP 401 Unauthorized: invalid api key"
+        }])
+    );
+    assert_eq!(body["models"], json!(["claude-new", "gpt-new", "shared"]));
+    // The response carries the status the console will show for this sync.
+    assert_eq!(
+        body["last_error"],
+        "synced from 2 of 3 keys; key 1 failed discovery"
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["claude-new", "gpt-new", "shared"]
+    );
+    let routes = store.routes().await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].id, route.id);
+    assert_eq!(routes[0].candidates, [(provider.id, "gpt-new".into())]);
+    // The stored status names the failing key without the upstream message.
+    assert_eq!(
+        store
+            .provider_model_sync_state(provider.id)
+            .await
+            .unwrap()
+            .2,
+        "synced from 2 of 3 keys; key 1 failed discovery"
+    );
+    let listed: Value = client
+        .get(format!("http://{address}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed[0]["model_sync_last_error"],
+        "synced from 2 of 3 keys; key 1 failed discovery"
+    );
+
+    // When no key answers at all the catalog stays untouched, as before.
+    failing_all.store(true, Ordering::SeqCst);
+    let response = client
+        .post(format!(
+            "http://{address}/api/v1/providers/{}/models/sync",
+            provider.id
+        ))
+        .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
     assert_eq!(
         store.provider(provider.id).await.unwrap().models,
-        ["gpt-old"]
+        ["claude-new", "gpt-new", "shared"]
     );
-    let routes = store.routes().await.unwrap();
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].id, route.id);
-    assert_eq!(routes[0].candidates, [(provider.id, "gpt-old".into())]);
+    assert_eq!(
+        store
+            .provider_model_sync_state(provider.id)
+            .await
+            .unwrap()
+            .2,
+        "model discovery failed"
+    );
 }
 
 #[tokio::test]
@@ -257,6 +344,8 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
         .unwrap();
     assert_eq!(synced.status(), 200);
     let sync_result: Value = synced.json().await.unwrap();
+    assert_eq!(sync_result["key_errors"], json!([]));
+    assert_eq!(sync_result["last_error"], Value::Null);
     assert_eq!(sync_result["added_models"], 2);
     assert_eq!(sync_result["removed_models"], 1);
     assert_eq!(sync_result["added_candidates"], 4);

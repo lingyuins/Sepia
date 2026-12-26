@@ -418,15 +418,23 @@ fn start_background(state: &AppState) {
                 match model_sync_state.store.due_provider_model_syncs().await {
                     Ok(provider_ids) => {
                         for provider_id in provider_ids {
-                            if let Err(message) = sepia_gateway::model_sync::sync_provider(
+                            match sepia_gateway::model_sync::sync_provider(
                                 &model_sync_state,
                                 provider_id,
                             )
                             .await
                             {
-                                eprintln!(
+                                Ok(result) => {
+                                    for key in result.key_errors {
+                                        eprintln!(
+                                            "provider model sync for {provider_id} skipped key {}: {}",
+                                            key.key_index, key.message
+                                        );
+                                    }
+                                }
+                                Err(message) => eprintln!(
                                     "provider model sync failed for {provider_id}: {message}"
-                                );
+                                ),
                             }
                         }
                     }

@@ -34,6 +34,14 @@ export function updateProviderKeyValue<Check, Probe>(
   )
 }
 
+// A key can only serve the provider models its own catalog lists, so a
+// limited scope starts from that intersection in provider order; models the
+// upstream lists but the provider does not carry are not part of the scope.
+export function detectedKeyScope(catalog: string[], detected: string[]): string[] {
+  const available = new Set(detected)
+  return catalog.filter((model) => available.has(model))
+}
+
 // A stored key with a non-empty value is replaced in place by its stored id
 // (providerInput emits it only in key_replacements), so it must not also enter
 // removed_key_ids. Blank stored keys stay untouched; dropped endpoints still

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { mapProvider, providerInput } from './api.ts'
-import { planProviderKeySave, updateProviderKeyValue } from './key-drafts.ts'
+import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue } from './key-drafts.ts'
 
 const remoteProvider = {
   id: 7,
@@ -43,6 +43,16 @@ const addedKey = {
   endpointId: 100,
   storedId: null,
 }
+
+test('a limited scope starts from the provider models the key itself can see', () => {
+  // Provider order is kept and models only the upstream carries stay out.
+  assert.deepEqual(
+    detectedKeyScope(['m', 'm2', 'm3'], ['m3', 'upstream-only', 'm']),
+    ['m', 'm3'],
+  )
+  // Nothing in common leaves an empty scope for the operator to fill.
+  assert.deepEqual(detectedKeyScope(['m'], ['other']), [])
+})
 
 test('editing a stored key value preserves its model scope and clears feedback', () => {
   const withFeedback = {

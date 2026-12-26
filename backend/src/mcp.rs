@@ -1946,7 +1946,7 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "sync_provider_models",
             true,
-            "Discover one provider's current model catalog from its saved keys and merge it, like the console's manual model sync: new models are added, stale models and their route candidates removed, and every route's match patterns reconciled with the new catalog. Any key discovery failure or an empty result aborts without changes.",
+            "Discover one provider's current model catalog from its saved keys and merge it, like the console's manual model sync: new models are added, stale models and their route candidates removed, and every route's match patterns reconciled with the new catalog. The catalog is the union of the keys that answer; keys that fail discovery (for example a revoked key) are skipped and listed in key_errors. The sync aborts without changes only when no key answers or the result is empty.",
             schema(json!({"id": integer("Provider id")}), &["id"]),
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;

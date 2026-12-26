@@ -8,7 +8,7 @@ import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-m
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
-import { planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
+import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
 
@@ -59,6 +59,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
   const [autoSyncModels, setAutoSyncModels] = useState(provider?.autoSyncModels ?? false)
   const [modelSyncBusy, setModelSyncBusy] = useState(false)
+  // Status of the sync run inside this dialog; the provider row the dialog was
+  // opened from keeps the status from before that run.
+  const [modelSyncStatus, setModelSyncStatus] = useState<string | null>(null)
   const [modelDraft, setModelDraft] = useState('')
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
@@ -67,6 +70,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [fetchResults, setFetchResults] = useState<{ keyId: number; models: string[] | null; error: string | null }[]>([])
   const [removedKeyIds, setRemovedKeyIds] = useState<number[]>([])
   const [probing, setProbing] = useState(false)
+  const [scopeDetecting, setScopeDetecting] = useState<number[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
   const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
@@ -97,12 +101,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setModels([...(provider?.modelsList || [])])
     setAutoSyncModels(provider?.autoSyncModels ?? false)
     setModelSyncBusy(false)
+    setModelSyncStatus(null)
     setModelDraft('')
     setModelSettingsOpen(false)
     setFetchOpen(false)
     setFetchResults([])
     setRemovedKeyIds([])
     setProbing(false)
+    setScopeDetecting([])
     setGroupOpen(false)
     setTesting(false)
     setRewrite(rewriteOf(provider))
@@ -151,6 +157,29 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       body: JSON.stringify({ protocol: type, endpoint: address, secret, plugin_id: pluginId || undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
     }).then((result) => result.models)
   }
+  // A key can only serve the provider models its own catalog lists, so a
+  // limited scope starts from that intersection instead of every model.
+  // A detection that settles after the limit was cleared must not limit the
+  // key again, and one that fails leaves the manual checkboxes in place.
+  const detectKeyScope = async (key: KeyDraft) => {
+    const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
+    setScopeDetecting((current) => [...current, key.id])
+    try {
+      const detected = await discoverKey(key, address)
+      const scope = detectedKeyScope(models, detected)
+      setKeyDrafts((current) => current.map((item) => item.id !== key.id || item.models === null ? item : { ...item, models: scope, error: scope.length ? null : t('keyScopeNoMatch') }))
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, error: message } : item))
+    } finally {
+      setScopeDetecting((current) => current.filter((id) => id !== key.id))
+    }
+  }
+  const limitKeyModels = (key: KeyDraft) => {
+    setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: [], error: null } : item))
+    const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
+    if (canDiscover && (pluginId || address.trim())) void detectKeyScope(key)
+  }
   const runFetch = async () => {
     setFetching(true)
     setFetchResults([])
@@ -192,12 +221,18 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!provider) return
     setModelSyncBusy(true)
     try {
-      const result = await run(() => api<{ added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[] }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
+      const result = await run(() => api<{ added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[]; key_errors: { key_index: number; message: string }[]; last_error: string | null }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
+      setModelSyncStatus(result.last_error || '')
       setModels((current) => [...new Set([
         ...result.models,
         ...current.filter((model) => !provider.modelsList.includes(model)),
       ])])
-      notify(t('providerModelSyncComplete', { added: result.added_models, removed: result.removed_models, routesAdded: result.added_candidates, routesRemoved: result.removed_candidates }))
+      // Keys that failed (for example a revoked one) did not block the sync:
+      // name them so the operator knows which key to fix.
+      const summary = t('providerModelSyncComplete', { added: result.added_models, removed: result.removed_models, routesAdded: result.added_candidates, routesRemoved: result.removed_candidates })
+      notify(result.key_errors.length
+        ? `${summary} ${t('providerModelSyncPartial', { failed: result.key_errors.length })} ${result.key_errors.map((item) => t('providerModelSyncKeyError', { number: item.key_index, message: item.message })).join(' ')}`
+        : summary)
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -339,7 +374,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
   }
-  const busy = testing || fetching || probing
+  const busy = testing || fetching || probing || scopeDetecting.length > 0
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
   const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
   const probeResults = firstKeys.flatMap((key) => key.probe ? [{ key, probe: key.probe }] : [])
@@ -533,7 +568,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </button>
             {autoSyncOpen && <div className="provider-advanced-option-body">
               <div className="provider-model-sync-copy">
-                {provider.modelSyncLastError && <small className="key-scope-error">{provider.modelSyncLastError}</small>}
+                {(modelSyncStatus ?? provider.modelSyncLastError ?? '') && <small className="key-scope-error">{modelSyncStatus ?? provider.modelSyncLastError}</small>}
               </div>
               <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
               <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>
@@ -608,12 +643,24 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <div className="key-scope-sections">{keyDrafts.map((key) => {
         const addressIndex = endpointDrafts.findIndex((entry) => entry.id === key.endpointId)
         const index = keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id)
+        const detecting = scopeDetecting.includes(key.id)
         return <section className="key-scope-section" key={key.id}>
         <div className="key-scope-section-head"><strong>{mode === 'unified' ? `${t('endpointNumber', { number: addressIndex + 1 })} · ${t('apiKeyNumber', { number: index + 1 })}` : t('apiKeyNumber', { number: index + 1 })}</strong></div>
         {key.error && <small className="key-scope-error">{key.error}</small>}
         {key.models === null
-          ? <div className="key-scope-all-row"><small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>{!!models.length && <button type="button" className="button text-button" onClick={() => setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: [] } : item))}>{t('keyScopeLimit')}</button>}</div>
-          : <><div className="key-scope-chips">{models.map((model) => <label className={`key-scope-chip ${key.models?.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={key.models?.includes(model) || false} onChange={() => toggleKeyModel(key.id, model)} /><code>{model}</code></label>)}<button type="button" className="button text-button" onClick={() => clearKeyScope(key.id)}>{t('keyScopeAll')}</button></div>{!models.length && <small className="field-hint">{t('noModelsConfigured')}</small>}</>}
+          ? <div className="key-scope-all-row">
+            <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
+            {!!models.length && <button type="button" className="button text-button" disabled={detecting} onClick={() => limitKeyModels(key)}>{t('keyScopeLimit')}</button>}
+          </div>
+          : <>
+            <div className="key-scope-chips">
+              {models.map((model) => <label className={`key-scope-chip ${key.models?.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={key.models?.includes(model) || false} onChange={() => toggleKeyModel(key.id, model)} /><code>{model}</code></label>)}
+              <button type="button" className="button text-button" onClick={() => clearKeyScope(key.id)}>{t('keyScopeAll')}</button>
+              <button type="button" className="button text-button" disabled={!canDiscover || detecting} onClick={() => { void detectKeyScope(key) }}><RefreshCw className={detecting ? 'spin' : ''} size={12} />{t('detectKeyModels')}</button>
+            </div>
+            {detecting && <small className="field-hint">{t('keyScopeDetecting')}</small>}
+            {!models.length && <small className="field-hint">{t('noModelsConfigured')}</small>}
+          </>}
       </section>})}</div>
     </div>
     <div className="dialog-actions"><button type="button" className="button primary" onClick={() => setModelSettingsOpen(false)}>{t('done')}</button></div>
