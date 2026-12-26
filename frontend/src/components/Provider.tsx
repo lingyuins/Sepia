@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { api, type ApiProxyPool, type ProviderKeyDraft } from '../api'
-import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint } from '../workspace'
+import { api, modelSyncStatusOf, type ApiProxyPool, type ProviderKeyDraft } from '../api'
+import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
 import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
@@ -59,9 +59,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
   const [autoSyncModels, setAutoSyncModels] = useState(provider?.autoSyncModels ?? false)
   const [modelSyncBusy, setModelSyncBusy] = useState(false)
-  // Status of the sync run inside this dialog; the provider row the dialog was
-  // opened from keeps the status from before that run.
-  const [modelSyncStatus, setModelSyncStatus] = useState<string | null>(null)
+  // Outcome of the sync run inside this dialog, a clean run included; the
+  // provider row the dialog was opened from keeps the status from before it.
+  const [modelSyncRun, setModelSyncRun] = useState<{ status: ProviderModelSyncStatus | null } | null>(null)
   const [modelDraft, setModelDraft] = useState('')
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
   const [fetchOpen, setFetchOpen] = useState(false)
@@ -101,7 +101,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setModels([...(provider?.modelsList || [])])
     setAutoSyncModels(provider?.autoSyncModels ?? false)
     setModelSyncBusy(false)
-    setModelSyncStatus(null)
+    setModelSyncRun(null)
     setModelDraft('')
     setModelSettingsOpen(false)
     setFetchOpen(false)
@@ -221,8 +221,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!provider) return
     setModelSyncBusy(true)
     try {
-      const result = await run(() => api<{ added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[]; key_errors: { key_index: number; message: string }[]; last_error: string | null }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
-      setModelSyncStatus(result.last_error || '')
+      const result = await run(() => api<{ added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[]; key_errors: { key_index: number; message: string }[]; status: ProviderModelSyncStatus | null }>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' }), ['providers', 'routes'])
+      setModelSyncRun({ status: modelSyncStatusOf(result.status) })
       setModels((current) => [...new Set([
         ...result.models,
         ...current.filter((model) => !provider.modelsList.includes(model)),
@@ -375,6 +375,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     }))
   }
   const busy = testing || fetching || probing || scopeDetecting.length > 0
+  const syncStatus = modelSyncRun ? modelSyncRun.status : (provider?.modelSyncStatus ?? null)
+  // The gateway's own status is translated. Text it stored without a status
+  // this console knows shows as-is until a sync runs here.
+  const syncStatusText = syncStatus
+    ? (syncStatus.kind === 'failed'
+      ? t('providerModelSyncFailed')
+      : t('providerModelSyncPartialStatus', { answered: syncStatus.answered, total: syncStatus.total, keys: syncStatus.failed.join(', ') }))
+    : (modelSyncRun ? '' : provider?.modelSyncLastError || '')
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
   const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
   const probeResults = firstKeys.flatMap((key) => key.probe ? [{ key, probe: key.probe }] : [])
@@ -568,7 +576,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </button>
             {autoSyncOpen && <div className="provider-advanced-option-body">
               <div className="provider-model-sync-copy">
-                {(modelSyncStatus ?? provider.modelSyncLastError ?? '') && <small className="key-scope-error">{modelSyncStatus ?? provider.modelSyncLastError}</small>}
+                {syncStatusText && <small className="key-scope-error">{syncStatusText}</small>}
               </div>
               <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
               <button type="button" className="button secondary" disabled={modelSyncBusy || busy} onClick={() => { void syncModelsNow() }}>

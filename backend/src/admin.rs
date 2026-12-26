@@ -1214,7 +1214,7 @@ async fn providers(
         } else {
             crate::rewrite::redacted_headers(&provider.rewrite.headers)
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"mode":mode,"monitor":monitor,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"model_sync_status":crate::model_sync::SyncStatus::parse(&sync.2),"mode":mode,"monitor":monitor,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
     }
     Json(output).into_response()
 }
@@ -1317,7 +1317,7 @@ async fn set_provider_model_sync(
 async fn sync_provider_models(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match crate::model_sync::sync_provider(&state, id).await {
         Ok(result) => Json(
-            json!({"added_models":result.added_models,"removed_models":result.removed_models,"added_candidates":result.added_candidates,"removed_candidates":result.removed_candidates,"models":result.models,"key_errors":result.key_errors,"last_error":result.last_error}),
+            json!({"added_models":result.added_models,"removed_models":result.removed_models,"added_candidates":result.added_candidates,"removed_candidates":result.removed_candidates,"models":result.models,"key_errors":result.key_errors,"status":result.status}),
         )
         .into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),

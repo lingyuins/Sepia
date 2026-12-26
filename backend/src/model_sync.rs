@@ -14,9 +14,8 @@ pub struct ModelSyncResult {
     /// Keys whose catalog could not be read. The saved catalog is the union of
     /// the keys that answered, so models only a failed key reports are absent.
     pub key_errors: Vec<KeySyncError>,
-    /// The sync status stored for the console: `None` when every key answered,
-    /// otherwise the summary naming the keys that were skipped.
-    pub last_error: Option<String>,
+    /// The status stored for the console: `None` when every key answered.
+    pub status: Option<SyncStatus>,
 }
 
 /// One discovery key that failed while the other keys still produced a catalog.
@@ -25,6 +24,63 @@ pub struct KeySyncError {
     /// 1-based position among the provider's enabled first-address keys.
     pub key_index: usize,
     pub message: String,
+}
+
+/// Why the last model sync was not clean, in a form the console can translate.
+/// `provider_model_sync.last_error` keeps the English sentence for MCP readers
+/// and logs; this is read back from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SyncStatus {
+    /// No key answered, so nothing was applied.
+    Failed,
+    /// Some keys answered; the listed ones (1-based positions) did not.
+    Partial {
+        answered: usize,
+        total: usize,
+        failed: Vec<usize>,
+    },
+}
+
+impl SyncStatus {
+    /// The sentence stored in `provider_model_sync.last_error`.
+    fn stored_text(&self) -> String {
+        match self {
+            Self::Failed => "model discovery failed".to_string(),
+            Self::Partial {
+                answered,
+                total,
+                failed,
+            } => format!(
+                "synced from {answered} of {total} keys; {} failed discovery",
+                failed
+                    .iter()
+                    .map(|index| format!("key {index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// Reads a stored sentence back; `None` for an empty or unknown text.
+    pub fn parse(stored: &str) -> Option<Self> {
+        if stored == "model discovery failed" {
+            return Some(Self::Failed);
+        }
+        let rest = stored.strip_prefix("synced from ")?;
+        let (answered, rest) = rest.split_once(" of ")?;
+        let (total, rest) = rest.split_once(" keys; ")?;
+        let list = rest.strip_suffix(" failed discovery")?;
+        let failed = list
+            .split(", ")
+            .map(|entry| entry.strip_prefix("key ")?.parse::<usize>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self::Partial {
+            answered: answered.parse().ok()?,
+            total: total.parse().ok()?,
+            failed,
+        })
+    }
 }
 
 /// Discover one provider's current catalog from every saved key on its first
@@ -39,27 +95,28 @@ pub async fn sync_provider(
     let result = discover_and_apply(state, provider_id).await;
     // The stored status is readable by every console role and through MCP, so
     // it names the failing keys but never echoes the upstream message.
-    let status_error = match &result {
-        Ok(outcome) if !outcome.key_errors.is_empty() => Some(format!(
-            "synced from {} of {} keys; {} failed discovery",
-            outcome.keys_checked - outcome.key_errors.len(),
-            outcome.keys_checked,
-            outcome
+    let status = match &result {
+        Ok(outcome) if !outcome.key_errors.is_empty() => Some(SyncStatus::Partial {
+            answered: outcome.keys_checked - outcome.key_errors.len(),
+            total: outcome.keys_checked,
+            failed: outcome
                 .key_errors
                 .iter()
-                .map(|error| format!("key {}", error.key_index))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+                .map(|error| error.key_index)
+                .collect(),
+        }),
         Ok(_) => None,
-        Err(_) => Some("model discovery failed".into()),
+        Err(_) => Some(SyncStatus::Failed),
     };
     state
         .store
-        .finish_provider_model_sync(provider_id, status_error.as_deref())
+        .finish_provider_model_sync(
+            provider_id,
+            status.as_ref().map(SyncStatus::stored_text).as_deref(),
+        )
         .await?;
     let mut result = result?;
-    result.last_error = status_error;
+    result.status = status;
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("provider model sync saved but snapshot refresh failed: {message}");
         state.events.publish(&["providers", "routes"]);
@@ -162,6 +219,37 @@ async fn discover_and_apply(
         models,
         keys_checked,
         key_errors,
-        last_error: None,
+        status: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SyncStatus;
+
+    #[test]
+    fn sync_status_round_trips_through_the_stored_sentence() {
+        for status in [
+            SyncStatus::Failed,
+            SyncStatus::Partial {
+                answered: 2,
+                total: 3,
+                failed: vec![1],
+            },
+            SyncStatus::Partial {
+                answered: 1,
+                total: 4,
+                failed: vec![2, 4],
+            },
+        ] {
+            assert_eq!(SyncStatus::parse(&status.stored_text()), Some(status));
+        }
+        // Rows written before the status existed, and anything unrecognized.
+        assert_eq!(
+            SyncStatus::parse("model discovery failed"),
+            Some(SyncStatus::Failed)
+        );
+        assert_eq!(SyncStatus::parse(""), None);
+        assert_eq!(SyncStatus::parse("upstream timed out"), None);
+    }
 }

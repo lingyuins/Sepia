@@ -156,10 +156,10 @@ async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys
         }])
     );
     assert_eq!(body["models"], json!(["claude-new", "gpt-new", "shared"]));
-    // The response carries the status the console will show for this sync.
+    // The response carries the status the console translates for this sync.
     assert_eq!(
-        body["last_error"],
-        "synced from 2 of 3 keys; key 1 failed discovery"
+        body["status"],
+        json!({"kind":"partial","answered":2,"total":3,"failed":[1]})
     );
     assert_eq!(
         store.provider(provider.id).await.unwrap().models,
@@ -191,6 +191,10 @@ async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys
         listed[0]["model_sync_last_error"],
         "synced from 2 of 3 keys; key 1 failed discovery"
     );
+    assert_eq!(
+        listed[0]["model_sync_status"],
+        json!({"kind":"partial","answered":2,"total":3,"failed":[1]})
+    );
 
     // When no key answers at all the catalog stays untouched, as before.
     failing_all.store(true, Ordering::SeqCst);
@@ -216,6 +220,16 @@ async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys
             .2,
         "model discovery failed"
     );
+    let listed: Value = client
+        .get(format!("http://{address}/api/v1/providers"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["model_sync_status"], json!({"kind":"failed"}));
 }
 
 #[tokio::test]
@@ -345,7 +359,7 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     assert_eq!(synced.status(), 200);
     let sync_result: Value = synced.json().await.unwrap();
     assert_eq!(sync_result["key_errors"], json!([]));
-    assert_eq!(sync_result["last_error"], Value::Null);
+    assert_eq!(sync_result["status"], Value::Null);
     assert_eq!(sync_result["added_models"], 2);
     assert_eq!(sync_result["removed_models"], 1);
     assert_eq!(sync_result["added_candidates"], 4);

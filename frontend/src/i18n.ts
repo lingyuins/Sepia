@@ -142,6 +142,8 @@ export const translations = {
   providerModelSyncNow: ['Sync now', '立即同步', '今すぐ同期'],
   providerModelSyncPartial: ['Synced from the keys that answered; {failed} failed and the models they serve are not included:', '已按检测成功的 Key 同步；{failed} 个 Key 检测失败，其可用模型未纳入本次同步：', '応答したキーの結果で同期しました。{failed} 件のキーが失敗し、そのモデルは今回の同期に含まれていません：'],
   providerModelSyncKeyError: ['API key {number}: {message}', 'API Key {number}：{message}', 'API キー {number}：{message}'],
+  providerModelSyncFailed: ['Model discovery failed', '模型检测失败', 'モデル検出に失敗しました'],
+  providerModelSyncPartialStatus: ['Synced from {answered} of {total} keys; key {keys} failed discovery', '已按 {total} 个 Key 中的 {answered} 个同步；Key {keys} 检测失败', '{total} 件中 {answered} 件のキーで同期しました。キー {keys} は検出に失敗'],
   providerModelAutoSyncEnabled: ['Automatic model sync enabled', '已开启自动模型同步', 'モデルの自動同期を有効にしました'],
   providerModelAutoSyncDisabled: ['Automatic model sync disabled', '已关闭自动模型同步', 'モデルの自動同期を無効にしました'],
   providerModelSyncComplete: ['Sync complete: +{added}/−{removed} models, +{routesAdded}/−{routesRemoved} route candidates', '同步完成：模型 +{added}/−{removed}，路由候选 +{routesAdded}/−{routesRemoved}', '同期完了：モデル +{added}/−{removed}、ルート候補 +{routesAdded}/−{routesRemoved}'],

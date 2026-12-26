@@ -39,6 +39,15 @@ test('maps real backend records to existing UI shapes', () => {
   assert.deepEqual(failedRequest.errors, ['upstream HTTP 529', 'upstream HTTP 500'])
 })
 
+test('maps the model sync status the console translates', () => {
+  const partial = { kind: 'partial', answered: 2, total: 3, failed: [1] }
+  assert.deepEqual(mapProvider({ ...remoteProvider, model_sync_status: partial }).modelSyncStatus, partial)
+  assert.deepEqual(mapProvider({ ...remoteProvider, model_sync_status: { kind: 'failed' } }).modelSyncStatus, { kind: 'failed' })
+  // An absent or unrecognized status leaves the stored sentence to show as-is.
+  assert.equal(mapProvider(remoteProvider).modelSyncStatus, null)
+  assert.equal(mapProvider({ ...remoteProvider, model_sync_status: { kind: 'mystery' } }).modelSyncStatus, null)
+})
+
 test('serializes editor data for the real management API', () => {
   const provider = mapProvider(remoteProvider)
   const route = mapRoute(remoteRoute, [provider])

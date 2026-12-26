@@ -35,6 +35,9 @@ export type ProviderMonitor = {
   lastError: string
   lastLatencyMs: number | null
 }
+/** Why the last model sync was not clean; the console translates it. */
+export type ProviderModelSyncStatus = { kind: 'failed' } | { kind: 'partial'; answered: number; total: number; failed: number[] }
+
 export type Provider = {
   id: number
   name: string
@@ -55,6 +58,7 @@ export type Provider = {
   autoSyncModels?: boolean
   modelSyncLastAttemptAt?: string | null
   modelSyncLastError?: string
+  modelSyncStatus?: ProviderModelSyncStatus | null
   routeOnly?: boolean
   fetchModels?: boolean
   modelsFetchedAt?: string
