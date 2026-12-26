@@ -1990,6 +1990,19 @@ async fn thinking_level_is_recorded_per_request_and_exposed_on_the_log() {
         .send()
         .await
         .unwrap();
+    // Persistent reasoning carries no `reasoning.effort`; it is its own level.
+    client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"missing",
+            "input":"hi",
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+            "tools":[{"type":"clock"}]
+        }))
+        .send()
+        .await
+        .unwrap();
     // No thinking control -> nothing recorded.
     client
         .post(format!("{base}/v1/chat/completions"))
@@ -2003,7 +2016,7 @@ async fn thinking_level_is_recorded_per_request_and_exposed_on_the_log() {
         .json()
         .await
         .unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let levels: Vec<Option<&str>> = rows
         .iter()
         .map(|row| row["reasoning_effort"].as_str())
@@ -2013,5 +2026,6 @@ async fn thinking_level_is_recorded_per_request_and_exposed_on_the_log() {
         2
     );
     assert!(levels.contains(&Some("high")));
+    assert!(levels.contains(&Some("persistent")));
     assert!(levels.contains(&None));
 }

@@ -682,7 +682,12 @@ pub async fn relay(
         .store
         .set_request_model(&request_id, &request.model)
         .await;
-    if let Some(effort) = gemini_thinking.or_else(|| request.reasoning_effort()) {
+    // Persistent reasoning runs without `reasoning.effort` by design, so it
+    // is reported as its own level instead of "no thinking control".
+    if let Some(effort) = gemini_thinking
+        .or_else(|| request.reasoning_effort())
+        .or_else(|| persistent.is_some().then(|| "persistent".into()))
+    {
         let _ = state
             .store
             .set_request_reasoning_effort(&request_id, &effort)
