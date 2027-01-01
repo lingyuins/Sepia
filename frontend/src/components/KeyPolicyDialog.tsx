@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
 import { parseKeyPolicy, splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
 import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels, setVisibleKeyModels } from '../key-models'
@@ -23,6 +23,24 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
   const emptyDraft = (): KeyPolicyDraft => ({ name: '', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: [...routeModels], providerModels: [...providerModels], allowedGroups: [], modelGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false })
   // Each open mounts a fresh form. Later catalog updates only change the options.
   const [draft, setDraft] = useState<KeyPolicyDraft>(() => (initial ? { ...initial } : emptyDraft()))
+  // #595: a list refresh while this dialog is open may carry fields a landed
+  // save changed (a pending edit of this very key, closed and reopened). The
+  // user has not touched what they have not typed in, so adopt the refreshed
+  // values for every field still equal to the open-time snapshot.
+  const seeded = useRef(initial)
+  useEffect(() => {
+    const opened = seeded.current
+    if (!initial || !opened) return
+    if (initial === opened) return
+    setDraft((current) => {
+      const merged = { ...current }
+      for (const field of ['name', 'customValue', 'maxAmount', 'tokenLimit', 'rpm', 'tpm', 'modelQuotas', 'ipWhitelist', 'expiresAt'] as const) {
+        if (current[field] === opened[field]) merged[field] = initial[field]
+      }
+      return merged
+    })
+    seeded.current = initial
+  }, [initial])
   const [limitsOpen, setLimitsOpen] = useState(false)
   const [accessTab, setAccessTab] = useState<'modelGroups' | 'routeGroups' | 'keyModels' | 'keyGroups' | 'keyExcluded'>('modelGroups')
   const [error, setError] = useState('')

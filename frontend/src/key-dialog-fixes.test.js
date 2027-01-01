@@ -90,7 +90,7 @@ function fixture() {
       return renderDialog(current.props)
     }
   }
-  return { workspace, requests, editor, create, edit, form }
+  return { workspace, requests, editor, create, edit, form, view: render }
 }
 
 test('create seeds both catalogs on open after shrink or growth and retains in-progress edits', async () => {
@@ -337,4 +337,53 @@ test('unnamed groups lock unique route and provider rows without changing explic
     assert.deepEqual(new Set(requests[0].body.models), new Set(models))
     assert.deepEqual(requests[0].body.policy.model_groups, [7])
   }
+})
+
+test('reopening a key before its first save lands keeps the refreshed amount', async () => {
+  // Issue #595: the second dialog's save assembled its body against the row
+  // as it was at open (max $5), so a rename-only save also wrote the stale
+  // amount back. The request must be built from the refreshed row ($10).
+  const { workspace, requests, edit, view: render } = fixture()
+  workspace.clientKeys[0] = { ...workspace.clientKeys[0], max_amount_micros: 5_000_000 }
+  // The first save raises the amount to 10; its PUT has landed server-side
+  // (the refresh below carries it) while the dialog is still waiting.
+  // The first save is held open; the server-side row only becomes visible in
+  // the list when that save lands — after the key has been reopened.
+  let settle
+  workspace.save = (url, options) => {
+    const request = { url, body: JSON.parse(options.body) }
+    requests.push(request)
+    if (requests.length === 1) {
+      return new Promise((resolve) => {
+        settle = () => {
+          workspace.clientKeys = workspace.clientKeys.map((row) => row.name === 'A'
+            ? { ...row, max_amount_micros: 10_000_000 } : row)
+          resolve()
+        }
+      })
+    }
+    return Promise.resolve()
+  }
+  edit('A')
+  // Mount the first dialog and raise the amount to 10, then fire the save.
+  const firstDialog = mount(dialog, workspace)
+  const firstProps = () => first(render(), 'KeyPolicyDialog').props
+  const firstRender = () => firstDialog(firstProps())
+  const limits = () => findAll(firstRender(), 'button').find((button) => typeof button.props['aria-expanded'] === 'boolean')
+  limits().props.onClick()
+  findAll(firstRender(), 'KeyField').find((field) => field.props.type === 'number').props.onChange('10')
+  const firstSave = submit(firstRender())
+  assert.equal(requests[0].body.max_amount_micros, 10_000_000)
+  // Reopen the same key while the save is pending, then let it land.
+  edit('A')
+  const secondDialog = mount(dialog, workspace)
+  const secondRender = () => secondDialog(first(render(), 'KeyPolicyDialog').props)
+  settle()
+  await firstSave
+  // Rename only and save: the amount must be the refreshed 10, not the stale 5.
+  nameField(secondRender()).onChange('A2')
+  await submit(secondRender())
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].body.name, 'A2')
+  assert.equal(requests[1].body.max_amount_micros, 10_000_000)
 })

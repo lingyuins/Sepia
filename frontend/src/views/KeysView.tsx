@@ -154,11 +154,14 @@ export function KeysView() {
     () =>
       editingKey
         ? keyEditDraft(
-            editingKey,
+            // Seed the dialog from the row as the refreshed list shows it: a
+            // save of this key may have landed since the dialog opened (#595).
+            // The dialog keeps fields the user has typed in; see KeyPolicyDialog.
+            managedKey(editingKey.id) ?? editingKey,
             routes.filter((route) => route.active).map((route) => route.slug || String(route.id)),
           )
         : undefined,
-    [editingKey, routes, providers],
+    [editingKey, clientKeys, routes, providers],
   )
   const orderedClientKeys = enabledFirst(clientKeys, (key) => key.enabled)
 
