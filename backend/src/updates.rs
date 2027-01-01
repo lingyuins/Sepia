@@ -760,6 +760,48 @@ impl Store {
     /// rolled first, the rows of the open current hour stay (their statistics
     /// would otherwise have a gap), and the hourly rollup with its watermarks
     /// survives. The default clear empties the rollup with the requests.
+    /// A clear batch of finished requests: in-flight rows (pending/routing,
+    /// or a request whose realtime session is still open) stay so their
+    /// terminal outcome and cascaded details can still be written (#424).
+    /// The same shape as the retention prune's batch, so the MySQL layer
+    /// never sees a same-table subquery DELETE.
+    async fn clear_request_batch(&self, cutoff: Option<&str>) -> Result<u64, String> {
+        let prefix = match cutoff {
+            Some(_) => "created_at < ? AND ",
+            None => "",
+        };
+        let sql = format!(
+            "SELECT id FROM requests WHERE {prefix}status NOT IN ('pending', 'routing')
+             AND NOT EXISTS (
+                 SELECT 1 FROM realtime_sessions s
+                 WHERE s.request_id = requests.id AND s.ended_at IS NULL
+             )
+             LIMIT 100"
+        );
+        let mut select = sqlx::query_scalar(&sql);
+        if cutoff.is_some() {
+            select = select.bind(cutoff);
+        }
+        let rows: Vec<String> = select
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; rows.len()].join(", ");
+        let sql = format!("DELETE FROM requests WHERE id IN ({placeholders})");
+        let mut query = sqlx::query(&sql);
+        for id in &rows {
+            query = query.bind(id);
+        }
+        Ok(query
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected())
+    }
+
     pub async fn clear_requests(
         &self,
         job: Option<&crate::request_clear::RequestClearJob>,
@@ -776,14 +818,7 @@ impl Store {
             let cutoff = cutoff_hour.to_rfc3339();
             let mut deleted = 0u64;
             loop {
-                let affected = sqlx::query(
-                    "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 100)",
-                )
-                .bind(&cutoff)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?
-                .rows_affected();
+                let affected = self.clear_request_batch(Some(&cutoff)).await?;
                 deleted += affected;
                 if let Some(job) = job {
                     job.add_deleted(affected);
@@ -800,12 +835,7 @@ impl Store {
             return Ok(());
         }
         loop {
-            let affected =
-                sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .rows_affected();
+            let affected = self.clear_request_batch(None).await?;
             if let Some(job) = job {
                 job.add_deleted(affected);
             }

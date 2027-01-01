@@ -709,6 +709,9 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
             .begin_request(key.id, ProviderProtocol::OpenAI, "m")
             .await
             .unwrap();
+        // The clear only removes finished rows (#424), so the seeded rows
+        // are finished before the sweep can take them.
+        store.finish_request(&id, "success", 1, 1, 1).await.unwrap();
         store.save_response_body(&id, "{}").await.unwrap();
         ids.push(id);
     }
@@ -783,7 +786,8 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
 
     // Inference-style inserts while the clear runs must never starve; the
     // job's progress stays readable (the static `/requests/clear` segment
-    // wins over the `/requests/{id}` route) until the job ended done.
+    // wins over the `/requests/{id}` route) until the job ended done. The
+    // inserts stay pending — an in-flight request outlives the clear (#424).
     let mut inserted = Vec::new();
     let job = loop {
         let id = store
@@ -812,20 +816,15 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         .await
         .unwrap();
     let remaining = store.requests().await.unwrap();
-    // Every pre-existing row is gone; rows created during the clear may
-    // survive (the clear is a point-in-time sweep, not a table lock).
+    // Every pre-existing finished row is gone; the rows inserted during the
+    // clear were pending while it ran, so the clear left them all alone.
     for id in &ids {
         assert!(store.request_bodies(id).await.unwrap().is_none());
         assert!(remaining.iter().all(|record| &record.id != id));
     }
     assert!(remaining.iter().all(|record| inserted.contains(&record.id)));
-    // The job counted exactly the seeded rows plus whichever inserts a later
-    // batch swept up.
-    let swept_inserts = inserted
-        .iter()
-        .filter(|id| remaining.iter().all(|record| record.id != **id))
-        .count() as u64;
-    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 250 + swept_inserts);
+    // The job counted exactly the seeded rows.
+    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 250);
 }
 
 #[tokio::test]
@@ -1370,4 +1369,127 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
     // With the setting at 0 a further sweep removes nothing.
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
     assert_eq!(count().await, left);
+}
+
+#[tokio::test]
+async fn clear_requests_keeps_in_flight_requests_and_their_cascades() {
+    use sepia_gateway::observability::RealtimeCounters;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("clear-inflight.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "clear-inflight.db").await;
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "clear".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    // A finished row the clear takes, an in-flight row it must leave, and an
+    // in-flight realtime session under the same request (#424).
+    let finished = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&finished, "success", 1, 1, 1)
+        .await
+        .unwrap();
+    let in_flight = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    let (provider_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO providers (name,protocol,endpoint,enabled) VALUES ('p','openai','http://127.0.0.1:9/v1',1) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let session = "active";
+    store
+        .begin_realtime_session(session, &in_flight, "websocket", "openai", "m", provider_id)
+        .await
+        .unwrap();
+    store.open_realtime_session(session).await.unwrap();
+
+    store.clear_requests(None, false).await.unwrap();
+
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, status FROM requests ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only the in-flight row survives: {rows:?}");
+    assert_eq!(rows[0].0, in_flight);
+    assert_eq!(rows[0].1, "pending");
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM realtime_sessions WHERE ended_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, 1, "the open realtime session stays");
+
+    // The surviving request can still finish: its terminal state and usage
+    // land after the clear instead of vanishing with a deleted row.
+    store
+        .finish_realtime_session(
+            session,
+            "closed",
+            "normal",
+            RealtimeCounters {
+                client_to_upstream_frames: 1,
+                upstream_to_client_frames: 0,
+                client_to_upstream_bytes: 2,
+                upstream_to_client_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .finish_request(&in_flight, "success", 3, 4, 5)
+        .await
+        .unwrap();
+    let row: (String, i64, i64) =
+        sqlx::query_as("SELECT status, input_tokens, output_tokens FROM requests WHERE id = ?")
+            .bind(&in_flight)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("success".into(), 3, 4));
+    // A later clear takes the now-terminal row too.
+    store.clear_requests(None, false).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // The details-only clear (keep_stats) skips in-flight rows the same way:
+    // a long-running request that started in a closed hour stays too.
+    let long_running = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .bind(&long_running)
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.clear_requests(None, true).await.unwrap();
+    let survived: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM requests WHERE id = ? AND status = 'pending'",
+    )
+    .bind(&long_running)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(survived, 1);
 }
