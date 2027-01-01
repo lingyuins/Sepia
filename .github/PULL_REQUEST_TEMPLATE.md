@@ -1,4 +1,25 @@
-<!-- 感谢贡献！请保留各个标题，未涉及的部分写「无」。 -->
+<!-- 感谢贡献！请保留各个标题，未涉及的部分写「无」；「基线版本」必须填写。 -->
+
+## 基线版本
+
+<!-- 必填：PR 分支从哪个提交分出。评审据此判断能否三方合并、是否需要先同步 main。 -->
+- 基线提交：`<不少于 12 位的提交 SHA，例如 d522cab48fa6>`
+- 基线版本：`<该提交对应的 Sepia 版本，例如 0.3.11>`
+- 落后 `main` 的提交数：`<整数，已同步则为 0>`
+
+<details>
+<summary>如何查看基线版本</summary>
+
+在仓库根目录执行，把输出填到上面：
+
+```sh
+git fetch origin
+git merge-base origin/main HEAD                         # 基线提交
+git show $(git merge-base origin/main HEAD):backend/Cargo.toml | grep -m1 '^version'   # 基线版本
+git rev-list --count $(git merge-base origin/main HEAD)..origin/main                  # 落后 main 的提交数
+```
+
+</details>
 
 ## 关联 issue
 
@@ -34,6 +55,7 @@
 ## 提交前确认
 
 - [ ] 提交信息说明了实际改动内容
-- [ ] 分支已基于最新的 `main`，没有合并冲突
+- [ ] 已在上方填写基线提交、基线版本与落后提交数
+- [ ] 分支没有合并冲突；基线落后 `main` 较多时，已合并最新 `main` 并重新验证
 - [ ] 代码与日志中不包含任何密钥、Token 或其他敏感信息
 - [ ] 没有提交个人配置、缓存或构建产物
