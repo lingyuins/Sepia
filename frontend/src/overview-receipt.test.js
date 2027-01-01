@@ -310,3 +310,12 @@ test('the paper keeps its own colours, face and tear line in the exported sheet'
   assert.match(RECEIPT_CSS, /conic-gradient\(from -45deg at bottom/)
   assert.doesNotMatch(RECEIPT_CSS, /@font-face|var\(--font-/)
 })
+
+test('the itemized line never fixes its numeric column widths', () => {
+  // Fixed 52px/84px columns let a long request count (12,345,678) overflow
+  // into the amount and print on top of it (#581); the numeric cells must size
+  // to their content and let the name column shrink instead.
+  const rule = /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+max-content\s+max-content/
+  assert.match(RECEIPT_CSS, rule)
+  assert.doesNotMatch(RECEIPT_CSS, /grid-template-columns:[^;]*\d+px[^;]*\d+px[^;]*;/)
+})

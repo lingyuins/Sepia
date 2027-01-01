@@ -328,8 +328,12 @@ export const RECEIPT_CSS = `
 
 .ov-receipt-items { display: flex; flex-direction: column; }
 .ov-receipt-line {
+  /* The numeric cells size to their content: fixed 52px/84px columns let a
+     long request count (12,345,678) overflow into the amount column, and the
+     two printed on top of each other (#581). The name column takes what is
+     left and ellipsizes, so any row fits its own numbers. */
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 52px 84px;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
   column-gap: 12px;
   align-items: baseline;
 }
