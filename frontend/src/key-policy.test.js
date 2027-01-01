@@ -24,6 +24,18 @@ test('rejects invalid token limits', () => {
   assert.throws(() => parseTokenLimit('5億万'), /Token/)
 })
 
+test('commas are thousand separators, not noise (#605)', () => {
+  assert.equal(parseTokenLimit('10,000'), 10000)
+  assert.equal(parseTokenLimit('1,000,000'), 1000000)
+  assert.throws(() => parseTokenLimit(','), /Token/)
+  assert.throws(() => parseTokenLimit('1,,2'), /Token/)
+  assert.throws(() => parseTokenLimit('1,5万'), /Token/)
+  assert.throws(() => parseTokenLimit('10,000,'), /Token/)
+  // A mis-grouped comma must fail the same way through the full policy parse
+  // so the dialog keeps the draft and shows its correction hint.
+  assert.throws(() => parseKeyPolicy({ ...defaults, tokenLimit: '1,,2' }), /Token/)
+})
+
 test('defaults to no per-model quotas', () => {
   const policy = parseKeyPolicy(defaults)
   assert.deepEqual(policy.modelQuotas, {})
