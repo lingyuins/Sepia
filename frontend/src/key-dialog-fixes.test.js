@@ -338,3 +338,39 @@ test('unnamed groups lock unique route and provider rows without changing explic
     assert.deepEqual(requests[0].body.policy.model_groups, [7])
   }
 })
+
+test('a save in flight locks the whole form body, so edits cannot be dropped by the save that closes it', async () => {
+  // Issue #592: the amount input stayed editable while the save was pending;
+  // its request body was already fixed, and the success callback closed the
+  // dialog, silently losing whatever was typed during the wait.
+  const { workspace, requests, edit, form } = fixture()
+  workspace.clientKeys[0] = { ...workspace.clientKeys[0], max_amount_micros: 5_000_000 }
+  edit('A')
+  const render = form()
+  const body = () => findAll(render(), 'fieldset').find((node) => node.props.className === 'key-policy-body')
+  const limits = () => findAll(render(), 'button').find((button) => typeof button.props['aria-expanded'] === 'boolean')
+  const amount = () => findAll(render(), 'KeyField').find((field) => field.props.type === 'number').props
+  assert.equal(body().props.disabled, false, 'idle form is editable')
+  // Open the limits and raise the amount to 10.
+  limits().props.onClick()
+  amount().onChange('10')
+  // Hold the save open: the request is sent, the dialog stays busy.
+  let settle
+  workspace.save = (url, options) => new Promise((resolve) => {
+    requests.push({ url, body: JSON.parse(options.body) })
+    settle = resolve
+  })
+  // Fire the submit without awaiting: setBusy(true) runs synchronously, so
+  // the re-render below already sees the lock while the save is pending.
+  const saving = submit(render())
+  assert.equal(requests.length, 1)
+  assert.equal(body().props.disabled, true, 'the editable body is locked while saving')
+  // The lock actually covers the fields, and leaves the footer (cancel) out.
+  assert.ok(findAll(body(), 'KeyField').some((field) => field.props.type === 'number'))
+  assert.equal(findAll(body(), 'DialogActions').length, 0)
+  // The request carries the value at click time; the save then closes.
+  assert.equal(requests[0].body.max_amount_micros, 10_000_000)
+  settle()
+  await saving
+  assert.equal(requests.length, 1)
+})

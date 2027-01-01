@@ -1701,6 +1701,9 @@ kbd { font-family: var(--font-mono); }
 .key-editor-dialog > h2 { padding-right: 32px; }
 .key-editor-dialog .key-policy-form { display: flex; flex-direction: column; min-height: 0; margin-top: 18px; }
 .key-policy-scroll { overflow-y: auto; padding: 4px 10px 4px 4px; margin: -4px -10px -4px -4px; }
+/* Wraps the editable body: a save in flight disables it wholesale (#592). */
+.key-policy-body { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; margin: 0; padding: 0; border: 0; }
+.key-policy-body:disabled { opacity: .6; }
 .key-policy-section + .key-policy-section { margin-top: 18px; }
 .key-policy-section > h3 { display: flex; align-items: center; gap: 6px; font-size: 15px; font-weight: 600; margin-bottom: 10px; }
 .key-limits-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }

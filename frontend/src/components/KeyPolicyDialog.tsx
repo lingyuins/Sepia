@@ -74,6 +74,11 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
 
   return <Modal open onClose={onClose} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
     <form className="key-policy-form" onSubmit={submit}>
+      {/* While the save is in flight its request body is already fixed: edits
+          made now would look accepted, then be dropped by the save that closes
+          this dialog (#592). A disabled fieldset locks every inner control,
+          the same pattern the backup section uses. */}
+      <fieldset className="key-policy-body" disabled={busy}>
       <div className="key-policy-scroll">
         <section className="key-policy-section">
           <div className="key-policy-grid">
@@ -224,6 +229,7 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
           {draft.mcpEnabled && <p className="setting-note">{t(draft.mcpWrite ? 'keyMcpWriteNote' : 'keyMcpReadNote')}</p>}
         </section>
       </div>
+      </fieldset>
       {error && <p className="key-policy-error" role="alert">{error}</p>}
       <DialogActions onClose={onClose} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
     </form>
