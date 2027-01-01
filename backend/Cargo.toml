@@ -19,6 +19,7 @@ hex = "0.4"
 lmfpd = "0.4.0"
 hmac = "0.12"
 http = "1"
+http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "client-proxy", "service", "tokio"] }
 ipnet = "2"

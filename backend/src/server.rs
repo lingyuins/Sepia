@@ -66,6 +66,9 @@ pub struct AppState {
     /// In-flight stream progress for the console's live log cards; process
     /// memory only, never persisted (terminal accounting stays in SQLite).
     pub live: crate::live::LiveRequests,
+    /// Application-layer traffic counters (business + system), process memory;
+    /// the live five-second rate and the periodic system flush read it.
+    pub traffic: crate::traffic::TrafficMeter,
     pub response_tasks: crate::response_api::ResponseTasks,
     /// Progress, phases and last failure of the in-app update, which runs
     /// off its apply request.
@@ -183,6 +186,7 @@ impl AppState {
             tunnels: crate::tunnel::shared(),
             events: Default::default(),
             live: crate::live::LiveRequests::new(),
+            traffic: Default::default(),
             response_tasks: Default::default(),
             self_update: Default::default(),
             update_hint: Default::default(),
@@ -276,6 +280,10 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::maintenance::gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::traffic::meter_middleware,
         ))
         .with_state(state)
 }
@@ -569,6 +577,7 @@ async fn openai(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::connect_info::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(inbound): axum::Extension<crate::traffic::InboundBytes>,
     Json(body): Json<Value>,
 ) -> Response {
     relay(
@@ -577,6 +586,7 @@ async fn openai(
         InboundProtocol::Provider(Protocol::OpenAI),
         peer.ip(),
         body,
+        inbound.value(),
         None,
     )
     .await
@@ -585,14 +595,17 @@ async fn openai_responses(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::connect_info::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(inbound): axum::Extension<crate::traffic::InboundBytes>,
     Json(body): Json<Value>,
 ) -> Response {
-    crate::response_api::create_response(State(state), headers, peer.ip(), body).await
+    crate::response_api::create_response(State(state), headers, peer.ip(), body, inbound.value())
+        .await
 }
 async fn anthropic(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::connect_info::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(inbound): axum::Extension<crate::traffic::InboundBytes>,
     Json(body): Json<Value>,
 ) -> Response {
     relay(
@@ -601,6 +614,7 @@ async fn anthropic(
         InboundProtocol::Provider(Protocol::Anthropic),
         peer.ip(),
         body,
+        inbound.value(),
         None,
     )
     .await
@@ -611,6 +625,7 @@ async fn gemini(
     Path(path): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     axum::extract::connect_info::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    axum::Extension(inbound): axum::Extension<crate::traffic::InboundBytes>,
     Json(body): Json<Value>,
 ) -> Response {
     let Some((model, action)) = path.rsplit_once(':') else {
@@ -630,6 +645,7 @@ async fn gemini(
         },
         peer.ip(),
         body,
+        inbound.value(),
         None,
     )
     .await
@@ -703,6 +719,7 @@ pub async fn relay(
     inbound: InboundProtocol,
     peer: std::net::IpAddr,
     body: Value,
+    client_in: u64,
     response_state: Option<ResponseLifecycle>,
 ) -> Response {
     // The recorded IP and the policy whitelist must agree, so both read this
@@ -807,6 +824,9 @@ pub async fn relay(
         request_id.clone(),
         state.events.clone(),
     );
+    // The raw inbound body length is known once the extractor consumed it; a
+    // later rejection still counts the bytes the client sent.
+    guard.remember_client_bytes(client_in, 0);
     let _ = state
         .store
         .set_request_client_ip(&request_id, &peer.to_string())
@@ -1196,6 +1216,8 @@ pub async fn relay(
                                             input_tokens: 0,
                                             output_tokens: 0,
                                             latency_ms: 0,
+                                            bytes_to_upstream: 0,
+                                            bytes_from_upstream: 0,
                                         },
                                     )
                                     .await;
@@ -1318,6 +1340,8 @@ pub async fn relay(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: 0,
+                                        bytes_to_upstream: 0,
+                                        bytes_from_upstream: 0,
                                     },
                                 )
                                 .await;
@@ -1366,6 +1390,8 @@ pub async fn relay(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: 0,
+                                        bytes_to_upstream: 0,
+                                        bytes_from_upstream: 0,
                                     },
                                 )
                                 .await;
@@ -1412,6 +1438,14 @@ pub async fn relay(
                         if drain.is_some_and(DrainWatch::interrupted) {
                             break 'rounds;
                         }
+                        // Application-layer bytes sent to the upstream on this
+                        // leg, and a counter for the bytes read back.
+                        let sent_bytes = out_body.to_string().len() as u64;
+                        state
+                            .traffic
+                            .record_business(crate::traffic::Direction::ToUpstream, sent_bytes);
+                        let upstream_bytes =
+                            crate::traffic::UpstreamCounter::new(state.traffic.clone());
                         let interrupted = || crate::observability::NewAttempt {
                             request_id: &request_id,
                             provider_id: Some(provider.id),
@@ -1423,6 +1457,8 @@ pub async fn relay(
                             input_tokens: 0,
                             output_tokens: 0,
                             latency_ms: attempt_started.elapsed().as_millis() as i64,
+                            bytes_to_upstream: sent_bytes,
+                            bytes_from_upstream: 0,
                         };
                         let upstream = if provider.plugin_id.is_some() {
                             crate::plugin::provider_fetch(
@@ -1466,7 +1502,7 @@ pub async fn relay(
                                 interrupted_attempt = Some(interrupted());
                                 break 'rounds;
                             };
-                            result
+                            result.map(|(response, _)| response)
                         };
                         // Attribute proxy health from the attempt outcome. A
                         // connection-level transport failure or a 407 counts
@@ -1554,6 +1590,8 @@ pub async fn relay(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                        bytes_to_upstream: sent_bytes,
+                                        bytes_from_upstream: 0,
                                     },
                                 )
                                 .await;
@@ -1615,6 +1653,9 @@ pub async fn relay(
                             } else {
                                 None
                             };
+                            if let Some(body) = &body {
+                                upstream_bytes.record(body.len() as u64);
+                            }
                             let error = crate::relay::http_attempt_error(
                                 status,
                                 endpoint,
@@ -1644,6 +1685,8 @@ pub async fn relay(
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    bytes_to_upstream: sent_bytes,
+                                    bytes_from_upstream: upstream_bytes.total(),
                                 },
                             )
                             .await;
@@ -1687,12 +1730,19 @@ pub async fn relay(
                         if request.stream {
                             let feed = async {
                                 let mut feed = if fake_stream {
-                                    crate::relay::anthropic_replay(response, &state, model).await?
+                                    crate::relay::anthropic_replay(
+                                        response,
+                                        &state,
+                                        model,
+                                        &upstream_bytes,
+                                    )
+                                    .await?
                                 } else {
                                     crate::relay::upstream_events(
                                         response,
                                         *protocol,
                                         snapshot.stream_idle_timeout_seconds,
+                                        upstream_bytes.clone(),
                                     )
                                 };
                                 if snapshot.normalize_text_tool_calls && !request.tools.is_empty() {
@@ -1751,6 +1801,8 @@ pub async fn relay(
                                             output_tokens: 0,
                                             latency_ms: attempt_started.elapsed().as_millis()
                                                 as i64,
+                                            bytes_to_upstream: sent_bytes,
+                                            bytes_from_upstream: upstream_bytes.total(),
                                         },
                                     )
                                     .await;
@@ -1781,6 +1833,8 @@ pub async fn relay(
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: first_byte_ms,
+                                    bytes_to_upstream: sent_bytes,
+                                    bytes_from_upstream: 0,
                                 })
                                 .await
                                 .inspect_err(|cause| {
@@ -1825,6 +1879,10 @@ pub async fn relay(
                                     log_bodies: snapshot.log_bodies,
                                     redactions: redactions.clone(),
                                     inbound_protocol,
+                                    traffic: state.traffic.clone(),
+                                    client_in,
+                                    upstream_sent: sent_bytes,
+                                    upstream_bytes: upstream_bytes.clone(),
                                     response_state: response_state
                                         .filter(|_| {
                                             response_context.as_ref().is_some_and(|context| {
@@ -1849,6 +1907,7 @@ pub async fn relay(
                                         snapshot.first_byte_timeout_seconds,
                                     ),
                                     drain,
+                                    &upstream_bytes,
                                 )
                                 .await
                                 {
@@ -1859,8 +1918,18 @@ pub async fn relay(
                                     }
                                 }
                             }
-                            (Some(_), None) => crate::relay::read_persistent_json(response).await,
-                            (None, _) => response.json().await.map_err(|_| "invalid upstream JSON"),
+                            (Some(_), None) => {
+                                crate::relay::read_persistent_json(response, &upstream_bytes).await
+                            }
+                            (None, _) => response
+                                .bytes()
+                                .await
+                                .map_err(|_| "invalid upstream JSON")
+                                .and_then(|bytes| {
+                                    upstream_bytes.record(bytes.len() as u64);
+                                    serde_json::from_slice(&bytes)
+                                        .map_err(|_| "invalid upstream JSON")
+                                }),
                         };
                         let value = match result {
                             Ok(value) => value,
@@ -1886,6 +1955,8 @@ pub async fn relay(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                        bytes_to_upstream: sent_bytes,
+                                        bytes_from_upstream: upstream_bytes.total(),
                                     },
                                 )
                                 .await;
@@ -1961,6 +2032,8 @@ pub async fn relay(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                        bytes_to_upstream: 0,
+                                        bytes_from_upstream: 0,
                                     },
                                 )
                                 .await;
@@ -2017,20 +2090,18 @@ pub async fn relay(
                             );
                             record_attempt(
                                 &state,
-                                crate::observability::NewAttempt {
-                                    request_id: &request_id,
-                                    provider_id: Some(provider.id),
-                                    provider_key_id: Some(key_id),
-                                    model,
-                                    protocol: Some(protocol.as_str()),
-                                    status: "retry",
-                                    error: Some(&format!(
-                                        "upstream returned only reasoning, no text or tool calls ({endpoint})"
-                                    )),
-                                    input_tokens: decoded.input_tokens,
-                                    output_tokens: decoded.output_tokens,
-                                    latency_ms: attempt_started.elapsed().as_millis() as i64,
-                                },
+                                crate::observability::NewAttempt { request_id: &request_id,
+                                provider_id: Some(provider.id),
+                                provider_key_id: Some(key_id),
+                                model,
+                                protocol: Some(protocol.as_str()),
+                                status: "retry",
+                                error: Some(&format!(
+                                    "upstream returned only reasoning, no text or tool calls ({endpoint})"
+                                )),
+                                input_tokens: decoded.input_tokens,
+                                output_tokens: decoded.output_tokens,
+                                latency_ms: attempt_started.elapsed().as_millis() as i64, bytes_to_upstream: 0, bytes_from_upstream: 0 },
                             )
                             .await;
                             if !last_leg {
@@ -2079,30 +2150,46 @@ pub async fn relay(
                         let input_tokens = decoded.input_tokens;
                         let output_tokens = decoded.output_tokens;
                         let mut decoded = Some(decoded);
-                        // A Responses transaction must decide completion versus
-                        // cancellation before accounting and terminal observers.
-                        let rendered = if inbound == InboundProtocol::OpenAIResponses {
-                            Some(
-                                json_response(
-                                    InboundProtocol::OpenAIResponses,
-                                    ChatResponse {
-                                        id: request_id.clone(),
-                                        ..decoded.take().unwrap()
-                                    },
-                                    response_context.as_ref(),
-                                    response_state.as_ref().map(|lifecycle| {
-                                        (lifecycle.client_key, lifecycle.id.clone())
-                                    }),
-                                    &state,
-                                )
-                                .await,
+                        // Encode the client-facing reply first so its byte length
+                        // is persisted with the terminal outcome. A Responses
+                        // transaction still decides completion versus cancellation
+                        // inside `json_response` before accounting.
+                        let (response, out_bytes) = if inbound == InboundProtocol::OpenAIResponses {
+                            json_response(
+                                InboundProtocol::OpenAIResponses,
+                                ChatResponse {
+                                    id: request_id.clone(),
+                                    ..decoded.take().unwrap()
+                                },
+                                response_context.as_ref(),
+                                response_state
+                                    .as_ref()
+                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                                &state,
                             )
+                            .await
                         } else {
-                            None
+                            json_response(
+                                inbound,
+                                ChatResponse {
+                                    id: request_id.clone(),
+                                    ..decoded.unwrap()
+                                },
+                                response_context.as_ref(),
+                                response_state
+                                    .as_ref()
+                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                                &state,
+                            )
+                            .await
                         };
-                        let status = match rendered.as_ref().map(|response| response.status()) {
-                            Some(StatusCode::CONFLICT) => "cancelled",
-                            Some(status) if !status.is_success() => "failed",
+                        guard.remember_client_bytes(client_in, out_bytes);
+                        state
+                            .traffic
+                            .record_business(crate::traffic::Direction::ToClient, out_bytes);
+                        let status = match response.status() {
+                            StatusCode::CONFLICT => "cancelled",
+                            status if !status.is_success() => "failed",
                             _ if !upstream_succeeded => "failed",
                             _ => "success",
                         };
@@ -2125,6 +2212,8 @@ pub async fn relay(
                                 input_tokens,
                                 output_tokens,
                                 latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                bytes_to_upstream: sent_bytes,
+                                bytes_from_upstream: upstream_bytes.total(),
                             },
                         )
                         .await;
@@ -2138,25 +2227,7 @@ pub async fn relay(
                                 "request settlement unavailable",
                             );
                         }
-                        if let Some(response) = rendered {
-                            return with_privacy_warning(response, privacy_warning.as_deref());
-                        }
-                        return with_privacy_warning(
-                            json_response(
-                                inbound,
-                                ChatResponse {
-                                    id: request_id.clone(),
-                                    ..decoded.unwrap()
-                                },
-                                response_context.as_ref(),
-                                response_state
-                                    .as_ref()
-                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
-                                &state,
-                            )
-                            .await,
-                            privacy_warning.as_deref(),
-                        );
+                        return with_privacy_warning(response, privacy_warning.as_deref());
                     }
                 }
             }
@@ -2234,6 +2305,8 @@ pub async fn relay(
                 input_tokens: 0,
                 output_tokens: 0,
                 latency_ms: 0,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             },
         )
         .await;

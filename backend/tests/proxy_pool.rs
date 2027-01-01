@@ -96,7 +96,13 @@ async fn stale_subscription_download_cannot_replace_updated_url_or_status() {
     let sub_id = sub.id;
     let old_refresh = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(sub_id, &reqwest::Client::new(), &refresh_keys, None)
+            .refresh_proxy_subscription(
+                sub_id,
+                &reqwest::Client::new(),
+                &refresh_keys,
+                None,
+                &sepia_gateway::traffic::TrafficMeter::new(),
+            )
             .await
     });
     started.await.unwrap();
@@ -113,7 +119,13 @@ async fn stale_subscription_download_cannot_replace_updated_url_or_status() {
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &reqwest::Client::new(), &keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &reqwest::Client::new(),
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     release.send(()).unwrap();
@@ -165,7 +177,13 @@ async fn stale_subscription_download_cannot_cross_reused_id_or_pool_ownership() 
     let old_id = old.id;
     let old_refresh = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(old_id, &reqwest::Client::new(), &refresh_keys, None)
+            .refresh_proxy_subscription(
+                old_id,
+                &reqwest::Client::new(),
+                &refresh_keys,
+                None,
+                &sepia_gateway::traffic::TrafficMeter::new(),
+            )
             .await
     });
     started.await.unwrap();
@@ -195,7 +213,13 @@ async fn stale_subscription_download_cannot_cross_reused_id_or_pool_ownership() 
             .unwrap();
     assert_ne!(new_generation, old_generation);
     store
-        .refresh_proxy_subscription(replacement.id, &reqwest::Client::new(), &keys, None)
+        .refresh_proxy_subscription(
+            replacement.id,
+            &reqwest::Client::new(),
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
 
@@ -1068,7 +1092,13 @@ async fn subscription_refresh_preserves_tunnel_ids_and_health_across_scheme_case
         .unwrap();
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     let original = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     assert_eq!((original.last_imported, original.last_skipped), (3, 0));
@@ -1083,7 +1113,13 @@ async fn subscription_refresh_preserves_tunnel_ids_and_health_across_scheme_case
 
     *body.lock().unwrap() = list("VMESS", "Ss");
     let refreshed = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     assert_eq!((refreshed.last_imported, refreshed.last_skipped), (3, 0));
@@ -1132,7 +1168,13 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
 
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     let refreshed = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     assert_eq!(refreshed.last_imported, 2);
@@ -1162,7 +1204,13 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
     // health; the vanished node is removed; the new node is appended.
     *body.lock().unwrap() = "http://u:p2@127.0.0.1:8080\nsocks5h://127.0.0.1:1081\n".to_string();
     let refreshed = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     assert_eq!(refreshed.last_imported, 2);
@@ -1196,7 +1244,13 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
     // A failed fetch reports Err (never a false success) and leaves entries
     // untouched; last_error records the URL-free classification.
     let failure = store
-        .refresh_proxy_subscription(dead.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            dead.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap_err();
     assert!(failure.contains("connection failed"), "{failure}");
@@ -2147,7 +2201,13 @@ async fn subscription_fetch_error_never_leaks_the_url_token() {
         .build()
         .unwrap();
     let failure = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap_err();
     assert!(failure.contains("connection failed"), "{failure}");
@@ -2210,7 +2270,13 @@ async fn deleting_a_subscription_mid_refresh_leaves_no_orphan_entries() {
     let sub_id = subscription.id;
     let handle = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(sub_id, &client, &refresh_keys, None)
+            .refresh_proxy_subscription(
+                sub_id,
+                &client,
+                &refresh_keys,
+                None,
+                &sepia_gateway::traffic::TrafficMeter::new(),
+            )
             .await
     });
     // Let the fetch start, then delete the subscription before the merge.
@@ -2246,8 +2312,9 @@ async fn concurrent_subscription_merges_serialize_on_one_snapshot() {
         .await
         .unwrap();
     let client = reqwest::Client::new();
+    let meter = sepia_gateway::traffic::TrafficMeter::new();
     let results = futures_util::future::join_all(
-        (0..8).map(|_| store.refresh_proxy_subscription(sub.id, &client, &keys, None)),
+        (0..8).map(|_| store.refresh_proxy_subscription(sub.id, &client, &keys, None, &meter)),
     )
     .await;
     for result in results {
@@ -2267,7 +2334,13 @@ async fn concurrent_subscription_merges_serialize_on_one_snapshot() {
         .await
         .unwrap();
     let failed = store
-        .refresh_proxy_subscription(sub.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await;
     assert!(failed.is_err());
     assert!(
@@ -2606,7 +2679,13 @@ async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
         .unwrap();
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let original = store.proxy_entries(pool.id).await.unwrap();
@@ -2614,7 +2693,13 @@ async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
     for invalid in ["http://two.example:0", "not-a-proxy://x"] {
         *body.lock().unwrap() = invalid.to_string();
         let failure = store
-            .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+            .refresh_proxy_subscription(
+                subscription.id,
+                &client,
+                &keys,
+                None,
+                &sepia_gateway::traffic::TrafficMeter::new(),
+            )
             .await
             .unwrap_err();
         assert!(failure.contains("no usable nodes"), "{failure}");
@@ -2704,7 +2789,13 @@ async fn candidates_respect_subscription_and_entry_switches_independently() {
         .unwrap();
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .refresh_proxy_subscription(
+            subscription.id,
+            &client,
+            &keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let imported = store
@@ -2782,7 +2873,13 @@ async fn scheduled_merge_rolls_back_on_update_failure_and_repairs_unreadable_val
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &client,
+            &state.keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let id = store.proxy_entries(pool.id).await.unwrap()[0].id;
@@ -2905,7 +3002,13 @@ async fn scheduled_tunnel_reencryption_keeps_health_and_spec_changes_publish() {
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &client,
+            &state.keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let original = store.proxy_entries(pool.id).await.unwrap().remove(0);

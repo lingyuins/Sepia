@@ -20,12 +20,18 @@ export default function DimensionChart({
   interval,
   margin,
   allowDecimals = false,
+  stacked = true,
+  formatValue,
 }: {
   data: DimensionPoint[]
   series: DimensionSeries[]
   interval?: number
   margin: { top: number; right: number; left: number; bottom?: number }
   allowDecimals?: boolean
+  /** Overlapping (unstacked) areas for series that must not be summed, e.g. traffic directions. */
+  stacked?: boolean
+  /** Formats axis ticks and tooltip values (bytes, currency…); raw numbers without it. */
+  formatValue?: (value: number) => string
 }) {
   return (
     <ResponsiveContainer width="100%" height="100%">
@@ -45,6 +51,7 @@ export default function DimensionChart({
           tick={{ fill: 'var(--chart-text)', fontSize: 11 }}
           allowDecimals={allowDecimals}
           width={60}
+          tickFormatter={formatValue}
         />
         <Tooltip
           contentStyle={{
@@ -54,6 +61,7 @@ export default function DimensionChart({
             color: 'var(--text)',
             fontSize: 12,
           }}
+          formatter={formatValue ? (value) => formatValue(Number(value)) : undefined}
         />
         {series.map((item) => (
           <Area
@@ -61,11 +69,11 @@ export default function DimensionChart({
             type="monotone"
             dataKey={item.key}
             name={item.name}
-            stackId="dimension"
+            stackId={stacked ? 'dimension' : undefined}
             stroke={item.color}
             strokeWidth={1.5}
             fill={item.color}
-            fillOpacity={0.2}
+            fillOpacity={stacked ? 0.2 : 0.08}
             isAnimationActive={false}
           />
         ))}

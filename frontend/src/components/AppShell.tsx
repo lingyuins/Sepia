@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
   ArrowUpRight,
   Blocks,
   ChevronDown,
@@ -62,6 +63,7 @@ const pageIcons: Record<Page, LucideIcon> = {
   Insights: Lightbulb,
   Trends: TrendingUp,
   Ranking: Trophy,
+  Traffic: Activity,
   Plugins: Blocks,
   Settings: Settings,
   System: Server,

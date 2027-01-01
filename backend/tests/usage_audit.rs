@@ -188,6 +188,8 @@ async fn usage_endpoint_passes_the_store_shape_through() {
             input_tokens: 100,
             output_tokens: 50,
             latency_ms: 10,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -196,7 +198,7 @@ async fn usage_endpoint_passes_the_store_shape_through() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 100, 50, Some(900), 20)
+        .finish_request_with_cost(&request, "success", 100, 50, Some(900), 20, 0, 0)
         .await
         .unwrap();
 
@@ -626,7 +628,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&ok, 40, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&ok, "success", 10, 5, Some(1), 100)
+        .finish_request_with_cost(&ok, "success", 10, 5, Some(1), 100, 0, 0)
         .await
         .unwrap();
     let ok2 = store
@@ -635,7 +637,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&ok2, 60, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&ok2, "success", 10, 5, Some(1), 200)
+        .finish_request_with_cost(&ok2, "success", 10, 5, Some(1), 200, 0, 0)
         .await
         .unwrap();
     // A failed request carries a first-byte value too; it must not drag the
@@ -646,7 +648,7 @@ async fn usage_for_reports_ttft_and_last_active() {
         .unwrap();
     store.set_request_details(&bad, 5, 0, 0, 0).await.unwrap();
     store
-        .finish_request_with_cost(&bad, "failed", 0, 0, None, 900)
+        .finish_request_with_cost(&bad, "failed", 0, 0, None, 900, 0, 0)
         .await
         .unwrap();
     let body: Value = get_as(
@@ -685,7 +687,7 @@ async fn usage_series_buckets_match_analytics_series_keys() {
             .await
             .unwrap();
         store
-            .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
+            .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25, 0, 0)
             .await
             .unwrap();
     }
@@ -767,7 +769,7 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&fresh, "success", 100, 60, Some(1), 20)
+        .finish_request_with_cost(&fresh, "success", 100, 60, Some(1), 20, 0, 0)
         .await
         .unwrap();
     let stale = store
@@ -775,7 +777,7 @@ async fn live_usage_window_is_bounded_to_the_requested_seconds() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&stale, "success", 100, 60, Some(1), 20)
+        .finish_request_with_cost(&stale, "success", 100, 60, Some(1), 20, 0, 0)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -885,11 +887,13 @@ async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
                 input_tokens: 10,
                 output_tokens: 5,
                 latency_ms: 10,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
         store
-            .finish_request_with_cost(&request, "success", 10, 5, Some(1), 10)
+            .finish_request_with_cost(&request, "success", 10, 5, Some(1), 10, 0, 0)
             .await
             .unwrap();
     }
@@ -1023,6 +1027,8 @@ async fn seed_success(
             input_tokens: input,
             output_tokens: output,
             latency_ms: 20,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1034,6 +1040,8 @@ async fn seed_success(
             output,
             (cost > 0).then_some(cost),
             20,
+            0,
+            0,
         )
         .await
         .unwrap();
@@ -1521,7 +1529,7 @@ async fn analytics_reports_pricing_coverage_and_gateway_wide_coverage() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&rounded, "success", 1, 0, Some(0), 1)
+        .finish_request_with_cost(&rounded, "success", 1, 0, Some(0), 1, 0, 0)
         .await
         .unwrap();
     let updated = store.analytics_for("all", None, None, None).await.unwrap();
@@ -1574,12 +1582,14 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
                 input_tokens: 10,
                 output_tokens: 5,
                 latency_ms: 30,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
     }
     store
-        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 60)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 60, 0, 0)
         .await
         .unwrap();
     store
@@ -1592,7 +1602,7 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&stale, "success", 1, 1, Some(1), 10)
+        .finish_request_with_cost(&stale, "success", 1, 1, Some(1), 10, 0, 0)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -1805,6 +1815,8 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 25,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1822,6 +1834,8 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 0,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1849,6 +1863,8 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 0,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1869,7 +1885,7 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&unattempted, "success", 1, 1, Some(0), 1)
+        .finish_request_with_cost(&unattempted, "success", 1, 1, Some(0), 1, 0, 0)
         .await
         .unwrap();
 
@@ -2471,6 +2487,8 @@ async fn request_provider_filter_can_include_attempted_providers() {
                     input_tokens: 0,
                     output_tokens: 0,
                     latency_ms: 3,
+                    bytes_to_upstream: 0,
+                    bytes_from_upstream: 0,
                 })
                 .await
                 .unwrap();
@@ -2493,11 +2511,13 @@ async fn request_provider_filter_can_include_attempted_providers() {
                         input_tokens: 1,
                         output_tokens: 1,
                         latency_ms: 9,
+                        bytes_to_upstream: 0,
+                        bytes_from_upstream: 0,
                     })
                     .await
                     .unwrap();
                 store
-                    .finish_request_with_cost(&request, "success", 1, 1, None, 9)
+                    .finish_request_with_cost(&request, "success", 1, 1, None, 9, 0, 0)
                     .await
                     .unwrap();
             }

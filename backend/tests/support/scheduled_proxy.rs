@@ -47,7 +47,13 @@ pub async fn assert_scheduled_merges(state: &AppState) {
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &client,
+            &state.keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let initial = store.proxy_entries(pool.id).await.unwrap().remove(0);
@@ -167,7 +173,13 @@ pub async fn assert_scheduled_merges(state: &AppState) {
             .await
             .unwrap();
         store
-            .refresh_proxy_subscription(other.id, &client, &state.keys, None)
+            .refresh_proxy_subscription(
+                other.id,
+                &client,
+                &state.keys,
+                None,
+                &sepia_gateway::traffic::TrafficMeter::new(),
+            )
             .await
             .unwrap();
         release.notify_one();

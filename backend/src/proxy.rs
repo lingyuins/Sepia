@@ -1132,8 +1132,9 @@ impl Store {
         client: &reqwest::Client,
         keys: &crate::KeyStore,
         job: Option<&crate::proxy_refresh::ProxyRefreshJob>,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Result<ProxySubscription, String> {
-        self.refresh_proxy_subscription_inner(subscription_id, client, keys, job)
+        self.refresh_proxy_subscription_inner(subscription_id, client, keys, job, traffic)
             .await?;
         self.subscription_by_id(subscription_id)
             .await?
@@ -1147,6 +1148,7 @@ impl Store {
         client: &reqwest::Client,
         keys: &crate::KeyStore,
         job: Option<&crate::proxy_refresh::ProxyRefreshJob>,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Result<bool, String> {
         let subscription = self
             .subscription_by_id(subscription_id)
@@ -1193,6 +1195,7 @@ impl Store {
                 .await
                 .map_err(|_| "subscription fetch failed: body read error".to_string())?
             {
+                traffic.record_system(crate::traffic::Direction::FromUpstream, chunk.len() as u64);
                 if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
                     return Err("subscription body exceeds 4 MiB".into());
                 }

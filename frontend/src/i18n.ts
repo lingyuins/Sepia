@@ -2336,6 +2336,27 @@ export const translations = {
   gatewaySiteRolePrimaryHint: ['This gateway keeps its own configuration.', '本站自己管理配置。', 'このゲートウェイが自身の設定を管理します。'],
   gatewaySiteRoleReplica: ['Replica', '副站', 'レプリカ'],
   gatewaySiteRoleReplicaHint: ['After setup, pair it with a primary in Settings → Site role to mirror that gateway’s configuration.', '初始化后在「设置 → 主站/副站」中与主站配对，同步主站配置。', '初期化後に「設定 → サイト役割」でプライマリとペアリングし、その設定を同期します。'],
+  // Traffic monitor (#Traffic)
+  traffic: ['Traffic', '流量监控', 'トラフィック監視'],
+  trafficSubtitle: ['Application-layer bytes received and sent, per direction.', '按方向统计的应用层接收与发送字节数。', '方向別のアプリケーション層の送受信バイト数。'],
+  trafficBusiness: ['Business traffic', '业务流量', 'ビジネストラフィック'],
+  trafficSystem: ['System traffic', '系统流量', 'システムトラフィック'],
+  trafficScope: ['Traffic scope', '流量范围', 'トラフィック対象'],
+  trafficMeasureNote: ['Only relayed application-layer data is counted, excluding network protocol overhead. The live rate is this instance\'s average over the last 5 seconds.', '仅统计中转的应用层数据，不含网络协议开销。实时速率为当前实例最近 5 秒的平均值。', '中継されたアプリケーション層データのみを集計し、ネットワークプロトコルのオーバーヘッドは含みません。リアルタイムレートは現在のインスタンスの直近 5 秒間の平均です。'],
+  trafficFromClient: ['From clients', '从客户端接收', 'クライアントから受信'],
+  trafficToClient: ['To clients', '向客户端发送', 'クライアントへ送信'],
+  trafficFromUpstream: ['From upstreams', '从上游接收', 'アップストリームから受信'],
+  trafficToUpstream: ['To upstreams', '向上游发送', 'アップストリームへ送信'],
+  trafficLiveRate: ['Live rate', '实时速率', 'リアルタイムレート'],
+  trafficHourly: ['Hourly traffic', '每小时流量', '時間別トラフィック'],
+  trafficDaily: ['Daily traffic', '每日流量', '日別トラフィック'],
+  trafficChartNote: ['Buckets without traffic count as 0; hourly windows align to UTC hours and daily windows to UTC days.', '无流量的时间桶计 0；小时窗口按 UTC 小时、日窗口按 UTC 日对齐。', 'トラフィックのないバケットは 0。時間ウィンドウは UTC 時、日ウィンドウは UTC 日で揃えます。'],
+  trafficDirectionsLegend: ['Traffic directions', '流量方向', 'トラフィック方向'],
+  trafficKeyRanking: ['User traffic ranking', '用户流量排行', 'ユーザー別トラフィックランキング'],
+  trafficProviderRanking: ['Channel traffic ranking', '渠道流量排行', 'チャネル別トラフィックランキング'],
+  trafficLoadFailed: ['Traffic could not be loaded.', '无法加载流量数据。', 'トラフィックを読み込めませんでした。'],
+  trafficEmpty: ['No traffic in this period.', '该周期内没有流量。', 'この期間にトラフィックはありません。'],
+  trafficBytes: ['Bytes', '字节', 'バイト'],
 } as const
 export type TranslationKey = keyof typeof translations
 export type Language = 'English' | '简体中文' | '日本語'

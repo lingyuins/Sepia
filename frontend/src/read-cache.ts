@@ -38,6 +38,7 @@ const PERSISTED_PATHS = [
   '/api/v1/usage',
   '/api/v1/usage/series',
   '/api/v1/keys/usage',
+  '/api/v1/traffic',
 ]
 
 /** The aggregate reads that may persist; request rows, keys and the live lanes never do. */

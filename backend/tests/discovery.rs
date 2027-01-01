@@ -29,7 +29,13 @@ async fn discovery_uses_protocol_credentials_and_returns_ids() {
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &provider,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     assert_eq!(result.unwrap(), vec!["example-model"]);
 }
 
@@ -71,7 +77,13 @@ async fn discovery_accepts_raw_and_versioned_endpoints() {
             proxy_pool_id: None,
             rewrite: Default::default(),
         };
-        let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+        let (result, _) = discover_models(
+            &reqwest::Client::new(),
+            &provider,
+            "secret",
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
+        .await;
         assert_eq!(result.unwrap(), vec!["example-model"]);
     }
     let seen = paths.lock().unwrap();
@@ -140,7 +152,13 @@ async fn discovery_applies_static_headers_but_never_lets_them_override_auth() {
             ..Default::default()
         },
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &provider,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     assert_eq!(result.unwrap(), vec!["example-model"]);
     assert_eq!(
         seen.lock().unwrap().clone(),
@@ -199,7 +217,13 @@ async fn gemini_discovery_follows_next_page_token_and_keeps_all_models() {
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &provider,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     assert_eq!(result.unwrap(), vec!["gemini-one", "gemini-two"]);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
@@ -268,7 +292,13 @@ async fn anthropic_discovery_follows_after_id_and_keeps_all_models() {
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &provider, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &provider,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     assert_eq!(result.unwrap(), vec!["claude-one", "claude-two"]);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
@@ -342,7 +372,13 @@ async fn pagination_anomalies_fail_instead_of_returning_partial_pages() {
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &anthropic, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &anthropic,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     let error = result.unwrap_err();
     assert!(error.contains("HTTP 500"), "{error}");
 
@@ -361,7 +397,13 @@ async fn pagination_anomalies_fail_instead_of_returning_partial_pages() {
         endpoint: format!("http://{missing_cursor_address}"),
         ..anthropic.clone()
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &missing_cursor, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &missing_cursor,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     let error = result.unwrap_err();
     assert!(error.contains("last_id"), "{error}");
 
@@ -370,7 +412,13 @@ async fn pagination_anomalies_fail_instead_of_returning_partial_pages() {
         endpoint: format!("http://{address}/v1beta"),
         ..anthropic.clone()
     };
-    let (result, _) = discover_models(&reqwest::Client::new(), &gemini, "secret").await;
+    let (result, _) = discover_models(
+        &reqwest::Client::new(),
+        &gemini,
+        "secret",
+        &sepia_gateway::traffic::TrafficMeter::new(),
+    )
+    .await;
     let error = result.unwrap_err();
     assert!(error.contains("repeated"), "{error}");
 }

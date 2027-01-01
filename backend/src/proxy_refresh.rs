@@ -237,7 +237,13 @@ async fn refresh_scheduled_with_bump<T, E>(
 ) -> Result<bool, String> {
     let changed = state
         .store
-        .refresh_proxy_subscription_inner(subscription_id, client, &state.keys, None)
+        .refresh_proxy_subscription_inner(
+            subscription_id,
+            client,
+            &state.keys,
+            None,
+            &state.traffic,
+        )
         .await?;
     if changed {
         // The merge is already committed. Never replay it or suppress the
@@ -287,7 +293,13 @@ fn start_prepared(
         let _activity = activity;
         let outcome = task_state
             .store
-            .refresh_proxy_subscription(subscription_id, &client, &task_state.keys, Some(&worker.0))
+            .refresh_proxy_subscription(
+                subscription_id,
+                &client,
+                &task_state.keys,
+                Some(&worker.0),
+                &task_state.traffic,
+            )
             .await;
         let merged = outcome.is_ok();
         worker.0.end(outcome);

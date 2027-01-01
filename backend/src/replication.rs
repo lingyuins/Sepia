@@ -762,7 +762,7 @@ impl Store {
         let placeholders = vec!["?"; requests.len()].join(", ");
         let attempt_sql = format!(
             "SELECT request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, \
-             output_tokens, latency_ms, created_at FROM attempts WHERE request_id IN ({placeholders}) \
+             output_tokens, latency_ms, bytes_to_upstream, bytes_from_upstream, created_at FROM attempts WHERE request_id IN ({placeholders}) \
              ORDER BY id"
         );
         let mut attempt_query = sqlx::query(&attempt_sql);
@@ -785,6 +785,8 @@ impl Store {
                 input_tokens: row.get("input_tokens"),
                 output_tokens: row.get("output_tokens"),
                 latency_ms: row.get("latency_ms"),
+                bytes_to_upstream: row.get("bytes_to_upstream"),
+                bytes_from_upstream: row.get("bytes_from_upstream"),
                 created_at: row.get("created_at"),
             })
             .collect())
@@ -860,8 +862,8 @@ impl Store {
                     "INSERT INTO requests (id, client_key_id, protocol, model, route, status, input_tokens, \
                      output_tokens, cost_micros, latency_ms, first_byte_ms, created_at, client_ip, \
                      cached_tokens, cache_write_tokens, reasoning_tokens, user_agent, priced, privacy, \
-                     reasoning_effort, origin_site) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     reasoning_effort, bytes_from_client, bytes_to_client, origin_site) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&request.id)
                 .bind(client_key_id)
@@ -883,6 +885,8 @@ impl Store {
                 .bind(request.priced)
                 .bind(&request.privacy)
                 .bind(&request.reasoning_effort)
+                .bind(request.bytes_from_client)
+                .bind(request.bytes_to_client)
                 .bind(origin_site)
                 .execute(&mut transaction)
                 .await
@@ -910,7 +914,7 @@ impl Store {
                 }
                 sqlx::query(
                     "INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, \
-                     input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     input_tokens, output_tokens, latency_ms, bytes_to_upstream, bytes_from_upstream, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&attempt.request_id)
                 .bind(attempt.provider_id.filter(|id| providers.contains(id)))
@@ -922,6 +926,8 @@ impl Store {
                 .bind(attempt.input_tokens)
                 .bind(attempt.output_tokens)
                 .bind(attempt.latency_ms)
+                .bind(attempt.bytes_to_upstream)
+                .bind(attempt.bytes_from_upstream)
                 .bind(&attempt.created_at)
                 .execute(&mut transaction)
                 .await
@@ -931,7 +937,8 @@ impl Store {
             }
             // Rows that arrived after their hour was rolled must be
             // re-aggregated before a rollup-backed read answers with them.
-            crate::rollup::remember_dirty_hours(&mut transaction, kind, hours).await?;
+            crate::rollup::remember_dirty_hours(&mut transaction, kind, hours.iter().cloned()).await?;
+            crate::traffic_rollup::remember_dirty(&mut transaction, kind, hours).await?;
             Ok((stored.len() as u64, known.len() as u64))
         }
         .await;
@@ -1774,6 +1781,7 @@ fn replica_announcement(headers: &axum::http::HeaderMap) -> (Option<String>, Opt
 async fn read_bounded_response_body(
     mut response: reqwest::Response,
     limit: usize,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Vec<u8>, SyncFailure> {
     if response
         .content_length()
@@ -1788,6 +1796,7 @@ async fn read_bounded_response_body(
         .await
         .map_err(|error| SyncFailure::from_transport(&error))?
     {
+        traffic.record_system(crate::traffic::Direction::FromUpstream, chunk.len() as u64);
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(SyncFailure::InvalidResponse);
         }
@@ -1814,6 +1823,7 @@ async fn fetch_manifest(
     primary_url: &str,
     token: &str,
     link: Option<&ReplicaLink>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Manifest, SyncFailure> {
     let response = authorized(
         &format!("{primary_url}/api/v1/replica/manifest"),
@@ -1828,7 +1838,7 @@ async fn fetch_manifest(
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    let body = read_bounded_response_body(response, MAX_MANIFEST_BYTES).await?;
+    let body = read_bounded_response_body(response, MAX_MANIFEST_BYTES, traffic).await?;
     serde_json::from_slice::<Manifest>(&body).map_err(|_| SyncFailure::InvalidResponse)
 }
 
@@ -1836,6 +1846,7 @@ async fn fetch_snapshot(
     primary_url: &str,
     token: &str,
     link: Option<&ReplicaLink>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<ConfigSnapshot, SyncFailure> {
     let response = authorized(
         &format!("{primary_url}/api/v1/replica/snapshot"),
@@ -1850,7 +1861,7 @@ async fn fetch_snapshot(
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    let body = read_bounded_response_body(response, MAX_SNAPSHOT_BYTES).await?;
+    let body = read_bounded_response_body(response, MAX_SNAPSHOT_BYTES, traffic).await?;
     serde_json::from_slice::<ConfigSnapshot>(&body).map_err(|_| SyncFailure::InvalidResponse)
 }
 
@@ -1921,7 +1932,7 @@ pub async fn sync_once(
     if let Some(job) = job {
         job.set_phase("manifest");
     }
-    let manifest = fetch_manifest(&link.primary_url, &token, Some(&link)).await?;
+    let manifest = fetch_manifest(&link.primary_url, &token, Some(&link), &state.traffic).await?;
     if manifest.site_role != SiteRole::Primary.as_str() {
         return Err(SyncFailure::NotAPrimary);
     }
@@ -1955,7 +1966,7 @@ pub async fn sync_once(
     if let Some(job) = job {
         job.set_phase("snapshot");
     }
-    let snapshot = fetch_snapshot(&link.primary_url, &token, Some(&link)).await?;
+    let snapshot = fetch_snapshot(&link.primary_url, &token, Some(&link), &state.traffic).await?;
     let changes = state.plugins.change_guard().await;
     if let Some(job) = job {
         job.set_phase("apply");
@@ -1993,7 +2004,8 @@ pub async fn sync_once(
     // manifest read above; one more read tells it the version just applied,
     // so its console does not show this replica behind until the next cycle.
     if let Ok(Some((link, _))) = state.store.replica_link(&state.keys).await
-        && let Ok(announced) = fetch_manifest(&link.primary_url, &token, Some(&link)).await
+        && let Ok(announced) =
+            fetch_manifest(&link.primary_url, &token, Some(&link), &state.traffic).await
         && let Err(error) = state
             .store
             .record_replica_contact(announced.gateway_version.as_deref())
@@ -2050,7 +2062,8 @@ const BACKFILL_STATUSES: &[&str] = &[
 /// The request columns a backfill batch carries.
 const BACKFILL_COLUMNS: &str = "id, client_key_id, protocol, model, route, status, input_tokens, \
      output_tokens, cost_micros, latency_ms, first_byte_ms, created_at, client_ip, user_agent, \
-     reasoning_effort, cached_tokens, cache_write_tokens, reasoning_tokens, priced, privacy";
+     reasoning_effort, cached_tokens, cache_write_tokens, reasoning_tokens, priced, privacy, \
+     bytes_from_client, bytes_to_client";
 
 fn backfill_request(row: &sqlx::any::AnyRow) -> BackfillRequest {
     BackfillRequest {
@@ -2074,6 +2087,8 @@ fn backfill_request(row: &sqlx::any::AnyRow) -> BackfillRequest {
         reasoning_tokens: row.get("reasoning_tokens"),
         priced: row.get("priced"),
         privacy: row.get("privacy"),
+        bytes_from_client: row.get("bytes_from_client"),
+        bytes_to_client: row.get("bytes_to_client"),
     }
 }
 
@@ -2151,6 +2166,10 @@ pub struct BackfillRequest {
     pub reasoning_tokens: i64,
     pub priced: Option<i64>,
     pub privacy: Option<String>,
+    #[serde(default)]
+    pub bytes_from_client: i64,
+    #[serde(default)]
+    pub bytes_to_client: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2168,6 +2187,10 @@ pub struct BackfillAttempt {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub latency_ms: i64,
+    #[serde(default)]
+    pub bytes_to_upstream: i64,
+    #[serde(default)]
+    pub bytes_from_upstream: i64,
     pub created_at: String,
 }
 
@@ -2352,15 +2375,19 @@ async fn send_backfill(
     link: &ReplicaLink,
     token: &str,
     batch: &BackfillBatch,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<u64, SyncFailure> {
+    let payload = serde_json::to_vec(batch).map_err(|_| SyncFailure::Apply)?;
+    traffic.record_system(crate::traffic::Direction::ToUpstream, payload.len() as u64);
     let response = replica_headers(
         PRIMARY_CLIENT
             .post(format!("{}/api/v1/replica/requests", link.primary_url))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json"),
         link,
     )
     .timeout(SNAPSHOT_TIMEOUT)
-    .json(batch)
+    .body(payload)
     .send()
     .await
     .map_err(|error| SyncFailure::from_transport(&error))?;
@@ -2368,7 +2395,7 @@ async fn send_backfill(
     if status != 200 {
         return Err(SyncFailure::from_status(status));
     }
-    let body = read_bounded_response_body(response, MAX_BACKFILL_ACK_BYTES).await?;
+    let body = read_bounded_response_body(response, MAX_BACKFILL_ACK_BYTES, traffic).await?;
     serde_json::from_slice::<Value>(&body)
         .map_err(|_| SyncFailure::InvalidResponse)?
         .get("stored")
@@ -2400,7 +2427,7 @@ pub async fn backfill_requests(
             }
         };
         let full = batch.requests.len() as i64 == BACKFILL_BATCH;
-        let stored = send_backfill(link, token, &batch).await?;
+        let stored = send_backfill(link, token, &batch, &state.traffic).await?;
         let ids: Vec<String> = batch
             .requests
             .iter()
@@ -2430,7 +2457,7 @@ pub async fn backfill_requests(
                 return Err(SyncFailure::Apply);
             }
         };
-        let stored = send_backfill(link, token, &batch).await?;
+        let stored = send_backfill(link, token, &batch, &state.traffic).await?;
         store
             .advance_backfill(&newest, stored as i64)
             .await
@@ -2586,7 +2613,7 @@ pub async fn pair_with_primary(
     if token.is_empty() || token.len() > 512 || token.contains(char::is_whitespace) {
         return Err(PairError::InvalidToken);
     }
-    let manifest = fetch_manifest(&primary_url, token, None)
+    let manifest = fetch_manifest(&primary_url, token, None, &state.traffic)
         .await
         .map_err(PairError::Primary)?;
     if manifest.site_role != SiteRole::Primary.as_str() {
@@ -2813,7 +2840,12 @@ mod tests {
 
         let manifest = tokio::time::timeout(
             Duration::from_secs(3),
-            fetch_manifest(&base, "test-token", None),
+            fetch_manifest(
+                &base,
+                "test-token",
+                None,
+                &crate::traffic::TrafficMeter::new(),
+            ),
         )
         .await
         .expect("manifest response reader timed out")
@@ -2845,7 +2877,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             let response = client.get(&base).send().await.unwrap();
             assert_eq!(response.content_length(), Some(9));
-            read_bounded_response_body(response, 8).await
+            read_bounded_response_body(response, 8, &crate::traffic::TrafficMeter::new()).await
         })
         .await
         .expect("oversized Content-Length should fail without waiting for the body");
@@ -2876,7 +2908,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             let response = client.get(&base).send().await.unwrap();
             assert_eq!(response.content_length(), None);
-            read_bounded_response_body(response, 8).await
+            read_bounded_response_body(response, 8, &crate::traffic::TrafficMeter::new()).await
         })
         .await
         .expect("chunked response should stop as soon as its byte limit is exceeded");

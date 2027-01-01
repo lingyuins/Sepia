@@ -10,6 +10,9 @@ pub struct RequestGuard {
     streaming_attempt: bool,
     // Disconnects can race the last usage frame or the settlement transaction.
     stream_usage: (u64, u64, Option<i64>),
+    // Application-layer client bytes (from_client, to_client), persisted with
+    // the terminal outcome. The relay sets them once the body is known.
+    client_bytes: (u64, u64),
     started: std::time::Instant,
     completed: AtomicBool,
     events: crate::events::Events,
@@ -65,10 +68,23 @@ impl RequestGuard {
         self.started.elapsed().as_millis() as i64
     }
 
+    pub(crate) fn remember_client_bytes(&mut self, from_client: u64, to_client: u64) {
+        self.client_bytes = (from_client, to_client);
+    }
+
     pub(crate) async fn reject(&self, status: &str) {
         if let Err(cause) = self
             .store
-            .finish_request(&self.request_id, status, 0, 0, self.elapsed_ms())
+            .finish_request_with_cost(
+                &self.request_id,
+                status,
+                0,
+                0,
+                None,
+                self.elapsed_ms(),
+                self.client_bytes.0,
+                self.client_bytes.1,
+            )
             .await
         {
             eprintln!(
@@ -95,6 +111,7 @@ impl RequestGuard {
             admitted: true,
             streaming_attempt: false,
             stream_usage: (0, 0, None),
+            client_bytes: (0, 0),
             completed: AtomicBool::new(false),
             events,
             observer: None,
@@ -155,6 +172,8 @@ impl RequestGuard {
             latency_ms: self.elapsed_ms(),
             streaming_attempt: self.streaming_attempt,
             realtime: None,
+            bytes_from_client: self.client_bytes.0,
+            bytes_to_client: self.client_bytes.1,
         };
         if let Some(session) = &self.realtime {
             let snapshot = session
@@ -236,6 +255,8 @@ impl RequestGuard {
                 latency_ms: self.elapsed_ms(),
                 streaming_attempt: self.streaming_attempt,
                 realtime: None,
+                bytes_from_client: self.client_bytes.0,
+                bytes_to_client: self.client_bytes.1,
             },
             response,
         )
@@ -281,6 +302,8 @@ struct Outcome<'a> {
     latency_ms: i64,
     streaming_attempt: bool,
     realtime: Option<Box<crate::realtime::Settlement>>,
+    bytes_from_client: u64,
+    bytes_to_client: u64,
 }
 
 impl Outcome<'_> {
@@ -335,6 +358,8 @@ impl Outcome<'_> {
             self.output_tokens,
             self.cost_micros,
             self.latency_ms,
+            self.bytes_from_client,
+            self.bytes_to_client,
         )
         .await?;
         if let Some(realtime) = &self.realtime {

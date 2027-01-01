@@ -12,6 +12,7 @@ pub async fn discover_models(
     client: &reqwest::Client,
     provider: &Provider,
     secret: &str,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> (Result<Vec<String>, String>, Option<bool>) {
     let protocol = crate::relay::outbound_protocol(provider);
     let url = format!(
@@ -83,7 +84,12 @@ pub async fn discover_models(
             };
             if !response.status().is_success() {
                 let status = response.status();
-                let detail = response.text().await.unwrap_or_default();
+                let detail_bytes = response.bytes().await.unwrap_or_default();
+                traffic.record_system(
+                    crate::traffic::Direction::FromUpstream,
+                    detail_bytes.len() as u64,
+                );
+                let detail = String::from_utf8_lossy(&detail_bytes);
                 let message = serde_json::from_str::<Value>(&detail)
                     .ok()
                     .and_then(|body| {
@@ -103,9 +109,12 @@ pub async fn discover_models(
                     format!("provider returned HTTP {status}: {message}")
                 });
             }
-            let value: Value = response
-                .json()
+            let body = response
+                .bytes()
                 .await
+                .map_err(|_| "invalid provider model list".to_string())?;
+            traffic.record_system(crate::traffic::Direction::FromUpstream, body.len() as u64);
+            let value: Value = serde_json::from_slice(&body)
                 .map_err(|_| "invalid provider model list".to_string())?;
             let entries = value
                 .get("data")
@@ -215,7 +224,13 @@ mod tests {
             proxy_pool_id: None,
             rewrite: Default::default(),
         };
-        let (result, _) = discover_models(&client, &provider, "secret").await;
+        let (result, _) = discover_models(
+            &client,
+            &provider,
+            "secret",
+            &crate::traffic::TrafficMeter::new(),
+        )
+        .await;
         assert_eq!(result.unwrap(), ["gemini-one"]);
 
         for protocol in [
@@ -224,7 +239,13 @@ mod tests {
             ProviderProtocol::Anthropic,
         ] {
             provider.protocol = protocol;
-            let (result, _) = discover_models(&client, &provider, "secret").await;
+            let (result, _) = discover_models(
+                &client,
+                &provider,
+                "secret",
+                &crate::traffic::TrafficMeter::new(),
+            )
+            .await;
             assert_eq!(result.unwrap(), ["models/alpha", "alpha"], "{protocol:?}");
         }
     }

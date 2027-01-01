@@ -129,11 +129,13 @@ async fn provider_and_route_updates_round_trip_and_analytics_are_real() {
             input_tokens: 10,
             output_tokens: 5,
             latency_ms: 25,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25, 0, 0)
         .await
         .unwrap();
     store
@@ -184,11 +186,13 @@ async fn seed_recorded_request(
             input_tokens: 10,
             output_tokens: 5,
             latency_ms: 25,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25, 0, 0)
         .await
         .unwrap();
     request
@@ -361,7 +365,7 @@ async fn seed_routed_request(store: &Store, key_id: i64, model: &str, route: &st
         .unwrap();
     store.set_request_route(&request, route).await.unwrap();
     store
-        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 25, 0, 0)
         .await
         .unwrap();
     request
@@ -401,7 +405,7 @@ async fn analytics_by_route_aggregates_routes_outside_the_newest_request_page() 
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&direct, "success", 1, 1, None, 10)
+        .finish_request_with_cost(&direct, "success", 1, 1, None, 10, 0, 0)
         .await
         .unwrap();
 
@@ -571,6 +575,8 @@ async fn analytics_exclude_cancelled_and_failed_requests_from_the_model_chart() 
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 30,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -595,6 +601,8 @@ async fn analytics_exclude_cancelled_and_failed_requests_from_the_model_chart() 
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 40,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -678,12 +686,14 @@ async fn by_provider_reports_attempts_and_requests_separately() {
                 input_tokens: 10,
                 output_tokens: 5,
                 latency_ms: 25,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
     }
     store
-        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50)
+        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50, 0, 0)
         .await
         .unwrap();
     // One request that failed after a single attempt.
@@ -703,6 +713,8 @@ async fn by_provider_reports_attempts_and_requests_separately() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 30,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -808,12 +820,14 @@ async fn by_provider_credits_attempt_success_to_the_channel_that_succeeded() {
                 input_tokens: 10,
                 output_tokens: 5,
                 latency_ms: 25,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
     }
     store
-        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 50)
+        .finish_request_with_cost(&request, "success", 10, 5, Some(42), 50, 0, 0)
         .await
         .unwrap();
 
@@ -911,6 +925,8 @@ async fn analytics_totals_separate_in_flight_cancelled_and_failed_requests() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 30,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1333,12 +1349,14 @@ async fn deleted_provider_serves_history_without_absorbing_budget_diagnostics() 
                 input_tokens: input,
                 output_tokens: output,
                 latency_ms: latency,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
     }
     store
-        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50)
+        .finish_request_with_cost(&recovered, "success", 10, 5, Some(42), 50, 0, 0)
         .await
         .unwrap();
     // A failed request on the surviving channel whose walk ended in a
@@ -1359,6 +1377,8 @@ async fn deleted_provider_serves_history_without_absorbing_budget_diagnostics() 
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 25,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1376,6 +1396,8 @@ async fn deleted_provider_serves_history_without_absorbing_budget_diagnostics() 
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 0,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();

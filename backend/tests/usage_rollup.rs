@@ -317,7 +317,7 @@ async fn dirty_hour_exposes_settled_cost_while_another_request_is_in_flight() {
         .unwrap();
     while store.maintain_usage_rollup_step().await.unwrap() {}
     store
-        .finish_request_with_cost("finished", "success", 1, 1, Some(37), 10)
+        .finish_request_with_cost("finished", "success", 1, 1, Some(37), 10, 0, 0)
         .await
         .unwrap();
 
@@ -361,7 +361,7 @@ async fn check_dirty_hours_beyond_limit(settle_all: bool) {
     };
     assert_eq!(dirty().await, 65);
     store
-        .finish_request_with_cost("64", "success", 1, 1, Some(37), 10)
+        .finish_request_with_cost("64", "success", 1, 1, Some(37), 10, 0, 0)
         .await
         .unwrap();
 

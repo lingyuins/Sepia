@@ -1896,7 +1896,9 @@ pub(crate) async fn sync_model_metadata_value(
     let client = state.http();
     // Fetch all configured sources concurrently. Every source is best-effort
     // on its own: the sync only fails when no source yields any model.
-    let fetch = |slot, url| crate::metadata_sync::fetch_source(client.clone(), url, job, slot);
+    let fetch = |slot, url| {
+        crate::metadata_sync::fetch_source(client.clone(), url, job, slot, &state.traffic)
+    };
     let primary = fetch(Source::Primary, source.clone());
     let litellm = async {
         if state.litellm_source.is_empty() {
@@ -2216,7 +2218,8 @@ async fn preview_provider_models(
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(&state, &provider, secret, &selection).await
     } else {
-        crate::discovery::discover_models(&selection.client, &provider, secret).await
+        crate::discovery::discover_models(&selection.client, &provider, secret, &state.traffic)
+            .await
     };
     if let Some(healthy) = proxy_health {
         state
@@ -2389,8 +2392,13 @@ async fn create_provider(
                 crate::plugin::provider_models(&state, &candidate, candidate_secret, &selection)
                     .await
             } else {
-                crate::discovery::discover_models(&selection.client, &candidate, candidate_secret)
-                    .await
+                crate::discovery::discover_models(
+                    &selection.client,
+                    &candidate,
+                    candidate_secret,
+                    &state.traffic,
+                )
+                .await
             };
             if let Some(healthy) = proxy_health {
                 state
@@ -3128,6 +3136,33 @@ pub(crate) async fn routing_records_value(state: &AppState, window: i64) -> Resu
     routing["cooldowns"] = json!(cooldowns);
     Ok(routing)
 }
+/// Windowed application-layer traffic (流量监控): totals, hourly/daily series,
+/// the live five-second rate and, for business traffic, per-key and per-provider
+/// rankings. GET for every authenticated role; publishes no SSE domain.
+async fn traffic(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let period = query
+        .get("period")
+        .map(String::as_str)
+        .unwrap_or("24 hours");
+    let scope = match query.get("scope").map(String::as_str).unwrap_or("business") {
+        "business" => crate::traffic::Scope::Business,
+        "system" => crate::traffic::Scope::System,
+        _ => return error(StatusCode::BAD_REQUEST, "scope must be business or system"),
+    };
+    let (from, to) = range_bounds(&query);
+    match crate::traffic::traffic_value(&state, period, scope, from, to).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// Live traffic rates + cumulative totals for both scopes; the console polls
+/// this for the rate labels without re-reading the window.
+async fn traffic_live(State(state): State<AppState>) -> Response {
+    Json(crate::traffic::traffic_live_value(&state)).into_response()
+}
 async fn update_key(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -3312,7 +3347,8 @@ pub(crate) async fn test_provider_value(
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(state, &provider, &secret, &selection).await
     } else {
-        crate::discovery::discover_models(&selection.client, &provider, &secret).await
+        crate::discovery::discover_models(&selection.client, &provider, &secret, &state.traffic)
+            .await
     };
     if let Some(healthy) = proxy_health {
         state
@@ -5200,6 +5236,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/usage/series", get(usage_series))
         .route("/usage/live", get(usage_live))
         .route("/usage/routing", get(usage_routing))
+        .route("/traffic", get(traffic))
+        .route("/traffic/live", get(traffic_live))
         .route("/audit", get(audit))
         .route("/audit/tools", get(audit_tools))
         .route("/requests", get(requests).delete(clear_requests))

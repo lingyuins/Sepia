@@ -345,6 +345,7 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await
     .0
@@ -397,6 +398,7 @@ async fn a_dead_accelerator_route_fails_over_to_the_official_download() {
         &Default::default(),
         &Default::default(),
         &[format!("http://{dead}/{archive_url}")],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await;
     result.unwrap();
@@ -482,6 +484,7 @@ async fn staging_a_second_release_replaces_the_marker() {
             &Default::default(),
             &Default::default(),
             &[],
+            &sepia_gateway::traffic::TrafficMeter::new(),
         )
         .await
         .0
@@ -513,6 +516,7 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await
     .0
@@ -544,6 +548,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await
     .0
@@ -572,6 +577,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await
     .0
@@ -610,6 +616,7 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await
     .0
@@ -730,7 +737,13 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
     // A failed launch leaves the supervisor paused=false and never sets the
     // terminal shutdown latch, so reconcile runs again (idle: no tunnel nodes).
     tunnels
-        .reconcile(&store, &keys, &proxies, directory.path())
+        .reconcile(
+            &store,
+            &keys,
+            &proxies,
+            directory.path(),
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await;
     let status = tunnels.status();
     assert_eq!(status.state, "idle", "probe must resume: {status:?}");
@@ -764,7 +777,13 @@ async fn handoff_pause_blocks_reconcile_until_resumed() {
     let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
     tunnels.pause_for_handoff().await;
     tunnels
-        .reconcile(&store, &keys, &proxies, directory.path())
+        .reconcile(
+            &store,
+            &keys,
+            &proxies,
+            directory.path(),
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await;
     assert_eq!(
         tunnels.status().state,
@@ -773,7 +792,13 @@ async fn handoff_pause_blocks_reconcile_until_resumed() {
     );
     tunnels.resume_after_handoff(None).await;
     tunnels
-        .reconcile(&store, &keys, &proxies, directory.path())
+        .reconcile(
+            &store,
+            &keys,
+            &proxies,
+            directory.path(),
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await;
     assert_eq!(
         tunnels.status().state,
@@ -1125,6 +1150,7 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await;
     assert!(result.is_err(), "the stalled archive must fail staging");
@@ -1169,6 +1195,7 @@ async fn a_stalled_checksum_download_fails_within_the_idle_budget() {
         &Default::default(),
         &Default::default(),
         &[],
+        &sepia_gateway::traffic::TrafficMeter::new(),
     )
     .await;
     let message = result.expect_err("a stalled checksum must fail staging");
@@ -1311,6 +1338,7 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
         keys.clone(),
         proxies.clone(),
         directory.path().to_path_buf(),
+        sepia_gateway::traffic::TrafficMeter::new(),
     );
     let mut up = false;
     for _ in 0..150 {

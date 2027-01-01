@@ -178,6 +178,7 @@ impl TunnelSupervisor {
         keys: &crate::KeyStore,
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
+        traffic: &crate::traffic::TrafficMeter,
     ) {
         let _reconcile = self.reconcile_lock.lock().await;
         let Some(_activity) = store.maintenance().try_activity() else {
@@ -186,7 +187,7 @@ impl TunnelSupervisor {
         // One budget from admission through extraction, version detection and
         // the last inlet. Per-request and per-probe limits can only shorten it.
         let deadline = Instant::now() + RECONCILE_TIMEOUT;
-        let work = self.reconcile_once(store, keys, proxies, data_directory);
+        let work = self.reconcile_once(store, keys, proxies, data_directory, traffic);
         if timeout_at(deadline, work).await.is_err() {
             self.set_status("error", "sing-box reconcile timed out");
             // The lock stays held until cleanup. If the child cannot be reaped
@@ -202,6 +203,7 @@ impl TunnelSupervisor {
         keys: &crate::KeyStore,
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
+        traffic: &crate::traffic::TrafficMeter,
     ) {
         // Terminal and handoff-pause states: nothing may respawn. Checked at
         // entry AND again inside the spawn lock (a shutdown or handoff pause
@@ -322,7 +324,10 @@ impl TunnelSupervisor {
         let mut ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
         let mut fingerprint = config_fingerprint(&config);
         // Resolve the binary (download on first use when no path is configured).
-        let binary = match self.resolve_binary(&configured_path, data_directory).await {
+        let binary = match self
+            .resolve_binary(&configured_path, data_directory, traffic)
+            .await
+        {
             Ok(binary) => binary,
             Err(message) => {
                 // The old child runs a spec/binary that no longer resolves:
@@ -661,6 +666,7 @@ impl TunnelSupervisor {
         &self,
         configured_path: &str,
         data_directory: &Path,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Result<PathBuf, String> {
         let path = if configured_path.is_empty() {
             default_binary_path(data_directory)
@@ -709,8 +715,9 @@ impl TunnelSupervisor {
             let supervisor = self.clone();
             let directory = data_directory.to_path_buf();
             let destination = path.clone();
+            let traffic = traffic.clone();
             inner.download = Some(tokio::spawn(async move {
-                let result = download_binary(&supervisor, &directory, &destination).await;
+                let result = download_binary(&supervisor, &directory, &destination, &traffic).await;
                 {
                     let mut inner = supervisor.inner.lock().unwrap();
                     inner.download_published = true;
@@ -1023,6 +1030,7 @@ async fn download_binary(
     supervisor: &TunnelSupervisor,
     data_directory: &Path,
     destination: &Path,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<(), String> {
     let client = crate::self_update::github_client_for_tunnel()?;
     // Shorter metadata limits: a dead release API must not hold the download
@@ -1040,7 +1048,7 @@ async fn download_binary(
         if !response.status().is_success() {
             return Err(format!("sing-box release HTTP {}", response.status()));
         }
-        crate::self_update::capped_body_for_tunnel(response, MAX_API_BYTES).await
+        crate::self_update::capped_body_for_tunnel(response, MAX_API_BYTES, traffic).await
     };
     let bytes = tokio::time::timeout(supervisor.release_timeout, metadata)
         .await
@@ -1085,7 +1093,8 @@ async fn download_binary(
         .await
         .map_err(|e| format!("sing-box directory: {e}"))?;
     let archive = RemoveOnDrop(directory.join(format!(".download-{}", uuid::Uuid::new_v4())));
-    let digest = crate::self_update::download_archive_for_tunnel(&client, url, &archive.0).await?;
+    let digest =
+        crate::self_update::download_archive_for_tunnel(&client, url, &archive.0, traffic).await?;
     if digest != expected {
         return Err(format!(
             "sing-box archive SHA256 mismatch: expected {expected}, got {digest}"
@@ -1208,6 +1217,7 @@ pub fn spawn_sweep(
     keys: crate::KeyStore,
     proxies: crate::proxy::ProxyRuntime,
     data_directory: PathBuf,
+    traffic: crate::traffic::TrafficMeter,
 ) {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1222,7 +1232,7 @@ pub fn spawn_sweep(
                 break;
             }
             supervisor
-                .reconcile(&store, &keys, &proxies, &data_directory)
+                .reconcile(&store, &keys, &proxies, &data_directory, &traffic)
                 .await;
             // Sleep in short ticks so shutdown does not wait a full interval;
             // check the stop flag after every tick AND after reconcile returns.
@@ -1261,7 +1271,8 @@ mod tests {
         };
         let router = Router::new().route("/", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
         let server = tokio::spawn(axum::serve(listener, router).into_future());
-        let resolve = || supervisor.resolve_binary("", directory.path());
+        let meter = crate::traffic::TrafficMeter::new();
+        let resolve = || supervisor.resolve_binary("", directory.path(), &meter);
         let advance = |seconds| async move {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(seconds)).await;
@@ -1325,7 +1336,8 @@ mod tests {
             ..shared()
         };
         start_snapshot(&store, &keys, &supervisor, &proxies).await;
-        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        let meter = crate::traffic::TrafficMeter::new();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path(), &meter);
         bounded(reconcile()).await;
         let response = bounded(requests.recv()).await.unwrap();
         for (value, state) in [(changed, expected), (original, "downloading")] {
@@ -1407,7 +1419,8 @@ mod tests {
             ..shared()
         };
         let proxies = crate::proxy::ProxyRuntime::shared();
-        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        let meter = crate::traffic::TrafficMeter::new();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path(), &meter);
         let limit = Duration::from_secs(2);
 
         let stall = async {
@@ -1536,7 +1549,7 @@ mod tests {
         // reconcile budget, so a slow route is never restarted every 5 s.
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            supervisor.resolve_binary("", directory.path()),
+            supervisor.resolve_binary("", directory.path(), &crate::traffic::TrafficMeter::new()),
         )
         .await
         .unwrap();
@@ -1730,7 +1743,13 @@ mod tests {
         let supervisor = shared();
         let proxies = crate::proxy::ProxyRuntime::shared();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
 
         {
@@ -2006,7 +2025,13 @@ mod tests {
         let supervisor = shared();
         let proxies = crate::proxy::ProxyRuntime::shared();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         let mut up = false;
         for _ in 0..100 {
@@ -2015,7 +2040,13 @@ mod tests {
                 break;
             }
             supervisor
-                .reconcile(&store, &keys, &proxies, directory.path())
+                .reconcile(
+                    &store,
+                    &keys,
+                    &proxies,
+                    directory.path(),
+                    &crate::traffic::TrafficMeter::new(),
+                )
                 .await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -2064,7 +2095,13 @@ mod tests {
             .await
             .unwrap();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         assert!(
             proxies.tunnel_ready().is_empty(),
@@ -2123,7 +2160,13 @@ mod tests {
         let mut up = false;
         for _ in 0..100 {
             supervisor
-                .reconcile(&store, &keys, &proxies, directory.path())
+                .reconcile(
+                    &store,
+                    &keys,
+                    &proxies,
+                    directory.path(),
+                    &crate::traffic::TrafficMeter::new(),
+                )
                 .await;
             if proxies.tunnel_ready().len() == 1 {
                 up = true;
@@ -2138,7 +2181,13 @@ mod tests {
         // probe; the plaintext config must also be gone.
         store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         assert!(
             proxies.tunnel_ready().is_empty(),
@@ -2197,7 +2246,13 @@ mod tests {
         let mut up = false;
         for _ in 0..100 {
             supervisor
-                .reconcile(&store, &keys, &proxies, directory.path())
+                .reconcile(
+                    &store,
+                    &keys,
+                    &proxies,
+                    directory.path(),
+                    &crate::traffic::TrafficMeter::new(),
+                )
                 .await;
             if proxies.tunnel_ready().len() == 1 {
                 up = true;
@@ -2225,7 +2280,13 @@ mod tests {
         let mut restarted = false;
         for _ in 0..100 {
             supervisor
-                .reconcile(&store, &keys, &proxies, directory.path())
+                .reconcile(
+                    &store,
+                    &keys,
+                    &proxies,
+                    directory.path(),
+                    &crate::traffic::TrafficMeter::new(),
+                )
                 .await;
             let pid = supervisor
                 .inner
@@ -2299,7 +2360,13 @@ mod tests {
         proxies.set_ready(HashSet::from([(entry.id, entry.local_port.unwrap())]));
         std::fs::remove_file(&fake).unwrap();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         assert!(
             proxies.tunnel_ready().is_empty(),
@@ -2360,7 +2427,13 @@ mod tests {
         // spawn: the entry latch returns immediately, no child, no config.
         supervisor.shutdown().await;
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         assert!(
             supervisor.inner.lock().unwrap().child.is_none(),
@@ -2377,7 +2450,13 @@ mod tests {
         );
         // A second reconcile is equally inert (terminal state is irreversible).
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         assert!(supervisor.inner.lock().unwrap().child.is_none());
     }
@@ -2455,7 +2534,13 @@ mod tests {
             inner.child = Some(running_child);
         }
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
         {
             let inner = supervisor.inner.lock().unwrap();
@@ -2579,6 +2664,7 @@ mod tests {
             keys.clone(),
             proxies.clone(),
             directory.path().to_path_buf(),
+            crate::traffic::TrafficMeter::new(),
         );
         // Let the sweep run at least one reconcile (idle: no pools).
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2663,7 +2749,8 @@ mod tests {
         }
 
         let (probing, _resume) = supervisor.before_probe.arm();
-        let reconcile = supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        let meter = crate::traffic::TrafficMeter::new();
+        let reconcile = supervisor.reconcile(&store, &keys, &proxies, directory.path(), &meter);
         tokio::pin!(reconcile);
         tokio::select! {
             () = &mut reconcile => panic!("reconcile did not reach the inlet"),
@@ -2698,7 +2785,13 @@ mod tests {
 
         sqlx::raw_sql(change).execute(&store.pool).await.unwrap();
         supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+            .reconcile(
+                &store,
+                &keys,
+                &proxies,
+                directory.path(),
+                &crate::traffic::TrafficMeter::new(),
+            )
             .await;
 
         let status = supervisor.status();
@@ -2756,7 +2849,8 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        let meter = crate::traffic::TrafficMeter::new();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path(), &meter);
         reconcile().await;
         let status = supervisor.status();
         assert_eq!(status.state, "error");

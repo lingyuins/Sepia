@@ -18,6 +18,7 @@ import { RequestsView } from './views/RequestsView'
 import { InsightsView } from './views/InsightsView'
 import { TrendsView } from './views/TrendsView'
 import { RankingView } from './views/RankingView'
+import { TrafficView } from './views/TrafficView'
 import { KeysView } from './views/KeysView'
 import { AuditView } from './views/AuditView'
 import { SystemView } from './views/SystemView'
@@ -122,6 +123,7 @@ function App() {
           {page === 'Insights' && <InsightsView />}
           {page === 'Trends' && <TrendsView />}
           {page === 'Ranking' && <RankingView />}
+          {page === 'Traffic' && <TrafficView />}
           {page === 'Keys' && <KeysView />}
           {page === 'Audit' && <AuditView />}
           {page === 'System' && <SystemView />}

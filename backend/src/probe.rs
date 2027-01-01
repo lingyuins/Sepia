@@ -587,7 +587,7 @@ async fn probe_model_with_prompt(
         )
         .await
         {
-            Ok(response) => response,
+            Ok((response, _sent_bytes)) => response,
             Err(error) => {
                 let mut outcome = failure(started, endpoint, error.message);
                 outcome.proxy_health = error.proxy_fault.then_some(false);

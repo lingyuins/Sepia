@@ -884,7 +884,7 @@ async fn discover_pool_models(state: &AppState, endpoint: &str, secret: &str) ->
         proxy_pool_id: None,
         rewrite: Default::default(),
     };
-    match crate::discovery::discover_models(&state.http(), &probe, secret)
+    match crate::discovery::discover_models(&state.http(), &probe, secret, &state.traffic)
         .await
         .0
     {
@@ -1016,31 +1016,42 @@ async fn pool_chat(
     model: &str,
     timeout_seconds: i64,
     user_content: &str,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<String, String> {
     let url = format!(
         "{}/v1/chat/completions",
         crate::relay::api_base(endpoint, crate::protocol::Protocol::OpenAI)
     );
+    let payload = serde_json::to_vec(&json!({
+        "model": model,
+        "stream": false,
+        "max_tokens": 4096,
+        "messages": [
+            {"role":"system","content":GENERATE_SYSTEM},
+            {"role":"user","content":user_content}
+        ]
+    }))
+    .map_err(|_| "AI service connection failed or timed out".to_string())?;
+    traffic.record_system(crate::traffic::Direction::ToUpstream, payload.len() as u64);
     let response = client
         .post(url)
         .bearer_auth(secret)
         .timeout(std::time::Duration::from_secs(timeout_seconds as u64))
-        .json(&json!({
-            "model": model,
-            "stream": false,
-            "max_tokens": 4096,
-            "messages": [
-                {"role":"system","content":GENERATE_SYSTEM},
-                {"role":"user","content":user_content}
-            ]
-        }))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload)
         .send()
         .await
         .map_err(|_| "AI service connection failed or timed out".to_string())?;
     let status = response.status();
-    let body: Value = response
-        .json()
+    let body_bytes = response
+        .bytes()
         .await
+        .map_err(|_| format!("AI service returned HTTP {status} with an unreadable body"))?;
+    traffic.record_system(
+        crate::traffic::Direction::FromUpstream,
+        body_bytes.len() as u64,
+    );
+    let body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|_| format!("AI service returned HTTP {status} with an unreadable body"))?;
     if !status.is_success() {
         let message = ai_service_error_message(&body);
@@ -1700,16 +1711,24 @@ pub async fn generate_routes(
             let model = service.model.clone();
             let timeout = service.timeout_seconds;
             let secret = secret.to_string();
+            let traffic = state.traffic.clone();
             workers.spawn(async move {
                 let _exit = WorkerExit(worker_id, events.clone());
                 while events.send(WorkerEvent::Ready(worker_id)).is_ok() {
                     let Some(Assignment { batch, permit }) = assign_rx.recv().await else {
                         break;
                     };
-                    let result =
-                        pool_chat(&client, &endpoint, &secret, &model, timeout, &batch.content)
-                            .await
-                            .and_then(|text| parse_proposals(&text));
+                    let result = pool_chat(
+                        &client,
+                        &endpoint,
+                        &secret,
+                        &model,
+                        timeout,
+                        &batch.content,
+                        &traffic,
+                    )
+                    .await
+                    .and_then(|text| parse_proposals(&text));
                     drop(permit);
                     let sent = events.send(WorkerEvent::Outcome {
                         worker: worker_id,

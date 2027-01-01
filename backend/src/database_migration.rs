@@ -84,8 +84,13 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
 
 /// Tables derived from the request rows (`rollup.rs`). They are rebuilt from
 /// the imported data and are never imported, like the SQLite bookkeeping.
-pub(crate) const DERIVED_TABLES: &[&str] =
-    &["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"];
+pub(crate) const DERIVED_TABLES: &[&str] = &[
+    "usage_hourly",
+    "usage_hourly_dirty",
+    "usage_rollup_meta",
+    "traffic_hourly",
+    "traffic_hourly_dirty",
+];
 
 /// Tables an older source database may predate. A destination always has them
 /// Tables an older source database may predate. A destination always has them
@@ -124,6 +129,11 @@ const LEGACY_OMISSIONS: &[(&str, &str)] = &[
     ("site_replication", "backfill_through"),
     ("site_replication", "backfill_count"),
     ("requests", "backfill_hold"),
+    // SQLite 0060 / PostgreSQL+MySQL 0024: traffic byte counters default 0.
+    ("requests", "bytes_from_client"),
+    ("requests", "bytes_to_client"),
+    ("attempts", "bytes_to_upstream"),
+    ("attempts", "bytes_from_upstream"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.

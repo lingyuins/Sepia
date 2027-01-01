@@ -2122,7 +2122,17 @@ impl PluginRuntime {
     ) -> Result<Value, String> {
         let module = Module::new(&self.engine, wasm).map_err(|e| e.to_string())?;
         self.invoke_using_module(
-            store, keys, http, record, module, event, payload, admin, None, None,
+            store,
+            keys,
+            http,
+            record,
+            module,
+            event,
+            payload,
+            admin,
+            None,
+            None,
+            crate::traffic::TrafficMeter::new(),
         )
         .await
     }
@@ -2155,6 +2165,7 @@ impl PluginRuntime {
             admin,
             connect_fault,
             proxy_health,
+            crate::traffic::TrafficMeter::new(),
         )
         .await
     }
@@ -2172,6 +2183,7 @@ impl PluginRuntime {
         admin: Option<AdminContext>,
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+        traffic: crate::traffic::TrafficMeter,
     ) -> Result<Value, String> {
         let timeout_ms = record.manifest.timeout_ms;
         let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
@@ -2205,6 +2217,7 @@ impl PluginRuntime {
             admin,
             connect_fault,
             proxy_health,
+            traffic,
         };
         let engine = self.engine.clone();
         deadline.check()?;
@@ -2344,6 +2357,8 @@ struct HostState {
     connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Per-send proxy-health verdicts appended by `host_http` (see invoke_tracked).
     proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+    /// System-scope outbound meter for the guest's own HTTP sends.
+    traffic: crate::traffic::TrafficMeter,
 }
 impl HostState {
     fn read_guest_string(
@@ -2439,6 +2454,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let session_write = state.session_write;
     let admin = state.admin.clone();
     let logs = state.logs.clone();
+    let traffic = state.traffic.clone();
     let dispatch = async move {
         if capability.starts_with("session.") {
             let hub = session.ok_or("permission session not granted or plugin inactive")?;
@@ -2465,6 +2481,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
                 payload,
                 connect_fault.as_deref(),
                 proxy_health.as_deref(),
+                &traffic,
             )
             .await
         }
@@ -2507,6 +2524,7 @@ async fn dispatch_capability(
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
     proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Value, String> {
     let required = match capability {
         "kv.get" | "kv.set" | "kv.delete" | "kv.keys" => "kv",
@@ -2577,7 +2595,17 @@ async fn dispatch_capability(
             }
             Ok(json!({}))
         }
-        "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
+        "http.request" => {
+            host_http(
+                http,
+                manifest,
+                payload,
+                connect_fault,
+                proxy_health,
+                traffic,
+            )
+            .await
+        }
         _ => Err(format!("unknown capability {capability}")),
     }
 }
@@ -2587,6 +2615,7 @@ async fn host_http(
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
     proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Value, String> {
     let url = payload
         .get("url")
@@ -2609,6 +2638,7 @@ async fn host_http(
         if text.len() > MAX_IO_BYTES {
             return Err("http body exceeds 1 MiB".into());
         }
+        traffic.record_system(crate::traffic::Direction::ToUpstream, text.len() as u64);
         builder = builder.body(text);
     }
     let response = builder
@@ -2646,6 +2676,7 @@ async fn host_http(
         }
     }
     let bytes = read_host_response(response, "http response exceeds 1 MiB").await?;
+    traffic.record_system(crate::traffic::Direction::FromUpstream, bytes.len() as u64);
     let body = String::from_utf8_lossy(&bytes).to_string();
     Ok(json!({"status": status, "headers": headers, "body": body}))
 }
@@ -3959,6 +3990,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        crate::traffic::TrafficMeter::new(),
                     )
                     .await;
                 tokio::task::spawn_blocking(|| ()).await.unwrap();
@@ -4012,11 +4044,9 @@ mod tests {
                 "capability":"admin.request", "payload":{"path":"/api/v1/version","method":"GET"}
             }));
             let health = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let invoke = |module| runtime.invoke_using_module(
-                &store, &keys, &http, &record, module, "http.rpc", Value::Null,
-                Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
-                None, Some(health.clone()),
-            );
+            let invoke = |module| runtime.invoke_using_module(&store, &keys, &http, &record, module, "http.rpc", Value::Null,
+            Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
+            None, Some(health.clone()), crate::traffic::TrafficMeter::new());
             let (entered, started) = tokio::sync::oneshot::channel();
             let (release, held) = tokio::sync::oneshot::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -4072,6 +4102,7 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::traffic::TrafficMeter::new(),
             )
         };
         let invalid = calling_guest(&runtime, json!({"capability":"unknown"}));
@@ -4293,6 +4324,7 @@ mod tests {
                         json!({"url":format!("{base}/large")}),
                         None,
                         None,
+                        &crate::traffic::TrafficMeter::new(),
                     )
                     .await
                 }

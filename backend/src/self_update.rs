@@ -364,10 +364,14 @@ impl MirrorRoutes {
     /// Orders `urls` by a probe of each (concurrently). Routes that answer
     /// rank by throughput, routes that fail follow in their given order
     /// behind the working ones, so a retry still reaches them.
-    async fn rank(client: &reqwest::Client, urls: &[String]) -> Vec<(String, Option<f64>)> {
+    async fn rank(
+        client: &reqwest::Client,
+        urls: &[String],
+        traffic: &crate::traffic::TrafficMeter,
+    ) -> Vec<(String, Option<f64>)> {
         let probes = futures_util::future::join_all(urls.iter().map(|url| async {
             let started = std::time::Instant::now();
-            match probe_route(client, url).await {
+            match probe_route(client, url, traffic).await {
                 Ok(bytes) => (
                     url.clone(),
                     Some(bytes as f64 / started.elapsed().as_secs_f64().max(0.001)),
@@ -394,6 +398,7 @@ impl MirrorRoutes {
         client: &reqwest::Client,
         mirrors: &[String],
         asset_url: &str,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Vec<String> {
         let urls = mirror_urls(mirrors, asset_url);
         // Nothing to rank: the official URL alone is not probed.
@@ -409,7 +414,7 @@ impl MirrorRoutes {
                 return ranking.urls.clone();
             }
         }
-        let ranked = Self::rank(client, &urls).await;
+        let ranked = Self::rank(client, &urls, traffic).await;
         let ordered: Vec<String> = ranked.into_iter().map(|(url, _)| url).collect();
         *self
             .0
@@ -425,7 +430,11 @@ impl MirrorRoutes {
 }
 
 /// Fetches the first `MIRROR_PROBE_BYTES` of the archive through one route.
-async fn probe_route(client: &reqwest::Client, url: &str) -> Result<u64, String> {
+async fn probe_route(
+    client: &reqwest::Client,
+    url: &str,
+    traffic: &crate::traffic::TrafficMeter,
+) -> Result<u64, String> {
     let response = tokio::time::timeout(
         MIRROR_PROBE_TIMEOUT,
         client
@@ -449,9 +458,9 @@ async fn probe_route(client: &reqwest::Client, url: &str) -> Result<u64, String>
         .await
         .map_err(|_| "probe stalled".to_string())?
     {
-        bytes += chunk
-            .map_err(|_| "probe body interrupted".to_string())?
-            .len() as u64;
+        let chunk = chunk.map_err(|_| "probe body interrupted".to_string())?;
+        traffic.record_system(crate::traffic::Direction::FromUpstream, chunk.len() as u64);
+        bytes += chunk.len() as u64;
         if bytes >= MIRROR_PROBE_BYTES {
             break;
         }
@@ -498,13 +507,14 @@ pub async fn update_mirrors_probe(State(state): State<AppState>) -> axum::respon
     let started = std::time::Instant::now();
     let probes = futures_util::future::join_all(urls.iter().map(|url| async {
         let started = std::time::Instant::now();
-        let (bytes_per_second, error) = match probe_route(&selection.client, url).await {
-            Ok(bytes) => (
-                Some(bytes as f64 / started.elapsed().as_secs_f64().max(0.001)),
-                None,
-            ),
-            Err(message) => (None, Some(message)),
-        };
+        let (bytes_per_second, error) =
+            match probe_route(&selection.client, url, &state.traffic).await {
+                Ok(bytes) => (
+                    Some(bytes as f64 / started.elapsed().as_secs_f64().max(0.001)),
+                    None,
+                ),
+                Err(message) => (None, Some(message)),
+            };
         MirrorProbe {
             url: url.clone(),
             mirror: mirrors
@@ -613,6 +623,7 @@ async fn capped_body(
     response: reqwest::Response,
     cap: u64,
     source: &str,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Vec<u8>, String> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
@@ -623,6 +634,7 @@ async fn capped_body(
         .map_err(|_| format!("{source} stalled: response body timed out after {DOWNLOAD_IDLE:?}"))?
     {
         let chunk = chunk.map_err(|error| format!("update source unreadable: {error}"))?;
+        traffic.record_system(crate::traffic::Direction::FromUpstream, chunk.len() as u64);
         if body.len() as u64 + chunk.len() as u64 > cap {
             return Err("update source response too large".into());
         }
@@ -635,8 +647,9 @@ async fn capped_body(
 pub async fn capped_body_for_tunnel(
     response: reqwest::Response,
     cap: u64,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<Vec<u8>, String> {
-    capped_body(response, cap, "sing-box release").await
+    capped_body(response, cap, "sing-box release", traffic).await
 }
 /// Fetch the latest release through one caller-selected proxy. The second
 /// element is the proxy-health verdict (Some(true) reached response,
@@ -646,6 +659,7 @@ pub async fn fetch_release(
     client: &reqwest::Client,
     source: &str,
     token: Option<&str>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> (Result<Release, String>, Option<bool>) {
     let mut request = client
         .get(source)
@@ -668,7 +682,7 @@ pub async fn fetch_release(
     let result = async {
         let response = sent.map_err(|error| format!("update source unreachable: {error}"))?;
         let status = response.status();
-        let bytes = capped_body(response, MAX_API_BYTES, "update release").await?;
+        let bytes = capped_body(response, MAX_API_BYTES, "update release", traffic).await?;
         if !status.is_success() {
             let detail = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -1225,6 +1239,7 @@ async fn download_archive(
     url: &str,
     destination: &Path,
     progress: &(dyn Fn(u64, Option<u64>) + Sync),
+    traffic: &crate::traffic::TrafficMeter,
 ) -> (Result<String, DownloadFailure>, Option<bool>) {
     let Ok(sent) = tokio::time::timeout(DOWNLOAD_IDLE, client.get(url).send()).await else {
         return (
@@ -1269,6 +1284,7 @@ async fn download_archive(
             DOWNLOAD_IDLE,
             total_bytes,
             progress,
+            traffic,
         )
         .await
     }
@@ -1285,6 +1301,7 @@ async fn stream_archive<S, C, E>(
     idle: std::time::Duration,
     total_bytes: Option<u64>,
     progress: &(dyn Fn(u64, Option<u64>) + Sync),
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<String, DownloadFailure>
 where
     S: futures_util::Stream<Item = Result<C, E>> + Unpin,
@@ -1310,6 +1327,7 @@ where
             }
         };
         let bytes = chunk.as_ref();
+        traffic.record_system(crate::traffic::Direction::FromUpstream, bytes.len() as u64);
         downloaded += bytes.len() as u64;
         if downloaded > MAX_ARCHIVE_BYTES {
             return Err(DownloadFailure::fatal(
@@ -1340,11 +1358,18 @@ pub async fn download_archive_for_tunnel(
     client: &reqwest::Client,
     url: &str,
     destination: &Path,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<String, String> {
-    download_archive(client, url, destination, &|_: u64, _: Option<u64>| {})
-        .await
-        .0
-        .map_err(|failure| failure.message)
+    download_archive(
+        client,
+        url,
+        destination,
+        &|_: u64, _: Option<u64>| {},
+        traffic,
+    )
+    .await
+    .0
+    .map_err(|failure| failure.message)
 }
 /// Download, verify and extract the release for this platform into a fresh
 /// temporary directory, validate the complete bundle, then atomically publish
@@ -1359,6 +1384,7 @@ pub async fn stage_release(
     // effect; no prefix means the official URL alone and no probe.
     routes: &MirrorRoutes,
     mirrors: &[String],
+    traffic: &crate::traffic::TrafficMeter,
 ) -> (Result<(), String>, Option<bool>) {
     let mut proxy_health: Option<bool> = None;
     let stage = async {
@@ -1391,15 +1417,22 @@ pub async fn stage_release(
                 checksum_response.status()
             ));
         }
-        let checksum_bytes =
-            capped_body(checksum_response, MAX_SHA_BYTES, "checksum download").await?;
+        let checksum_bytes = capped_body(
+            checksum_response,
+            MAX_SHA_BYTES,
+            "checksum download",
+            traffic,
+        )
+        .await?;
         let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
         // Ranked only now: no archive request (not even a speed probe) goes
         // out before the checksum is in hand. Accelerator routes come first
         // and the official URL last; every route gets one attempt of the
         // download budget, so one dead mirror is a retry on the next route
         // rather than a failed update.
-        let candidates = routes.candidates(client, mirrors, &archive_url).await;
+        let candidates = routes
+            .candidates(client, mirrors, &archive_url, traffic)
+            .await;
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
             let progress = |downloaded: u64, total: Option<u64>| job.progress(downloaded, total);
@@ -1414,6 +1447,7 @@ pub async fn stage_release(
                     &candidates[route % candidates.len()],
                     &temporary,
                     &progress,
+                    traffic,
                 )
                 .await;
                 route += 1;
@@ -1543,8 +1577,13 @@ async fn lookup_release(state: &AppState) -> Result<Release, String> {
         )
         .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
-    let (checked, proxy_health) =
-        fetch_release(&client.client, &update_source(), token.as_deref()).await;
+    let (checked, proxy_health) = fetch_release(
+        &client.client,
+        &update_source(),
+        token.as_deref(),
+        &state.traffic,
+    )
+    .await;
     if let Some(healthy) = proxy_health {
         state
             .proxies
@@ -1609,8 +1648,13 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
         )
         .await;
     let token = std::env::var("SEPIA_GITHUB_TOKEN").ok();
-    let (checked, check_health) =
-        fetch_release(&client.client, &update_source(), token.as_deref()).await;
+    let (checked, check_health) = fetch_release(
+        &client.client,
+        &update_source(),
+        token.as_deref(),
+        &state.traffic,
+    )
+    .await;
     if let Some(healthy) = check_health {
         state
             .proxies
@@ -1663,6 +1707,7 @@ async fn install_update(
         &state.self_update,
         &state.update_routes,
         &mirrors,
+        &state.traffic,
     )
     .await;
     if let Some(healthy) = stage_health {
@@ -1751,6 +1796,7 @@ mod tests {
                 &reqwest::Client::new(),
                 &["https://m1/".to_string()],
                 "http://127.0.0.1:9/download/sepia-1.tar.gz",
+                &crate::traffic::TrafficMeter::new(),
             )
             .await;
         assert_eq!(urls, vec!["http://127.0.0.1:9/download/sepia-1.tar.gz"]);
@@ -1920,6 +1966,7 @@ mod tests {
             &|downloaded: u64, total: Option<u64>| {
                 reported.lock().unwrap().push((downloaded, total))
             },
+            &crate::traffic::TrafficMeter::new(),
         )
         .await;
         (result, reported.into_inner().unwrap())
@@ -1948,7 +1995,12 @@ mod tests {
         ] {
             let (result, verdict) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                fetch_release(&client, &format!("{base}/{path}"), None),
+                fetch_release(
+                    &client,
+                    &format!("{base}/{path}"),
+                    None,
+                    &crate::traffic::TrafficMeter::new(),
+                ),
             )
             .await
             .expect("release lookup did not time out");
@@ -2063,6 +2115,7 @@ mod tests {
             std::time::Duration::from_millis(100),
             Some(10),
             &|_, _| {},
+            &crate::traffic::TrafficMeter::new(),
         )
         .await
         .unwrap_err();

@@ -536,7 +536,7 @@ async fn discover_with_key(
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(state, provider, secret, &selection).await
     } else {
-        crate::discovery::discover_models(&selection.client, provider, secret).await
+        crate::discovery::discover_models(&selection.client, provider, secret, &state.traffic).await
     };
     if let Some(healthy) = proxy_health {
         state

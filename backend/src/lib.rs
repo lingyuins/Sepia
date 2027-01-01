@@ -62,6 +62,8 @@ pub mod store;
 pub mod strategy;
 pub(crate) mod stream_capture;
 pub(crate) mod totp;
+pub mod traffic;
+pub mod traffic_rollup;
 pub mod tunnel;
 pub mod updates;
 pub mod webauthn;

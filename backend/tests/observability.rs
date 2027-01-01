@@ -592,6 +592,8 @@ async fn retention_validation_and_pruning_cascade() {
                 input_tokens: 1,
                 output_tokens: 1,
                 latency_ms: 1,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();
@@ -1022,6 +1024,8 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 12,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1030,7 +1034,7 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&done, "success", 1, 1, None, 5)
+        .finish_request_with_cost(&done, "success", 1, 1, None, 5, 0, 0)
         .await
         .unwrap();
     // A fresh process opens the same database: the orphaned rows are

@@ -33,13 +33,13 @@ test('every page belongs to exactly one group and the six groups keep their orde
   ])
   const grouped = navGroups.flatMap((group) => [...group.pages])
   assert.deepEqual([...new Set(grouped)].sort(), [...allPages].sort())
-  assert.equal(allPages.length, 13)
+  assert.equal(allPages.length, 14)
   for (const group of navGroups) {
     for (const page of group.pages) assert.equal(groupOf(page), group.id)
   }
 })
 
-test('the default sidebar shows all thirteen destinations in group order', () => {
+test('the default sidebar shows all fourteen destinations in group order', () => {
   assert.deepEqual(
     visibleNav(defaultNavPrefs).map((group) => group.pages),
     navGroups.map((group) => [...group.pages]),
@@ -72,21 +72,22 @@ test('a stored order is applied and pages added later keep their default slot', 
     'Ranking',
     'Insights',
     'Trends',
+    'Traffic',
   ])
-  assert.deepEqual(visibleNav(prefs)[3].pages, ['Ranking', 'Insights', 'Trends'])
+  assert.deepEqual(visibleNav(prefs)[3].pages, ['Ranking', 'Insights', 'Trends', 'Traffic'])
 })
 
 test('a stale order with foreign, unknown or duplicate pages is repaired', () => {
   const prefs = sanitizeNavPrefs({
     order: { analytics: ['Overview', 'Nope', 'Trends', 'Trends'], operate: 'nonsense' },
   })
-  assert.deepEqual(orderedGroupPages(prefs, 'analytics'), ['Trends', 'Insights', 'Ranking'])
+  assert.deepEqual(orderedGroupPages(prefs, 'analytics'), ['Trends', 'Insights', 'Ranking', 'Traffic'])
   assert.deepEqual(orderedGroupPages(prefs, 'operate'), ['Overview', 'Routing'])
 })
 
 test('moving a page swaps inside its own group only and stops at the edges', () => {
   const moved = movePageInGroup(defaultNavPrefs, 'Ranking', -1)
-  assert.deepEqual(orderedGroupPages(moved, 'analytics'), ['Insights', 'Ranking', 'Trends'])
+  assert.deepEqual(orderedGroupPages(moved, 'analytics'), ['Insights', 'Ranking', 'Trends', 'Traffic'])
   assert.deepEqual(orderedGroupPages(moved, 'gateway'), ['Providers', 'Keys', 'Plaza'])
   assert.equal(movePageInGroup(defaultNavPrefs, 'Overview', -1), defaultNavPrefs)
   assert.equal(movePageInGroup(defaultNavPrefs, 'System', 1), defaultNavPrefs)
@@ -173,6 +174,7 @@ test('the octopus layout round-trips with the other preferences and its flat pag
     'Insights',
     'Trends',
     'Ranking',
+    'Traffic',
     'Plugins',
     'Settings',
     'System',
@@ -184,6 +186,7 @@ test('the octopus layout round-trips with the other preferences and its flat pag
 
 test('a hash resolves to its page, legacy Analytics to trends and removed Pricing to the plaza, anything unknown to the overview', () => {
   assert.equal(resolveHashPage('#Insights'), 'Insights')
+  assert.equal(resolveHashPage('#Traffic'), 'Traffic')
   assert.equal(resolveHashPage('System'), 'System')
   assert.equal(resolveHashPage('#Analytics'), 'Trends')
   assert.equal(resolveHashPage('#Pricing'), 'Plaza')

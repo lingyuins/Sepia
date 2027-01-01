@@ -168,7 +168,7 @@ pub(crate) enum Bucket {
 }
 
 impl Bucket {
-    fn seconds(self) -> Option<i64> {
+    pub(crate) fn seconds(self) -> Option<i64> {
         match self {
             Bucket::None => None,
             Bucket::Hour => Some(3600),
@@ -362,7 +362,7 @@ fn ratio(sum: i64, count: i64) -> f64 {
     }
 }
 
-pub(crate) fn floor_hour(time: DateTime<Utc>) -> DateTime<Utc> {
+pub fn floor_hour(time: DateTime<Utc>) -> DateTime<Utc> {
     Utc.from_utc_datetime(&time.date_naive().and_hms_opt(time.hour(), 0, 0).unwrap())
 }
 
@@ -376,7 +376,7 @@ fn ceil_hour(time: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// The rollup's hour key: exactly the hourly bucket key `analytics.series` uses.
-pub(crate) fn hour_key(time: DateTime<Utc>) -> String {
+pub fn hour_key(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:00:00Z").to_string()
 }
 

@@ -575,9 +575,14 @@ mod maintenance {
         assert!(events.try_recv().is_err());
 
         // Bypass the HTTP gate to exercise the second admission before INSERT.
-        let rejected =
-            sepia_gateway::response_api::create_response(State(state), headers, address.ip(), body)
-                .await;
+        let rejected = sepia_gateway::response_api::create_response(
+            State(state),
+            headers,
+            address.ip(),
+            body,
+            0,
+        )
+        .await;
         assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_responses")

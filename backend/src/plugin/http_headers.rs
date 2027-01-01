@@ -98,7 +98,17 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let fault = AtomicBool::new(false);
         let health = Mutex::new(Vec::new());
-        let send = |payload| host_http(&client, &manifest, payload, Some(&fault), Some(&health));
+        let meter = crate::traffic::TrafficMeter::new();
+        let send = |payload| {
+            host_http(
+                &client,
+                &manifest,
+                payload,
+                Some(&fault),
+                Some(&health),
+                &meter,
+            )
+        };
         let allowed = json!({"Accept": "text/plain", "X-Mode": "compact"});
         for name in [
             "Authorization",

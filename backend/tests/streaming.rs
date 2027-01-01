@@ -818,6 +818,8 @@ async fn failed_request_lists_all_distinct_attempt_errors_once() {
                 input_tokens: 0,
                 output_tokens: 0,
                 latency_ms: 1,
+                bytes_to_upstream: 0,
+                bytes_from_upstream: 0,
             })
             .await
             .unwrap();

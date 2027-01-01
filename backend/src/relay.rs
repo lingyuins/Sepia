@@ -146,6 +146,7 @@ pub(crate) enum PersistentResult {
     InterruptedByMaintenance,
 }
 
+#[allow(clippy::too_many_arguments)] // Drain budget + the upstream byte counter for this attempt.
 pub(crate) async fn poll_persistent_response(
     client: &reqwest::Client,
     provider: &Provider,
@@ -154,6 +155,7 @@ pub(crate) async fn poll_persistent_response(
     response: reqwest::Response,
     timeout: std::time::Duration,
     drain: Option<&crate::maintenance::DrainWatch>,
+    upstream_bytes: &crate::traffic::UpstreamCounter,
 ) -> PersistentResult {
     use crate::maintenance::DrainWatch;
     use PersistentResult::{Finished, InterruptedByMaintenance};
@@ -168,11 +170,12 @@ pub(crate) async fn poll_persistent_response(
     // fails it; the freeze interrupts the polling that follows instead. The
     // read itself is bounded by the first-byte budget so a body that never
     // arrives cannot hold the request (and a drain) open forever.
-    let mut value = match tokio::time::timeout(timeout, read_persistent_json(response)).await {
-        Ok(Ok(value)) => value,
-        Ok(Err(_)) => return failed("invalid upstream background submission response"),
-        Err(_) => return failed("upstream background submission response timed out"),
-    };
+    let mut value =
+        match tokio::time::timeout(timeout, read_persistent_json(response, upstream_bytes)).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) => return failed("invalid upstream background submission response"),
+            Err(_) => return failed("upstream background submission response timed out"),
+        };
     let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
     if !active(&value) {
         return Finished(value);
@@ -219,7 +222,7 @@ pub(crate) async fn poll_persistent_response(
             if !response.status().is_success() {
                 return Err("upstream background polling rejected the request");
             }
-            value = read_persistent_json(response).await?;
+            value = read_persistent_json(response, upstream_bytes).await?;
         }
         Ok(value)
     };
@@ -242,6 +245,7 @@ pub(crate) async fn poll_persistent_response(
 
 pub(crate) async fn read_persistent_json(
     mut response: reqwest::Response,
+    upstream_bytes: &crate::traffic::UpstreamCounter,
 ) -> Result<serde_json::Value, &'static str> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -252,6 +256,7 @@ pub(crate) async fn read_persistent_json(
         if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
             return Err("upstream background response exceeds 16 MiB");
         }
+        upstream_bytes.record(chunk.len() as u64);
         bytes.extend_from_slice(&chunk);
     }
     let value: serde_json::Value =
@@ -362,11 +367,14 @@ pub async fn call_with_overrides(
     protocol: Protocol,
     overrides: &Overrides,
     timeouts: Timeouts,
-) -> Result<reqwest::Response, RelayError> {
+) -> Result<(reqwest::Response, u64), RelayError> {
     let body = match &overrides.body {
         Some(value) => value.clone(),
         None => encode_request(protocol, request, model).map_err(RelayError::upstream)?,
     };
+    // `.json` serializes compactly, so the string length is the exact wire
+    // body length sent to the upstream (application-layer bytes).
+    let sent_bytes = body.to_string().len() as u64;
     let outgoing = client
         .post(upstream_url(protocol, provider, model, request.stream))
         .json(&body);
@@ -388,7 +396,8 @@ pub async fn call_with_overrides(
             .send()
             .await
     };
-    sent.map_err(|error| RelayError::transport(&error))
+    sent.map(|response| (response, sent_bytes))
+        .map_err(|error| RelayError::transport(&error))
 }
 /// Bodies are stored verbatim up to a hard cap so one huge multimodal payload
 /// cannot bloat the log database; truncation is explicit, never silent.
@@ -475,7 +484,7 @@ pub async fn json_response(
     context: Option<&crate::responses::ResponseContext>,
     response_state: Option<(i64, String)>,
     state: &crate::server::AppState,
-) -> Response<Body> {
+) -> (Response<Body>, u64) {
     let value = match inbound {
         crate::server::InboundProtocol::Gemini { .. } => {
             encode_response(Protocol::Gemini, &response)
@@ -536,16 +545,19 @@ pub async fn json_response(
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        return crate::server::error(
-                            StatusCode::CONFLICT,
-                            "response was cancelled",
+                        return (
+                            crate::server::error(StatusCode::CONFLICT, "response was cancelled"),
+                            0,
                         );
                     }
                     Err(_) => {
                         let _ = state.store.fail_active_response(*client_key, id).await;
-                        return crate::server::error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "response state unavailable",
+                        return (
+                            crate::server::error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "response state unavailable",
+                            ),
+                            0,
                         );
                     }
                 }
@@ -553,16 +565,21 @@ pub async fn json_response(
             value
         }
     };
+    let encoded = value.to_string();
+    let bytes = encoded.len() as u64;
     if state.snapshots.get().log_bodies {
         let _ = state
             .store
-            .save_response_body(&response.id, &capped_body(&value.to_string()))
+            .save_response_body(&response.id, &capped_body(&encoded))
             .await;
     }
-    Response::builder()
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(value.to_string()))
-        .unwrap()
+    (
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(encoded))
+            .unwrap(),
+        bytes,
+    )
 }
 pub struct StreamContext {
     pub store: Store,
@@ -600,6 +617,14 @@ pub struct StreamContext {
     pub inbound_protocol: Protocol,
     pub response_context: Option<crate::responses::ResponseContext>,
     pub response_state: Option<(i64, String)>,
+    /// Live traffic meter (business client-out rate) and the raw inbound body
+    /// length the middleware counted for this request.
+    pub traffic: crate::traffic::TrafficMeter,
+    pub client_in: u64,
+    /// Bytes sent to the upstream on this leg (from `call_with_overrides`).
+    pub upstream_sent: u64,
+    /// Bytes read from the upstream across admission and the stream.
+    pub upstream_bytes: crate::traffic::UpstreamCounter,
 }
 fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) {
     for frame in encoded.split("\n\n") {
@@ -815,6 +840,7 @@ pub(crate) async fn anthropic_replay(
     mut response: reqwest::Response,
     state: &crate::server::AppState,
     model: &str,
+    upstream_bytes: &crate::traffic::UpstreamCounter,
 ) -> Result<StreamFeed, StreamPreparationError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -827,6 +853,7 @@ pub(crate) async fn anthropic_replay(
                 "Anthropic fake-stream body exceeds 16 MiB".into(),
             ));
         }
+        upstream_bytes.record(chunk.len() as u64);
         bytes.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&bytes)
@@ -873,6 +900,7 @@ pub(crate) fn upstream_events(
     response: reqwest::Response,
     protocol: Protocol,
     idle: u64,
+    upstream_bytes: crate::traffic::UpstreamCounter,
 ) -> StreamFeed {
     Box::pin(async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
@@ -883,6 +911,7 @@ pub(crate) fn upstream_events(
                 .await.map_err(|_| "upstream stream idle timeout".to_string())?;
             let Some(chunk) = next else { break };
             let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
+            upstream_bytes.record(chunk.len() as u64);
             let mut remaining = chunk.as_ref();
             while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
                 let events = decoder.decode(&frame).map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
@@ -1006,8 +1035,13 @@ pub(crate) fn stream_response(
         };
         let initial = encode(&inbound, std::slice::from_ref(&start), &mut responses);
         let mut recorded_events = Vec::new();
+        let mut client_out: u64 = 0;
         let initial_retained = response_budget.as_ref().is_none_or(|budget| record_bounded_response_events(&mut recorded_events, &initial, budget));
-        if initial_retained { yield Ok::<_, Infallible>(initial); }
+        if initial_retained {
+            context.traffic.record_business(crate::traffic::Direction::ToClient, initial.len() as u64);
+            client_out += initial.len() as u64;
+            yield Ok::<_, Infallible>(initial);
+        }
         let mut capture = crate::stream_capture::ContentCapture::new(context.log_bodies);
         let mut terminal_reason = None;
         let mut stopped = false;
@@ -1088,6 +1122,8 @@ pub(crate) fn stream_response(
                             break;
                         }
                         for event in &events { capture.record(event); }
+                        context.traffic.record_business(crate::traffic::Direction::ToClient, encoded.len() as u64);
+                        client_out += encoded.len() as u64;
                         yield Ok(encoded);
                     },
                     Err(error) => { failed = true; failure_reason = Some(error); break; },
@@ -1143,8 +1179,8 @@ pub(crate) fn stream_response(
         let _ = context.store.set_request_details(&context.request_id, context.request_first_byte_ms, usage.2, usage.3, usage.4).await;
         let attempt_latency = context.started.elapsed().as_millis() as i64;
         match context.attempt_id {
-            Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency).await; },
-            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, protocol: Some(context.protocol.as_str()), status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
+            Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency, context.upstream_sent, context.upstream_bytes.total()).await; },
+            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, protocol: Some(context.protocol.as_str()), status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency, bytes_to_upstream: context.upstream_sent, bytes_from_upstream: context.upstream_bytes.total() }).await; },
         }
         let mut terminal_error = None;
         let stored_response = context.response_state.as_ref().map(|(key, id)| {
@@ -1170,9 +1206,12 @@ pub(crate) fn stream_response(
             // Preserve the existing Responses cancellation/finalization outcome
             // on the same attempt row, never inserting a second attempt.
             if response_tx.is_none() && let Some(attempt_id) = context.attempt_id {
-                let _ = context.store.conclude_attempt(attempt_id, status, terminal_error, usage.0, usage.1, attempt_latency).await;
+                let _ = context.store.conclude_attempt(attempt_id, status, terminal_error, usage.0, usage.1, attempt_latency, context.upstream_sent, context.upstream_bytes.total()).await;
             }
         }
+        // The terminal frame is yielded after settlement but is part of the
+        // client-facing payload; count it into the persisted bytes now.
+        context.guard.remember_client_bytes(context.client_in, client_out + terminal_output.len() as u64);
         if context.guard.complete_stream(status, response_tx).await.is_err() && status != "cancelled" {
             terminal_error = Some("request settlement unavailable");
         }
@@ -1214,7 +1253,10 @@ pub(crate) fn stream_response(
                 && !body.contains("…[truncated,") { body.push_str(&format!("\n…[truncated, {total} bytes total]")); }
             let _ = context.store.save_response_body(&context.request_id, &body).await;
         }
-        if !terminal_output.is_empty() { yield Ok(terminal_output); }
+        if !terminal_output.is_empty() {
+            context.traffic.record_business(crate::traffic::Direction::ToClient, terminal_output.len() as u64);
+            yield Ok(terminal_output);
+        }
     };
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")

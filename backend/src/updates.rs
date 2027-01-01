@@ -832,6 +832,11 @@ impl Store {
                 self.record_details_pruned(cutoff_hour, first_request_at.as_deref())
                     .await?;
             }
+            // Traffic statistics live as long as the request details: drop the
+            // pruned hours and re-roll the cutoff hour from the rows that stay.
+            self.prune_traffic_rollup(cutoff_hour).await?;
+            self.remember_traffic_dirty_hours([crate::rollup::hour_key(cutoff_hour)])
+                .await?;
             return Ok(());
         }
         loop {
@@ -845,7 +850,8 @@ impl Store {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         // The usage rollup was built from the rows that are gone.
-        self.reset_usage_rollup().await
+        self.reset_usage_rollup().await?;
+        self.reset_traffic_rollup().await
     }
 }
 

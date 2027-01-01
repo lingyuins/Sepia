@@ -28,6 +28,7 @@ pub async fn fetch_source(
     url: String,
     job: Option<&MetadataSyncJob>,
     slot: Source,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<serde_json::Value, String> {
     let fetched: Result<serde_json::Value, String> = async {
         let response = client
@@ -37,10 +38,9 @@ pub async fn fetch_source(
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|e| e.to_string())?;
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| e.to_string())
+        let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+        traffic.record_system(crate::traffic::Direction::FromUpstream, bytes.len() as u64);
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
     .await;
     if let Some(job) = job {

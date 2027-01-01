@@ -796,13 +796,20 @@ fn stream_binary_response(
         |(mut upstream, inflight, reply)| async move {
             let (reply, delivered) = match upstream.chunk().await {
                 Ok(Some(chunk)) => {
+                    if let Some(reply) = reply.as_ref() {
+                        reply.upstream_bytes.record(chunk.len() as u64);
+                        reply.state.traffic.record_business(
+                            crate::traffic::Direction::ToClient,
+                            chunk.len() as u64,
+                        );
+                    }
                     return Some((Ok::<_, std::io::Error>(chunk), (upstream, inflight, reply)));
                 }
                 Ok(None) => (reply, true),
                 Err(_) => (reply, false),
             };
             drop(inflight);
-            if let Some(reply) = reply {
+            if let Some(mut reply) = reply {
                 reply.settle(delivered).await;
             }
             None
@@ -829,10 +836,13 @@ struct BinaryReply {
     protocol: &'static str,
     first_byte_ms: i64,
     attempt_started: Instant,
+    client_in: u64,
+    sent_bytes: u64,
+    upstream_bytes: crate::traffic::UpstreamCounter,
 }
 
 impl BinaryReply {
-    async fn settle(&self, delivered: bool) {
+    async fn settle(&mut self, delivered: bool) {
         if let Some(route_id) = self.route_id {
             self.state.routing_stats.record(
                 route_id,
@@ -860,9 +870,13 @@ impl BinaryReply {
                 input_tokens: 0,
                 output_tokens: 0,
                 latency_ms: self.attempt_started.elapsed().as_millis() as i64,
+                bytes_to_upstream: self.sent_bytes,
+                bytes_from_upstream: self.upstream_bytes.total(),
             },
         )
         .await;
+        self.guard
+            .remember_client_bytes(self.client_in, self.upstream_bytes.total());
         if let Err(cause) = self.guard.complete(status, 0, 0, None).await {
             eprintln!(
                 "settlement failed after a binary reply for {}: {cause}",
@@ -1082,6 +1096,9 @@ async fn forward_inner(
         request_id.clone(),
         state.events.clone(),
     );
+    // The raw inbound payload length is the client→gateway byte count.
+    let client_in = prepared.payload.size() as u64;
+    guard.remember_client_bytes(client_in, 0);
     // Auxiliary requests join the same live log stream as inference.
     state.announce_request();
     let _ = state
@@ -1409,6 +1426,14 @@ async fn forward_inner(
                             state.http(),
                         )
                         .await;
+                    // The forwarded payload is the gateway→upstream byte count;
+                    // a counter accumulates the bytes read back.
+                    let sent_bytes = prepared.payload.size() as u64;
+                    state
+                        .traffic
+                        .record_business(crate::traffic::Direction::ToUpstream, sent_bytes);
+                    let upstream_bytes =
+                        crate::traffic::UpstreamCounter::new(state.traffic.clone());
                     let upstream = build_request(
                         &selection.client,
                         &target,
@@ -1505,6 +1530,8 @@ async fn forward_inner(
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    bytes_to_upstream: sent_bytes,
+                                    bytes_from_upstream: upstream_bytes.total(),
                                 },
                             )
                             .await;
@@ -1553,6 +1580,7 @@ async fn forward_inner(
                             let bytes = crate::relay::read_http_error_body(response)
                                 .await
                                 .unwrap_or_default();
+                            upstream_bytes.record(bytes.len() as u64);
                             let error = crate::relay::http_attempt_error(
                                 status,
                                 &prepared.path,
@@ -1574,6 +1602,8 @@ async fn forward_inner(
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    bytes_to_upstream: sent_bytes,
+                                    bytes_from_upstream: upstream_bytes.total(),
                                 },
                             )
                             .await;
@@ -1613,6 +1643,8 @@ async fn forward_inner(
                                 input_tokens: 0,
                                 output_tokens: 0,
                                 latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                bytes_to_upstream: sent_bytes,
+                                bytes_from_upstream: upstream_bytes.total(),
                             },
                         )
                         .await;
@@ -1671,6 +1703,9 @@ async fn forward_inner(
                                 protocol: crate::relay::outbound_protocol(provider).as_str(),
                                 first_byte_ms,
                                 attempt_started,
+                                client_in,
+                                sent_bytes,
+                                upstream_bytes: upstream_bytes.clone(),
                             },
                         );
                     }
@@ -1680,7 +1715,10 @@ async fn forward_inner(
                     )
                     .await
                     {
-                        Ok(bytes) => bytes,
+                        Ok(bytes) => {
+                            upstream_bytes.record(bytes.len() as u64);
+                            bytes
+                        }
                         Err(cause) => {
                             if prepared.task_kind.is_some() {
                                 let reason = match cause {
@@ -1706,6 +1744,8 @@ async fn forward_inner(
                                         input_tokens: 0,
                                         output_tokens: 0,
                                         latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                        bytes_to_upstream: sent_bytes,
+                                        bytes_from_upstream: upstream_bytes.total(),
                                     },
                                 )
                                 .await;
@@ -1743,6 +1783,8 @@ async fn forward_inner(
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    bytes_to_upstream: sent_bytes,
+                                    bytes_from_upstream: upstream_bytes.total(),
                                 },
                             )
                             .await;
@@ -1825,6 +1867,10 @@ async fn forward_inner(
                         cached_tokens,
                         cache_write_tokens,
                     );
+                    guard.remember_client_bytes(client_in, bytes.len() as u64);
+                    state
+                        .traffic
+                        .record_business(crate::traffic::Direction::ToClient, bytes.len() as u64);
                     let settled = guard
                         .complete(
                             if binding.is_ok() { "success" } else { "failed" },
@@ -1869,6 +1915,8 @@ async fn forward_inner(
                             input_tokens,
                             output_tokens,
                             latency_ms: attempt_started.elapsed().as_millis() as i64,
+                            bytes_to_upstream: sent_bytes,
+                            bytes_from_upstream: upstream_bytes.total(),
                         },
                     )
                     .await;

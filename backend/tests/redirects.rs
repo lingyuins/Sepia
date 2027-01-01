@@ -32,7 +32,7 @@ async fn upstream_redirects_do_not_forward_provider_credentials() {
         model: "x".into(),
         ..ChatRequest::default()
     };
-    let response = call_with_overrides(
+    let (response, _sent_bytes) = call_with_overrides(
         &sepia_gateway::relay::protected_http_client(10).unwrap(),
         &provider,
         "secret",

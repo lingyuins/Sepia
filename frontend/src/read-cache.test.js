@@ -19,6 +19,8 @@ test('only the aggregate reads persist', () => {
   assert.equal(persistsAggregate('/api/v1/usage?period=7%20days&group_by=key'), true)
   assert.equal(persistsAggregate('/api/v1/usage/series?period=all&group_by=model'), true)
   assert.equal(persistsAggregate('/api/v1/keys/usage?period=30%20days'), true)
+  assert.equal(persistsAggregate('/api/v1/traffic?period=24%20hours&scope=business'), true)
+  assert.equal(persistsAggregate('/api/v1/traffic/live'), false)
   assert.equal(persistsAggregate('/api/v1/usage/live?window=60'), false)
   assert.equal(persistsAggregate('/api/v1/usage/routing?window=60'), false)
   assert.equal(persistsAggregate('/api/v1/requests'), false)

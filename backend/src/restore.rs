@@ -559,6 +559,7 @@ pub async fn replace_from_snapshot(
         // The usage rollup was built from the rows the restore replaced; the
         // next reads rebuild it from the restored requests.
         crate::rollup::clear_usage_rollup(&mut transaction).await?;
+        crate::traffic_rollup::clear_traffic_rollup(&mut transaction).await?;
         if kind == DatabaseKind::Postgres {
             reset_import_sequences(&mut transaction).await?;
         }

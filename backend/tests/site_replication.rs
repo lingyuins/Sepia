@@ -878,6 +878,8 @@ async fn a_successful_backfill_notifies_requests_and_analytics_once() {
             input_tokens: 2,
             output_tokens: 1,
             latency_ms: 5,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1206,6 +1208,8 @@ async fn a_refused_request_does_not_stop_the_upload_and_only_attempted_failures_
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 10,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();

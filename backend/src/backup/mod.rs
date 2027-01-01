@@ -2212,6 +2212,7 @@ async fn run_local_backup(
         record.clone(),
         activity,
         operation,
+        state.traffic.clone(),
     ));
     Ok((record, Some(uploads)))
 }
@@ -2250,6 +2251,7 @@ fn plan_remote_copies(
 /// retention. It owns the maintenance guards the local stage acquired, so
 /// they are released once the last destination has answered; the stage is
 /// counted for as long, so the refusals those guards cause name the copies.
+#[allow(clippy::too_many_arguments)] // Remote-copy context plus the outbound traffic meter.
 async fn upload_remote_copies(
     directory: PathBuf,
     keys: crate::KeyStore,
@@ -2258,10 +2260,18 @@ async fn upload_remote_copies(
     mut record: BackupRecord,
     _activity: crate::maintenance::Activity,
     _operation: crate::maintenance::OperationGuard,
+    traffic: crate::traffic::TrafficMeter,
 ) -> BackupRecord {
     let _copies = jobs.copy_stage();
-    if let Err(reason) =
-        record_remote_result(&directory, &keys, &jobs, &destinations, &mut record).await
+    if let Err(reason) = record_remote_result(
+        &directory,
+        &keys,
+        &jobs,
+        &destinations,
+        &mut record,
+        &traffic,
+    )
+    .await
     {
         // The record on disk keeps its `pending` entries: the listing shows
         // the outcome the copies had, with the reason it stayed unwritten.
@@ -2364,7 +2374,7 @@ async fn restore_preflight_checked(
     let job = worker.map(|worker| &worker.0);
     let directory = &state.data_directory;
     let record = read_record(directory, id)?;
-    let archive = download_remote(directory, &state.keys, id, &record).await?;
+    let archive = download_remote(directory, &state.keys, id, &record, &state.traffic).await?;
     let original = archive_stamp(&archive)?;
     if let Some(job) = job {
         // A fetch cannot be cut short; a cancel is honoured once it has left
@@ -2440,6 +2450,7 @@ async fn download_remote(
     keys: &crate::KeyStore,
     id: &str,
     record: &BackupRecord,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<PathBuf, String> {
     let path = directory.join("backups").join(format!("{id}.sepia"));
     if path.exists() {
@@ -2465,7 +2476,7 @@ async fn download_remote(
         let (staging, mut cleanup) = staging_path(&path)?;
         let fetched = async {
             remote::Destination::open(&stored, keys)?
-                .fetch(id, limit, &staging)
+                .fetch(id, limit, &staging, traffic)
                 .await
         }
         .await;
@@ -2521,14 +2532,23 @@ async fn record_remote_result(
     jobs: &BackupJobs,
     destinations: &[remote::RemoteStored],
     record: &mut BackupRecord,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<(), String> {
     let archive = directory
         .join("backups")
         .join(format!("{}.sepia", record.id));
     for (index, stored) in destinations.iter().enumerate() {
         let sent = jobs.begin(&record.id, &stored.id);
-        record.remotes[index] =
-            remote::replicate(stored, keys, &record.id, &archive, record.bytes, &sent).await;
+        record.remotes[index] = remote::replicate(
+            stored,
+            keys,
+            &record.id,
+            &archive,
+            record.bytes,
+            &sent,
+            traffic,
+        )
+        .await;
         if let Err(message) = save_upload_state(directory, record) {
             eprintln!(
                 "backup {}: the outcome of the copy to {} could not be saved: {message}",

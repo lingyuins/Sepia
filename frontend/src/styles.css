@@ -2814,6 +2814,30 @@ kbd { font-family: var(--font-mono); }
 .ranking-bar { height: 4px; margin-top: 6px; border-radius: 2px; background: var(--surface-recessed); overflow: hidden; }
 .ranking-bar i { display: block; height: 100%; background: var(--accent); }
 .ranking-share { color: var(--text-muted); font-size: 12px; }
+/* Traffic monitor (#Traffic): direction KPIs reuse the Overview tile markup. */
+.traffic-toolbar .analytics-tabs { margin-bottom: 0; }
+.traffic-note { margin: -6px 0 14px; }
+.traffic-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px; }
+.traffic-kpi .ov-tile-label svg { flex-shrink: 0; color: var(--ov-muted); }
+.traffic-kpi .ov-tile-rate .status-dot { align-self: center; }
+.traffic-chart-panel { margin-bottom: 18px; }
+.traffic-chart-panel .panel-heading h3 { display: flex; align-items: center; gap: 6px; }
+.traffic-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 12px; color: var(--text-secondary); font-size: 13px; }
+.traffic-legend span { display: inline-flex; align-items: center; gap: 7px; }
+.traffic-legend i { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; }
+.traffic-rankings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
+.traffic-ranking .panel-heading { margin-bottom: 6px; }
+@container page-content (max-width: 1100px) {
+  .traffic-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container page-content (max-width: 900px) {
+  .traffic-rankings { grid-template-columns: 1fr; }
+}
+@container page-content (max-width: 560px) {
+  .traffic-kpis { grid-template-columns: 1fr; }
+  .traffic-toolbar .analytics-tabs { width: 100%; }
+  .traffic-toolbar .analytics-tabs button { flex: 1; justify-content: center; }
+}
 
 @media (max-width: 1000px) {
   .system-grid { grid-template-columns: minmax(0, 1fr); }

@@ -307,6 +307,7 @@ async fn start_gateway(
         tunnels: sepia_gateway::tunnel::shared(),
         events: Default::default(),
         live: sepia_gateway::live::LiveRequests::new(),
+        traffic: Default::default(),
         response_tasks: Default::default(),
         self_update: Default::default(),
         update_hint: Default::default(),
@@ -409,6 +410,21 @@ fn start_background(state: &AppState) {
     // maintain themselves, in short background writes.
     let store = state.store.clone();
     tokio::spawn(async move { store.maintain_usage_rollup().await });
+    // Traffic rollup history, plus the periodic flush of the process-memory
+    // system meter into the rollup's `system` dimension (survives restarts).
+    let store = state.store.clone();
+    tokio::spawn(async move { store.maintain_traffic_rollup().await });
+    let flush_store = state.store.clone();
+    let meter = state.traffic.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let delta = meter.take_system_delta();
+            if let Err(message) = flush_store.flush_system_traffic(delta).await {
+                eprintln!("traffic system flush failed: {message}");
+            }
+        }
+    });
     let state = state.clone();
     sepia_gateway::tunnel::spawn_sweep(
         state.tunnels.clone(),
@@ -416,6 +432,7 @@ fn start_background(state: &AppState) {
         state.keys.clone(),
         state.proxies.clone(),
         state.data_directory.clone(),
+        state.traffic.clone(),
     );
     let proxy_state = state.clone();
     tokio::spawn(async move {

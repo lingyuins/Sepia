@@ -50,6 +50,7 @@ pub async fn create_response(
     headers: HeaderMap,
     peer: IpAddr,
     body: Value,
+    client_in: u64,
 ) -> Response {
     let client = match authenticate(&state, &headers, peer).await {
         Ok(client) => client,
@@ -253,6 +254,7 @@ pub async fn create_response(
                     background_inbound,
                     background_peer,
                     background_body,
+                    client_in,
                     Some(crate::server::ResponseLifecycle {
                         client_key: task_client.id,
                         id: id_for_task,
@@ -275,6 +277,7 @@ pub async fn create_response(
         crate::server::InboundProtocol::OpenAIResponses,
         peer,
         body,
+        client_in,
         Some(crate::server::ResponseLifecycle {
             client_key: client.id,
             id,

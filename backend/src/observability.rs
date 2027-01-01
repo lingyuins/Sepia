@@ -174,6 +174,10 @@ pub struct NewAttempt<'a> {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub latency_ms: i64,
+    /// Application-layer bytes sent to the upstream on this leg.
+    pub bytes_to_upstream: u64,
+    /// Application-layer bytes read from the upstream on this leg.
+    pub bytes_from_upstream: u64,
 }
 
 fn database_tokens(value: u64) -> Result<i64, String> {
@@ -411,10 +415,12 @@ impl Store {
             input_tokens,
             output_tokens,
             latency_ms,
+            bytes_to_upstream,
+            bytes_from_upstream,
         } = attempt;
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, bytes_to_upstream, bytes_from_upstream, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(bytes_to_upstream as i64).bind(bytes_from_upstream as i64).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     /// Inserts the in-flight attempt row for an open stream and returns its
@@ -436,14 +442,17 @@ impl Store {
             input_tokens,
             output_tokens,
             latency_ms,
+            bytes_to_upstream,
+            bytes_from_upstream,
         } = attempt;
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
+        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, bytes_to_upstream, bytes_from_upstream, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(bytes_to_upstream as i64).bind(bytes_from_upstream as i64).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
     }
     /// Overwrites the streaming placeholder with the terminal attempt outcome;
     /// the row keeps its id, so attempt ordering and per-request attempt counts
     /// stay identical to the pre-live single-insert behavior.
+    #[allow(clippy::too_many_arguments)] // Attempt outcome plus its two byte directions.
     pub async fn conclude_attempt(
         &self,
         attempt_id: i64,
@@ -452,15 +461,19 @@ impl Store {
         input_tokens: u64,
         output_tokens: u64,
         latency_ms: i64,
+        bytes_to_upstream: u64,
+        bytes_from_upstream: u64,
     ) -> Result<(), String> {
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        sqlx::query("UPDATE attempts SET status = ?, error = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?")
+        sqlx::query("UPDATE attempts SET status = ?, error = ?, input_tokens = ?, output_tokens = ?, latency_ms = ?, bytes_to_upstream = ?, bytes_from_upstream = ? WHERE id = ?")
             .bind(status)
             .bind(error)
             .bind(input_tokens)
             .bind(output_tokens)
             .bind(latency_ms)
+            .bind(bytes_to_upstream as i64)
+            .bind(bytes_from_upstream as i64)
             .bind(attempt_id)
             .execute(&self.pool)
             .await
@@ -491,11 +504,19 @@ impl Store {
         output_tokens: u64,
         latency_ms: i64,
     ) -> Result<(), String> {
-        let input_tokens = database_tokens(input_tokens)?;
-        let output_tokens = database_tokens(output_tokens)?;
-        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?").bind(status).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(request_id).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(())
+        self.finish_request_with_cost(
+            request_id,
+            status,
+            input_tokens,
+            output_tokens,
+            None,
+            latency_ms,
+            0,
+            0,
+        )
+        .await
     }
+    #[allow(clippy::too_many_arguments)] // Terminal outcome plus the client byte directions.
     pub async fn finish_request_with_cost(
         &self,
         request_id: &str,
@@ -504,6 +525,8 @@ impl Store {
         output_tokens: u64,
         cost_micros: Option<i64>,
         latency_ms: i64,
+        bytes_from_client: u64,
+        bytes_to_client: u64,
     ) -> Result<(), String> {
         Self::finish_request_on(
             &self.pool,
@@ -513,10 +536,13 @@ impl Store {
             output_tokens,
             cost_micros,
             latency_ms,
+            bytes_from_client,
+            bytes_to_client,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish_request_on<'c>(
         db: impl sqlx::Executor<'c, Database = sqlx::Any>,
         request_id: &str,
@@ -525,18 +551,22 @@ impl Store {
         output_tokens: u64,
         cost_micros: Option<i64>,
         latency_ms: i64,
+        bytes_from_client: u64,
+        bytes_to_client: u64,
     ) -> Result<(), String> {
         // A configured channel may round to zero micros. Persist its coverage
         // with the outcome, even when the catalog changed during the request.
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, priced = ?, latency_ms = ? WHERE id = ?")
+        sqlx::query("UPDATE requests SET status = ?, input_tokens = ?, output_tokens = ?, cost_micros = ?, priced = ?, latency_ms = ?, bytes_from_client = ?, bytes_to_client = ? WHERE id = ?")
             .bind(status)
             .bind(input_tokens)
             .bind(output_tokens)
             .bind(cost_micros.unwrap_or_default())
             .bind(i64::from(cost_micros.is_some()))
             .bind(latency_ms)
+            .bind(bytes_from_client as i64)
+            .bind(bytes_to_client as i64)
             .bind(request_id)
             .execute(db)
             .await
@@ -720,11 +750,13 @@ impl Store {
             }
         }
         if let Some(cutoff) = deleted_through {
-            self.record_details_pruned(
-                crate::rollup::floor_hour(cutoff),
-                first_request_at.as_deref(),
-            )
-            .await?;
+            let cutoff_hour = crate::rollup::floor_hour(cutoff);
+            self.record_details_pruned(cutoff_hour, first_request_at.as_deref())
+                .await?;
+            // Traffic statistics live as long as the request details.
+            self.prune_traffic_rollup(cutoff_hour).await?;
+            self.remember_traffic_dirty_hours([crate::rollup::hour_key(cutoff_hour)])
+                .await?;
         }
         Ok(deleted)
     }
@@ -1425,7 +1457,7 @@ mod usage_rollup_tests {
                 assert_eq!(dirty(&store, hour).await, 1);
                 check_totals(&store, hour, 1).await;
                 store
-                    .finish_request_with_cost(&id, "success", 3, 2, Some(11), 1)
+                    .finish_request_with_cost(&id, "success", 3, 2, Some(11), 1, 0, 0)
                     .await
                     .unwrap();
                 check_totals(&store, hour, 0).await;

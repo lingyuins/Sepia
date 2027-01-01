@@ -2440,7 +2440,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&ok, "success", 100, 50, Some(900), 20)
+        .finish_request_with_cost(&ok, "success", 100, 50, Some(900), 20, 0, 0)
         .await
         .unwrap();
     let bad = store
@@ -2448,7 +2448,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&bad, "failed", 10, 5, Some(100), 5)
+        .finish_request_with_cost(&bad, "failed", 10, 5, Some(100), 5, 0, 0)
         .await
         .unwrap();
     // One request outside the 30-day window: never counted in period usage.
@@ -2457,7 +2457,7 @@ async fn key_usage_reports_period_totals_and_quota_counters() {
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&old, "success", 7, 7, Some(7), 7)
+        .finish_request_with_cost(&old, "success", 7, 7, Some(7), 7, 0, 0)
         .await
         .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()

@@ -16,6 +16,7 @@ export type Page =
   | 'Insights'
   | 'Trends'
   | 'Ranking'
+  | 'Traffic'
   | 'Plugins'
   | 'Settings'
   | 'System'
@@ -32,7 +33,7 @@ export const navGroups: { id: NavGroupId; labelKey: TranslationKey; pages: reado
   { id: 'operate', labelKey: 'navOperate', pages: ['Overview', 'Routing'] },
   { id: 'gateway', labelKey: 'navGateway', pages: ['Providers', 'Keys', 'Plaza'] },
   { id: 'records', labelKey: 'navRecords', pages: ['Requests', 'Audit'] },
-  { id: 'analytics', labelKey: 'navAnalytics', pages: ['Insights', 'Trends', 'Ranking'] },
+  { id: 'analytics', labelKey: 'navAnalytics', pages: ['Insights', 'Trends', 'Ranking', 'Traffic'] },
   { id: 'plugins', labelKey: 'navPlugins', pages: ['Plugins'] },
   { id: 'control', labelKey: 'navControl', pages: ['Settings', 'System'] },
 ]
@@ -48,6 +49,7 @@ export const navPages: Record<Page, { labelKey: TranslationKey; group: NavGroupI
   Insights: { labelKey: 'insights', group: 'analytics' },
   Trends: { labelKey: 'trends', group: 'analytics' },
   Ranking: { labelKey: 'ranking', group: 'analytics' },
+  Traffic: { labelKey: 'traffic', group: 'analytics' },
   Plugins: { labelKey: 'plugins', group: 'plugins' },
   Settings: { labelKey: 'settings', group: 'control' },
   System: { labelKey: 'system', group: 'control' },

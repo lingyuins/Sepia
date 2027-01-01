@@ -1055,13 +1055,14 @@ impl Destination {
         id: &str,
         limit: u64,
         staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Result<(), RemoteFailure> {
         let copy = async {
             match self {
-                Self::S3(dest) => dest.fetch(id, limit, staging).await,
-                Self::Webdav(dest) => dest.fetch(id, limit, staging).await,
-                Self::Sftp(dest) => dest.fetch(id, limit, staging).await,
-                Self::Local(dest) => dest.fetch(id, limit, staging).await,
+                Self::S3(dest) => dest.fetch(id, limit, staging, traffic).await,
+                Self::Webdav(dest) => dest.fetch(id, limit, staging, traffic).await,
+                Self::Sftp(dest) => dest.fetch(id, limit, staging, traffic).await,
+                Self::Local(dest) => dest.fetch(id, limit, staging, traffic).await,
             }
         };
         tokio::time::timeout(TRANSFER_TIMEOUT, copy)
@@ -1085,6 +1086,7 @@ pub(super) async fn replicate(
     source: &Path,
     expected: u64,
     sent: &Arc<AtomicU64>,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> RemoteResult {
     let mut result = RemoteResult {
         id: stored.id.clone(),
@@ -1112,10 +1114,18 @@ pub(super) async fn replicate(
         if publishing.is_none() {
             sent.store(0, Ordering::Relaxed);
         }
-        match destination
+        let sent_before = sent.load(Ordering::Relaxed);
+        let outcome = destination
             .store(id, source, expected, sent, &mut publishing)
-            .await
-        {
+            .await;
+        // The copy loops count every byte read for the transfer in `sent`
+        // (reqwest body chunks, SFTP WRITE data, local copy blocks); the delta
+        // is what this attempt moved, failed legs included.
+        traffic.record_system(
+            crate::traffic::Direction::ToUpstream,
+            sent.load(Ordering::Relaxed).saturating_sub(sent_before),
+        );
+        match outcome {
             Ok(()) => {
                 result.remote = "uploaded".into();
                 result.code.clear();
@@ -1287,6 +1297,7 @@ async fn download_http(
     limit: u64,
     staging: &Path,
     service: &str,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<(), RemoteFailure> {
     if response
         .content_length()
@@ -1309,6 +1320,7 @@ async fn download_http(
                 format!("{service} download failed"),
             )
         })?;
+        traffic.record_system(crate::traffic::Direction::FromUpstream, chunk.len() as u64);
         written = written.saturating_add(chunk.len() as u64);
         if written > limit {
             return Err(too_large());
@@ -1334,6 +1346,7 @@ async fn copy_into_staging<R: tokio::io::AsyncRead + Unpin>(
     limit: u64,
     staging: &Path,
     read_failure: impl Fn(io::Error) -> RemoteFailure,
+    traffic: &crate::traffic::TrafficMeter,
 ) -> Result<(), RemoteFailure> {
     let mut file = tokio::fs::File::from_std(
         private_create(staging)
@@ -1346,6 +1359,7 @@ async fn copy_into_staging<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
+        traffic.record_system(crate::traffic::Direction::FromUpstream, n as u64);
         copied += n as u64;
         if copied > limit {
             return Err(too_large());
@@ -1509,13 +1523,19 @@ impl S3Dest {
         }
     }
 
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
+    async fn fetch(
+        &self,
+        id: &str,
+        limit: u64,
+        staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
+    ) -> Result<(), RemoteFailure> {
         let response = self.request(reqwest::Method::GET, id, None).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_failure(status, "S3", true));
         }
-        download_http(response, limit, staging, "S3").await
+        download_http(response, limit, staging, "S3", traffic).await
     }
 }
 
@@ -1589,7 +1609,13 @@ impl WebdavDest {
         }
     }
 
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
+    async fn fetch(
+        &self,
+        id: &str,
+        limit: u64,
+        staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
+    ) -> Result<(), RemoteFailure> {
         let response = self
             .request(reqwest::Method::GET, &self.object(id), None)
             .await?;
@@ -1597,7 +1623,7 @@ impl WebdavDest {
         if !status.is_success() {
             return Err(http_failure(status, "WebDAV", true));
         }
-        download_http(response, limit, staging, "WebDAV").await
+        download_http(response, limit, staging, "WebDAV", traffic).await
     }
 }
 
@@ -1856,7 +1882,13 @@ impl LocalDest {
         }))
     }
 
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
+    async fn fetch(
+        &self,
+        id: &str,
+        limit: u64,
+        staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
+    ) -> Result<(), RemoteFailure> {
         let source = match tokio::fs::File::open(self.copy_path(id)).await {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1880,12 +1912,18 @@ impl LocalDest {
         if size > limit {
             return Err(too_large());
         }
-        copy_into_staging(source, limit, staging, |_| {
-            RemoteFailure::new(
-                RemoteFailureCode::LocalUnavailable,
-                "local copy could not be read",
-            )
-        })
+        copy_into_staging(
+            source,
+            limit,
+            staging,
+            |_| {
+                RemoteFailure::new(
+                    RemoteFailureCode::LocalUnavailable,
+                    "local copy could not be read",
+                )
+            },
+            traffic,
+        )
         .await
     }
 }
@@ -2061,13 +2099,19 @@ impl SftpDest {
             .await
     }
 
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
+    async fn fetch(
+        &self,
+        id: &str,
+        limit: u64,
+        staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
+    ) -> Result<(), RemoteFailure> {
         let (session, channel) = self.channel().await?;
         let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
             .await
             .map_err(sftp_failure)?;
         let path = format!("{}/{id}.sepia", self.path);
-        let outcome = Self::fetch_file(&sftp, &path, limit, staging).await;
+        let outcome = Self::fetch_file(&sftp, &path, limit, staging, traffic).await;
         let _ = session
             .disconnect(russh::Disconnect::ByApplication, "", "")
             .await;
@@ -2079,6 +2123,7 @@ impl SftpDest {
         path: &str,
         limit: u64,
         staging: &Path,
+        traffic: &crate::traffic::TrafficMeter,
     ) -> Result<(), RemoteFailure> {
         match sftp.metadata(path).await {
             Ok(metadata) if metadata.size.is_some_and(|size| size > limit) => {
@@ -2095,9 +2140,13 @@ impl SftpDest {
             _ => {}
         }
         let file = sftp.open(path).await.map_err(sftp_failure)?;
-        copy_into_staging(file, limit, staging, |error| {
-            RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}"))
-        })
+        copy_into_staging(
+            file,
+            limit,
+            staging,
+            |error| RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}")),
+            traffic,
+        )
         .await
     }
 }
@@ -3290,7 +3339,15 @@ mod tests {
         let sent = Arc::new(AtomicU64::new(0));
         let result = timeout(
             Duration::from_secs(15),
-            replicate(&stored, &keys, "item", &path, expected, &sent),
+            replicate(
+                &stored,
+                &keys,
+                "item",
+                &path,
+                expected,
+                &sent,
+                &crate::traffic::TrafficMeter::new(),
+            ),
         )
         .await
         .unwrap();

@@ -506,7 +506,13 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, sessi
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .refresh_proxy_subscription(
+            sub.id,
+            &client,
+            &state.keys,
+            None,
+            &sepia_gateway::traffic::TrafficMeter::new(),
+        )
         .await
         .unwrap();
     let initial = store.proxy_entries(pool.id).await.unwrap();
@@ -1200,6 +1206,8 @@ async fn backend_contract(backend: Backend) {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 10,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
@@ -1215,11 +1223,13 @@ async fn backend_contract(backend: Backend) {
             input_tokens: 7,
             output_tokens: 3,
             latency_ms: 42,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
     store
-        .finish_request_with_cost(&request, "success", 7, 3, Some(1_234), 42)
+        .finish_request_with_cost(&request, "success", 7, 3, Some(1_234), 42, 0, 0)
         .await
         .unwrap();
     let analytics = store
@@ -1875,6 +1885,8 @@ async fn backend_contract(backend: Backend) {
             input_tokens: 0,
             output_tokens: 0,
             latency_ms: 3,
+            bytes_to_upstream: 0,
+            bytes_from_upstream: 0,
         })
         .await
         .unwrap();
