@@ -1261,6 +1261,11 @@ pub async fn relay(
                             if let Some(system) = &rewritten_request.system {
                                 body["instructions"] = system.clone().into();
                             }
+                            // The native input forwards system/developer items
+                            // verbatim, so the projection's rewrite above never
+                            // reaches them; apply the same rules to the native
+                            // shape (#425).
+                            crate::rewrite::apply_prompt_native(&mut body, &rewrite.prompt_replace);
                             Ok(body)
                         } else {
                             crate::protocol::encode_request(
