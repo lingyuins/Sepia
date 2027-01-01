@@ -1484,12 +1484,11 @@ async fn clear_requests_keeps_in_flight_requests_and_their_cascades() {
         .await
         .unwrap();
     store.clear_requests(None, true).await.unwrap();
-    let survived: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM requests WHERE id = ? AND status = 'pending'",
-    )
-    .bind(&long_running)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let survived: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM requests WHERE id = ? AND status = 'pending'")
+            .bind(&long_running)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(survived, 1);
 }
