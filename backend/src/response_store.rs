@@ -185,34 +185,37 @@ fn conversation_item_identities(
     rows: Vec<(i64, Option<String>)>,
 ) -> Vec<ConversationItemIdentity> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut used: HashSet<String> = HashSet::new();
     for (_, stored_id) in &rows {
         if let Some(id) = stored_id.as_deref().filter(|id| !id.is_empty()) {
             *counts.entry(id.to_string()).or_default() += 1;
-            used.insert(id.to_string());
         }
     }
+    // A duplicated stored id never answers under its raw form, so it cannot
+    // collide with the survivor that claims the raw id after a delete. Its
+    // rows get public ids suffixed by their position: `id_{position+1}`.
+    // Deleting one duplicate leaves the survivors' suffixes unchanged
+    // (positions never move), so cursors issued earlier keep resolving
+    // (#555).
+    let mut used: HashSet<String> = HashSet::new();
     rows.into_iter()
         .map(|(position, stored_id)| {
             let stored_id = stored_id.filter(|id| !id.is_empty());
-            let public_id = match stored_id.as_deref() {
+            let base = match stored_id.as_deref() {
                 Some(id) if counts.get(id) == Some(&1) => id.to_string(),
-                _ => {
-                    let base = synthetic_conversation_item_id(conversation, position);
-                    let mut candidate = base.clone();
-                    let mut suffix = 1;
-                    while used.contains(&candidate) {
-                        candidate = format!("{base}_{suffix}");
-                        suffix += 1;
-                    }
-                    used.insert(candidate.clone());
-                    candidate
-                }
+                Some(id) => format!("{id}_{}", position + 1),
+                None => synthetic_conversation_item_id(conversation, position),
             };
+            let mut candidate = base.clone();
+            let mut suffix = 1;
+            while used.contains(&candidate) {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            used.insert(candidate.clone());
             ConversationItemIdentity {
                 position,
                 stored_id,
-                public_id,
+                public_id: candidate,
             }
         })
         .collect()
@@ -232,7 +235,16 @@ fn resolve_conversation_item_id<'a>(
         .iter()
         .filter(|identity| identity.stored_id.as_deref() == Some(requested));
     let Some(first) = historical.next() else {
-        return Ok(None);
+        // A cursor issued while a stored id was duplicated carries that row's
+        // position suffix. Deleting one duplicate makes the survivor the only
+        // row with that stored id, so it answers under the raw id — but the
+        // old suffixed cursor must keep resolving (#555).
+        return Ok(identities.iter().find(|identity| {
+            identity
+                .stored_id
+                .as_deref()
+                .is_some_and(|id| format!("{id}_{}", identity.position + 1) == requested)
+        }));
     };
     if historical.next().is_some() {
         return Err(AMBIGUOUS_CONVERSATION_ITEM.to_string());
