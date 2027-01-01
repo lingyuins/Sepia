@@ -185,43 +185,41 @@ fn conversation_item_identities(
     rows: Vec<(i64, Option<String>)>,
 ) -> Vec<ConversationItemIdentity> {
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
     for (_, stored_id) in &rows {
         if let Some(id) = stored_id.as_deref().filter(|id| !id.is_empty()) {
             *counts.entry(id.to_string()).or_default() += 1;
+            used.insert(id.to_string());
         }
     }
-    // A duplicated stored id never answers under its raw form, so it cannot
-    // collide with the survivor that claims the raw id after a delete. Its
-    // rows get public ids suffixed by their position: `id_{position+1}`.
-    // Deleting one duplicate leaves the survivors' suffixes unchanged
-    // (positions never move), so cursors issued earlier keep resolving
-    // (#555).
-    let mut used: HashSet<String> = HashSet::new();
     rows.into_iter()
         .map(|(position, stored_id)| {
             let stored_id = stored_id.filter(|id| !id.is_empty());
-            let base = match stored_id.as_deref() {
+            let public_id = match stored_id.as_deref() {
                 Some(id) if counts.get(id) == Some(&1) => id.to_string(),
-                Some(id) => format!("{id}_{}", position + 1),
-                None => synthetic_conversation_item_id(conversation, position),
+                _ => {
+                    let base = synthetic_conversation_item_id(conversation, position);
+                    let mut candidate = base.clone();
+                    let mut suffix = 1;
+                    while used.contains(&candidate) {
+                        candidate = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    used.insert(candidate.clone());
+                    candidate
+                }
             };
-            let mut candidate = base.clone();
-            let mut suffix = 1;
-            while used.contains(&candidate) {
-                candidate = format!("{base}_{suffix}");
-                suffix += 1;
-            }
-            used.insert(candidate.clone());
             ConversationItemIdentity {
                 position,
                 stored_id,
-                public_id: candidate,
+                public_id,
             }
         })
         .collect()
 }
 
 fn resolve_conversation_item_id<'a>(
+    conversation: &str,
     identities: &'a [ConversationItemIdentity],
     requested: &str,
 ) -> Result<Option<&'a ConversationItemIdentity>, String> {
@@ -235,15 +233,13 @@ fn resolve_conversation_item_id<'a>(
         .iter()
         .filter(|identity| identity.stored_id.as_deref() == Some(requested));
     let Some(first) = historical.next() else {
-        // A cursor issued while a stored id was duplicated carries that row's
-        // position suffix. Deleting one duplicate makes the survivor the only
-        // row with that stored id, so it answers under the raw id — but the
-        // old suffixed cursor must keep resolving (#555).
+        // While a stored id is duplicated its rows answer under their
+        // position-derived synthetic ids; deleting one duplicate makes the
+        // survivor's public id the raw stored id. Positions never move on
+        // delete, so a cursor issued under the synthetic id must keep
+        // resolving to the same row (#555).
         return Ok(identities.iter().find(|identity| {
-            identity
-                .stored_id
-                .as_deref()
-                .is_some_and(|id| format!("{id}_{}", identity.position + 1) == requested)
+            synthetic_conversation_item_id(conversation, identity.position) == requested
         }));
     };
     if historical.next().is_some() {
@@ -882,7 +878,7 @@ impl super::Store {
         };
         let after_position = match after {
             Some(after) => Some(
-                resolve_conversation_item_id(&identities, after)?
+                resolve_conversation_item_id(id, &identities, after)?
                     .ok_or_else(|| INVALID_CONVERSATION_ITEM_CURSOR.to_string())?
                     .position,
             ),
@@ -948,7 +944,7 @@ impl super::Store {
         let Some(identities) = self.conversation_item_identities(client_key_id, id).await? else {
             return Ok(None);
         };
-        let Some(identity) = resolve_conversation_item_id(&identities, item_id)? else {
+        let Some(identity) = resolve_conversation_item_id(id, &identities, item_id)? else {
             return Ok(None);
         };
         let position = identity.position;
