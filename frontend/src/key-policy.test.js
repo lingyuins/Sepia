@@ -95,3 +95,18 @@ test('clearing one scope selection never removes the other', () => {
   const bothCleared = parseKeyPolicy({ ...defaults, routeModels: [], providerModels: [] })
   assert.deepEqual(bothCleared.models, [])
 })
+
+test('a comma is a thousands separator, never silently deleted', () => {
+  // Issue #605: stripping commas turned a lone `,` into "unlimited" and glued
+  // the digits around a misplaced one (`1,,2` → 12). Well-formed grouping
+  // passes; anything else the user should fix.
+  assert.equal(parseTokenLimit('10,000'), 10000)
+  assert.equal(parseTokenLimit('1,000,000'), 1000000)
+  assert.equal(parseTokenLimit('1,000,000,000'), 1000000000)
+  for (const bad of [',', '1,,2', '1,00', '12,34', ',5', '5,', '1,5万', '10,000.5']) {
+    assert.throws(() => parseTokenLimit(bad), /Invalid Token limit/, JSON.stringify(bad))
+  }
+  // A deliberate blank still clears the limit.
+  assert.equal(parseTokenLimit(''), null)
+  assert.equal(parseTokenLimit('   '), null)
+})
