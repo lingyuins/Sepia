@@ -422,7 +422,9 @@ export function keyInput(policy: KeyPolicy, original?: ApiClientKey, providers?:
     name: policy.name,
     models: policy.models,
     token_limit: policy.tokenLimit || 0,
-    max_amount_micros: Math.round((policy.maxAmount || 0) * 1000000),
+    // parseKeyPolicy carries the exact µ$ value; the fallback only serves
+    // hand-built policies in tests (#614).
+    max_amount_micros: policy.maxAmountMicros ?? Math.round((policy.maxAmount || 0) * 1000000),
     rpm: policy.rpm,
     tpm: policy.tpm,
     expires_at: expiresAt,

@@ -3,6 +3,10 @@ export type KeyPolicy = {
   name: string
   customValue: string
   maxAmount: number | null
+  /** Exact µ$ value for the wire request; kept next to the float so the dialog
+   *  can show the operator the amount they typed while PUT never re-derives it
+   *  from the lossy dollar float (#614). Null mirrors maxAmount (unlimited). */
+  maxAmountMicros: number | null
   tokenLimit: number | null
   rpm: number
   tpm: number
@@ -19,7 +23,7 @@ export type KeyPolicy = {
   mcpEnabled: boolean
   mcpWrite: boolean
 }
-export type KeyPolicyDraft = Omit<KeyPolicy, 'models' | 'maxAmount' | 'tokenLimit' | 'rpm' | 'tpm' | 'modelQuotas' | 'ipWhitelist' | 'expiresAt'> & {
+export type KeyPolicyDraft = Omit<KeyPolicy, 'models' | 'maxAmount' | 'maxAmountMicros' | 'tokenLimit' | 'rpm' | 'tpm' | 'modelQuotas' | 'ipWhitelist' | 'expiresAt'> & {
   // Route slugs and provider models are edited as two independent selections;
   // parseKeyPolicy merges them back into the single wire `models` list.
   routeModels: string[]
@@ -66,6 +70,15 @@ function roundsToUnlimited(value: string, rounded: number) {
   return rounded === 0 && /[1-9]/.test(value.split(/[eE]/, 1)[0])
 }
 
+// Number() silently rounds integers outside the IEEE-754 safe range, so an
+// operator typing 9007199254740993 would save a different cap (9007199254740992,
+// #616). Reject what the browser cannot represent exactly.
+function nonNegativeInteger(value: string, label: string) {
+  const parsed = nonNegative(value, label)
+  if (!Number.isInteger(parsed) || !Number.isSafeInteger(parsed)) throw new Error(`Invalid ${label}`)
+  return parsed
+}
+
 export function parseTokenLimit(value: string) {
   const normalized = value.trim().toLowerCase().replace('億', '亿')
   if (!normalized) return null
@@ -78,7 +91,7 @@ export function parseTokenLimit(value: string) {
   const match = normalized.replace(/,/g, '').match(/^(\d+(?:\.\d+)?)(w|万|亿)?$/)
   if (!match) throw new Error('Invalid Token limit')
   const tokens = Math.round(Number(match[1]) * (match[2] === '亿' ? 100000000 : match[2] ? 10000 : 1))
-  if (roundsToUnlimited(match[1], tokens)) throw new Error('Invalid Token limit')
+  if (roundsToUnlimited(match[1], tokens) || !Number.isSafeInteger(tokens)) throw new Error('Invalid Token limit')
   return tokens
 }
 
@@ -86,6 +99,57 @@ function nonNegative(value: string, label: string) {
   const parsed = Number(value)
   if (value.trim() === '' || !Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid ${label}`)
   return parsed
+}
+
+// Decimal text to micro units without a binary float round-trip on the digits
+// we keep: a total outside the safe integer range is rejected instead of
+// silently saving a neighbouring amount (#614). Fractional micros round half
+// up, exactly like the previous Math.round conversion did.
+function parseMicros(value: string, label: string) {
+  // Plain decimal text is used as-is: routing it through Number() would
+  // round 17-significant-digit inputs before the digits are even read.
+  // Only exponent notation ('1e-400', '1.23e2') is expanded, digit-wise.
+  let text = value
+  if (/[eE]/.test(text)) {
+    const [mantissa, exponentText] = text.split(/[eE]/)
+    if (!/^[+-]?\d*\.?\d+$/.test(mantissa) || !/^[+-]?\d+$/.test(exponentText)) throw new Error(`Invalid ${label}`)
+    const exponent = Number(exponentText)
+    const mantissaDigits = mantissa.replace('.', '')
+    const point = mantissa.indexOf('.')
+    const leading = point < 0 ? mantissa.length : point
+    if (exponent < 0) {
+      // A zero mantissa stays zero however deep the exponent ('0e-400');
+      // anything else underflows past µ$ precision and is rejected below.
+      text = /^[0.]+$/.test(mantissaDigits) ? '0'
+        : '0.' + '0'.repeat(Math.max(0, -exponent - leading)) + mantissaDigits
+    } else {
+      const zeros = Math.max(0, exponent - (mantissaDigits.length - leading))
+      text = mantissaDigits + '0'.repeat(zeros)
+    }
+  }
+  if (!/^\d+(?:\.\d+)?$/.test(text)) throw new Error(`Invalid ${label}`)
+  const [whole, fraction = ''] = text.split('.')
+  // At most 6 fractional digits are meaningful; the 7th (if any) only decides
+  // half-up rounding. Anything past that cannot land on a distinct micro
+  // value and is rejected.
+  if (fraction.length > 7) throw new Error(`Invalid ${label}`)
+  const digits = whole + fraction
+  if (/[1-9]/.test(digits.slice(17))) throw new Error(`Invalid ${label}`)
+  // BigInt keeps every digit; Number() would round 16+ digit strings (#614).
+  // micros = digits × 10^(6 − fraction length); with 7 fractional digits the
+  // final digit is the sub-micro remainder that rounds half up. The safe
+  // range is checked in BigInt space: converting first would silently round
+  // the very values this guard exists to catch.
+  const scale = 6 - Math.min(fraction.length, 6)
+  const exact = fraction.length === 7
+    ? BigInt(digits.slice(0, -1)) + (Number(digits.slice(-1)) >= 5 ? 1n : 0n)
+    : BigInt(digits) * 10n ** BigInt(scale)
+  // A positive amount that rounds to zero micros would read back as
+  // "unlimited" (the zero-rounding guard, kept from the old conversion).
+  // Check the mantissa before any exponent, like roundsToUnlimited did:
+  // '0e-400' keeps its zero; '1e-400' has a nonzero mantissa and throws.
+  if (exact > 9007199254740991n || (exact === 0n && /[1-9]/.test(value.split(/[eE]/, 1)[0]))) throw new Error(`Invalid ${label}`)
+  return Number(exact)
 }
 
 function validNetwork(value: string) {
@@ -128,7 +192,11 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   // the browser could not read what was typed (#598).
   if (draft.badInput?.size) throw new Error('Invalid number input')
   const maxAmount = draft.maxAmount.trim() ? nonNegative(draft.maxAmount, 'maximum amount') : null
-  if (maxAmount !== null && roundsToUnlimited(draft.maxAmount, Math.round(maxAmount * 1000000))) throw new Error('Invalid maximum amount')
+  // Micro-dollar conversion must stay exact: Number() rounds the dollars and
+  // * 1e6 rounds again, so 9007199254.740993 submitted 4 µ$ more than typed
+  // (#614). Convert the decimal text digit-by-digit so every representable
+  // micro value parses exactly, and reject what exceeds the safe range.
+  const maxAmountMicros = maxAmount === null ? 0 : parseMicros(draft.maxAmount.trim(), 'maximum amount')
   const mcpEnabled = draft.mcpEnabled === true
   const { badInput: _unfinished, ...fields } = rest
   return {
@@ -137,9 +205,11 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
     name: draft.name.trim(),
     customValue,
     maxAmount,
+    // The wire converter reads the exact micro value, never a re-derived one.
+    maxAmountMicros,
     tokenLimit: parseTokenLimit(draft.tokenLimit),
-    rpm: nonNegative(draft.rpm, 'RPM'),
-    tpm: nonNegative(draft.tpm, 'TPM'),
+    rpm: nonNegativeInteger(draft.rpm, 'RPM'),
+    tpm: nonNegativeInteger(draft.tpm, 'TPM'),
     modelQuotas: quotas,
     ipWhitelist,
     expiresAt: draft.expiresAt || null,

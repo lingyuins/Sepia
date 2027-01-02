@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { parseKeyPolicy, parseTokenLimit, splitExcludedProviders } from './key-policy.ts'
+import { keyInput } from './api.ts'
 
 const defaults = { name: 'bot', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: ['smart-route'], providerModels: ['gpt-4o'], allowedGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false }
 
@@ -34,6 +35,43 @@ test('commas are thousand separators, not noise (#605)', () => {
   // A mis-grouped comma must fail the same way through the full policy parse
   // so the dialog keeps the draft and shows its correction hint.
   assert.throws(() => parseKeyPolicy({ ...defaults, tokenLimit: '1,,2' }), /Token/)
+})
+
+test('rejects token limits and rate caps the browser cannot represent exactly (#616)', () => {
+  // Number() silently rounds these to a neighbouring integer, which would
+  // save a different cap than the one the operator typed.
+  assert.throws(() => parseTokenLimit('9007199254740993'), /Token/)
+  assert.throws(() => parseTokenLimit('9007199254740993w'), /Token/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, tokenLimit: '9007199254740993' }), /Token/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, rpm: '9007199254740993' }), /RPM/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, tpm: '9007199254740995' }), /TPM/)
+  // The largest representable cap still parses exactly.
+  assert.equal(parseTokenLimit('9007199254740991'), 9007199254740991)
+  assert.equal(parseKeyPolicy({ ...defaults, rpm: '9007199254740991' }).rpm, 9007199254740991)
+})
+
+test('amounts convert to micros exactly without float rounding (#614)', () => {
+  const micros = (maxAmount) => parseKeyPolicy({ ...defaults, maxAmount }).maxAmountMicros
+  // The issue's table: every representable value converts exactly.
+  assert.equal(micros('0.0000005'), 1)
+  assert.equal(micros('1.0000005'), 1000001)
+  assert.equal(micros('1.0000015'), 1000002)
+  assert.equal(micros('123456.7890125'), 123456789013)
+  assert.equal(micros('2.5'), 2500000)
+  assert.equal(micros('0.1'), 100000)
+  // Half-up rounding of the 7th fractional digit matches the old conversion.
+  assert.equal(micros('12.3456785'), 12345679)
+  assert.equal(micros('12.3456784'), 12345678)
+  // Beyond the largest exactly representable micro value, saving a
+  // neighbouring amount is refused instead of happening silently.
+  assert.throws(() => micros('9007199254.740993'), /maximum amount/)
+  assert.throws(() => micros('9007199254.7409931'), /maximum amount/)
+  // The exact boundary value (the largest safe micro amount, in dollars)
+  // still parses; its digits are kept as text, never through Number().
+  assert.equal(micros('9007199254.740991'), 9007199254740991)
+  // The wire converter uses the exact value, never the float.
+  const policy = parseKeyPolicy({ ...defaults, maxAmount: '123456.7890125' })
+  assert.equal(keyInput(policy).max_amount_micros, 123456789013)
 })
 
 test('defaults to no per-model quotas', () => {
