@@ -175,11 +175,13 @@ impl Drop for PluginMutation {
 
 /// The record an install stores: an upgrade keeps the installed plugin's
 /// config and enabled state; a fresh install starts disabled. The one
-/// refusal is a downgrade.
+/// refusal is a downgrade. The second flag reports a widened trust boundary
+/// (new permissions or http origins), which the caller turns into a
+/// disable-after-store so re-enabling is the review (#433).
 fn install_record(
     existing: Option<PluginRecord>,
     parsed: &Package,
-) -> Result<(PluginRecord, bool), String> {
+) -> Result<(PluginRecord, bool, bool), String> {
     let mut ui_bundle = serde_json::Map::new();
     for (path, bytes) in &parsed.ui {
         use base64::Engine;
@@ -206,6 +208,7 @@ fn install_record(
                 updated_at: now,
             },
             false,
+            false,
         ));
     };
     let old = semver::Version::parse(&record.version).ok();
@@ -215,6 +218,20 @@ fn install_record(
     {
         return Err("downgrade not allowed".into());
     }
+    // A new package may never widen the trust boundary silently: any
+    // permission or http origin the installed manifest did not declare
+    // forces the upgrade back to disabled until an administrator re-enables
+    // it (#433). Removals and reordering keep the installed enabled state.
+    let widened = parsed
+        .manifest
+        .permissions
+        .iter()
+        .any(|permission| !record.manifest.permissions.contains(permission))
+        || parsed
+            .manifest
+            .http_origins
+            .iter()
+            .any(|origin| !record.manifest.http_origins.contains(origin));
     record.name = parsed.manifest.name.clone();
     record.version = parsed.manifest.version.clone();
     record.manifest = parsed.manifest.clone();
@@ -228,7 +245,7 @@ fn install_record(
         "disabled"
     }
     .into();
-    Ok((record, true))
+    Ok((record, true, widened))
 }
 
 /// Starts the installation of the unpacked package and returns at once. The
@@ -256,7 +273,8 @@ pub async fn start_install(
     }
     let previous_version = existing.as_ref().map(|record| record.version.clone());
     let previous_sha256 = existing.as_ref().map(|record| record.sha256.clone());
-    let (record, replace) = install_record(existing, &parsed).map_err(InstallRefusal::Rejected)?;
+    let (record, replace, widened) =
+        install_record(existing, &parsed).map_err(InstallRefusal::Rejected)?;
     let job = Arc::new(PluginInstallJob {
         plugin_id,
         version: parsed.manifest.version.clone(),
@@ -279,6 +297,7 @@ pub async fn start_install(
             &parsed.wasm,
             &record,
             replace,
+            widened,
             &review,
             previous_sha256.as_deref(),
         )
@@ -289,12 +308,14 @@ pub async fn start_install(
     Ok(job)
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn run(
     state: &AppState,
     job: &PluginInstallJob,
     wasm: &[u8],
     record: &PluginRecord,
     replace: bool,
+    widened: bool,
     review: &InstalledReview,
     previous_sha256: Option<&str>,
 ) -> Result<(), String> {
@@ -341,6 +362,16 @@ async fn run(
     store
         .insert_plugin_checked(record, replace, previous_sha256)
         .await?;
+    if widened {
+        // The stored upgrade declared permissions or origins the installed
+        // version never had. The record was stored with the installed enabled
+        // state (the optimistic-lock fingerprint), so disable it separately:
+        // re-enabling is the administrator's explicit re-approval (#433).
+        state
+            .store
+            .set_plugin_enabled(&record.id, false, "disabled")
+            .await?;
+    }
     job.committed();
     let reload = state
         .plugins

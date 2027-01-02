@@ -1011,6 +1011,31 @@ impl PluginSite {
         result.job
     }
 
+    /// An upgrade package identical to `data_migration` except the manifest
+    /// grants one permission the installed version never declared (#433).
+    async fn upgrade_widening(&self, permission: &str) -> Value {
+        let package = {
+            let mut manifest = manifest_json();
+            manifest["version"] = json!("2.0.0");
+            manifest.as_object_mut().unwrap().remove("ui");
+            manifest["permissions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(permission));
+            let wasm = wat::parse_str(
+                r#"(module
+                    (import "env" "host_call" (func $call (param i32 i32) (result i64)))
+                    (memory (export "memory") 1) (data (i32.const 0) "{}")
+                    (func (export "handle") (param i32 i32) (result i64) i64.const 2))"#,
+            )
+            .unwrap();
+            package_bytes_with_wasm(&manifest, &wasm, None)
+        };
+        let result = install(&self.client, &self.base, &self.cookie, package).await;
+        assert_eq!(result.status, 202, "{result:?}");
+        result.job
+    }
+
     async fn seed(&self, enabled: bool) {
         let old = data_migration("1.0.0", "{}");
         install_stored(&self.client, &self.base, &self.cookie, old).await;
@@ -1066,6 +1091,44 @@ impl PluginSite {
             assert_eq!(&*self.state.keys.decrypt(&nonce, &value).unwrap(), version);
         }
     }
+}
+
+#[tokio::test]
+async fn upgrade_widening_permissions_disables_the_plugin_until_reviewed() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    // The same upgrade, but the new manifest also grants a permission the
+    // installed version never had: the plugin must come back disabled, not
+    // silently keep running with the wider trust boundary (#433). The
+    // fixture skips the data migration, so only version/enabled are checked.
+    let job = site.upgrade_widening("session").await;
+    assert_eq!(job["phase"], "done", "{job}");
+    let record = site.state.store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(record.version, "2.0.0");
+    assert!(!record.enabled);
+    assert_eq!(record.manifest.permissions.last().unwrap(), "session");
+    // An administrator re-enabling it is the explicit re-approval.
+    let response = site
+        .client
+        .post(format!("{}/api/v1/plugins/echo/enabled", site.base))
+        .header("cookie", &site.cookie)
+        .json(&json!({"enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let record = site.state.store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(record.version, "2.0.0");
+    assert!(record.enabled);
+}
+
+#[tokio::test]
+async fn upgrade_with_unchanged_permissions_keeps_the_enabled_state() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "done", "{job}");
+    site.check_version("2.0.0", true).await;
 }
 
 #[tokio::test]
