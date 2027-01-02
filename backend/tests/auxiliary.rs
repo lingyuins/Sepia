@@ -1253,7 +1253,12 @@ async fn interrupted_binary_body_is_a_failed_attempt() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), b"ID3");
+    // The truncated body must surface as a transport error, not a clean
+    // end-of-body: the client keeps the bytes it got but sees the cut (#547).
+    assert!(
+        response.bytes().await.is_err(),
+        "the truncated body must fail, not end cleanly"
+    );
     let requests = settle(&store).await;
     assert_eq!(requests[0].status, "failed");
     let attempts = store.attempts(&requests[0].id).await.unwrap();
