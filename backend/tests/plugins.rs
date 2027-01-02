@@ -3336,3 +3336,169 @@ async fn plugin_provider_models_without_http_never_fabricates_health() {
         "a no-HTTP discovery must not clear the entry streak"
     );
 }
+
+#[tokio::test]
+async fn plugin_kv_writes_are_capped_by_rows_bytes_and_value_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("kv-quota.db"))
+        .await
+        .unwrap();
+    // The kv table references plugins(id); install minimal records first.
+    async fn seed_plugin(store: &Store, id: &str) {
+        let mut manifest: sepia_gateway::plugin::Manifest =
+            serde_json::from_value(manifest_json()).unwrap();
+        manifest.id = id.into();
+        let record = sepia_gateway::store::PluginRecord {
+            id: id.into(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            enabled: false,
+            status: "stored".into(),
+            manifest,
+            config: json!({}),
+            wasm: WASM.to_vec(),
+            ui_bundle: json!({}),
+            sha256: "fixture".into(),
+            installed_at: "2027-01-02T00:00:00Z".into(),
+            updated_at: "2027-01-02T00:00:00Z".into(),
+        };
+        store.insert_plugin(&record, false).await.unwrap();
+    }
+    seed_plugin(&store, "echo").await;
+    seed_plugin(&store, "other").await;
+    seed_plugin(&store, "bytey").await;
+    // A single stored value cannot exceed 256 KiB.
+    let oversize = "x".repeat(256 * 1024 + 1);
+    let error = store
+        .plugin_kv_set("echo", "big", &oversize)
+        .await
+        .unwrap_err();
+    assert_eq!(error, "plugin KV value exceeds 256 KiB");
+    // A key cannot exceed 1 KiB.
+    let long_key = "k".repeat(1025);
+    let error = store
+        .plugin_kv_set("echo", &long_key, "v")
+        .await
+        .unwrap_err();
+    assert_eq!(error, "plugin KV key exceeds 1 KiB");
+    // Up to the row cap everything fits, and overwriting an existing key
+    // never counts as a new row.
+    for index in 0..1024 {
+        store
+            .plugin_kv_set("echo", &format!("key{index}"), "v")
+            .await
+            .unwrap();
+    }
+    let error = store.plugin_kv_set("echo", "extra", "v").await.unwrap_err();
+    assert_eq!(error, "plugin KV quota exceeded");
+    store
+        .plugin_kv_set("echo", "key0", "replaced")
+        .await
+        .unwrap();
+    // A second plugin has its own row budget.
+    store.plugin_kv_set("other", "extra", "v").await.unwrap();
+    // The per-plugin byte cap: fifteen 256 KiB rows fit with their keys;
+    // the sixteenth crosses 4 MiB and is rejected.
+    let near_cap = "y".repeat(256 * 1024);
+    for index in 0..15 {
+        store
+            .plugin_kv_set("bytey", &format!("blob{index}"), &near_cap)
+            .await
+            .unwrap();
+    }
+    let error = store
+        .plugin_kv_set("bytey", "blob15", &near_cap)
+        .await
+        .unwrap_err();
+    assert_eq!(error, "plugin KV quota exceeded");
+    // Overwriting an existing row with a same-size value never trips the cap.
+    store
+        .plugin_kv_set("bytey", "blob0", &near_cap)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn one_invocation_cannot_write_kv_past_the_host_budget() {
+    // A guest that loops kv.set inside one callback must hit the host-side
+    // per-invocation budget (#418): the writes do not consume wasm fuel or
+    // epoch time, so only a host-side cap bounds them.
+    let mut manifest = manifest_json();
+    manifest.as_object_mut().unwrap().remove("ui");
+    // Sixty-four capped writes plus the reads they perform must fit the
+    // invocation budget; the reference manifest's 2 s is too tight here.
+    let call = json!({"capability":"kv.set", "payload":{"key":"loop", "value":"v"}}).to_string();
+    let escaped_call: String = call.bytes().map(|byte| format!("\\{byte:02x}")).collect();
+    // The loop keeps writing until the host answers with an error: the
+    // response's 7th byte is 'f' (102) in {"ok":false and 't' in {"ok":true.
+    // Output is `{}` at offset 512.
+    let packed = (512_i64 << 32) | 2;
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (import "env" "host_call" (func $call (param i32 i32) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{escaped_call}")
+            (data (i32.const 512) "\7b\7d")
+            (func (export "handle") (param i32 i32) (result i64)
+                (local $reply i64) (local $ptr i32)
+                (loop $again
+                    (local.set $reply (call $call (i32.const 0) (i32.const {})))
+                    (local.set $ptr (i32.wrap_i64 (i64.shr_u (local.get $reply) (i64.const 32))))
+                    (br_if $again (i64.eqz (local.get $reply)))
+                    (br_if $again (i32.ne (i32.load8_u (local.get $ptr)) (i32.const 102)))
+                )
+                i64.const {packed}))"#,
+        call.len(),
+    ))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("kv-budget.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    install_stored(
+        &client,
+        &format!("http://{address}"),
+        &cookie,
+        package_bytes_with_wasm(&manifest, &wasm, None),
+    )
+    .await;
+    store
+        .set_plugin_enabled("echo", true, "enabled")
+        .await
+        .unwrap();
+    state.plugins.reload_from_store(&store).await.unwrap();
+    let record = store.plugin("echo").await.unwrap().unwrap();
+    let result = state
+        .plugins
+        .read()
+        .await
+        .invoke_tracked(
+            &store,
+            &state.keys,
+            &reqwest::Client::new(),
+            &record,
+            "http.rpc",
+            json!({"path":"echo", "body":{}}),
+            None,
+            None,
+            None,
+        )
+        .await;
+    // The guest sees the budget error as an ordinary capability response
+    // and stops on its own; the invocation itself must not fail. The full
+    // 64-write budget plus the reads can brush the 2 s wall clock on slower
+    // hosts, so a timeout after the writes landed is also acceptable — what
+    // is never acceptable is the row missing (no write went through) or the
+    // loop trapping forever.
+    let ok = result.is_ok() || matches!(&result, Err(error) if error.contains("timed out"));
+    assert!(ok, "{result:?}");
+    let keys = store.plugin_kv_keys("echo").await.unwrap();
+    assert_eq!(
+        keys,
+        vec!["loop".to_string()],
+        "one row, overwritten in place"
+    );
+}

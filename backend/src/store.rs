@@ -18,6 +18,13 @@ pub struct ProviderKeyReplacement {
 
 pub(crate) const PROVIDER_KEY_CONFLICT: &str = "provider key disappeared during replacement";
 
+/// Per-plugin plugin_kv quota (#418): rows a plugin may keep and the total
+/// bytes (keys + values) they may occupy. A single stored value is capped at
+/// 256 KiB regardless of how the write arrived (guest call or import).
+pub(crate) const MAX_PLUGIN_KV_ROWS: i64 = 1024;
+pub(crate) const MAX_PLUGIN_KV_TOTAL_BYTES: i64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PLUGIN_KV_VALUE_BYTES: usize = 256 * 1024;
+
 pub struct ProviderEndpointSave {
     /// Missing: legacy positional reconciliation; null: new row; value: retain id.
     pub id: Option<Option<i64>>,
@@ -4404,6 +4411,44 @@ impl Store {
                 .push(PluginEdit::Kv(key.into(), Some(value.into())));
             return Ok(());
         }
+        // Rows and total bytes per plugin (#418): an overwrite replaces its
+        // own row, so it never grows either measure beyond the cap. A plugin
+        // sitting exactly at the quota keeps overwriting its own keys.
+        // MySQL's SUM decodes as DECIMAL, which the Any driver cannot read;
+        // cast per engine like every other aggregate.
+        let int = |expression: &str| match self.pool.kind() {
+            crate::database::DatabaseKind::Postgres => format!("CAST({expression} AS BIGINT)"),
+            crate::database::DatabaseKind::MySql => format!("CAST({expression} AS SIGNED)"),
+            crate::database::DatabaseKind::Sqlite => expression.to_string(),
+        };
+        let (rows, bytes, old_len): (i64, i64, Option<i64>) = sqlx::query_as(&format!(
+            "SELECT {}, {},
+                    (SELECT LENGTH(value) FROM plugin_kv WHERE plugin_id = ? AND key = ?)
+             FROM plugin_kv WHERE plugin_id = ?",
+            int("COUNT(*)"),
+            int("COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0)"),
+        ))
+        .bind(plugin_id)
+        .bind(key)
+        .bind(plugin_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        // The row's key is counted once whether it is new or replaced.
+        let grows_rows = old_len.is_none() && rows >= MAX_PLUGIN_KV_ROWS;
+        let grows_bytes = old_len.is_none()
+            && bytes + key.len() as i64 + value.len() as i64 > MAX_PLUGIN_KV_TOTAL_BYTES;
+        if grows_rows || grows_bytes {
+            return Err("plugin KV quota exceeded".into());
+        }
+        // Overwriting an existing key only replaces its value bytes; the key
+        // length is already part of the stored total.
+        if let Some(old_len) = old_len
+            && value.len() as i64 > old_len
+            && bytes + (value.len() as i64 - old_len) > MAX_PLUGIN_KV_TOTAL_BYTES
+        {
+            return Err("plugin KV quota exceeded".into());
+        }
         Self::write_plugin_kv(&self.pool, plugin_id, key, Some(value)).await
     }
     pub async fn plugin_kv_delete(&self, plugin_id: &str, key: &str) -> Result<(), String> {
@@ -4421,6 +4466,17 @@ impl Store {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
+        // One stored value can never exceed the host-call payload a guest
+        // could carry, but migration archives import values directly; the
+        // stored cap keeps a row's worth of quota honest either way.
+        if key.len() > 1024 {
+            return Err("plugin KV key exceeds 1 KiB".into());
+        }
+        if let Some(value) = value
+            && value.len() > MAX_PLUGIN_KV_VALUE_BYTES
+        {
+            return Err("plugin KV value exceeds 256 KiB".into());
+        }
         let query = if let Some(value) = value {
             sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES (?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value")
                 .bind(plugin_id)
