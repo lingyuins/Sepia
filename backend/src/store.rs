@@ -4414,11 +4414,20 @@ impl Store {
         // Rows and total bytes per plugin (#418): an overwrite replaces its
         // own row, so it never grows either measure beyond the cap. A plugin
         // sitting exactly at the quota keeps overwriting its own keys.
-        let (rows, bytes, old_len): (i64, i64, Option<i64>) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0),
+        // MySQL's SUM decodes as DECIMAL, which the Any driver cannot read;
+        // cast per engine like every other aggregate.
+        let int = |expression: &str| match self.pool.kind() {
+            crate::database::DatabaseKind::Postgres => format!("CAST({expression} AS BIGINT)"),
+            crate::database::DatabaseKind::MySql => format!("CAST({expression} AS SIGNED)"),
+            crate::database::DatabaseKind::Sqlite => expression.to_string(),
+        };
+        let (rows, bytes, old_len): (i64, i64, Option<i64>) = sqlx::query_as(&format!(
+            "SELECT {}, {},
                     (SELECT LENGTH(value) FROM plugin_kv WHERE plugin_id = ? AND key = ?)
              FROM plugin_kv WHERE plugin_id = ?",
-        )
+            int("COUNT(*)"),
+            int("COALESCE(SUM(LENGTH(key) + LENGTH(value)), 0)"),
+        ))
         .bind(plugin_id)
         .bind(key)
         .bind(plugin_id)
