@@ -329,7 +329,10 @@ export const RECEIPT_CSS = `
 .ov-receipt-items { display: flex; flex-direction: column; }
 .ov-receipt-line {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 52px 84px;
+  /* Requests and cost shrink-wrap to their content: the fixed 52px/84px
+     columns overlapped when a long request count met a wide amount (#581).
+     The name column keeps minmax(0,1fr) so it, not the numbers, gives way. */
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
   column-gap: 12px;
   align-items: baseline;
 }
