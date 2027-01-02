@@ -600,6 +600,7 @@ async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_r
 
     let target = all["data"][0].clone();
     let target_id = target["id"].as_str().unwrap();
+    let survivor_id = all["data"][1]["id"].as_str().unwrap().to_string();
     let removed: Value = client
         .delete(format!("{url}/{target_id}"))
         .bearer_auth(&key)
@@ -624,4 +625,115 @@ async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_r
     let remaining = remaining["data"].as_array().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["content"], "second");
+    // A cursor saved before the deletion must keep resolving instead of
+    // turning into a 400 (#555), in both orders.
+    for order in ["asc", "desc"] {
+        let paged: Value = client
+            .get(&url)
+            .bearer_auth(&key)
+            .query(&[("order", order), ("after", survivor_id.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paged["data"], json!([]), "{order} after the survivor");
+        assert_eq!(paged["has_more"], false, "{order}");
+    }
+    // The survivor may now answer under its raw stored id; that id must also
+    // delete cleanly.
+    let raw_id = remaining[0]["id"].as_str().unwrap();
+    let removed_survivor: Value = client
+        .delete(format!("{url}/{raw_id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed_survivor["content"], "second");
+}
+
+#[tokio::test]
+async fn deleting_a_duplicate_keeps_cursors_when_another_row_uses_a_suffixed_id() {
+    // dup, dup_3, dup: the middle row's explicit id collides with the
+    // disambiguated namespace of the duplicated id, so the third row's
+    // pre-delete cursor carries an extra suffix. A cursor saved before the
+    // delete must keep resolving after the first row goes away (#555, PR
+    // review: explicit ids must not share a namespace with disambiguated
+    // ones).
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let items = vec![
+        json!({"id":"dup","type":"message","role":"user","content":"first"}),
+        json!({"id":"dup_3","type":"message","role":"user","content":"second"}),
+        json!({"id":"dup","type":"message","role":"user","content":"third"}),
+    ];
+    let created = client
+        .post(format!("http://{address}/v1/conversations"))
+        .bearer_auth(&key)
+        .json(&json!({"items": items}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
+    let conversation: Value = created.json().await.unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    let url = format!("http://{address}/v1/conversations/{id}/items");
+    let all: Value = client
+        .get(&url)
+        .bearer_auth(&key)
+        .query(&[("order", "asc"), ("limit", "10")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data = all["data"].as_array().unwrap();
+    assert_eq!(data.len(), 3);
+    let third_id = data[2]["id"].as_str().unwrap().to_string();
+    let removed: Value = client
+        .delete(format!("{url}/{}", data[0]["id"].as_str().unwrap()))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["content"], "first");
+    // The survivors now answer under their raw ids.
+    let remaining: Value = client
+        .get(&url)
+        .bearer_auth(&key)
+        .query(&[("order", "asc")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remaining = remaining["data"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0]["content"], "second");
+    assert_eq!(remaining[1]["content"], "third");
+    // The cursor saved for the third row before the delete must still
+    // resolve in both orders (#555).
+    for (order, expected) in [("asc", json!([])), ("desc", json!([remaining[0].clone()]))] {
+        let paged: Value = client
+            .get(&url)
+            .bearer_auth(&key)
+            .query(&[("order", order), ("after", third_id.as_str())])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paged["data"], expected, "{order} after the third row");
+        assert_eq!(paged["has_more"], false, "{order}");
+    }
 }

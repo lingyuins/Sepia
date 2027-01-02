@@ -219,6 +219,7 @@ fn conversation_item_identities(
 }
 
 fn resolve_conversation_item_id<'a>(
+    conversation: &str,
     identities: &'a [ConversationItemIdentity],
     requested: &str,
 ) -> Result<Option<&'a ConversationItemIdentity>, String> {
@@ -232,7 +233,14 @@ fn resolve_conversation_item_id<'a>(
         .iter()
         .filter(|identity| identity.stored_id.as_deref() == Some(requested));
     let Some(first) = historical.next() else {
-        return Ok(None);
+        // While a stored id is duplicated its rows answer under their
+        // position-derived synthetic ids; deleting one duplicate makes the
+        // survivor's public id the raw stored id. Positions never move on
+        // delete, so a cursor issued under the synthetic id must keep
+        // resolving to the same row (#555).
+        return Ok(identities.iter().find(|identity| {
+            synthetic_conversation_item_id(conversation, identity.position) == requested
+        }));
     };
     if historical.next().is_some() {
         return Err(AMBIGUOUS_CONVERSATION_ITEM.to_string());
@@ -870,7 +878,7 @@ impl super::Store {
         };
         let after_position = match after {
             Some(after) => Some(
-                resolve_conversation_item_id(&identities, after)?
+                resolve_conversation_item_id(id, &identities, after)?
                     .ok_or_else(|| INVALID_CONVERSATION_ITEM_CURSOR.to_string())?
                     .position,
             ),
@@ -936,7 +944,7 @@ impl super::Store {
         let Some(identities) = self.conversation_item_identities(client_key_id, id).await? else {
             return Ok(None);
         };
-        let Some(identity) = resolve_conversation_item_id(&identities, item_id)? else {
+        let Some(identity) = resolve_conversation_item_id(id, &identities, item_id)? else {
             return Ok(None);
         };
         let position = identity.position;
