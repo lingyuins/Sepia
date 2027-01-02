@@ -34,6 +34,25 @@ export const KEY_PANEL_PATH = '/api/v1/auth/key'
 export const KEY_REQUESTS_PATH = '/api/v1/auth/key/requests'
 export const KEY_SERIES_PATH = '/api/v1/auth/key/series'
 
+/** Reads recent requests and the trend independently so one response cannot discard the other. */
+export async function readKeyPanelExtras(
+  api: <T>(path: string, request: RequestInit) => Promise<T>,
+  key: string,
+  period: KeySeriesPeriod,
+  recentLimit = 20,
+): Promise<{ requests?: KeyRecentRequest[]; usage?: KeyUsageSeriesResponse; errors: unknown[] }> {
+  const request = keyPanelRequest(key)
+  const [requests, usage] = await Promise.allSettled([
+    api<KeyRecentRequestsResponse>(`${KEY_REQUESTS_PATH}?limit=${recentLimit}`, request),
+    api<KeyUsageSeriesResponse>(`${KEY_SERIES_PATH}?period=${encodeURIComponent(period)}`, request),
+  ])
+  return {
+    requests: requests.status === 'fulfilled' ? requests.value.requests : undefined,
+    usage: usage.status === 'fulfilled' ? usage.value : undefined,
+    errors: [requests, usage].flatMap((result) => result.status === 'rejected' ? [result.reason] : []),
+  }
+}
+
 /** One row of the key's recent-requests list (`GET /api/v1/auth/key/requests`): the key holder's own traffic — time, model, status, latency, tokens and cost, never upstream or client details. */
 export type KeyRecentRequest = {
   id: string

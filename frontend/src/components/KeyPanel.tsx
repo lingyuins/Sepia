@@ -3,16 +3,13 @@ import { KeyRound, LoaderCircle, LogOut, Moon, RefreshCw, Sun } from 'lucide-rea
 import { api, ApiError } from '../api'
 import { analyticsPeriodLabelKey, chartTimeLabel, formatRequestDateTime } from '../analytics'
 import {
-  KEY_REQUESTS_PATH,
-  KEY_SERIES_PATH,
   keyExpiry,
+  readKeyPanelExtras,
   keySeriesBuckets,
   keySeriesPeriods,
-  keyPanelRequest,
   limitProgress,
   readStoredKey,
   type KeyRecentRequest,
-  type KeyRecentRequestsResponse,
   type KeySeriesPeriod,
   type KeyUsageSeriesResponse,
 } from '../key-login'
@@ -43,6 +40,7 @@ export function KeyPanel() {
   const [period, setPeriod] = useState<KeySeriesPeriod>('24 hours')
   const [recent, setRecent] = useState<KeyRecentRequest[] | null>(null)
   const [series, setSeries] = useState<KeyUsageSeriesResponse | null>(null)
+  const [seriesPeriod, setSeriesPeriod] = useState<KeySeriesPeriod | null>(null)
   const [extrasError, setExtrasError] = useState('')
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
 
@@ -68,36 +66,32 @@ export function KeyPanel() {
     return () => clearInterval(timer)
   }, [reload])
 
-  // The recent requests and the trend ride the panel's own refresh: every
-  // successful panel read is a new keySession object, so they are re-read
-  // with it (and on a window change). A read that lands after a sign-out
-  // belongs to no session and is dropped.
+  // Recent requests and trends share the session credential but are independent
+  // reads: one panel cannot erase the other merely because one request failed.
   useEffect(() => {
     if (!keySession) return
     let alive = true
-    const read = async () => {
-      const request = keyPanelRequest(readStoredKey())
-      try {
-        const [requests, usage] = await Promise.all([
-          api<KeyRecentRequestsResponse>(`${KEY_REQUESTS_PATH}?limit=${RECENT_REQUESTS}`, request),
-          api<KeyUsageSeriesResponse>(`${KEY_SERIES_PATH}?period=${encodeURIComponent(period)}`, request),
-        ])
-        if (!alive) return
-        setRecent(requests.requests)
+    const key = readStoredKey()
+    setSeries(null)
+    setSeriesPeriod(null)
+    setExtrasError('')
+    void readKeyPanelExtras(api, key, period, RECENT_REQUESTS).then(async ({ requests, usage, errors }) => {
+      if (!alive) return
+      if (requests) setRecent(requests)
+      if (usage) {
         setSeries(usage)
-        setExtrasError('')
-      } catch (cause) {
-        if (!alive) return
-        // A key that can no longer sign in ends this session, exactly as
-        // the panel read does. Anything else keeps the rows already shown.
-        if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
-          await signOutKey()
-          return
-        }
+        setSeriesPeriod(period)
+      }
+      const authError = errors.find((cause) => cause instanceof ApiError && (cause.status === 401 || cause.status === 403))
+      if (authError) {
+        await signOutKey()
+        return
+      }
+      if (errors.length) {
+        const cause = errors[0]
         setExtrasError(cause instanceof Error ? cause.message : String(cause))
       }
-    }
-    void read()
+    })
     return () => { alive = false }
   }, [keySession, period, signOutKey])
 
@@ -118,6 +112,7 @@ export function KeyPanel() {
   const tokenShare = limitProgress(quota.token_limit_used, info.token_limit)
   const when = (value: string | null) => (value ? formatRequestDateTime(value, locale) : '—')
   const bucketLabel = (ms: number) => chartTimeLabel(new Date(ms).toISOString(), period, locale, undefined, series?.window.bucket_seconds)
+  const trendLoading = seriesPeriod !== period
   // An expiry is read as a date, so it carries its year.
   const day = (value: Date) => value.toLocaleDateString(locale, { year: 'numeric', month: 'numeric', day: 'numeric' })
   const toggleTheme = () => setSettings({ ...settings, themeMode: isLight ? 'dark' : 'light' })
@@ -277,7 +272,9 @@ export function KeyPanel() {
             ))}
           </div>
         </div>
-        {series !== null && (hasUsage
+        {trendLoading
+          ? <p className="key-panel-note" style={{ marginTop: 16 }}>{t('loading')}</p>
+          : series !== null && (hasUsage
           ? <div className="key-panel-split">
             <div>
               <h3>{t('keyPanelTokens')}</h3>

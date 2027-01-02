@@ -1,4 +1,5 @@
 import test from 'node:test'
+import * as React from 'react'
 import assert from 'node:assert/strict'
 import * as icons from 'lucide-react'
 import * as analytics from './analytics.ts'
@@ -12,12 +13,12 @@ import { resolveThemeMode } from './theme.ts'
 import { translate } from './translation.ts'
 import * as usage from './usage.ts'
 
-const { keyExpiry, keyPanelRequest, keySeriesBuckets, limitProgress, readStoredKey, storeKey, clearStoredKey, handleKeyRestoreError } = keyLogin
+const { keyExpiry, keyPanelRequest, keySeriesBuckets, limitProgress, readStoredKey, storeKey, clearStoredKey, handleKeyRestoreError, readKeyPanelExtras } = keyLogin
 
 const DAY = 86_400_000
 
 /** Mounts the key panel over one gateway answer; the panel's own extra reads resolve empty. */
-async function panelView(t, details) {
+async function panelView(t, details, apiOverride) {
   const keySession = {
     key: { id: 1, name: 'Sample', models: ['*'], expires_at: null, token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0 },
     usage: { requests: 0, successful: 0, input_tokens: 0, output_tokens: 0, cost_micros: 0, avg_first_byte_ms: null, last_active: null, retention_days: 0 },
@@ -29,9 +30,9 @@ async function panelView(t, details) {
     useLocale: () => 'en-US',
     useTranslation: () => (key, args) => translate(translations, 'English', key, args),
   }
-  const api = async (path) => path.includes('/requests')
+  const api = apiOverride ?? (async (path) => path.includes('/requests')
     ? { requests: [] }
-    : { period: '24 hours', window: { from: '2027-01-01T00:00:00Z', to: '2027-01-02T00:00:00Z', bucket_seconds: 3600 }, series: [] }
+    : { period: '24 hours', window: { from: '2027-01-01T00:00:00Z', to: '2027-01-02T00:00:00Z', bucket_seconds: 3600 }, series: [] })
   const { KeyPanel } = loadModule('./components/KeyPanel.tsx', {
     'react/jsx-runtime': jsxRuntime, 'lucide-react': icons, '../api': { ApiError, api }, '../analytics': analytics,
     '../key-login': keyLogin, '../overview-heatmap': heatmap, '../status': status, '../theme': { resolveThemeMode, systemPrefersLight: () => false },
@@ -40,6 +41,17 @@ async function panelView(t, details) {
   }, { setInterval, clearInterval })
   return mountProbe(t, KeyPanel)
 }
+
+test('key panel extras preserve the successful trend when recent requests fail', async () => {
+  const result = await readKeyPanelExtras(async (path) => {
+    if (path.includes('/requests')) throw new Error('recent failed')
+    return { period: '7 days', window: { from: '2026-12-25T00:00:00Z', to: '2027-01-01T00:00:00Z', bucket_seconds: 21600 }, series: [{ time: '2026-12-28T00:00:00Z', requests: 1, input_tokens: 250, output_tokens: 50, cost_micros: 100 }] }
+  }, 'test-key', '7 days')
+  assert.equal(result.requests, undefined)
+  assert.equal(result.usage.period, '7 days')
+  assert.equal(result.usage.series[0].input_tokens + result.usage.series[0].output_tokens, 300)
+  assert.equal(result.errors.length, 1)
+})
 
 test('the panel lists each per-model limit as used this minute / limit', async (t) => {
   const panel = await panelView(t, { model_quotas: [{ model: 'sample-a', rpm: 2, tpm: 0, rpm_used: 2, tpm_used: 1234 }] })
