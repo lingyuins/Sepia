@@ -28,6 +28,9 @@ pub const MAX_UI_FILES: usize = 128;
 pub const MAX_IO_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 100;
 pub const MAX_TIMEOUT_MS: u64 = 2000;
+/// Host-side KV writes per guest invocation (#418): they do not consume wasm
+/// fuel or epoch time, so the budget caps the damage a single callback can do.
+pub const MAX_KV_WRITES_PER_INVOCATION: u32 = 64;
 pub const DEFAULT_MEMORY_MIB: u64 = 16;
 pub const MAX_MEMORY_MIB: u64 = 64;
 pub const FUEL_PER_MS: u64 = 200_000;
@@ -2218,6 +2221,7 @@ impl PluginRuntime {
             connect_fault,
             proxy_health,
             traffic,
+            kv_writes: std::cell::Cell::new(0),
         };
         let engine = self.engine.clone();
         deadline.check()?;
@@ -2359,6 +2363,10 @@ struct HostState {
     proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     /// System-scope outbound meter for the guest's own HTTP sends.
     traffic: crate::traffic::TrafficMeter,
+    /// Per-invocation KV write budget (#418): host-side writes do not consume
+    /// wasm fuel or the epoch timer, so one guest call could otherwise write
+    /// an unbounded number of rows. Checked and spent by `kv.set`.
+    kv_writes: std::cell::Cell<u32>,
 }
 impl HostState {
     fn read_guest_string(
@@ -2455,8 +2463,16 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let admin = state.admin.clone();
     let logs = state.logs.clone();
     let traffic = state.traffic.clone();
+    // The KV write budget is spent before dispatch (#418): a guest ignoring
+    // the error and retrying never gets another free write past the cap.
+    let kv_allowed = capability == "kv.set" && state.kv_writes.get() < MAX_KV_WRITES_PER_INVOCATION;
+    if kv_allowed {
+        state.kv_writes.set(state.kv_writes.get() + 1);
+    }
     let dispatch = async move {
-        if capability.starts_with("session.") {
+        if !kv_allowed && capability == "kv.set" {
+            Err("plugin KV write budget exceeded".into())
+        } else if capability.starts_with("session.") {
             let hub = session.ok_or("permission session not granted or plugin inactive")?;
             hub.capability(
                 &store,
