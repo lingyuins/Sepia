@@ -132,7 +132,14 @@ export function OverviewView({
   const [lens, setLens] = useState<ModelLens>('models')
   // Which name the model lens groups by; likewise not stored.
   const [naming, setNaming] = useState<ModelNaming>('call')
-  const [receiptOpen, setReceiptOpen] = useState(false)
+  // The paper is a snapshot of the moment it was opened: later reads (an event
+  // refresh, a 15s poll) must neither add charges to an issued receipt nor
+  // re-date it, so the opened input is frozen until the modal is closed (#577).
+  // Written late (the memo below runs after this point) and read at click time.
+  const receiptRef = useRef<ReceiptInput | null>(null)
+  const [receiptSnapshot, setReceiptSnapshot] = useState<ReceiptInput | null>(null)
+  const openReceipt = useCallback(() => setReceiptSnapshot(receiptRef.current), [])
+  const closeReceipt = useCallback(() => setReceiptSnapshot(null), [])
   const [refreshing, setRefreshing] = useState(false)
   // The custom-range form's draft, seeded from the stored range when opened.
   const [rangeDraft, setRangeDraft] = useState<{ from: string; to: string } | null>(null)
@@ -210,7 +217,7 @@ export function OverviewView({
       // new window as soon as its totals landed — with "details unavailable"
       // and zeroed tokens when the new usage read had failed. The receipt
       // opens only through its gated entry points (#582), so it closes here.
-      setReceiptOpen(false)
+      setReceiptSnapshot(null)
       setKeyTrend({ failed: false })
       setRankings({})
       setRankSeries({})
@@ -524,6 +531,7 @@ export function OverviewView({
       isItemsUnavailable: !usage,
     }
   }, [totals, stats, usage, clientKeys, keyFilter, selectedKey, period, now, measures, tileData.deltas, windowEcho, t])
+  receiptRef.current = receipt
 
   const hasEverTraffic = stats?.coverage ? stats.coverage.has_usage : (activity ?? []).some((day) => day.requests > 0)
   const quiet = stats !== null && stats.requests === 0 && hasEverTraffic && keyFilter === null
@@ -619,7 +627,7 @@ export function OverviewView({
       </button>
       {/* With the cost tile hidden, its receipt link moves to the toolbar. */}
       {costHidden && (
-        <button type="button" className="icon-button ov-tool" aria-label={t('dashReceiptOpen')} title={t('dashReceiptOpen')} disabled={!stats || !usage} onClick={() => setReceiptOpen(true)}>
+        <button type="button" className="icon-button ov-tool" aria-label={t('dashReceiptOpen')} title={t('dashReceiptOpen')} disabled={!stats || !usage} onClick={openReceipt}>
           <Receipt size={16} />
         </button>
       )}
@@ -664,7 +672,7 @@ export function OverviewView({
       case 'tpm':
       case 'cache_rate':
       case 'cost':
-        return <OverviewTile id={id as TileId} data={tileData} receiptReady={usage !== null} onOpenRequests={() => navigate('Requests')} onOpenReceipt={() => setReceiptOpen(true)} />
+        return <OverviewTile id={id as TileId} data={tileData} receiptReady={usage !== null} onOpenRequests={() => navigate('Requests')} onOpenReceipt={openReceipt} />
       case 'model_trend':
         return <OverviewModelTrend hasLensTabs={hidden('model_usage')} />
       case 'model_usage':
@@ -833,10 +841,10 @@ export function OverviewView({
           <span className="ov-footnote-note">{t('detailsPrunedNote')}</span>
         )}
       </footer>
-      {receiptOpen && receipt && (
-        <ReceiptBoundary message={t('dashReceiptLoadFailed')} onNotify={onNotify} onClose={() => setReceiptOpen(false)}>
+      {receiptSnapshot && (
+        <ReceiptBoundary message={t('dashReceiptLoadFailed')} onNotify={onNotify} onClose={closeReceipt}>
           <Suspense fallback={null}>
-            <OverviewReceipt input={receipt} onClose={() => setReceiptOpen(false)} onNotify={onNotify} />
+            <OverviewReceipt input={receiptSnapshot} onClose={closeReceipt} onNotify={onNotify} />
           </Suspense>
         </ReceiptBoundary>
       )}
