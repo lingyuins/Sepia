@@ -884,8 +884,17 @@ fn windows_replace_file(source: &Path, destination: &Path) -> Result<(), String>
 
 /// Staged update newer than the running binary, if any. An older marker means
 /// the installation (e.g. a rebuilt container image) moved past the staged
-/// update, so the stale staging is removed instead.
+/// update, so the stale staging is removed instead. A marker naming the
+/// running version is consumed once an installation carries that version, so
+/// a deliberate downgrade is not switched back to the staging (issue #185);
+/// the staged bundle itself keeps the marker, because a container restarts
+/// from its image entrypoint and must hand off to the data volume again.
 pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    let running = std::env::current_exe().unwrap_or_default();
+    handoff_target_from(data_directory, &running)
+}
+
+fn handoff_target_from(data_directory: &Path, running: &Path) -> Option<(PathBuf, PathBuf)> {
     let Some(marker) = read_marker(data_directory) else {
         cleanup_update_work(data_directory, None);
         return None;
@@ -904,8 +913,15 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     if staged == current {
         let active_directory = marker_stage_directory(data_directory, &marker);
-        let _ = std::fs::remove_file(marker_path(data_directory));
-        cleanup_update_work(data_directory, active_directory.as_deref());
+        if let Some(directory) = active_directory
+            .as_deref()
+            .filter(|directory| is_staged_binary(running, directory))
+        {
+            cleanup_update_work(data_directory, Some(directory));
+        } else {
+            let _ = std::fs::remove_file(marker_path(data_directory));
+            cleanup_update_work(data_directory, active_directory.as_deref());
+        }
         return None;
     }
     let directory = marker_stage_directory(data_directory, &marker)?;
@@ -918,6 +934,20 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     cleanup_update_work(data_directory, Some(&directory));
     Some((binary, frontend))
+}
+
+/// Whether `running` is the binary staged in `directory`. Both paths are
+/// resolved first: the executable is reported through its real path, while a
+/// data directory may be reached through a symbolic link.
+fn is_staged_binary(running: &Path, directory: &Path) -> bool {
+    let staged = directory.join("bin").join(binary_name());
+    match (
+        std::fs::canonicalize(running),
+        std::fs::canonicalize(&staged),
+    ) {
+        (Ok(running), Ok(staged)) => running == staged,
+        _ => running == staged.as_path(),
+    }
 }
 
 /// Check that a staged gateway can be loaded and reach its argument parser
@@ -2096,6 +2126,34 @@ mod tests {
             );
         }
         assert!(state.maintenance().try_operation().is_ok());
+        assert!(read_marker(directory.path()).is_none());
+    }
+
+    // A container restarts from its image entrypoint, which is older than the
+    // bundle an in-app update staged in the data volume. The next start can
+    // only hand off to that bundle while the marker exists, so the adopted
+    // bundle must leave it in place (issue #185 consumed it, which restarted
+    // every updated container on its old image against a newer schema).
+    #[test]
+    fn an_adopted_bundle_keeps_its_marker_while_it_is_the_running_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let version = current_version().to_string();
+        let staged = version_directory(directory.path(), &version);
+        let binary = staged.join("bin").join(binary_name());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"staged binary").unwrap();
+        write_marker(directory.path(), &version).unwrap();
+
+        assert!(handoff_target_from(directory.path(), &binary).is_none());
+        assert!(
+            read_marker(directory.path()).is_some(),
+            "the running staged bundle still needs its marker for the next start"
+        );
+        assert!(binary.is_file());
+
+        // An installation that already carries this version does not.
+        let installed = Path::new("/opt/sepia/bin").join(binary_name());
+        assert!(handoff_target_from(directory.path(), &installed).is_none());
         assert!(read_marker(directory.path()).is_none());
     }
 
