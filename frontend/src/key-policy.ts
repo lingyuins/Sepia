@@ -67,9 +67,15 @@ function roundsToUnlimited(value: string, rounded: number) {
 }
 
 export function parseTokenLimit(value: string) {
-  const normalized = value.trim().toLowerCase().replace(/,/g, '').replace('億', '亿')
+  const normalized = value.trim().toLowerCase().replace('億', '亿')
   if (!normalized) return null
-  const match = normalized.match(/^(\d+(?:\.\d+)?)(w|万|亿)?$/)
+  // Commas are accepted only as thousand separators (groups of exactly three
+  // digits) and must be verified before being stripped: stripping first turned
+  // a lone `,` into "no limit" and spliced `1,,2` into `12` (#605).
+  if (normalized.includes(',') && !/^(\d{1,3}(,\d{3})*)(\.\d+)?(w|万|亿)?$/.test(normalized)) {
+    throw new Error('Invalid Token limit')
+  }
+  const match = normalized.replace(/,/g, '').match(/^(\d+(?:\.\d+)?)(w|万|亿)?$/)
   if (!match) throw new Error('Invalid Token limit')
   const tokens = Math.round(Number(match[1]) * (match[2] === '亿' ? 100000000 : match[2] ? 10000 : 1))
   if (roundsToUnlimited(match[1], tokens)) throw new Error('Invalid Token limit')
