@@ -311,6 +311,14 @@ test('the paper keeps its own colours, face and tear line in the exported sheet'
   assert.doesNotMatch(RECEIPT_CSS, /@font-face|var\(--font-/)
 })
 
+test('request and cost columns shrink-wrap instead of overlapping (#581)', () => {
+  // Fixed 52px/84px columns let a long request count print on top of the
+  // amount; both in the dialog and in the exported PNG. The number columns
+  // must size to their content so the name column is the one that gives way.
+  assert.match(RECEIPT_CSS, /grid-template-columns: minmax\(0, 1fr\) max-content max-content;/)
+  assert.doesNotMatch(RECEIPT_CSS, /grid-template-columns: [^;]*\d+px \d+px;/)
+})
+
 test('a window that is new spend against an empty previous one keeps its vs-previous row', () => {
   // The dashboard hands the receipt the tile delta's three states: a ratio for
   // a real change, Infinity for "previous window had none" (新增), null when
