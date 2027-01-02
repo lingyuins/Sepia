@@ -231,6 +231,108 @@ impl Store {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
+
+    /// Retention for the quota detail rows (#369). A quota `period` is either
+    /// a UTC minute (`YYYYMMDDHHMM`) or its UTC day (`YYYYMMDD`); both compare
+    /// correctly as strings against a cutoff of the same shape.
+    ///
+    /// `quota_model_usage` only answers for the current minute, so rows older
+    /// than the cutoff can go. `quota_usage` also carries the all-time token
+    /// counter a `token_limit` is enforced against, so a finished minute row
+    /// is folded into its day row (requests/tokens added — `amount_micros`
+    /// lives only on day rows, the reservation settle writes there) and the
+    /// day row itself is never removed: the row count stops growing while the
+    /// enforced total stays exact. The fold reads the minute rows into Rust
+    /// and writes with bound values, so no engine meets a same-table
+    /// subquery UPDATE; batches and the inter-batch pause match the other
+    /// retention sweeps.
+    pub(crate) async fn prune_quota_usage(&self, days: u64) -> Result<u64, String> {
+        // 0 keeps the details forever, like the request-body retention.
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff_minute = (Utc::now() - chrono::Duration::days(days as i64))
+            .format("%Y%m%d%H%M")
+            .to_string();
+        let mut deleted = 0u64;
+        loop {
+            // One batch: up to 100 finished minutes, folded and removed
+            // inside a single immediate transaction so a concurrent reserve
+            // never sees a minute half-folded.
+            let minutes: Vec<(i64, String, i64, i64)> =
+                sqlx::query_as("SELECT client_key_id, period, requests, tokens FROM quota_usage WHERE LENGTH(period) = 12 AND period < ? LIMIT 100")
+                    .bind(&cutoff_minute)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut folded = 0u64;
+            for (key_id, period, requests, tokens) in &minutes {
+                let day = period[..8].to_string();
+                sqlx::query(
+                    "INSERT INTO quota_usage (client_key_id, period) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                )
+                .bind(key_id)
+                .bind(&day)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                sqlx::query(
+                    "UPDATE quota_usage SET requests = requests + ?, tokens = tokens + ? WHERE client_key_id = ? AND period = ?",
+                )
+                .bind(requests)
+                .bind(tokens)
+                .bind(key_id)
+                .bind(&day)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                sqlx::query("DELETE FROM quota_usage WHERE client_key_id = ? AND period = ?")
+                    .bind(key_id)
+                    .bind(period)
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                folded += 1;
+            }
+            // Bounded like the fold: one pass of model rows per batch, so a
+            // multi-year table is released gradually.
+            let model_rows: Vec<(i64, String, String)> =
+                sqlx::query_as("SELECT client_key_id, model, period FROM quota_model_usage WHERE period < ? LIMIT 100")
+                    .bind(&cutoff_minute)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let placeholders = vec!["(?, ?, ?)"; model_rows.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM quota_model_usage WHERE (client_key_id, model, period) IN ({placeholders})"
+            );
+            let mut delete = sqlx::query(&sql);
+            for (key_id, model, period) in &model_rows {
+                delete = delete.bind(key_id).bind(model).bind(period);
+            }
+            let models = if model_rows.is_empty() {
+                0
+            } else {
+                delete
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .rows_affected()
+            };
+            tx.commit().await.map_err(|e| e.to_string())?;
+            deleted += folded + models;
+            if folded + models < 100 {
+                return Ok(deleted);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     pub async fn authorize_model(&self, key_id: i64, model: &str) -> Result<bool, String> {
         let models: String =
             sqlx::query("SELECT models FROM client_keys WHERE id = ? AND enabled = 1")
@@ -847,5 +949,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(model_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn quota_retention_folds_old_minutes_into_days_and_keeps_totals() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("quota-retention.db"))
+            .await
+            .unwrap();
+        let key = store
+            .create_client_key(crate::UpsertClientKey {
+                name: "sweep".into(),
+                models: vec!["*".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap();
+        let old_day = (Utc::now() - chrono::Duration::days(40))
+            .format("%Y%m%d")
+            .to_string();
+        let old_minute = format!("{old_day}1200");
+        let old_minute_two = format!("{old_day}1300");
+        let now_minute = Utc::now().format("%Y%m%d%H%M").to_string();
+        let seed = |key_id: i64, period: String, requests: i64, tokens: i64, amount: i64| {
+            sqlx::query(
+                "INSERT INTO quota_usage (client_key_id, period, requests, tokens, amount_micros) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(key_id)
+            .bind(period)
+            .bind(requests)
+            .bind(tokens)
+            .bind(amount)
+            .execute(&store.pool)
+        };
+        // Two finished minutes of a retained-gone day, the day row itself,
+        // today's minute and a model row of the old minute.
+        seed(key.id, old_minute.clone(), 2, 20, 0).await.unwrap();
+        seed(key.id, old_minute_two.clone(), 3, 30, 0)
+            .await
+            .unwrap();
+        seed(key.id, old_day.clone(), 1, 10, 5_000).await.unwrap();
+        seed(key.id, now_minute.clone(), 1, 7, 0).await.unwrap();
+        sqlx::query(
+            "INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, 'm', ?, 2, 20)",
+        )
+        .bind(key.id)
+        .bind(&old_minute)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, 'm', ?, 1, 7)",
+        )
+        .bind(key.id)
+        .bind(&now_minute)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        // days = 0 keeps everything, like the request-body retention.
+        assert_eq!(store.prune_quota_usage(0).await.unwrap(), 0);
+
+        let deleted = store.prune_quota_usage(30).await.unwrap();
+        // The two old minute rows were folded away, the old model row deleted.
+        assert_eq!(deleted, 3);
+
+        // The all-time totals a token_limit is enforced against are intact:
+        // the two minutes folded into their day row.
+        let day_row: (i64, i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens, amount_micros FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&old_day)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(day_row, (6, 60, 5_000));
+
+        // Today's minute is untouched and the old minutes are gone.
+        let remaining: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT period, requests, tokens FROM quota_usage WHERE client_key_id = ? ORDER BY period",
+        )
+        .bind(key.id)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        // Only the folded day row and the current minute remain; a day row
+        // for today was never created, so nothing holds an empty bucket.
+        assert_eq!(
+            remaining,
+            vec![(old_day, 6, 60), (now_minute.clone(), 1, 7)]
+        );
+        let models: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT period, requests, tokens FROM quota_model_usage WHERE client_key_id = ?",
+        )
+        .bind(key.id)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(models, vec![(now_minute, 1, 7)]);
     }
 }
