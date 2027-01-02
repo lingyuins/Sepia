@@ -114,6 +114,9 @@ export function RouteCards({
                 disabled={!canEdit}
                 aria-label={t('testRoute')}
                 title={t('testRoute')}
+                // Keyboard activation of a nested button bubbles a keydown (not
+                // a click) to this header, which read it as "expand" (#615).
+                onKeyDown={(event) => event.stopPropagation()}
                 onClick={(event) => {
                   event.stopPropagation()
                   onTest(route)
