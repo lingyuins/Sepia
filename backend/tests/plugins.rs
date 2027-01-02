@@ -2576,7 +2576,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
     ] {
         let mut record = store.plugin("probe").await.unwrap().unwrap();
         record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, synthetic_status, trap);
-        store.insert_plugin(&record, false).await.unwrap();
+        store.insert_plugin(&record, true).await.unwrap();
         state.plugins.reload_from_store(&store).await.unwrap();
         *mode.lock().unwrap() = wire_status;
         store
@@ -2664,7 +2664,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         *mode.lock().unwrap() = wire_status;
         let mut record = store.plugin("probe").await.unwrap().unwrap();
         record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, status, trap);
-        store.insert_plugin(&record, false).await.unwrap();
+        store.insert_plugin(&record, true).await.unwrap();
         state.plugins.reload_from_store(&store).await.unwrap();
         for probe in [false, true] {
             store
@@ -2737,7 +2737,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
     assert_eq!(dead_selection.entry_id, Some(dead.id));
     let mut record = store.plugin("probe").await.unwrap().unwrap();
     record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), 2, 200, false);
-    store.insert_plugin(&record, false).await.unwrap();
+    store.insert_plugin(&record, true).await.unwrap();
     state.plugins.reload_from_store(&store).await.unwrap();
     seed_failure(&store, dead_pool.id, dead.id).await;
     let result = sepia_gateway::plugin::provider_fetch(
