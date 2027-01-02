@@ -6,6 +6,8 @@ import { compileFunction } from 'node:vm'
 import ts from 'typescript'
 import * as api from './api.ts'
 import { translations } from './i18n.ts'
+
+const act = async (step) => await step()
 import { completeWorkspaceMutation } from './workspace-data.ts'
 
 // Shallow-render the TSX functions in the Node suite. Keep React elements
@@ -90,7 +92,7 @@ function fixture() {
       return renderDialog(current.props)
     }
   }
-  return { workspace, requests, editor, create, edit, form }
+  return { workspace, requests, render, editor, create, edit, form }
 }
 
 test('create seeds both catalogs on open after shrink or growth and retains in-progress edits', async () => {
@@ -137,6 +139,62 @@ test('renaming an open key cannot undo a remote disable, with or without a list 
     assert.equal('enabled' in body, false)
     assert.equal({ ...disabled, ...body }.enabled, false)
   }
+})
+
+test('edits during the in-flight save are locked out of the form (#592)', async () => {
+  const { workspace, edit, form } = fixture()
+  edit('A')
+  const render = form()
+  const gate = Promise.withResolvers()
+  const saving = []
+  workspace.run = (operation) => completeWorkspaceMutation(
+    async () => { await gate.promise },
+    async () => {},
+    assert.fail,
+  )
+  nameField(render())
+  const pending = submit(render())
+  // While the save is in flight the whole form body is disabled: new edits
+  // cannot be typed that would silently never reach any request.
+  const dialog = render()
+  assert.equal(first(dialog, 'fieldset').props.disabled, true)
+  assert.equal(first(dialog, 'DialogActions').props.disabled, true)
+  await act(() => gate.resolve())
+  await pending
+})
+
+test('a reopened editor of the same key submits the refreshed record (#595)', async () => {
+  const { workspace, requests, render, editor, edit, form } = fixture()
+  edit('A')
+  const oldForm = form()
+  nameField(oldForm())
+  const gate = Promise.withResolvers()
+  const saved = Promise.withResolvers()
+  workspace.run = (operation) => completeWorkspaceMutation(operation, async () => { saved.resolve() }, assert.fail)
+  // First save: amount 5 -> 10, response delayed.
+  const initial = JSON.parse(JSON.stringify(workspace.clientKeys[0]))
+  const pending = submit(oldForm())
+  // Cancel, then try to reopen while the save is still in flight: refused
+  // (#595) — the dialog would seed a stale draft no later submit can merge.
+  first(oldForm(), 'DialogActions').props.onClose()
+  render()
+  edit('A')
+  assert.equal(editor(), undefined)
+  // The save commits and the list refreshes to 10 µ-dollars.
+  workspace.clientKeys = [{ ...initial, max_amount_micros: 10000000 }]
+  await act(() => saved.promise)
+  await act(() => gate.resolve())
+  await pending
+  // Now the key can be reopened, and the fresh editor carries the committed
+  // record: with the limits section still collapsed, only the name changes,
+  // but the submit must carry the refreshed amount, not the pre-save dollars.
+  edit('A')
+  const reopened = form()
+  nameField(reopened()).onChange('renamed')
+  await submit(reopened())
+  const body = requests.at(-1).body
+  assert.equal(body.name, 'renamed')
+  assert.equal(body.max_amount_micros, 10000000)
 })
 
 test('explicit key toggles save in either direction, alone or with a rename', async () => {
@@ -212,14 +270,26 @@ for (const phase of ['save', 'refresh', 'failed save']) {
       assert.equal(editor(), undefined, scenario)
 
       if (creating) create()
-      else edit(scenario === 'same' ? 'A' : 'B')
+      else if (scenario === 'same') {
+        // The same key cannot be reopened while its save is in flight (#595):
+        // the dialog would seed a stale draft no later submit can safely merge.
+        edit('A')
+        assert.equal(editor(), undefined, scenario)
+        if (phase === 'failed save') gate.reject(new Error('◇'))
+        else gate.resolve()
+        await saving
+        edit('A')
+      }
+      else edit('B')
       const current = editor().key
       assert.notEqual(current, previous, scenario)
       const newForm = form()
       assert.equal(first(newForm(), 'DialogActions').props.disabled, false)
       nameField(newForm()).onChange('△')
-      if (phase === 'failed save') gate.reject(new Error('◇'))
-      else gate.resolve()
+      if (scenario !== 'same') {
+        if (phase === 'failed save') gate.reject(new Error('◇'))
+        else gate.resolve()
+      }
       await saving
 
       assert.equal(editor()?.key, current, scenario)

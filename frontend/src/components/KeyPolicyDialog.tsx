@@ -5,14 +5,14 @@ import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels, setVisibleKeyModels 
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, InfoTip, Modal, Toggle } from './UI'
 
-function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false }: { label: string; value: string; onChange: (value: string, badInput: boolean) => void; placeholder?: string; type?: string; hint?: string; required?: boolean }) {
+function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false, disabled = false }: { label: string; value: string; onChange: (value: string, badInput: boolean) => void; placeholder?: string; type?: string; hint?: string; required?: boolean; disabled?: boolean }) {
   return (
     <label className="key-policy-field">
       <span>{label}{hint && <InfoTip text={hint} />}</span>
       {/* `badInput` travels with the value: a number input holding a lone `.` reports
           value '' while the text is unparseable, and a collapsed section unmounts
           the native check that would otherwise catch it on submit (#598). */}
-      <input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value, event.target.validity.badInput)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />
+      <input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value, event.target.validity.badInput)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} disabled={disabled} />
     </label>
   )
 }
@@ -91,7 +91,10 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
 
   return <Modal open onClose={onClose} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
     <form className="key-policy-form" onSubmit={submit}>
-      <div className="key-policy-scroll">
+      {/* A submitted save is in flight until the dialog unmounts; edits made
+          while the submit button is disabled never reach any request and are
+          silently dropped when success closes the dialog (#592). */}
+      <fieldset className="key-policy-scroll" disabled={busy}>
         <section className="key-policy-section">
           <div className="key-policy-grid">
             <KeyField label={t('keyName')} value={draft.name} onChange={(value) => update('name', value)} placeholder={t('keyPolicyNamePlaceholder')} required />
@@ -240,7 +243,7 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
           </div>
           {draft.mcpEnabled && <p className="setting-note">{t(draft.mcpWrite ? 'keyMcpWriteNote' : 'keyMcpReadNote')}</p>}
         </section>
-      </div>
+      </fieldset>
       {error && <p className="key-policy-error" role="alert">{error}</p>}
       <DialogActions onClose={onClose} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
     </form>

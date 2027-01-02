@@ -33,7 +33,16 @@ export function KeysView() {
   const nextInstance = useRef(0)
   // Compare edits with the key at open, even if a refresh changes its enabled state.
   const [editor, setEditor] = useState<{ original: ApiClientKey | null; instance: number } | null>(null)
-  const openEditor = (original: ApiClientKey | null) => setEditor({ original, instance: ++nextInstance.current })
+  // A save that lands while the same key is open in another instance must not
+  // leave that form on the pre-save original: the dialog seeds its draft once
+  // at mount, so a reopened editor keeps submitting stale values (#595).
+  // The reopened editor cannot safely merge, so the key cannot be reopened
+  // until its in-flight save settles.
+  const [savingKeyIds, setSavingKeyIds] = useState<ReadonlySet<number>>(new Set())
+  const openEditor = (original: ApiClientKey | null) => {
+    if (original && savingKeyIds.has(original.id)) return
+    setEditor({ original, instance: ++nextInstance.current })
+  }
   // A save can outlive its form, including a reopen of the same key.
   const closeEditor = useCallback(() => {
     setEditor((current) => current?.instance === editor?.instance ? null : current)
@@ -140,14 +149,23 @@ export function KeysView() {
     if (!editorOpen || !editingKey) return
     const id = editingKey.id
     const body = keyInput(policy, editingKey, providers)
-    await run(() =>
-      api(`/api/v1/keys/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(body),
-      }), ['keys'],
-    )
-    closeEditor()
-    notify(t('keyUpdated'))
+    setSavingKeyIds((current) => new Set(current).add(id))
+    try {
+      await run(() =>
+        api(`/api/v1/keys/${id}`, {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        }), ['keys'],
+      )
+      closeEditor()
+      notify(t('keyUpdated'))
+    } finally {
+      setSavingKeyIds((current) => {
+        const next = new Set(current)
+        next.delete(id)
+        return next
+      })
+    }
   }
 
   const editingDraft: KeyPolicyDraft | undefined = useMemo(
