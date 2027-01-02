@@ -258,13 +258,26 @@ impl Store {
         loop {
             // One batch: up to 100 finished minutes, folded and removed
             // inside a single immediate transaction so a concurrent reserve
-            // never sees a minute half-folded.
-            let minutes: Vec<(i64, String, i64, i64)> =
-                sqlx::query_as("SELECT client_key_id, period, requests, tokens FROM quota_usage WHERE LENGTH(period) = 12 AND period < ? LIMIT 100")
-                    .bind(&cutoff_minute)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            // never sees a minute half-folded. A minute still referenced by
+            // an open reservation is skipped: the settlement writes its
+            // token delta to the original minute rows, so folding them away
+            // would silently lose that delta when the request finishes
+            // (#617 review). Open reservations are bounded by the request
+            // lifetime, so the sweep still converges.
+            let minutes: Vec<(i64, String, i64, i64)> = sqlx::query_as(
+                "SELECT client_key_id, period, requests, tokens FROM quota_usage
+                 WHERE LENGTH(period) = 12 AND period < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM quota_reservations r
+                       WHERE r.client_key_id = quota_usage.client_key_id
+                         AND SUBSTR(REPLACE(REPLACE(REPLACE(REPLACE(r.created_at, '-', ''), ':', ''), 'T', ''), '+', ''), 1, 12) = quota_usage.period
+                   )
+                 LIMIT 100",
+            )
+            .bind(&cutoff_minute)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
             let mut tx = self
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -300,13 +313,24 @@ impl Store {
                 folded += 1;
             }
             // Bounded like the fold: one pass of model rows per batch, so a
-            // multi-year table is released gradually.
-            let model_rows: Vec<(i64, String, String)> =
-                sqlx::query_as("SELECT client_key_id, model, period FROM quota_model_usage WHERE period < ? LIMIT 100")
-                    .bind(&cutoff_minute)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            // multi-year table is released gradually. The same open-
+            // reservation protection as the fold: settlement writes the
+            // model-minute delta to the original row (#617 review).
+            let model_rows: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT client_key_id, model, period FROM quota_model_usage
+                 WHERE period < ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM quota_reservations r
+                       WHERE r.client_key_id = quota_model_usage.client_key_id
+                         AND r.model = quota_model_usage.model
+                         AND SUBSTR(REPLACE(REPLACE(REPLACE(REPLACE(r.created_at, '-', ''), ':', ''), 'T', ''), '+', ''), 1, 12) = quota_model_usage.period
+                   )
+                 LIMIT 100",
+            )
+            .bind(&cutoff_minute)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
             let placeholders = vec!["(?, ?, ?)"; model_rows.len()].join(", ");
             let sql = format!(
                 "DELETE FROM quota_model_usage WHERE (client_key_id, model, period) IN ({placeholders})"
@@ -1053,5 +1077,108 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(models, vec![(now_minute, 1, 7)]);
+    }
+
+    #[tokio::test]
+    async fn quota_retention_keeps_minutes_of_open_reservations_settleable() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("quota-open-res.db"))
+            .await
+            .unwrap();
+        let key = store
+            .create_client_key(crate::UpsertClientKey {
+                name: "open".into(),
+                models: vec!["*".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap();
+        // A reservation admitted 40 days ago (a long streaming request whose
+        // upstream keeps producing within the idle window) still settles
+        // today. The sweep must not fold that minute away: settlement writes
+        // its token delta to the original minute rows (#617 review).
+        let started = Utc::now() - chrono::Duration::days(40);
+        let reservation = store
+            .reserve_quota_at(key.id, Some("m"), 10, 0, started, "res-open".into())
+            .await
+            .unwrap();
+        let minute = started.format("%Y%m%d%H%M").to_string();
+        let day = started.format("%Y%m%d").to_string();
+        // The reserved minute exists with the 10-token estimate.
+        let seeded: (i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&minute)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(seeded, (1, 10));
+
+        // The sweep skips the minute: nothing folded, nothing deleted.
+        assert_eq!(store.prune_quota_usage(30).await.unwrap(), 0);
+        let still: (i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&minute)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(still, (1, 10));
+
+        // The late settlement lands on the original rows: the all-time
+        // counter reaches the actual 12 tokens and the model-minute row
+        // carries the delta.
+        assert!(
+            store
+                .settle_quota_amount(&reservation, 12, 0)
+                .await
+                .unwrap()
+        );
+        let settled: (i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&minute)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(settled, (1, 12));
+        let model_minute: (i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_model_usage WHERE client_key_id = ? AND model = 'm' AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&minute)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(model_minute, (1, 12));
+
+        // After the reservation settles, the next sweep folds the minute.
+        assert!(store.prune_quota_usage(30).await.unwrap() >= 1);
+        let folded: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&minute)
+        .fetch_optional(&store.pool)
+        .await
+        .unwrap();
+        assert!(folded.is_none());
+        let day_total: (i64, i64) = sqlx::query_as(
+            "SELECT requests, tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(key.id)
+        .bind(&day)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(day_total, (1, 12));
     }
 }
