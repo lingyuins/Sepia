@@ -243,43 +243,79 @@ pub fn merge(provider: &RewriteConfig, route: &RewriteConfig) -> RewriteConfig {
     }
 }
 
+/// Compile the rules once; `None` when nothing can apply (empty or all
+/// invalid patterns), so callers skip touching the request at all.
+fn compiled_rules(rules: &[PromptReplaceRule]) -> Option<Vec<(Regex, String)>> {
+    let compiled: Vec<(Regex, String)> = rules
+        .iter()
+        .filter_map(|rule| {
+            compile(&rule.pattern)
+                .ok()
+                .map(|re| (re, rule.replacement.clone()))
+        })
+        .collect();
+    (!compiled.is_empty()).then_some(compiled)
+}
+
+fn rewrite_text(text: &str, compiled: &[(Regex, String)]) -> String {
+    let mut current = text.to_string();
+    for (re, replacement) in compiled {
+        current = re.replace_all(&current, replacement.as_str()).into_owned();
+    }
+    current
+}
+
 /// Apply system-only prompt rewriting to the shared request model. The
 /// `system` field and any `Role::System` messages are rewritten; all other
 /// roles pass through untouched. Both `Message.text` and its `Text` content
 /// blocks stay consistent so every protocol encoder sees the rewritten prompt.
 pub fn apply_prompt(request: &mut ChatRequest, rules: &[PromptReplaceRule]) {
-    if rules.is_empty() {
+    let Some(compiled) = compiled_rules(rules) else {
         return;
-    }
-    let compiled: Vec<(Regex, &str)> = rules
-        .iter()
-        .filter_map(|rule| {
-            compile(&rule.pattern)
-                .ok()
-                .map(|re| (re, rule.replacement.as_str()))
-        })
-        .collect();
-    if compiled.is_empty() {
-        return;
-    }
-    let rewrite = |text: &str| -> String {
-        let mut current = text.to_string();
-        for (re, replacement) in &compiled {
-            current = re.replace_all(&current, *replacement).into_owned();
-        }
-        current
     };
     if let Some(system) = &request.system {
-        request.system = Some(rewrite(system));
+        request.system = Some(rewrite_text(system, &compiled));
     }
     for message in &mut request.messages {
         if message.role != Role::System {
             continue;
         }
-        message.text = rewrite(&message.text);
+        message.text = rewrite_text(&message.text, &compiled);
         for block in &mut message.content {
             if let ContentBlock::Text(text) = block {
-                *text = rewrite(text);
+                *text = rewrite_text(text, &compiled);
+            }
+        }
+    }
+}
+
+/// The same system/developer rewriting for a native Responses body. The
+/// persistent body forwards the original `input` items verbatim, so the chat
+/// projection's rewrite would never reach them; this walks the native items
+/// and applies the rules wherever the system text lives (#425).
+pub(crate) fn apply_prompt_native(body: &mut Value, rules: &[PromptReplaceRule]) {
+    let Some(compiled) = compiled_rules(rules) else {
+        return;
+    };
+    // `instructions` was already rewritten from the chat projection above;
+    // a plain-string input is user text and stays untouched.
+    if let Some(items) = body["input"].as_array_mut() {
+        for item in items.iter_mut() {
+            let is_system = item["type"].as_str().unwrap_or("message") == "message"
+                && matches!(item["role"].as_str(), Some("system" | "developer"));
+            if !is_system {
+                continue;
+            }
+            match item.get_mut("content") {
+                Some(Value::String(text)) => *text = rewrite_text(text, &compiled),
+                Some(Value::Array(parts)) => {
+                    for part in parts.iter_mut() {
+                        if let Some(text) = part["text"].as_str() {
+                            part["text"] = rewrite_text(text, &compiled).into();
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

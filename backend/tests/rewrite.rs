@@ -797,3 +797,100 @@ async fn provider_probe_detects_broken_chat_despite_a_working_catalog() {
         .unwrap();
     assert_eq!(missing.status(), 404);
 }
+
+#[tokio::test]
+async fn persistent_responses_rewrite_system_items_in_the_native_input() {
+    use axum::{Json, routing::post};
+    let sent = Captured::default();
+    let captured = sent.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            captured.0.lock().unwrap().push(body.clone());
+            async move {
+                Json(json!({
+                    "id":"resp_rw",
+                    "status":"completed",
+                    "output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],
+                    "usage":{"input_tokens":2,"output_tokens":1}
+                }))
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("persist.db"))
+        .await
+        .unwrap();
+    store
+        .create_provider(
+            NewProvider {
+                name: "rw".into(),
+                protocol: ProviderProtocol::OpenAIResponsesOnly,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: RewriteConfig {
+                    prompt_replace: vec![PromptReplaceRule {
+                        pattern: "SECRET".into(),
+                        replacement: "PUBLIC".into(),
+                    }],
+                    ..Default::default()
+                },
+            },
+            "good-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: store.providers().await.unwrap()[0].id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let plaintext = client_key(&store, vec!["chat".into()]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&plaintext)
+        .json(&json!({
+            "model":"chat",
+            "input":[
+                {"type":"message","role":"system","content":"keep SECRET safe"},
+                {"type":"message","role":"developer","content":[{"type":"input_text","text":"also SECRET here"}]},
+                {"type":"message","role":"user","content":"SECRET user text"}
+            ],
+            "tools":[{"type":"clock"}],
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    let hits = sent.0.lock().unwrap();
+    let body = hits
+        .first()
+        .expect("the persistent request reached the upstream");
+    assert_eq!(hits.len(), 1, "a synchronous request is sent once");
+    let input = body["input"].as_array().unwrap();
+    // The system and developer items are rewritten in the native body the
+    // gateway forwards; the user item keeps its text (#425).
+    assert_eq!(input[0]["content"], "keep PUBLIC safe");
+    assert_eq!(
+        input[1]["content"][0]["text"], "also PUBLIC here",
+        "developer parts rewritten: {input:?}"
+    );
+    assert_eq!(input[2]["content"], "SECRET user text");
+}
