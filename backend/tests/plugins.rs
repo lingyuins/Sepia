@@ -1105,7 +1105,7 @@ async fn upgrade_widening_permissions_disables_the_plugin_until_reviewed() {
     assert_eq!(job["phase"], "done", "{job}");
     let record = site.state.store.plugin("echo").await.unwrap().unwrap();
     assert_eq!(record.version, "2.0.0");
-    assert_eq!(record.enabled, false);
+    assert!(!record.enabled);
     assert_eq!(record.manifest.permissions.last().unwrap(), "session");
     // An administrator re-enabling it is the explicit re-approval.
     let response = site
@@ -1119,7 +1119,7 @@ async fn upgrade_widening_permissions_disables_the_plugin_until_reviewed() {
     assert_eq!(response.status(), 200);
     let record = site.state.store.plugin("echo").await.unwrap().unwrap();
     assert_eq!(record.version, "2.0.0");
-    assert_eq!(record.enabled, true);
+    assert!(record.enabled);
 }
 
 #[tokio::test]
