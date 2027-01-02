@@ -994,6 +994,12 @@ impl Store {
         deleted += self.prune_requests_with(request_days, true).await?;
         let audit_days = self.retention_days().await?;
         deleted += self.prune_mcp_audit(audit_days, true).await?;
+        // Quota detail rows follow the request bodies: a finished minute
+        // folds into its day row, so the enforced all-time total stays
+        // intact while the detail tables stop growing (#369). The folded and
+        // deleted rows are not part of `deleted`: no request changed.
+        let quota_days = self.retention_days().await?;
+        self.prune_quota_usage(quota_days).await?;
         let stats_days = self.stats_retention_days().await?;
         if stats_days > 0 {
             let stats_cutoff = Utc::now() - chrono::Duration::days(stats_days as i64);
