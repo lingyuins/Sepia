@@ -808,11 +808,28 @@ fn stream_binary_response(
                 Ok(None) => (reply, true),
                 Err(_) => (reply, false),
             };
-            drop(inflight);
             if let Some(mut reply) = reply {
                 reply.settle(delivered).await;
             }
-            None
+            if delivered {
+                // The guard, and with it the in-flight slot, ends with the
+                // body's clean end.
+                drop(inflight);
+                None
+            } else {
+                // Headers already went out, so the only way the client can
+                // tell this body was cut short from a complete one is the
+                // stream ending with an error (#547). The reply is settled
+                // above; the guard returns with the state and drops when
+                // the stream is dropped after this final item.
+                Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upstream response body was interrupted",
+                    )),
+                    (upstream, inflight, None),
+                ))
+            }
         },
     );
     match builder.body(axum::body::Body::from_stream(body)) {
